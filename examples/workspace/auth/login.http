@@ -1,0 +1,5 @@
+### Login (example only)
+POST http://localhost:3000/login
+Content-Type: application/json
+
+{ "username": "demo", "password": "not-a-real-secret" }

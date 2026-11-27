@@ -1,0 +1,899 @@
+use crate::{
+    editor::EditorBuffer,
+    env,
+    explorer::{self, Entry},
+    file_ops::{self, DirTicket, FileTicket},
+    openapi::{ImportPlan, ImportSummary},
+    parser,
+};
+use anyhow::{Context, Result, bail};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
+
+#[derive(Default)]
+pub struct Workspace {
+    root: Option<PathBuf>,
+    tree: Vec<Entry>,
+    buffer: Option<EditorBuffer>,
+    cursor_index: usize,
+    environments: Vec<PathBuf>,
+    selected_environment: Option<PathBuf>,
+    /// Process and env-file names. Refreshed on open, environment change, and Refresh.
+    /// Not rebuilt on each keystroke. File-level names are added by the editor.
+    env_names: BTreeSet<String>,
+    env_names_ok: bool,
+    env_names_error: Option<String>,
+}
+
+impl Workspace {
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
+
+    pub fn tree(&self) -> &[Entry] {
+        &self.tree
+    }
+
+    pub fn buffer(&self) -> Option<&EditorBuffer> {
+        self.buffer.as_ref()
+    }
+
+    pub fn buffer_mut(&mut self) -> Option<&mut EditorBuffer> {
+        self.buffer.as_mut()
+    }
+
+    pub fn cursor_index(&self) -> usize {
+        self.cursor_index
+    }
+
+    pub fn set_cursor_index(&mut self, index: usize) {
+        self.cursor_index = index;
+    }
+
+    pub fn environments(&self) -> &[PathBuf] {
+        &self.environments
+    }
+
+    pub fn selected_environment(&self) -> Option<&Path> {
+        self.selected_environment.as_deref()
+    }
+
+    pub fn env_names(&self) -> Option<&BTreeSet<String>> {
+        self.env_names_ok.then_some(&self.env_names)
+    }
+
+    pub fn env_names_error(&self) -> Option<&str> {
+        self.env_names_error.as_deref()
+    }
+
+    pub fn open(&mut self, path: &Path) -> Result<()> {
+        let root = path.canonicalize().context("Could not open workspace")?;
+        if !root.is_dir() {
+            bail!("Workspace must be a folder");
+        }
+        let tree = explorer::scan(&root)?;
+        let environments = env::discover(&root)?;
+        self.save()?;
+        self.root = Some(root);
+        self.tree = tree;
+        self.buffer = None;
+        self.cursor_index = 0;
+        self.environments = environments;
+        self.selected_environment = None;
+        self.reload_env_names()
+    }
+
+    pub fn select(&mut self, path: &Path) -> Result<()> {
+        if self
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.path == path)
+        {
+            return Ok(());
+        }
+        let root = self.root.as_ref().context("Open a workspace first")?;
+        let next = EditorBuffer::load(root, path)?;
+        self.save()?;
+        self.buffer = Some(next);
+        self.cursor_index = 0;
+        Ok(())
+    }
+
+    pub fn save(&mut self) -> Result<bool> {
+        match (&self.root, &mut self.buffer) {
+            (Some(root), Some(buffer)) => buffer.save(root),
+            _ => Ok(false),
+        }
+    }
+
+    pub fn refresh(&mut self) -> Result<()> {
+        if let Some(root) = &self.root {
+            let tree = explorer::scan(root)?;
+            let environments = env::discover(root)?;
+            self.tree = tree;
+            self.environments = environments;
+            // A missing selected env must not fail the rescan. Sending still errors,
+            // and the editor shows the load error instead of painting every placeholder red.
+            let _ = self.reload_env_names();
+        }
+        Ok(())
+    }
+
+    pub fn set_environment(&mut self, selected: Option<PathBuf>) -> Result<()> {
+        if selected
+            .as_ref()
+            .is_some_and(|path| !self.environments.contains(path))
+        {
+            bail!("Environment is not available; refresh the explorer");
+        }
+        self.save()?;
+        self.selected_environment = selected;
+        self.reload_env_names()
+    }
+
+    /// Disk and process names only. A failed load keeps the previous snapshot
+    /// marked unusable so the editor does not paint every placeholder red.
+    fn reload_env_names(&mut self) -> Result<()> {
+        let Some(root) = &self.root else {
+            self.env_names.clear();
+            self.env_names_ok = true;
+            self.env_names_error = None;
+            return Ok(());
+        };
+        match env::known_names(root, self.selected_environment.as_deref(), "") {
+            Ok(names) => {
+                self.env_names = names;
+                self.env_names_ok = true;
+                self.env_names_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                self.env_names_ok = false;
+                self.env_names_error = Some(format!("{error:#}"));
+                Err(error)
+            }
+        }
+    }
+
+    pub fn environment_label(&self) -> String {
+        self.selected_environment
+            .as_ref()
+            .map(|path| {
+                path.file_stem()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .unwrap_or_else(|| "None".into())
+    }
+
+    pub fn prepare_request(&mut self) -> Result<(parser::Request, String)> {
+        let buffer = self.buffer.as_ref().context("Select a .http file first")?;
+        if !buffer
+            .path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("http"))
+        {
+            bail!("Requests can only be sent from .http files");
+        }
+        self.save()?;
+        let buffer = self.buffer.as_ref().unwrap();
+        let line = parser::cursor_line(&buffer.text, self.cursor_index);
+        let blocks = parser::parse(&buffer.text);
+        let block =
+            parser::block_at_cursor(&blocks, line).context("No request under the cursor")?;
+        let request = block
+            .request
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .clone();
+        let variables = env::Variables::load(
+            self.root.as_ref().unwrap(),
+            self.selected_environment.as_deref(),
+            &buffer.text,
+        )?;
+        Ok((variables.resolve_request(request)?, block.name.clone()))
+    }
+
+    /// Save before taking a confirmation snapshot; a failed save never opens a
+    /// destructive dialog, and clean but externally changed buffers are protected.
+    pub fn prepare_file_action(&mut self, path: &Path) -> Result<FileTicket> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        file_ops::ticket(&root, path)?;
+        self.save()?;
+        if let Some(buffer) = &self.buffer
+            && buffer.path == path
+        {
+            buffer.ensure_unchanged(&root)?;
+        }
+        file_ops::ticket(&root, path)
+    }
+
+    fn refresh_warning(&mut self, success: &str) -> Option<String> {
+        self.refresh()
+            .err()
+            .map(|error| format!("{success}, but explorer refresh failed: {error:#}"))
+    }
+
+    pub fn create_file(&mut self, path: &Path) -> Result<Option<String>> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        file_ops::check_destination(&root, path)?;
+        self.save()?;
+        file_ops::create(&root, path)?;
+        let load_warning = match EditorBuffer::load(&root, path) {
+            Ok(buffer) => {
+                self.buffer = Some(buffer);
+                self.cursor_index = 0;
+                None
+            }
+            Err(error) => Some(format!("File created, but could not open it: {error:#}")),
+        };
+        Ok(load_warning.or(self.refresh_warning("File created")))
+    }
+
+    pub fn rename_file(
+        &mut self,
+        ticket: &FileTicket,
+        destination: &Path,
+    ) -> Result<Option<String>> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        if ticket.path != destination {
+            file_ops::check_destination(&root, destination)?;
+        }
+        file_ops::check_ticket(&root, ticket)?;
+        self.save()?;
+        let active = self
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.path == ticket.path);
+        let current_ticket = if active {
+            self.buffer.as_ref().unwrap().ensure_unchanged(&root)?;
+            file_ops::ticket(&root, &ticket.path)?
+        } else {
+            ticket.clone()
+        };
+        file_ops::rename(&root, &current_ticket, destination)?;
+        if active {
+            self.buffer.as_mut().unwrap().path = destination.to_path_buf();
+        }
+        if self.selected_environment.as_deref() == Some(ticket.path.as_path()) {
+            self.selected_environment = (destination.parent() == Some(Path::new("env"))
+                && destination
+                    .extension()
+                    .is_some_and(|extension| extension == "env"))
+            .then(|| destination.to_path_buf());
+        }
+        Ok(self.refresh_warning("File renamed"))
+    }
+
+    pub fn delete_file(&mut self, ticket: &FileTicket) -> Result<Option<String>> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        file_ops::check_ticket(&root, ticket)?;
+        self.save()?;
+        let active = self
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.path == ticket.path);
+        let current_ticket = if active {
+            self.buffer.as_ref().unwrap().ensure_unchanged(&root)?;
+            file_ops::ticket(&root, &ticket.path)?
+        } else {
+            ticket.clone()
+        };
+        file_ops::delete(&root, &current_ticket)?;
+        if active {
+            self.buffer = None;
+            self.cursor_index = 0;
+        }
+        if self.selected_environment.as_deref() == Some(ticket.path.as_path()) {
+            self.selected_environment = None;
+        }
+        Ok(self.refresh_warning("File deleted"))
+    }
+
+    pub fn prepare_dir_action(&mut self, path: &Path) -> Result<DirTicket> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        file_ops::dir_ticket(&root, path)?;
+        self.save()?;
+        if let Some(buffer) = &self.buffer
+            && buffer.path.starts_with(path)
+        {
+            buffer.ensure_unchanged(&root)?;
+        }
+        file_ops::dir_ticket(&root, path)
+    }
+
+    pub fn create_dir(&mut self, path: &Path) -> Result<Option<String>> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        file_ops::check_destination(&root, path)?;
+        self.save()?;
+        file_ops::create_dir(&root, path)?;
+        Ok(self.refresh_warning("Folder created"))
+    }
+
+    pub fn rename_dir(&mut self, ticket: &DirTicket, destination: &Path) -> Result<Option<String>> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        if ticket.path != destination {
+            file_ops::check_destination(&root, destination)?;
+        }
+        file_ops::check_dir_ticket(&root, ticket)?;
+        self.save()?;
+        if let Some(buffer) = &self.buffer
+            && buffer.path.starts_with(&ticket.path)
+        {
+            buffer.ensure_unchanged(&root)?;
+        }
+        let current = file_ops::dir_ticket(&root, &ticket.path)?;
+        file_ops::rename_dir(&root, &current, destination)?;
+        if let Some(buffer) = &mut self.buffer
+            && let Ok(rest) = buffer.path.strip_prefix(&ticket.path)
+        {
+            buffer.path = destination.join(rest);
+        }
+        if let Some(selected) = self.selected_environment.clone()
+            && let Ok(rest) = selected.strip_prefix(&ticket.path)
+        {
+            let new_path = destination.join(rest);
+            self.selected_environment = (new_path.parent() == Some(Path::new("env"))
+                && new_path
+                    .extension()
+                    .is_some_and(|extension| extension == "env"))
+            .then_some(new_path);
+        }
+        Ok(self.refresh_warning("Folder renamed"))
+    }
+
+    pub fn delete_dir(&mut self, ticket: &DirTicket) -> Result<Option<String>> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        file_ops::check_dir_ticket(&root, ticket)?;
+        self.save()?;
+        if let Some(buffer) = &self.buffer
+            && buffer.path.starts_with(&ticket.path)
+        {
+            buffer.ensure_unchanged(&root)?;
+        }
+        let current = file_ops::dir_ticket(&root, &ticket.path)?;
+        file_ops::delete_dir(&root, &current)?;
+        if self
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.path.starts_with(&ticket.path))
+        {
+            self.buffer = None;
+            self.cursor_index = 0;
+        }
+        if self
+            .selected_environment
+            .as_ref()
+            .is_some_and(|path| path.starts_with(&ticket.path))
+        {
+            self.selected_environment = None;
+        }
+        Ok(self.refresh_warning("Folder deleted"))
+    }
+
+    /// Pre-flight check all planned import destinations against the current workspace.
+    pub fn validate_import_plan(&self, plan: &ImportPlan) -> Vec<(PathBuf, String)> {
+        let Some(root) = &self.root else {
+            return vec![(PathBuf::new(), "Open a workspace first".into())];
+        };
+        if plan.files.is_empty() {
+            return vec![(PathBuf::new(), "No files to import".into())];
+        }
+        let paths: Vec<&Path> = plan.files.iter().map(|f| f.path.as_path()).collect();
+        file_ops::validate_new_batch(root, &paths)
+    }
+
+    /// Autosave the current buffer, validate and write all files in `plan`, refresh
+    /// the workspace tree/environments, open the first `.http` file, and auto-select
+    /// the generated `env/*.env` file only if no environment is currently selected.
+    pub fn import_openapi(&mut self, plan: &ImportPlan) -> Result<ImportSummary> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        if plan.files.is_empty() {
+            bail!("Nothing to import from this OpenAPI specification");
+        }
+        let errors = self.validate_import_plan(plan);
+        if let Some((_, first)) = errors.first() {
+            bail!("{first}");
+        }
+        self.save()?;
+
+        let batch: Vec<(&Path, &str)> = plan
+            .files
+            .iter()
+            .map(|f| (f.path.as_path(), f.contents.as_str()))
+            .collect();
+        file_ops::write_new_batch(&root, &batch)?;
+
+        let refresh_warning = self.refresh_warning("Import completed");
+
+        let first_http_file = plan
+            .files
+            .iter()
+            .find(|f| !f.is_env)
+            .map(|f| f.path.clone());
+        let env_file = plan.files.iter().find(|f| f.is_env).map(|f| f.path.clone());
+        let http_file_count = plan.files.iter().filter(|f| !f.is_env).count();
+
+        let load_warning = if let Some(first_path) = &first_http_file {
+            match EditorBuffer::load(&root, first_path) {
+                Ok(buffer) => {
+                    self.buffer = Some(buffer);
+                    self.cursor_index = 0;
+                    None
+                }
+                Err(error) => Some(format!(
+                    "Imported files, but could not open {}: {error:#}",
+                    first_path.display()
+                )),
+            }
+        } else {
+            None
+        };
+
+        if self.selected_environment.is_none()
+            && let Some(env_path) = &env_file
+            && self.environments.contains(env_path)
+        {
+            self.selected_environment = Some(env_path.clone());
+            let _ = self.reload_env_names();
+        }
+
+        Ok(ImportSummary {
+            endpoint_count: plan.endpoint_count,
+            http_file_count,
+            env_file,
+            first_http_file,
+            warning: load_warning.or(refresh_warning),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn workspace() -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.http"), "GET /a\n").unwrap();
+        fs::write(dir.path().join("b.http"), "GET /b\n").unwrap();
+        let mut workspace = Workspace::default();
+        workspace.open(dir.path()).unwrap();
+        workspace.select(Path::new("a.http")).unwrap();
+        (dir, workspace)
+    }
+
+    #[test]
+    fn switching_files_saves_the_previous_buffer() {
+        let (dir, mut workspace) = workspace();
+        workspace.buffer.as_mut().unwrap().text = "POST /changed\n".into();
+        workspace.select(Path::new("b.http")).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            "POST /changed\n"
+        );
+        assert_eq!(workspace.buffer.as_ref().unwrap().text, "GET /b\n");
+    }
+
+    #[test]
+    fn switching_workspaces_saves_and_clears_the_buffer() {
+        let (dir, mut workspace) = workspace();
+        let next = tempfile::tempdir().unwrap();
+        workspace.buffer.as_mut().unwrap().text = "POST /changed\n".into();
+        workspace.open(next.path()).unwrap();
+        assert!(workspace.buffer.is_none());
+        assert_eq!(workspace.root.as_deref(), Some(next.path()));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            "POST /changed\n"
+        );
+    }
+
+    #[test]
+    fn failed_save_blocks_file_and_workspace_switches() {
+        let (dir, mut workspace) = workspace();
+        let next = tempfile::tempdir().unwrap();
+        workspace.buffer.as_mut().unwrap().text = "POST /mine\n".into();
+        fs::write(dir.path().join("a.http"), "GET /external\n").unwrap();
+        assert!(workspace.select(Path::new("b.http")).is_err());
+        assert!(workspace.open(next.path()).is_err());
+        assert_eq!(workspace.root.as_deref(), Some(dir.path()));
+        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("a.http"));
+        assert_eq!(workspace.buffer.as_ref().unwrap().text, "POST /mine\n");
+    }
+
+    #[test]
+    fn failed_load_preserves_the_current_buffer() {
+        let (_dir, mut workspace) = workspace();
+        workspace.buffer.as_mut().unwrap().text = "POST /mine\n".into();
+        assert!(workspace.select(Path::new("missing.http")).is_err());
+        assert_eq!(workspace.buffer.as_ref().unwrap().text, "POST /mine\n");
+        assert!(workspace.buffer.as_ref().unwrap().is_dirty());
+    }
+
+    #[test]
+    fn preparing_request_saves_and_selects_the_block_under_cursor() {
+        let (dir, mut workspace) = workspace();
+        let text = "### First\nGET http://localhost/first\n\n### Second\nPOST http://localhost/second\nContent-Type: text/plain\n\nhello\n";
+        workspace.buffer.as_mut().unwrap().text = text.into();
+        workspace.cursor_index = text.find("POST").unwrap();
+        let (request, name) = workspace.prepare_request().unwrap();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.body.as_deref(), Some("hello\n"));
+        assert_eq!(name, "Second");
+        assert_eq!(fs::read_to_string(dir.path().join("a.http")).unwrap(), text);
+        assert!(!workspace.buffer.as_ref().unwrap().is_dirty());
+    }
+
+    #[test]
+    fn rejects_non_http_files_and_cursor_outside_requests() {
+        let (dir, mut workspace) = workspace();
+        fs::write(dir.path().join("notes.txt"), "GET http://localhost").unwrap();
+        workspace.select(Path::new("notes.txt")).unwrap();
+        assert!(workspace.prepare_request().is_err());
+        workspace.select(Path::new("a.http")).unwrap();
+        workspace.buffer.as_mut().unwrap().text =
+            "# preamble\n### request\nGET http://localhost".into();
+        assert!(workspace.prepare_request().is_err());
+        workspace.cursor_index = "# preamble\n".len();
+        assert!(workspace.prepare_request().is_ok());
+    }
+
+    #[test]
+    fn request_resolution_uses_selected_env_and_never_saves_expanded_secrets() {
+        let (dir, mut workspace) = workspace();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(
+            dir.path().join("env/dev.env"),
+            "baseUrl=http://dev\nvalue=env\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("env/prod.env"),
+            "baseUrl=http://prod\nvalue=prod\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".env.local"),
+            "token=private-secret\nvalue=local\n",
+        )
+        .unwrap();
+        workspace.refresh().unwrap();
+        let source = "@value = file\n### Test\nPOST {{baseUrl}}/users\nAuthorization: Bearer {{token}}\nContent-Type: text/plain\n\n{{value}}\n";
+        workspace.buffer.as_mut().unwrap().text = source.into();
+        workspace.cursor_index = source.find("POST").unwrap();
+        workspace
+            .set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
+        let (request, _) = workspace.prepare_request().unwrap();
+        assert_eq!(request.url, "http://dev/users");
+        assert_eq!(request.headers[0].1, "Bearer private-secret");
+        assert_eq!(request.body.as_deref(), Some("file\n"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            source
+        );
+        assert_eq!(workspace.buffer.as_ref().unwrap().text, source);
+        workspace
+            .set_environment(Some(PathBuf::from("env/prod.env")))
+            .unwrap();
+        assert_eq!(
+            workspace.prepare_request().unwrap().0.url,
+            "http://prod/users"
+        );
+        fs::remove_file(dir.path().join("env/prod.env")).unwrap();
+        workspace.refresh().unwrap();
+        assert_eq!(workspace.environment_label(), "prod");
+        assert!(workspace.prepare_request().is_err());
+        let next = tempfile::tempdir().unwrap();
+        workspace.open(next.path()).unwrap();
+        assert!(workspace.selected_environment.is_none());
+        assert!(workspace.environments.is_empty());
+    }
+
+    #[test]
+    fn failed_save_blocks_environment_switch() {
+        let (dir, mut workspace) = workspace();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(dir.path().join("env/dev.env"), "baseUrl=http://dev").unwrap();
+        workspace.refresh().unwrap();
+        workspace.buffer.as_mut().unwrap().text = "GET http://mine".into();
+        fs::write(dir.path().join("a.http"), "external").unwrap();
+        assert!(
+            workspace
+                .set_environment(Some(PathBuf::from("env/dev.env")))
+                .is_err()
+        );
+        assert!(workspace.selected_environment.is_none());
+    }
+
+    #[test]
+    fn create_autosaves_and_opens_empty_file_and_refreshes_tree() {
+        let (dir, mut workspace) = workspace();
+        fs::create_dir(dir.path().join("auth")).unwrap();
+        workspace.buffer.as_mut().unwrap().text = "POST /saved\n".into();
+        workspace.create_file(Path::new("auth/new.http")).unwrap();
+        let buffer = workspace.buffer.as_ref().unwrap();
+        assert_eq!(buffer.path, Path::new("auth/new.http"));
+        assert!(buffer.text.is_empty());
+        assert!(!buffer.is_dirty());
+        assert_eq!(workspace.cursor_index, 0);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            "POST /saved\n"
+        );
+        assert!(explorer::file_paths(&workspace.tree).contains(&PathBuf::from("auth/new.http")));
+    }
+
+    #[test]
+    fn create_conflict_and_save_failure_do_not_create_or_switch() {
+        let (dir, mut workspace) = workspace();
+        workspace.buffer.as_mut().unwrap().text = "POST /mine\n".into();
+        assert!(workspace.create_file(Path::new("b.http")).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            "GET /a\n"
+        );
+        fs::write(dir.path().join("a.http"), "external").unwrap();
+        assert!(workspace.create_file(Path::new("new.http")).is_err());
+        assert!(!dir.path().join("new.http").exists());
+        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("a.http"));
+        assert_eq!(workspace.buffer.as_ref().unwrap().text, "POST /mine\n");
+    }
+
+    #[test]
+    fn renaming_active_file_preserves_buffer_cursor_and_line_endings() {
+        let (dir, mut workspace) = workspace();
+        fs::write(dir.path().join("a.http"), "GET /a\r\n").unwrap();
+        workspace.buffer = Some(EditorBuffer::load(dir.path(), Path::new("a.http")).unwrap());
+        workspace.buffer.as_mut().unwrap().text = "POST /changed\n".into();
+        workspace.cursor_index = 5;
+        fs::create_dir(dir.path().join("auth")).unwrap();
+        let ticket = workspace.prepare_file_action(Path::new("a.http")).unwrap();
+        workspace
+            .rename_file(&ticket, Path::new("auth/renamed.http"))
+            .unwrap();
+        assert!(!dir.path().join("a.http").exists());
+        assert_eq!(
+            workspace.buffer.as_ref().unwrap().path,
+            Path::new("auth/renamed.http")
+        );
+        assert_eq!(workspace.buffer.as_ref().unwrap().text, "POST /changed\n");
+        assert_eq!(workspace.cursor_index, 5);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("auth/renamed.http")).unwrap(),
+            "POST /changed\r\n"
+        );
+        workspace.buffer.as_mut().unwrap().text = "GET /again\n".into();
+        workspace.save().unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("auth/renamed.http")).unwrap(),
+            "GET /again\r\n"
+        );
+    }
+
+    #[test]
+    fn renaming_another_file_preserves_current_buffer_and_conflicts_do_not_overwrite() {
+        let (dir, mut workspace) = workspace();
+        let ticket = workspace.prepare_file_action(Path::new("b.http")).unwrap();
+        assert!(workspace.rename_file(&ticket, Path::new("a.http")).is_err());
+        workspace
+            .rename_file(&ticket, Path::new("renamed.http"))
+            .unwrap();
+        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("a.http"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("renamed.http")).unwrap(),
+            "GET /b\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            "GET /a\n"
+        );
+    }
+
+    #[test]
+    fn delete_clears_only_the_deleted_active_buffer_and_refreshes_tree() {
+        let (dir, mut workspace) = workspace();
+        let other = workspace.prepare_file_action(Path::new("b.http")).unwrap();
+        workspace.delete_file(&other).unwrap();
+        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("a.http"));
+        let active = workspace.prepare_file_action(Path::new("a.http")).unwrap();
+        workspace.delete_file(&active).unwrap();
+        assert!(workspace.buffer.is_none());
+        assert_eq!(workspace.cursor_index, 0);
+        assert!(explorer::file_paths(&workspace.tree).is_empty());
+        assert!(!dir.path().join("a.http").exists());
+        assert!(!dir.path().join("b.http").exists());
+    }
+
+    #[test]
+    fn renamed_selected_environment_follows_new_path_and_delete_clears_selection() {
+        let (dir, mut workspace) = workspace();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(dir.path().join("env/dev.env"), "baseUrl=http://dev").unwrap();
+        workspace.refresh().unwrap();
+        workspace
+            .set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
+        let ticket = workspace
+            .prepare_file_action(Path::new("env/dev.env"))
+            .unwrap();
+        workspace
+            .rename_file(&ticket, Path::new("env/qa.env"))
+            .unwrap();
+        assert_eq!(
+            workspace.selected_environment.as_deref(),
+            Some(Path::new("env/qa.env"))
+        );
+        assert_eq!(workspace.environments, [PathBuf::from("env/qa.env")]);
+        let ticket = workspace
+            .prepare_file_action(Path::new("env/qa.env"))
+            .unwrap();
+        workspace.delete_file(&ticket).unwrap();
+        assert!(workspace.selected_environment.is_none());
+        assert!(workspace.environments.is_empty());
+    }
+
+    #[test]
+    fn completed_mutation_is_not_reported_as_failed_when_refresh_fails() {
+        let (dir, mut workspace) = workspace();
+        let warning = workspace.create_file(Path::new("env")).unwrap();
+        assert!(
+            warning
+                .as_ref()
+                .unwrap()
+                .contains("File created, but explorer refresh failed")
+        );
+        assert!(dir.path().join("env").is_file());
+        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("env"));
+    }
+
+    #[test]
+    fn renaming_env_folder_clears_selection_and_retargets_the_open_buffer() {
+        let (dir, mut workspace) = workspace();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(dir.path().join("env/dev.env"), "baseUrl=http://dev\n").unwrap();
+        workspace.refresh().unwrap();
+        workspace.select(Path::new("env/dev.env")).unwrap();
+        workspace
+            .set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
+        workspace.buffer.as_mut().unwrap().text = "baseUrl=http://edited\n".into();
+        let ticket = workspace.prepare_dir_action(Path::new("env")).unwrap();
+        workspace.rename_dir(&ticket, Path::new("config")).unwrap();
+        assert!(workspace.selected_environment.is_none());
+        assert_eq!(
+            workspace.buffer.as_ref().unwrap().path,
+            Path::new("config/dev.env")
+        );
+        assert_eq!(
+            workspace.buffer.as_ref().unwrap().text,
+            "baseUrl=http://edited\n"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path().join("config/dev.env")).unwrap(),
+            "baseUrl=http://edited\n"
+        );
+        assert!(!dir.path().join("env").exists());
+    }
+
+    #[test]
+    fn renaming_an_unrelated_folder_keeps_the_selected_environment() {
+        let (dir, mut workspace) = workspace();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::create_dir(dir.path().join("notes")).unwrap();
+        fs::write(dir.path().join("env/dev.env"), "baseUrl=http://dev\n").unwrap();
+        workspace.refresh().unwrap();
+        workspace
+            .set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
+        let ticket = workspace.prepare_dir_action(Path::new("notes")).unwrap();
+        workspace.rename_dir(&ticket, Path::new("docs")).unwrap();
+        assert_eq!(
+            workspace.selected_environment.as_deref(),
+            Some(Path::new("env/dev.env"))
+        );
+        assert!(dir.path().join("docs").is_dir());
+    }
+
+    #[test]
+    fn import_openapi_autosaves_creates_files_opens_first_and_auto_selects_env_only_when_none() {
+        let (dir, mut workspace) = workspace();
+        workspace.buffer.as_mut().unwrap().text = "POST /saved-before-import\n".into();
+
+        let yaml = r#"
+openapi: 3.0.3
+info:
+  title: Petstore
+  version: 1.0.0
+servers:
+  - url: https://api.petstore.test
+paths:
+  /pets:
+    get:
+      tags: [Pets]
+      summary: List pets
+      responses:
+        '200':
+          description: ok
+"#;
+        let spec = crate::openapi::load_spec_str(yaml, None, false).unwrap();
+        let plan =
+            crate::openapi::plan_import(&spec, &crate::openapi::default_options(&spec)).unwrap();
+
+        let summary = workspace.import_openapi(&plan).unwrap();
+        assert_eq!(summary.endpoint_count, 1);
+        assert_eq!(summary.http_file_count, 1);
+        assert_eq!(
+            summary.env_file.as_deref(),
+            Some(Path::new("env/petstore.env"))
+        );
+        assert_eq!(
+            summary.first_http_file.as_deref(),
+            Some(Path::new("petstore/pets.http"))
+        );
+        assert!(summary.warning.is_none());
+
+        // Previous buffer was autosaved.
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            "POST /saved-before-import\n"
+        );
+        // First generated .http file is now open.
+        assert_eq!(
+            workspace.buffer.as_ref().unwrap().path,
+            Path::new("petstore/pets.http")
+        );
+        // env/ was created and auto-selected because selection was None.
+        assert_eq!(
+            workspace.selected_environment.as_deref(),
+            Some(Path::new("env/petstore.env"))
+        );
+        assert!(
+            explorer::file_paths(&workspace.tree).contains(&PathBuf::from("petstore/pets.http"))
+        );
+
+        // Importing a second spec into another folder keeps the already-selected environment untouched.
+        let mut second_opts = crate::openapi::default_options(&spec);
+        second_opts.target_folder = PathBuf::from("petstore-v2");
+        second_opts.env_path = PathBuf::from("env/petstore-v2.env");
+        let second_plan = crate::openapi::plan_import(&spec, &second_opts).unwrap();
+        workspace.import_openapi(&second_plan).unwrap();
+        assert_eq!(
+            workspace.selected_environment.as_deref(),
+            Some(Path::new("env/petstore.env"))
+        );
+    }
+
+    #[test]
+    fn import_openapi_blocks_on_failed_autosave_and_existing_file_collision() {
+        let (dir, mut workspace) = workspace();
+        workspace.buffer.as_mut().unwrap().text = "POST /mine\n".into();
+        fs::write(dir.path().join("a.http"), "external").unwrap();
+
+        let yaml = "openapi: 3.0.3\ninfo:\n  title: Demo\n  version: 1.0\npaths:\n  /x:\n    get:\n      responses:\n        '200':\n          description: ok\n";
+        let spec = crate::openapi::load_spec_str(yaml, None, false).unwrap();
+        let plan =
+            crate::openapi::plan_import(&spec, &crate::openapi::default_options(&spec)).unwrap();
+
+        assert!(workspace.import_openapi(&plan).is_err());
+        assert!(!dir.path().join("demo").exists());
+        assert!(!dir.path().join("env").exists());
+        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("a.http"));
+
+        // Now fix buffer and create a collision on the target file.
+        workspace.buffer = None;
+        fs::create_dir(dir.path().join("demo")).unwrap();
+        fs::write(dir.path().join("demo/default.http"), "keep").unwrap();
+        assert!(!workspace.validate_import_plan(&plan).is_empty());
+        assert!(workspace.import_openapi(&plan).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("demo/default.http")).unwrap(),
+            "keep"
+        );
+        assert!(!dir.path().join("env/demo.env").exists());
+    }
+}

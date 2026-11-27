@@ -1,0 +1,362 @@
+# Posterman
+
+A local-only, file-based REST API client built with Rust and egui. **Milestones
+1–6** are implemented: a single highlighted editor with line numbers,
+request sending, variables/environments, pretty JSON responses, fuzzy navigation,
+safe explorer file actions, and OpenAPI 3.0 / 3.1 import.
+
+Build targets: Linux / WSLg and native x64 Windows.
+
+## Run on Linux / WSLg
+
+Requires Rust 1.88 or newer and a graphical session (Wayland or X11).
+On Ubuntu / Debian:
+
+```sh
+sudo apt install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libgl1-mesa-dri
+cargo run
+# Or open a workspace directly:
+cargo run -- examples/workspace
+# Choose "dev", open users.http, place the cursor in a request, then Ctrl+Enter.
+```
+
+The folder picker uses the desktop's XDG portal, without a GTK build dependency.
+If no folder picker appears, use **Open path…** to enter a folder directly, or
+install and start the portal backend for your desktop (for example,
+`xdg-desktop-portal-gtk`). Rfd can also fall back to `zenity` if it is installed.
+The command-line workspace argument works without either service. WSLg must be
+enabled for the native window to display.
+
+To force X11 if Wayland has rendering problems:
+
+```sh
+env -u WAYLAND_DISPLAY cargo run -- examples/workspace
+```
+
+On Arch Linux, install `base-devel`, `libxkbcommon`, `libxkbcommon-x11`,
+`wayland`, `libx11`, and `mesa`. The X11 fallback specifically needs the
+`libxkbcommon-x11` runtime library.
+
+## Build and run on Windows
+
+### Native build (recommended)
+
+Install [Rust via rustup](https://rustup.rs/) (Rust 1.88 or newer) and **Visual
+Studio 2022 Build Tools** with the **Desktop development with C++** workload,
+including the MSVC x64 tools and Windows SDK. Use Rust's default Windows MSVC
+toolchain; MinGW, WSL, and Linux GUI libraries are not needed for a native build.
+
+From PowerShell in the project folder:
+
+```powershell
+rustup default stable-msvc
+cargo build --locked --release
+.\target\release\posterman.exe .\examples\workspace
+```
+
+The release `.exe` hides the console and uses the native Windows folder picker.
+You can copy it elsewhere and launch it directly; no Rust installation is needed
+to run it. Use `cargo run -- examples/workspace` for development with a console.
+Use Windows workspace paths, such as `C:\Users\you\api`, not WSL `/mnt/c/...` paths.
+
+### Cross-build from Linux / WSL
+
+On Ubuntu / Debian, install the x64 MinGW-w64 C compiler and Rust target:
+
+```sh
+sudo apt install gcc-mingw-w64-x86-64
+rustup target add x86_64-pc-windows-gnu
+bash scripts/build-windows.sh
+```
+
+On Arch Linux, install `mingw-w64-gcc` instead. The script checks prerequisites,
+selects the cross-linker, and builds with `Cargo.lock`. The output is:
+
+```text
+target/x86_64-pc-windows-gnu/release/posterman.exe
+```
+
+Extra Cargo arguments can be passed to the script (for example, `--offline`).
+It also respects `CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER` for a custom linker;
+custom C toolchains may additionally need `CC_x86_64_pc_windows_gnu` and
+`AR_x86_64_pc_windows_gnu` set. Keep the toolchain's `bin` directory on `PATH`:
+Rust also needs `x86_64-w64-mingw32-dlltool` when compiling Windows imports.
+
+With WSL interop enabled, run the executable natively on Windows:
+
+```sh
+./target/x86_64-pc-windows-gnu/release/posterman.exe 'C:\Users\you\api'
+```
+
+Otherwise, copy it to Windows and launch it there. Keep Windows workspaces on the
+Windows filesystem for best performance. Cross-building does not require WSLg,
+X11, Wayland, or their development libraries.
+
+### Build artifacts and CI
+
+`.github/workflows/build.yml` builds on Linux and Windows
+(MSVC), and separately cross-builds Windows (GNU) from Linux. Each build uploads
+its executable as a GitHub Actions artifact.
+
+## Controls and file safety
+
+- **Ctrl+O / Open folder**: choose a workspace folder.
+- **Open path…**: enter a folder path directly (also works without desktop services).
+- **Explorer**: select a text file; directories expand and collapse. The tree
+  respects `.gitignore` even outside a Git repository, and always excludes `.git`
+  and `.posterman`. Symlinks are not followed.
+- **Ctrl+S / Save**: save the current buffer.
+- **Ctrl+P / Find…**: fuzzy-search workspace files without tabs.
+- **Import…**: import a local OpenAPI 3.0 / 3.1 (`.yaml`, `.yml`, or `.json`)
+  specification into tag-grouped `.http` files plus an `env/<name>.env` file.
+- **New… / Rename… / Delete…** in the explorer operate on files; right-click a
+  file for the same actions, or a directory for **New file here…**.
+- **Ctrl+Enter / Send**: save and execute the request under the editor cursor.
+- **Env selector**: choose an `env/*.env` file, or **None** for local/process values
+  only (file variables still take precedence). Changing it saves the buffer first.
+- Switching files or workspaces, and closing the window, saves modified files.
+  A failed save blocks the switch or close and keeps the buffer intact.
+- **Refresh** rescans the tree and environment choices; it does not reload or
+  discard the buffer. Environment values are read fresh on every send.
+
+Files must be UTF-8 text, at most 8 MiB. Saves are atomic and preserve file
+permissions, UTF-8 BOMs, existing LF/CRLF line endings, and the presence or absence
+of a final newline. New lines use the file's predominant ending style. Existing
+mixed endings are retained by line position. Posterman refuses to overwrite a file
+that has changed externally since it was loaded. Copy your edits elsewhere before
+reopening such a file; the failed-close dialog also offers a clipboard copy.
+
+There are no tabs, accounts, telemetry, or hidden workspace state. No `.posterman`
+cache is created by these milestones. Autosave is not a substitute for backups;
+forced process termination cannot guarantee a save.
+
+## Navigation and file actions
+
+**Ctrl+P** opens the file finder with the search field focused. Search is
+case-insensitive and fuzzy, matching the whole workspace-relative path. Use
+**↑ / ↓**, then **Enter**, or click a result to open it. **Esc**, **Cancel**, or
+**Ctrl+P** closes the finder. It lists the same gitignore-aware files as the
+explorer, shows at most 200 ranked results, and rescans on opening. If a file is
+missing, binary, or cannot be loaded/saved, the finder stays open with an error
+and retains the original editor buffer. Cancelling the finder does not save or
+discard edits; choosing a different file autosaves as usual.
+
+- **New…** creates an empty file and opens it in the editor. Enter a relative
+  path such as `auth/new.http`; parent folders must already exist. Directory
+  context menus prefill that directory. Creating a file autosaves the old buffer.
+- **Rename…** accepts a new workspace-relative path, including moving a file
+  into an existing folder. Renaming the open file retains its contents, cursor,
+  undo state, and line endings, and subsequent saves use the new path.
+- **Delete…** opens a permanent-deletion confirmation. Modified buffers are
+  saved before the confirmation, even if it is later cancelled. **Enter never
+  confirms deletion**; click **Delete permanently** explicitly. There is no trash
+  or undo. Only that one regular file is removed; directories are never renamed
+  or recursively deleted. Deleting the current file clears the editor buffer.
+
+Creation/rename never overwrite another file. Linux renames use atomic
+`RENAME_NOREPLACE`; moves must stay on the same filesystem and require filesystem
+support for that operation. The unverified non-Linux fallback uses hard links.
+File operations reject absolute paths, parent traversal, symlinks, `.git` and
+`.posterman` internals, and nonportable names (Windows device names, reserved
+punctuation, control characters, or trailing dots/spaces). A failed autosave
+blocks a mutation. Rename/delete confirmations are bound to the original
+workspace and file metadata; changes detected since opening the dialog require
+cancelling and reviewing the file again. Externally changed open files are also
+checked against their original bytes, even when the buffer is clean.
+
+The tree and environment list refresh after mutations. Renaming a selected
+environment within `env/*.env` updates its selection; moving it elsewhere or
+deleting it clears the selection to **None**. Already-running HTTP requests keep
+their original snapshot. A successfully applied operation with a failed tree
+refresh is reported as completed with a warning, not as an operation to retry.
+
+## Sending requests
+
+Select a `.http` file and place the cursor anywhere in a request block (including
+its `###` separator, headers, or body). Press **Ctrl+Enter** or click **Send**:
+
+```http
+### Get user
+GET https://jsonplaceholder.typicode.com/users/1
+Accept: application/json
+
+### Create user
+POST https://jsonplaceholder.typicode.com/users
+Content-Type: application/json
+
+{ "name": "sip" }
+```
+
+- Request lines use `METHOD URL [HTTP/version]`. URLs must be absolute `http://`
+  or `https://` URLs. HTTP/1.0, HTTP/1.1, and HTTP/2 are accepted as optional versions.
+- `###` starts a new block; text after it names the request. A request without a
+  separator also works. Blank lines/comments before the request and `#` / `//`
+  comments among headers are ignored. Headers use `Name: value` and may repeat.
+- A blank line after the request/headers starts the body. Body whitespace and
+  comment-like lines are sent literally, including any final newline. `###`
+  still marks a new block. Malformed neighbouring blocks do not prevent a valid
+  block from being sent.
+- File-level `@var = value` declarations and `{{variable}}` references are supported
+  (see below). Undefined variables prevent sending rather than being sent literally.
+- Sending autosaves first; save errors prevent network execution. One request
+  runs at a time on a background thread, while editing and navigation remain
+  available. There is a 30-second total timeout and a 10-second connection timeout.
+- The response shows HTTP status, elapsed time (through body download), and body
+  size in bytes. **Body / Headers** switch views; **Copy** copies the current view.
+  HTTP 4xx/5xx statuses are normal responses, not discarded as network errors.
+- Responses identify their original workspace, file, request, and selected environment even if you
+  navigate elsewhere while sending. Only the latest response is kept in memory.
+- Redirects are shown, not followed automatically, and cookies are not persisted.
+  TLS uses rustls with certificate verification; there is no OpenSSL dependency.
+- Response bodies are limited to 16 MiB. Valid JSON is automatically pretty-printed
+  and syntax-highlighted. **Raw** switches to the exact received text; **Copy** uses
+  the currently displayed form. Invalid/non-JSON text remains raw, and binary/non-UTF-8
+  content gets a bounded hex preview. The byte count always measures the original body.
+
+## Variables and environments
+
+```http
+@userId = 1
+@displayName = sip
+
+### Get user
+GET {{baseUrl}}/users/{{userId}}
+Authorization: Bearer {{token}}
+
+### Create user
+POST {{baseUrl}}/users
+Content-Type: application/json
+
+{ "name": "{{displayName}}" }
+```
+
+Create `env/dev.env` with ordinary `NAME=value` lines:
+
+```dotenv
+baseUrl=http://localhost:3000
+```
+
+Keep secrets in workspace-root `.env.local` and add that name to your workspace's
+`.gitignore` (Posterman does not modify ignore files automatically):
+
+```dotenv
+token=your-local-secret
+```
+
+Resolution order, **highest precedence first**:
+
+1. File-level `@name = value` declarations.
+2. The selected `env/*.env` file.
+3. Workspace-root `.env.local`.
+4. Process environment variables inherited at launch.
+
+File variables may appear before a request in any block and share one file-wide
+scope; later duplicate names win. Declarations in bodies are literal body text,
+not variables. File-variable values are literal (quotes are retained).
+Env files support blank lines, full-line `#` / `//` comments, and optional outer
+single/double quotes on values. They do not evaluate shell commands, `export`,
+escapes, or inline comments. Empty values deliberately override lower-priority values.
+
+`{{var}}` references may be nested in variable values and are substituted in the
+method, URL, header names/values, and body. Values are inserted literally: there
+is no automatic URL encoding or JSON escaping. Missing variables, malformed
+declarations, cycles, and excessive expansion produce an error before any HTTP
+worker starts. Environment files and expanded values are bounded to 8 MiB, and
+recursive references to 32 levels. Errors name variables/lines, not secret values.
+
+The selector lists direct `env/*.env` files even when gitignored. Each workspace
+starts with **None** selected; `.env.local` and process fallback still apply.
+If a selected file disappears, sending fails rather than silently changing
+environment. **Refresh** updates the list, and values are reread for each send.
+Paths escaping the workspace are rejected. Request snapshots retain the selected
+environment even if it is changed while the worker is running.
+
+Substitution never rewrites the editor buffer or saves expanded secrets to `.http`
+files. No variables or selected-environment state are written to a cache.
+
+## Editor and response polish
+
+The editor highlights `.http` separators, methods, URLs, header names, comments,
+declarations, and placeholders; `.env` files also highlight assignments. Line
+numbers use the actual text layout and scroll with the editor. Lines do not soft
+wrap, so each number always denotes a logical source line and cursor-based sending
+remains accurate. Highlighting does not change file contents or line endings.
+
+JSON response formatting runs on the HTTP worker, preserves member order and
+arbitrary-precision numbers, and leaves the original bytes available via **Raw**.
+Invalid, excessively deep, or excessively large pretty output falls back to raw
+text (pretty output is capped at 32 MiB). Formatting is a view, not a lossless JSON
+editor: duplicate object keys may collapse in the pretty view; Raw retains them.
+
+## OpenAPI import
+
+Click **Import…** in the toolbar to import a local OpenAPI 3.0 or 3.1 file
+(`.yaml`, `.yml`, or `.json`, up to 8 MiB):
+
+- Choose a file with **Browse…** or enter a path directly and click **Load**
+  (works without desktop portals). Swagger 2.0 files are rejected with a clear
+  message pointing to OpenAPI 3.0/3.1.
+- Endpoints are grouped by their first tag into portable `.http` files under a
+  configurable workspace-relative folder (defaulting to the slugified API title);
+  untagged operations go into `default.http`.
+- Local `#/...` JSON Pointer `$ref`s are resolved with cycle and depth guards;
+  external or broken `$ref`s are reported as non-fatal warnings.
+- Request bodies are synthesized from explicit examples, defaults/enums, or
+  OpenAPI 3.0/3.1 schemas (`allOf`, `oneOf`/`anyOf`, nullable types, format
+  hints, omitting `readOnly` properties). Required query parameters use active
+  `?`/`&` continuation lines; optional query parameters are emitted as commented
+  continuations so requests stay clean and runnable.
+- When **Generate environment file** is enabled (default), a matching
+  `env/<name>.env` file is created with `baseUrl` from `servers` (alternative
+  servers are commented, relative server URLs are prefixed with
+  `http://localhost:8080` with a warning, and secrets are never written).
+- Importing autosaves the active buffer first, validates every destination
+  against Posterman's no-overwrite/symlink/containment rules before writing,
+  refreshes the explorer and environment list, opens the first generated `.http`
+  file, and auto-selects the new `.env` file only if no environment is currently
+  selected.
+
+## Checks
+
+```sh
+cargo fmt --check
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+Tests cover the explorer, file/ workspace autosave, failure handling, external-edit
+protection, line-ending preservation, Unix permissions, and workspace containment.
+Parser and local-server HTTP tests cover block selection, methods/headers/bodies,
+timeouts, redirects, error statuses, binary/empty responses, and response limits.
+Tests also cover variable precedence, recursion/error cases, fresh environment
+loading, secret-safe autosave, environment switching, UTF-8-safe syntax coloring,
+unwrapped line-number alignment, and pretty/raw JSON fidelity.
+Milestone-5 tests live alongside the implementation in `crates/posterman-core/src/`
+and `crates/posterman-egui/src/` (`finder.rs`, `file_dialog.rs`, `file_ops.rs`,
+`explorer.rs`, `workspace.rs`, and `app.rs`). They
+cover ranking, Unicode, keyboard/modal behavior, autosave and cancellation,
+collisions (including a late Linux rename destination), traversal/symlink guards,
+stale confirmations, active-buffer preservation, environment updates, and refresh
+failures. Headless egui tests exercise Ctrl+P and opening a result in the full UI;
+all tests run with `cargo test --workspace` without a native window or network access beyond
+the loopback test servers.
+Native WSLg/X11 smoke tests have also verified editing, Ctrl+S, autosave on file and
+workspace switches, save-on-close, and failed-close recovery. The native folder
+picker still requires a working portal or Zenity; direct-path opening was verified
+in a WSLg session without those services. For a native smoke test, launch the
+sample workspace, edit `users.http`, select `auth/login.http`, and verify the edits
+were saved; also test Ctrl+S, Ctrl+O, and closing after an edit. Milestone-2 native
+smoke tests against a local server verified Ctrl+Enter and Send, POST body fidelity,
+autosave-before-send, navigation during a request, and response/error rendering.
+Milestone-3/4 native smoke tests verified None/dev/prod selection, gitignored
+secrets, process fallback, missing-variable errors, highlighted line-numbered
+editing, and pretty/raw JSON views against a local HTTP server.
+Native milestone-5 WSLg/X11 smoke tests verified Ctrl+P navigation, create/rename
+and subsequent saves, collision errors, cancelled/confirmed deletion, and
+directory-context-menu creation using a disposable workspace.
+
+Windows GUI smoke testing is separate from build/automated-test validation:
+launch the `.exe`, open a folder via the native picker and **Open path…**, edit
+and save a CRLF file, create/rename/delete a file, send a request, and close after
+an edit. Native Windows GUI launch has not yet been verified in this Linux
+development environment.

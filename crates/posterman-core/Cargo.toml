@@ -1,0 +1,22 @@
+[package]
+name = "posterman-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "UI-agnostic domain logic for Posterman"
+publish.workspace = true
+
+[features]
+test-support = []
+
+[dependencies]
+anyhow = "1"
+fuzzy-matcher = "0.3"
+ignore = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "http2"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+serde_yaml_ng = "0.10"
+tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

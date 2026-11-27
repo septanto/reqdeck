@@ -1,0 +1,22 @@
+[package]
+name = "posterman-egui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "A local-only, file-based REST API client"
+publish.workspace = true
+
+[[bin]]
+name = "posterman"
+path = "src/main.rs"
+
+[dependencies]
+posterman-core = { path = "../posterman-core" }
+anyhow = "1"
+eframe = { version = "0.36.2", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+rfd = "0.17.2"
+
+[dev-dependencies]
+posterman-core = { path = "../posterman-core", features = ["test-support"] }
+egui_kittest = { version = "=0.36.2", features = ["eframe"] }
+tempfile = "3"

@@ -1,0 +1,206 @@
+use crate::http::HttpResponse;
+
+#[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
+pub enum ResponseTab {
+    #[default]
+    Body,
+    Headers,
+}
+
+#[derive(Default)]
+pub struct ResponseState {
+    pub origin: String,
+    pub pending: bool,
+    pub response: Option<HttpResponse>,
+    pub error: Option<String>,
+    pub body_text: String,
+    pub binary: bool,
+    pub tab: ResponseTab,
+    pub raw: bool,
+}
+
+impl ResponseState {
+    pub fn begin(&mut self, origin: String) {
+        *self = Self {
+            origin,
+            pending: true,
+            ..Default::default()
+        };
+    }
+
+    pub fn finish(&mut self, result: anyhow::Result<HttpResponse>) {
+        self.pending = false;
+        match result {
+            Ok(response) => {
+                self.binary =
+                    std::str::from_utf8(&response.body).is_err() || response.body.contains(&0);
+                self.body_text = if self.binary {
+                    hex_preview(&response.body)
+                } else {
+                    String::from_utf8_lossy(&response.body).into_owned()
+                };
+                self.response = Some(response);
+                self.error = None;
+            }
+            Err(error) => {
+                self.response = None;
+                self.body_text.clear();
+                self.binary = false;
+                self.error = Some(format!("{error:#}"));
+            }
+        }
+    }
+
+    pub fn copy_text(&self) -> Option<String> {
+        let response = self.response.as_ref()?;
+        Some(match self.tab {
+            ResponseTab::Body => {
+                if self.raw {
+                    self.body_text.clone()
+                } else {
+                    response
+                        .pretty_json
+                        .as_ref()
+                        .unwrap_or(&self.body_text)
+                        .clone()
+                }
+            }
+            ResponseTab::Headers => response
+                .headers
+                .iter()
+                .map(|(name, value)| format!("{name}: {value}\n"))
+                .collect(),
+        })
+    }
+}
+
+/// Preserve member ordering and arbitrary-precision numbers. A bounded writer
+/// avoids huge allocations from indentation; invalid/deep/oversized JSON stays raw.
+pub fn pretty_json(body: &[u8]) -> Option<String> {
+    pretty_json_limited(body, 32 * 1024 * 1024)
+}
+
+fn pretty_json_limited(body: &[u8], max_bytes: usize) -> Option<String> {
+    struct LimitedBuffer(Vec<u8>, usize);
+    impl std::io::Write for LimitedBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0.len().saturating_add(bytes.len()) > self.1 {
+                return Err(std::io::Error::other("Pretty JSON size limit exceeded"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let mut buffer = LimitedBuffer(Vec::new(), max_bytes);
+    serde_json::to_writer_pretty(&mut buffer, &value).ok()?;
+    String::from_utf8(buffer.0).ok()
+}
+
+pub fn hex_preview(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    let mut text = String::new();
+    for (row, chunk) in bytes[..bytes.len().min(4096)].chunks(16).enumerate() {
+        let _ = write!(text, "{:08x}  ", row * 16);
+        for byte in chunk {
+            let _ = write!(text, "{byte:02x} ");
+        }
+        text.push('\n');
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_binary_and_empty_bodies_without_losing_byte_count() {
+        for body in [vec![0, 255, 1], Vec::new()] {
+            let mut state = ResponseState::default();
+            state.begin("workspace / request.http · test".into());
+            state.finish(Ok(HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                url: "http://localhost".into(),
+                elapsed: std::time::Duration::ZERO,
+                headers: Vec::new(),
+                body: body.clone(),
+                pretty_json: None,
+            }));
+            assert!(!state.pending);
+            assert_eq!(state.response.as_ref().unwrap().body, body);
+            assert_eq!(state.binary, !body.is_empty());
+        }
+        assert_eq!(hex_preview(&[0, 255]), "00000000  00 ff \n");
+    }
+
+    #[test]
+    fn new_send_clears_previous_response_and_keeps_request_origin() {
+        let mut state = ResponseState::default();
+        state.begin("old request".into());
+        state.finish(Err(anyhow::anyhow!("old error")));
+        state.begin("new request".into());
+        assert!(state.error.is_none());
+        assert!(state.response.is_none());
+        assert!(state.pending);
+        state.finish(Err(anyhow::anyhow!("connection refused")));
+        assert!(!state.pending);
+        assert_eq!(state.origin, "new request");
+        assert_eq!(state.error.as_deref(), Some("connection refused"));
+    }
+
+    #[test]
+    fn pretty_json_preserves_member_order_and_large_numbers() {
+        let body = br#"{"z":9007199254740993123456789,"a":{"flag":true},"list":[1,2]}"#;
+        let pretty = pretty_json(body).unwrap();
+        assert!(pretty.starts_with("{\n  \"z\": 9007199254740993123456789,\n  \"a\": {"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(body).unwrap()
+        );
+        assert_eq!(pretty_json(b"42").as_deref(), Some("42"));
+        for invalid in [b"not json".as_slice(), b"{broken", b"", &[255, 0]] {
+            assert!(pretty_json(invalid).is_none());
+        }
+    }
+
+    #[test]
+    fn raw_body_and_wire_size_are_retained_with_pretty_json() {
+        let body = br#"{"a":1,"b":2}"#.to_vec();
+        let mut state = ResponseState::default();
+        state.begin("test".into());
+        state.finish(Ok(HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            url: "http://localhost".into(),
+            elapsed: std::time::Duration::ZERO,
+            headers: Vec::new(),
+            pretty_json: pretty_json(&body),
+            body: body.clone(),
+        }));
+        assert_eq!(state.body_text.as_bytes(), body);
+        assert_eq!(state.response.as_ref().unwrap().body.len(), body.len());
+        assert!(
+            state
+                .response
+                .as_ref()
+                .unwrap()
+                .pretty_json
+                .as_ref()
+                .unwrap()
+                .contains('\n')
+        );
+        assert!(!state.raw);
+    }
+
+    #[test]
+    fn large_pretty_output_and_excessive_json_depth_fall_back_to_raw() {
+        assert!(pretty_json_limited(br#"{"a":[1,2,3]}"#, 10).is_none());
+        let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
+        assert!(pretty_json(deep.as_bytes()).is_none());
+    }
+}

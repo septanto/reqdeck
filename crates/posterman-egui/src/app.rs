@@ -1,0 +1,1040 @@
+use crate::{
+    editor::{self, HighlightCache},
+    file_dialog::{DialogAction, FileDialog, FileOperation},
+    finder::{FileFinder, FinderAction},
+    import_dialog::{ImportAction, ImportDialog},
+    response::ResponseView,
+};
+use anyhow::{Context, Result};
+use eframe::egui;
+use posterman_core::{
+    editor::EditorBuffer,
+    explorer,
+    http::{self, HttpResponse},
+    parser,
+    workspace::Workspace,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
+
+pub struct PostermanApp {
+    workspace: Workspace,
+    highlight: HighlightCache,
+    error: Option<String>,
+    status: String,
+    folder_picker: Option<mpsc::Receiver<Option<PathBuf>>>,
+    open_path: Option<String>,
+    close_failed: bool,
+    discard_on_exit: bool,
+    focus_editor: bool,
+    http_worker: Option<mpsc::Receiver<Result<HttpResponse>>>,
+    response: ResponseView,
+    finder: Option<FileFinder>,
+    file_dialog: Option<FileDialog>,
+    import_dialog: Option<ImportDialog>,
+}
+
+impl PostermanApp {
+    pub fn new(initial_workspace: Option<PathBuf>) -> Self {
+        let mut app = Self {
+            workspace: Workspace::default(),
+            highlight: HighlightCache::default(),
+            error: None,
+            status: "Open a workspace to get started".into(),
+            folder_picker: None,
+            open_path: None,
+            close_failed: false,
+            discard_on_exit: false,
+            focus_editor: false,
+            http_worker: None,
+            response: ResponseView::default(),
+            finder: None,
+            file_dialog: None,
+            import_dialog: None,
+        };
+        if let Some(path) = initial_workspace {
+            let result = app.workspace.open(&path);
+            app.report(result, "Workspace opened");
+        }
+        app
+    }
+
+    fn report<T>(&mut self, result: Result<T>, success: &str) {
+        match result {
+            Ok(_) => {
+                self.error = None;
+                self.status = success.into();
+            }
+            Err(error) => self.error = Some(format!("{error:#}")),
+        }
+    }
+
+    fn save(&mut self) {
+        let result = self.workspace.save();
+        self.report(result, "Saved");
+    }
+
+    fn open_workspace(&mut self, path: &Path) -> Result<()> {
+        self.workspace.open(path)?;
+        self.finder = None;
+        self.file_dialog = None;
+        self.import_dialog = None;
+        self.focus_editor = false;
+        Ok(())
+    }
+
+    fn toggle_finder(&mut self) {
+        if self.finder.is_some() {
+            self.finder = None;
+            self.focus_editor = true;
+            return;
+        }
+        let result = self
+            .workspace
+            .root()
+            .context("Open a workspace first")
+            .map(|_| ())
+            .and_then(|_| self.workspace.refresh());
+        match result {
+            Ok(()) => {
+                self.finder = Some(FileFinder::new(explorer::file_paths(self.workspace.tree())))
+            }
+            Err(error) => self.error = Some(format!("{error:#}")),
+        }
+    }
+
+    fn explorer_action(&mut self, action: explorer::Action) {
+        let deleting = matches!(
+            &action,
+            explorer::Action::Delete(_) | explorer::Action::DeleteDir(_)
+        );
+        match action {
+            explorer::Action::Open(path) => {
+                let result = self.workspace.select(&path);
+                self.focus_editor = result.is_ok();
+                self.report(result, "File opened · previous buffer saved");
+            }
+            explorer::Action::Create(parent) => {
+                self.file_dialog = Some(FileDialog::create(&parent))
+            }
+            explorer::Action::CreateDir(parent) => {
+                self.file_dialog = Some(FileDialog::create_dir(&parent))
+            }
+            explorer::Action::Rename(path) | explorer::Action::Delete(path) => {
+                match self.workspace.prepare_file_action(&path) {
+                    Ok(ticket) => {
+                        self.file_dialog = Some(if deleting {
+                            FileDialog::delete(ticket)
+                        } else {
+                            FileDialog::rename(ticket)
+                        })
+                    }
+                    Err(error) => self.error = Some(format!("{error:#}")),
+                }
+            }
+            explorer::Action::RenameDir(path) | explorer::Action::DeleteDir(path) => {
+                match self.workspace.prepare_dir_action(&path) {
+                    Ok(ticket) => {
+                        self.file_dialog = Some(if deleting {
+                            FileDialog::delete_dir(ticket)
+                        } else {
+                            FileDialog::rename_dir(ticket)
+                        })
+                    }
+                    Err(error) => self.error = Some(format!("{error:#}")),
+                }
+            }
+        }
+    }
+
+    fn show_navigation_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(mut finder) = self.finder.take() {
+            match finder.show(ctx) {
+                Some(FinderAction::Open(path)) => match self.workspace.select(&path) {
+                    Ok(()) => {
+                        self.focus_editor = true;
+                        self.report(Ok(()), "File opened · previous buffer saved");
+                    }
+                    Err(error) => {
+                        finder.error = Some(format!("{error:#}"));
+                        self.finder = Some(finder);
+                    }
+                },
+                Some(FinderAction::Cancel) => self.focus_editor = true,
+                None => self.finder = Some(finder),
+            }
+        }
+        if let Some(mut dialog) = self.file_dialog.take() {
+            match dialog.show(ctx) {
+                Some(DialogAction::Apply(path)) => {
+                    let old_id = self
+                        .workspace
+                        .buffer()
+                        .map(|buffer| egui::Id::new((self.workspace.root(), &buffer.path)));
+                    let renaming_active = match &dialog.operation {
+                        FileOperation::Rename(ticket) => self
+                            .workspace
+                            .buffer()
+                            .is_some_and(|buffer| buffer.path == ticket.path),
+                        FileOperation::RenameDir(ticket) => self
+                            .workspace
+                            .buffer()
+                            .is_some_and(|buffer| buffer.path.starts_with(&ticket.path)),
+                        _ => false,
+                    };
+                    let (result, message) = match &dialog.operation {
+                        FileOperation::Create => {
+                            (self.workspace.create_file(&path), "File created")
+                        }
+                        FileOperation::CreateDir => {
+                            (self.workspace.create_dir(&path), "Folder created")
+                        }
+                        FileOperation::Rename(ticket) => {
+                            (self.workspace.rename_file(ticket, &path), "File renamed")
+                        }
+                        FileOperation::RenameDir(ticket) => {
+                            (self.workspace.rename_dir(ticket, &path), "Folder renamed")
+                        }
+                        FileOperation::Delete(ticket) => {
+                            (self.workspace.delete_file(ticket), "File deleted")
+                        }
+                        FileOperation::DeleteDir(ticket) => {
+                            (self.workspace.delete_dir(ticket), "Folder deleted")
+                        }
+                    };
+                    match result {
+                        Ok(warning) => {
+                            if renaming_active
+                                && let Some(old_id) = old_id
+                                && let Some(state) =
+                                    egui::text_edit::TextEditState::load(ctx, old_id)
+                                && let Some(buffer) = self.workspace.buffer()
+                            {
+                                state.store(
+                                    ctx,
+                                    egui::Id::new((self.workspace.root(), &buffer.path)),
+                                );
+                            }
+                            self.status = message.into();
+                            self.error = warning;
+                            self.focus_editor = true;
+                        }
+                        Err(error) => {
+                            dialog.error = Some(format!("{error:#}"));
+                            self.file_dialog = Some(dialog);
+                        }
+                    }
+                }
+                Some(DialogAction::Cancel) => self.focus_editor = true,
+                None => self.file_dialog = Some(dialog),
+            }
+        }
+        if let Some(mut dialog) = self.import_dialog.take() {
+            match dialog.show(ctx, &self.workspace) {
+                Some(ImportAction::Import(plan)) => {
+                    let target_folder = dialog.target_folder.trim().to_owned();
+                    match self.workspace.import_openapi(&plan) {
+                        Ok(summary) => {
+                            let ep_noun = if summary.endpoint_count == 1 {
+                                "endpoint"
+                            } else {
+                                "endpoints"
+                            };
+                            let file_noun = if summary.http_file_count == 1 {
+                                "file"
+                            } else {
+                                "files"
+                            };
+                            let folder_display = if target_folder.ends_with('/') {
+                                target_folder
+                            } else {
+                                format!("{target_folder}/")
+                            };
+                            self.status = match &summary.env_file {
+                                Some(env_path) => format!(
+                                    "Imported {} {ep_noun} into {folder_display} ({} {file_noun} + {})",
+                                    summary.endpoint_count,
+                                    summary.http_file_count,
+                                    env_path.display()
+                                ),
+                                None => format!(
+                                    "Imported {} {ep_noun} into {folder_display} ({} {file_noun})",
+                                    summary.endpoint_count, summary.http_file_count
+                                ),
+                            };
+                            self.error = summary.warning;
+                            self.focus_editor = true;
+                        }
+                        Err(error) => {
+                            dialog.recompute_plan(&self.workspace);
+                            dialog.error = Some(format!("{error:#}"));
+                            self.import_dialog = Some(dialog);
+                        }
+                    }
+                }
+                Some(ImportAction::Cancel) => self.focus_editor = true,
+                None => self.import_dialog = Some(dialog),
+            }
+        }
+    }
+
+    fn pick_folder(&mut self, ctx: &egui::Context) {
+        if self.folder_picker.is_some() {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        let directory = self.workspace.root().map(Path::to_path_buf);
+        let ctx = ctx.clone();
+        self.folder_picker = Some(receiver);
+        std::thread::spawn(move || {
+            let mut dialog = rfd::FileDialog::new().set_title("Open Posterman workspace");
+            if let Some(directory) = directory {
+                dialog = dialog.set_directory(directory);
+            }
+            let _ = sender.send(dialog.pick_folder());
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_folder_picker(&mut self) {
+        let Some(receiver) = &self.folder_picker else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(path) => {
+                self.folder_picker = None;
+                if let Some(path) = path {
+                    let result = self.open_workspace(&path);
+                    self.report(result, "Workspace opened");
+                } else {
+                    self.status = "Folder selection canceled or unavailable · use Open path… if no dialog appeared".into();
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.folder_picker = None;
+                self.error = Some("The folder picker stopped unexpectedly".into());
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    fn start_request(&mut self, ctx: &egui::Context) {
+        if self.http_worker.is_some() {
+            return;
+        }
+        let origin = match (self.workspace.root(), self.workspace.buffer()) {
+            (Some(root), Some(buffer)) => format!("{} · {}", root.display(), buffer.path.display()),
+            _ => "No selected request".into(),
+        };
+        self.response.begin(origin.clone());
+        match self
+            .workspace
+            .prepare_request()
+            .and_then(|(request, name)| {
+                self.response.origin = format!(
+                    "{origin} · {name} · {} · env: {}",
+                    request.method,
+                    self.workspace.environment_label()
+                );
+                let repaint_ctx = ctx.clone();
+                http::spawn(request, move || repaint_ctx.request_repaint())
+            }) {
+            Ok(receiver) => {
+                self.http_worker = Some(receiver);
+                self.error = None;
+                self.status = "Sending request…".into();
+            }
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                self.response.finish(Err(error));
+                self.status = "Request not sent".into();
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn poll_http_worker(&mut self) {
+        let Some(receiver) = &self.http_worker else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow::anyhow!("HTTP worker stopped unexpectedly"))
+            }
+        };
+        self.status = if result.is_ok() {
+            "Response received"
+        } else {
+            "Request failed · see response pane"
+        }
+        .into();
+        self.response.finish(result);
+        self.http_worker = None;
+    }
+}
+
+impl PostermanApp {
+    fn show(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        self.poll_folder_picker();
+        self.poll_http_worker();
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P))
+            && self.file_dialog.is_none()
+            && self.import_dialog.is_none()
+            && self.open_path.is_none()
+            && !self.close_failed
+        {
+            self.toggle_finder();
+        }
+        let navigation_modal =
+            self.finder.is_some() || self.file_dialog.is_some() || self.import_dialog.is_some();
+        let modal_open = navigation_modal || self.open_path.is_some() || self.close_failed;
+        let mut send_requested = ctx
+            .input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter))
+            && !modal_open;
+        if ctx.input(|input| input.viewport().close_requested())
+            && !self.discard_on_exit
+            && let Err(error) = self.workspace.save()
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.error = Some(format!("{error:#}"));
+            self.close_failed = true;
+            self.finder = None;
+            self.file_dialog = None;
+            self.import_dialog = None;
+        }
+
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::S))
+            && !modal_open
+        {
+            self.save();
+        }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::O))
+            && !modal_open
+        {
+            self.pick_folder(&ctx);
+        }
+
+        egui::Panel::top("toolbar").show(ui, |ui| {
+            if navigation_modal {
+                ui.disable();
+            }
+            ui.horizontal(|ui| {
+                ui.strong("Posterman");
+                if ui
+                    .add_enabled(
+                        self.folder_picker.is_none(),
+                        egui::Button::new("Open folder…"),
+                    )
+                    .on_hover_text("Ctrl+O")
+                    .clicked()
+                {
+                    self.pick_folder(&ctx);
+                }
+                if ui
+                    .button("Open path…")
+                    .on_hover_text("Open a folder without a desktop portal")
+                    .clicked()
+                {
+                    self.open_path = Some(
+                        self.workspace
+                            .root()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default(),
+                    );
+                }
+                if ui
+                    .add_enabled(self.workspace.buffer().is_some(), egui::Button::new("Save"))
+                    .on_hover_text("Ctrl+S")
+                    .clicked()
+                {
+                    self.save();
+                }
+                if ui
+                    .add_enabled(self.workspace.root().is_some(), egui::Button::new("Find…"))
+                    .on_hover_text("Ctrl+P · fuzzy file finder")
+                    .clicked()
+                {
+                    self.toggle_finder();
+                }
+                if ui
+                    .add_enabled(
+                        self.workspace.root().is_some(),
+                        egui::Button::new("Import…"),
+                    )
+                    .on_hover_text("Import OpenAPI 3.0 / 3.1 (YAML or JSON)")
+                    .clicked()
+                {
+                    self.import_dialog = Some(ImportDialog::new());
+                }
+                ui.label("Env:");
+                let current_env = self.workspace.selected_environment().map(Path::to_path_buf);
+                let mut selected_environment = current_env.clone();
+                egui::ComboBox::from_id_salt(("environment", self.workspace.root()))
+                    .width(100.0)
+                    .selected_text(self.workspace.environment_label())
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut selected_environment, None, "None");
+                        for path in self.workspace.environments() {
+                            let name = path.file_stem().unwrap_or_default().to_string_lossy();
+                            ui.selectable_value(
+                                &mut selected_environment,
+                                Some(path.clone()),
+                                name.as_ref(),
+                            );
+                        }
+                    })
+                    .response
+                    .on_hover_text(
+                        "File variables → selected environment → .env.local → process environment",
+                    );
+                if selected_environment != current_env {
+                    let result = self.workspace.set_environment(selected_environment);
+                    self.report(result, "Environment selected · buffer saved");
+                }
+                let can_send = self.http_worker.is_none()
+                    && self.workspace.buffer().is_some_and(|buffer| {
+                        buffer
+                            .path
+                            .extension()
+                            .is_some_and(|extension| extension.eq_ignore_ascii_case("http"))
+                    });
+                if ui
+                    .add_enabled(can_send, egui::Button::new("Send"))
+                    .on_hover_text("Send request under cursor · Ctrl+Enter · saves first")
+                    .clicked()
+                {
+                    send_requested = true;
+                }
+                ui.separator();
+                let path = self
+                    .workspace
+                    .root()
+                    .map(|path| path.display().to_string())
+                    .unwrap_or_else(|| "No workspace".into());
+                ui.add(egui::Label::new(&path).truncate())
+                    .on_hover_text(&path);
+            });
+        });
+
+        egui::Panel::bottom("status").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                if let Some(error) = &self.error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    if ui.small_button("Dismiss").clicked() {
+                        self.error = None;
+                    }
+                } else if self.folder_picker.is_some() {
+                    ui.spinner();
+                    ui.label("Choose a workspace folder…");
+                } else {
+                    ui.label(&self.status);
+                    if self.workspace.buffer().is_some_and(EditorBuffer::is_dirty) {
+                        ui.separator();
+                        ui.label("Modified · saves on switch or close");
+                    }
+                }
+            });
+        });
+
+        let mut explorer_action = None;
+        egui::Panel::left("explorer")
+            .default_size(240.0)
+            .min_size(140.0)
+            .max_size(480.0)
+            .show(ui, |ui| {
+                if navigation_modal {
+                    ui.disable();
+                }
+                ui.horizontal(|ui| {
+                    ui.heading("Explorer");
+                    if ui
+                        .add_enabled(
+                            self.workspace.root().is_some(),
+                            egui::Button::new("Refresh"),
+                        )
+                        .clicked()
+                    {
+                        let result = self.workspace.refresh();
+                        self.report(result, "Explorer refreshed");
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled(self.workspace.root().is_some(), egui::Button::new("New…"))
+                        .clicked()
+                    {
+                        explorer_action = Some(explorer::Action::Create(PathBuf::new()));
+                    }
+                    let active = self.workspace.buffer().map(|buffer| buffer.path.clone());
+                    if ui
+                        .add_enabled(active.is_some(), egui::Button::new("Rename…"))
+                        .clicked()
+                    {
+                        explorer_action = active.clone().map(explorer::Action::Rename);
+                    }
+                    if ui
+                        .add_enabled(active.is_some(), egui::Button::new("Delete…"))
+                        .clicked()
+                    {
+                        explorer_action = active.map(explorer::Action::Delete);
+                    }
+                });
+                ui.separator();
+                egui::ScrollArea::both().show(ui, |ui| {
+                    if self.workspace.root().is_none() {
+                        ui.label("Open a folder with Ctrl+O.");
+                    } else if self.workspace.tree().is_empty() {
+                        ui.label("This workspace has no visible files.");
+                    } else if let Some(action) = crate::explorer::show(
+                        ui,
+                        self.workspace.tree(),
+                        self.workspace.buffer().map(|buffer| buffer.path.as_path()),
+                    ) {
+                        explorer_action = Some(action);
+                    }
+                });
+            });
+        if let Some(action) = explorer_action {
+            self.explorer_action(action);
+        }
+
+        egui::Panel::bottom("response")
+            .resizable(true)
+            .default_size(260.0)
+            .min_size(100.0)
+            .show(ui, |ui| {
+                ui.set_min_height(ui.available_height());
+                self.response.show(ui);
+            });
+
+        let root = self.workspace.root().map(Path::to_path_buf);
+        let layers = self.workspace.env_names().cloned();
+        let env_names_error = self.workspace.env_names_error().map(str::to_owned);
+        let mut cursor_index = self.workspace.cursor_index();
+        egui::CentralPanel::default().show(ui, |ui| {
+            if navigation_modal {
+                ui.disable();
+            }
+            if let Some(buffer) = self.workspace.buffer_mut() {
+                ui.horizontal(|ui| {
+                    ui.strong(buffer.path.display().to_string());
+                    if buffer.is_dirty() {
+                        ui.weak("modified");
+                    }
+                    ui.weak(format!(
+                        "cursor line {}",
+                        parser::cursor_line(&buffer.text, cursor_index) + 1
+                    ));
+                });
+                if let Some(error) = &env_names_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                ui.separator();
+                egui::ScrollArea::both()
+                    .id_salt((&root, &buffer.path))
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let id = egui::Id::new((&root, &buffer.path));
+                        let output =
+                            editor::show(ui, buffer, &mut self.highlight, id, layers.as_ref());
+                        if let Some(range) = output.cursor_range {
+                            cursor_index = range.primary.index.0;
+                        }
+                        if self.focus_editor {
+                            output.response.request_focus();
+                            self.focus_editor = false;
+                        }
+                    });
+            } else {
+                ui.heading("One workspace. One buffer.");
+                ui.label("Select a text file in the explorer to edit it.");
+                ui.label("Ctrl+O: open folder    Ctrl+P: find file    Ctrl+S: save    Ctrl+Enter: send request");
+                ui.weak("Changes are saved when switching files, switching workspaces, or closing the window.");
+            }
+        });
+        self.workspace.set_cursor_index(cursor_index);
+
+        // Consume Ctrl+Enter before TextEdit, but send after rendering so the cursor
+        // and buffer are current. A toolbar click uses the editor's remembered cursor.
+        if send_requested {
+            self.start_request(&ctx);
+        }
+
+        if let Some(path) = &mut self.open_path {
+            let mut open = false;
+            let mut cancel = false;
+            egui::Window::new("Open workspace path")
+                .collapsible(false)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    ui.label(
+                        "Enter a folder path (absolute, or relative to the launch directory).",
+                    );
+                    let response = ui.add(egui::TextEdit::singleline(path).desired_width(480.0));
+                    if !response.has_focus() && ctx.memory(|memory| memory.focused().is_none()) {
+                        response.request_focus();
+                    }
+                    open = response.lost_focus()
+                        && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                    ui.horizontal(|ui| {
+                        open |= ui.button("Open").clicked();
+                        cancel = ui.button("Cancel").clicked();
+                    });
+                });
+            if open {
+                let path = PathBuf::from(path.as_str());
+                let result = if path.as_os_str().is_empty() {
+                    Err(anyhow::anyhow!("Enter a workspace folder path"))
+                } else {
+                    self.open_workspace(&path)
+                };
+                if result.is_ok() {
+                    self.open_path = None;
+                }
+                self.report(result, "Workspace opened");
+            } else if cancel {
+                self.open_path = None;
+            }
+        }
+
+        if self.close_failed {
+            egui::Window::new("Could not save before closing")
+                .collapsible(false)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    ui.label("Your edits are still in the buffer. Keep editing to recover them,");
+                    ui.label("or explicitly discard them to close Posterman.");
+                    if ui.button("Copy buffer to clipboard").clicked()
+                        && let Some(buffer) = self.workspace.buffer()
+                    {
+                        ctx.copy_text(buffer.text.clone());
+                    }
+                    ui.horizontal(|ui| {
+                        if ui.button("Keep editing").clicked() {
+                            self.close_failed = false;
+                        }
+                        if ui.button("Discard edits and close").clicked() {
+                            self.discard_on_exit = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
+                });
+        }
+        self.show_navigation_dialogs(&ctx);
+    }
+}
+
+impl eframe::App for PostermanApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.show(ui);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if !self.discard_on_exit
+            && let Err(error) = self.workspace.save()
+        {
+            eprintln!("Could not save on exit: {error:#}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    fn workspace() -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.http"), "GET /a\n").unwrap();
+        fs::write(dir.path().join("b.http"), "GET /b\n").unwrap();
+        let mut workspace = Workspace::default();
+        workspace.open(dir.path()).unwrap();
+        workspace.select(Path::new("a.http")).unwrap();
+        (dir, workspace)
+    }
+
+    fn key_input(key: egui::Key) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn save_failure_prevents_spawning_http_worker() {
+        let (dir, mut workspace) = workspace();
+        workspace.buffer_mut().unwrap().text = "GET http://127.0.0.1:1/never".into();
+        fs::write(dir.path().join("a.http"), "external edit").unwrap();
+        let mut app = PostermanApp::new(None);
+        app.workspace = workspace;
+        app.start_request(&egui::Context::default());
+        assert!(app.http_worker.is_none());
+        assert!(!app.response.pending);
+        assert!(app.error.as_ref().unwrap().contains("changed outside"));
+        assert!(app.workspace.buffer().unwrap().is_dirty());
+    }
+
+    #[test]
+    fn finder_opens_selected_file_and_autosaves_previous_buffer() {
+        let (dir, workspace) = workspace();
+        let mut app = PostermanApp::new(None);
+        app.workspace = workspace;
+        app.workspace.buffer_mut().unwrap().text = "POST /saved-by-finder\n".into();
+        app.toggle_finder();
+        app.finder.as_mut().unwrap().set_query("b.http".into());
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.show_navigation_dialogs(ui.ctx())
+        })
+        .textures_delta
+        .clear();
+        ctx.run_ui(key_input(egui::Key::Enter), |ui| {
+            app.show_navigation_dialogs(ui.ctx())
+        })
+        .textures_delta
+        .clear();
+        assert!(app.finder.is_none());
+        assert_eq!(app.workspace.buffer().unwrap().path, Path::new("b.http"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            "POST /saved-by-finder\n"
+        );
+    }
+
+    #[test]
+    fn cancelling_finder_preserves_unsaved_buffer_and_does_not_write() {
+        let (dir, workspace) = workspace();
+        let mut app = PostermanApp::new(None);
+        app.workspace = workspace;
+        app.workspace.buffer_mut().unwrap().text = "POST /unsaved\n".into();
+        app.toggle_finder();
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.show_navigation_dialogs(ui.ctx())
+        })
+        .textures_delta
+        .clear();
+        ctx.run_ui(key_input(egui::Key::Escape), |ui| {
+            app.show_navigation_dialogs(ui.ctx())
+        })
+        .textures_delta
+        .clear();
+        assert!(app.finder.is_none());
+        assert_eq!(app.workspace.buffer().unwrap().text, "POST /unsaved\n");
+        assert!(app.workspace.buffer().unwrap().is_dirty());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            "GET /a\n"
+        );
+    }
+
+    #[test]
+    fn finder_save_failure_keeps_dialog_and_buffer_intact() {
+        let (dir, workspace) = workspace();
+        let mut app = PostermanApp::new(None);
+        app.workspace = workspace;
+        app.workspace.buffer_mut().unwrap().text = "POST /mine\n".into();
+        fs::write(dir.path().join("a.http"), "external").unwrap();
+        app.toggle_finder();
+        app.finder.as_mut().unwrap().set_query("b.http".into());
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.show_navigation_dialogs(ui.ctx())
+        })
+        .textures_delta
+        .clear();
+        ctx.run_ui(key_input(egui::Key::Enter), |ui| {
+            app.show_navigation_dialogs(ui.ctx())
+        })
+        .textures_delta
+        .clear();
+        assert!(
+            app.finder
+                .as_ref()
+                .unwrap()
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("changed outside")
+        );
+        assert_eq!(app.workspace.buffer().unwrap().path, Path::new("a.http"));
+        assert_eq!(app.workspace.buffer().unwrap().text, "POST /mine\n");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            "external"
+        );
+    }
+
+    #[test]
+    fn finder_uses_visible_tree_and_stale_or_binary_results_keep_the_buffer() {
+        let (dir, workspace) = workspace();
+        fs::write(dir.path().join(".gitignore"), "ignored.http\n").unwrap();
+        fs::write(dir.path().join("ignored.http"), "GET /ignored").unwrap();
+        fs::write(dir.path().join("binary.bin"), [0, 255]).unwrap();
+        let mut app = PostermanApp::new(None);
+        app.workspace = workspace;
+        app.toggle_finder();
+        app.finder.as_mut().unwrap().set_query("ignored".into());
+        assert!(app.finder.as_ref().unwrap().selected_path().is_none());
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.show_navigation_dialogs(ui.ctx())
+        })
+        .textures_delta
+        .clear();
+        for query in ["binary.bin", "b.http"] {
+            if query == "b.http" {
+                fs::remove_file(dir.path().join("b.http")).unwrap();
+            }
+            app.finder.as_mut().unwrap().set_query(query.into());
+            ctx.run_ui(key_input(egui::Key::Enter), |ui| {
+                app.show_navigation_dialogs(ui.ctx())
+            })
+            .textures_delta
+            .clear();
+            assert!(app.finder.as_ref().unwrap().error.is_some());
+            assert_eq!(app.workspace.buffer().unwrap().path, Path::new("a.http"));
+        }
+    }
+
+    #[test]
+    fn confirmation_cancellation_saves_but_does_not_delete() {
+        let (dir, workspace) = workspace();
+        let mut app = PostermanApp::new(None);
+        app.workspace = workspace;
+        app.workspace.buffer_mut().unwrap().text = "POST /saved-before-confirm\n".into();
+        app.explorer_action(explorer::Action::Delete(PathBuf::from("a.http")));
+        assert!(app.file_dialog.is_some());
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            app.show_navigation_dialogs(ui.ctx())
+        })
+        .textures_delta
+        .clear();
+        ctx.run_ui(key_input(egui::Key::Escape), |ui| {
+            app.show_navigation_dialogs(ui.ctx())
+        })
+        .textures_delta
+        .clear();
+        assert!(app.file_dialog.is_none());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            "POST /saved-before-confirm\n"
+        );
+        assert_eq!(app.workspace.buffer().unwrap().path, Path::new("a.http"));
+    }
+
+    #[test]
+    fn clean_external_changes_block_rename_and_delete_dialogs() {
+        let (dir, workspace) = workspace();
+        let mut app = PostermanApp::new(None);
+        app.workspace = workspace;
+        fs::write(dir.path().join("a.http"), "external").unwrap();
+        for action in [
+            explorer::Action::Rename(PathBuf::from("a.http")),
+            explorer::Action::Delete(PathBuf::from("a.http")),
+        ] {
+            app.explorer_action(action);
+            assert!(app.file_dialog.is_none());
+            assert!(app.error.as_ref().unwrap().contains("changed outside"));
+        }
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            "external"
+        );
+    }
+
+    #[test]
+    fn file_dialogs_do_not_open_if_autosave_fails() {
+        let (dir, workspace) = workspace();
+        let mut app = PostermanApp::new(None);
+        app.workspace = workspace;
+        app.workspace.buffer_mut().unwrap().text = "POST /mine".into();
+        fs::write(dir.path().join("a.http"), "external").unwrap();
+        app.explorer_action(explorer::Action::Delete(PathBuf::from("b.http")));
+        assert!(app.file_dialog.is_none());
+        assert!(dir.path().join("b.http").exists());
+        assert!(app.workspace.buffer().unwrap().is_dirty());
+    }
+
+    #[test]
+    fn workspace_switch_closes_navigation_and_stale_ticket_cannot_touch_new_workspace() {
+        let (dir, workspace) = workspace();
+        let mut app = PostermanApp::new(None);
+        app.workspace = workspace;
+        let ticket = app
+            .workspace
+            .prepare_file_action(Path::new("a.http"))
+            .unwrap();
+        app.toggle_finder();
+        app.file_dialog = Some(FileDialog::delete(ticket.clone()));
+        let next = tempfile::tempdir().unwrap();
+        fs::write(next.path().join("a.http"), "new workspace").unwrap();
+        app.open_workspace(next.path()).unwrap();
+        assert!(app.finder.is_none());
+        assert!(app.file_dialog.is_none());
+        assert!(app.workspace.delete_file(&ticket).is_err());
+        assert_eq!(
+            fs::read_to_string(next.path().join("a.http")).unwrap(),
+            "new workspace"
+        );
+        assert!(dir.path().join("a.http").exists());
+    }
+
+    #[test]
+    fn ctrl_p_opens_finder_in_full_ui_including_egui_layout_passes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.http"), "GET /a\n").unwrap();
+        fs::write(dir.path().join("b.http"), "GET /b\n").unwrap();
+        let mut app = PostermanApp::new(Some(dir.path().to_path_buf()));
+        let ctx = egui::Context::default();
+        ctx.run_ui(egui::RawInput::default(), |ui| app.show(ui))
+            .textures_delta
+            .clear();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::P,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.show(ui)).textures_delta.clear();
+        assert!(app.finder.is_some());
+        ctx.run_ui(egui::RawInput::default(), |ui| app.show(ui))
+            .textures_delta
+            .clear();
+        let input = egui::RawInput {
+            events: vec![egui::Event::Text("b.http".into())],
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.show(ui)).textures_delta.clear();
+        assert_eq!(
+            app.finder.as_ref().unwrap().selected_path(),
+            Some(Path::new("b.http"))
+        );
+        ctx.run_ui(key_input(egui::Key::Enter), |ui| app.show(ui))
+            .textures_delta
+            .clear();
+        assert!(app.finder.is_none());
+        assert_eq!(app.workspace.buffer().unwrap().path, Path::new("b.http"));
+        assert_eq!(app.workspace.buffer().unwrap().text, "GET /b\n");
+        assert!(!app.workspace.buffer().unwrap().is_dirty());
+    }
+}
+
+#[cfg(test)]
+mod ui_tests;

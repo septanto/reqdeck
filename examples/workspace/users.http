@@ -1,0 +1,12 @@
+@userId = 1
+@name = sip
+
+### Get user
+GET {{baseUrl}}/users/{{userId}}
+Accept: application/json
+
+### Create user
+POST {{baseUrl}}/users
+Content-Type: application/json
+
+{ "name": "{{name}}" }
