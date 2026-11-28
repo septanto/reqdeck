@@ -3,7 +3,7 @@ use crate::{
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FileFinder, FinderAction},
     import_dialog::{ImportAction, ImportDialog},
-    response::ResponseView,
+    response::{ResponseView, SplitDirection},
 };
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -36,6 +36,7 @@ pub struct PostermanApp {
     import_dialog: Option<ImportDialog>,
     dark: bool,
     styled: bool,
+    split: SplitDirection,
 }
 
 impl PostermanApp {
@@ -57,6 +58,7 @@ impl PostermanApp {
             import_dialog: None,
             dark: true,
             styled: false,
+            split: SplitDirection::default(),
         };
         if let Some(path) = initial_workspace {
             let result = app.workspace.open(&path);
@@ -706,15 +708,40 @@ impl PostermanApp {
             self.explorer_action(action);
         }
 
-        egui::Panel::bottom("response")
-            .resizable(true)
-            .default_size(260.0)
-            .min_size(100.0)
-            .frame(crate::theme::panel_frame(&p))
-            .show(ui, |ui| {
-                ui.set_min_height(ui.available_height());
-                self.response.show(ui);
-            });
+        match self.split {
+            SplitDirection::Horizontal => {
+                let max_height = (ui.available_height() - 120.0).max(100.0);
+                egui::Panel::bottom("response")
+                    .resizable(true)
+                    .default_size(260.0)
+                    .min_size(100.0)
+                    .max_size(max_height)
+                    .frame(crate::theme::panel_frame(&p))
+                    .show(ui, |ui| {
+                        if navigation_modal {
+                            ui.disable();
+                        }
+                        ui.set_min_height(ui.available_height());
+                        self.response.show(ui, &mut self.split);
+                    });
+            }
+            SplitDirection::Vertical => {
+                let max_width = (ui.available_width() - 180.0).max(220.0);
+                egui::Panel::right("response_right")
+                    .resizable(true)
+                    .default_size(460.0)
+                    .min_size(220.0)
+                    .max_size(max_width)
+                    .frame(crate::theme::panel_frame(&p))
+                    .show(ui, |ui| {
+                        if navigation_modal {
+                            ui.disable();
+                        }
+                        ui.set_min_size(ui.available_size());
+                        self.response.show(ui, &mut self.split);
+                    });
+            }
+        }
 
         let root = self.workspace.root().map(Path::to_path_buf);
         let layers = self.workspace.env_names().cloned();

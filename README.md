@@ -115,6 +115,9 @@ its executable as a GitHub Actions artifact.
 - **New… / Rename… / Delete…** in the explorer operate on files; right-click a
   file for the same actions, or a directory for **New file here…**.
 - **Ctrl+Enter / Send**: save and execute the request under the editor cursor.
+- **Split (Horizontal / Vertical)**: in the response pane header, switch between a
+  horizontal split (request on top, response on bottom) and a vertical split
+  (request on the left, response on the right).
 - **Env selector**: choose an `env/*.env` file, or **None** for local/process values
   only (file variables still take precedence). Changing it saves the buffer first.
 - Switching files or workspaces, and closing the window, saves modified files.

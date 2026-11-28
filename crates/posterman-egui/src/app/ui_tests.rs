@@ -390,3 +390,42 @@ fn import_modal_collision_disables_import_and_escape_cancels() {
     );
     assert!(!dir.path().join("env/petstore.env").exists());
 }
+
+#[test]
+fn split_direction_switches_between_horizontal_and_vertical_layout() {
+    let dir = workspace(&[("a.http", "GET /a\n")]);
+    let mut h = harness(dir.path());
+    click(&mut h, "a.http");
+    assert_eq!(h.state().split, SplitDirection::Horizontal);
+
+    let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    let response_rect = h.get_by_label("RESPONSE").rect();
+    assert!(
+        editor_rect.center().y < response_rect.min.y,
+        "horizontal split should place request above response: editor={editor_rect:?}, response={response_rect:?}"
+    );
+
+    click(&mut h, "Vertical");
+    assert_eq!(h.state().split, SplitDirection::Vertical);
+
+    let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    let response_rect = h.get_by_label("RESPONSE").rect();
+    assert!(
+        editor_rect.max.x < response_rect.min.x,
+        "vertical split should place request to the left of response: editor={editor_rect:?}, response={response_rect:?}"
+    );
+    assert!(
+        response_rect.min.y < 80.0,
+        "vertical split response header should be at the top of the right pane: {response_rect:?}"
+    );
+
+    click(&mut h, "Horizontal");
+    assert_eq!(h.state().split, SplitDirection::Horizontal);
+
+    let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    let response_rect = h.get_by_label("RESPONSE").rect();
+    assert!(
+        editor_rect.center().y < response_rect.min.y,
+        "switching back to horizontal should place request above response: editor={editor_rect:?}, response={response_rect:?}"
+    );
+}

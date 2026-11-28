@@ -5,6 +5,13 @@ use posterman_core::{
 };
 use std::ops::{Deref, DerefMut};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitDirection {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
 #[derive(Default)]
 pub struct ResponseView {
     state: ResponseState,
@@ -38,31 +45,63 @@ impl ResponseView {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
+    pub fn show(&mut self, ui: &mut egui::Ui, split: &mut SplitDirection) {
         let p = crate::theme::Palette::of(ui.ctx());
         ui.horizontal(|ui| {
             crate::theme::section(ui, "Response");
-            if self.state.pending {
-                ui.spinner();
-                ui.label(egui::RichText::new("Sending… (30 s timeout)").color(p.weak));
-            } else if let Some(response) = &self.state.response {
-                let color = crate::theme::status_color(response.status, &p);
-                crate::theme::pill(
-                    ui,
-                    format!("{} {}", response.status, response.reason),
-                    color,
-                    p.tint(color, if p.dark { 44 } else { 30 }),
-                );
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{:.0} ms · {} bytes",
-                        response.elapsed.as_secs_f64() * 1000.0,
-                        response.body.len()
-                    ))
-                    .small()
-                    .color(p.weak),
-                );
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let previous = *split;
+                let vertical = ui
+                    .selectable_value(
+                        split,
+                        SplitDirection::Vertical,
+                        egui::RichText::new("Vertical").small(),
+                    )
+                    .on_hover_text("Vertical split · request on left, response on right");
+                let horizontal = ui
+                    .selectable_value(
+                        split,
+                        SplitDirection::Horizontal,
+                        egui::RichText::new("Horizontal").small(),
+                    )
+                    .on_hover_text("Horizontal split · request on top, response on bottom");
+                if (vertical.clicked() || horizontal.clicked()) && *split != previous {
+                    ui.ctx().request_repaint();
+                }
+                ui.label(egui::RichText::new("Split:").small().color(p.weak));
+
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    if self.state.pending {
+                        ui.spinner();
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("Sending… (30 s timeout)").color(p.weak),
+                            )
+                            .truncate(),
+                        );
+                    } else if let Some(response) = &self.state.response {
+                        let color = crate::theme::status_color(response.status, &p);
+                        crate::theme::pill(
+                            ui,
+                            format!("{} {}", response.status, response.reason),
+                            color,
+                            p.tint(color, if p.dark { 44 } else { 30 }),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "{:.0} ms · {} bytes",
+                                    response.elapsed.as_secs_f64() * 1000.0,
+                                    response.body.len()
+                                ))
+                                .small()
+                                .color(p.weak),
+                            )
+                            .truncate(),
+                        );
+                    }
+                });
+            });
         });
         if !self.state.origin.is_empty() {
             ui.add(
