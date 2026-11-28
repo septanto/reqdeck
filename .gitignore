@@ -1,3 +1,6 @@
+.direnv/
 /target/
 .env.local
 .posterman/
+/result
+/result-*

@@ -316,6 +316,22 @@ Click **Import…** in the toolbar to import a local OpenAPI 3.0 or 3.1 file
   file, and auto-selects the new `.env` file only if no environment is currently
   selected.
 
+## Nix development shell
+
+A flake is provided for a reproducible toolchain (latest stable Rust, `rust-analyzer`,
+`clippy`, `rustfmt`, plus the X11/Wayland libraries `eframe` needs):
+
+```sh
+nix develop          # or `direnv allow` if you use direnv + nix-direnv
+cargo run            # build/run posterman
+nvim .               # rust-analyzer is on PATH
+nix build            # ./result/bin/posterman
+```
+
+The shell and package wrapper put `libdbus-1.so.3` on `LD_LIBRARY_PATH` and
+provide `zenity`, so **Open folder…** can use the XDG portal (or its zenity
+fallback). **Open path…** still works without desktop services.
+
 ## Checks
 
 ```sh
