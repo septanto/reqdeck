@@ -8,14 +8,15 @@ mod finder;
 mod highlight;
 mod import_dialog;
 mod response;
+mod theme;
 
 fn main() -> eframe::Result {
     let workspace = std::env::args_os().nth(1).map(std::path::PathBuf::from);
     let options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_title("Posterman")
-            .with_inner_size([1100.0, 760.0])
-            .with_min_inner_size([640.0, 400.0]),
+            .with_inner_size([1200.0, 800.0])
+            .with_min_inner_size([720.0, 460.0]),
         ..Default::default()
     };
     eframe::run_native(

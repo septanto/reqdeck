@@ -164,138 +164,158 @@ impl ImportDialog {
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 
         let mut action = None;
-        let modal = egui::Modal::new(egui::Id::new("openapi_import")).show(ctx, |ui| {
-            let width = 560.0_f32.min(ctx.content_rect().width() - 40.0).max(300.0);
-            ui.set_width(width);
-            ui.heading("Import OpenAPI specification");
-            ui.weak(
-                "OpenAPI 3.0 / 3.1 (.yaml, .yml, or .json). Existing files are never overwritten.",
-            );
-            ui.add_space(6.0);
-
-            // Source file row
-            let mut should_load = false;
-            ui.horizontal(|ui| {
-                ui.label("Spec file:");
-                let response = ui.add(
-                    egui::TextEdit::singleline(&mut self.source_path)
-                        .id_salt("openapi_source_path")
-                        .hint_text("/path/to/openapi.yaml")
-                        .desired_width((width - 210.0).max(140.0)),
+        let p = crate::theme::Palette::of(ctx);
+        let modal = egui::Modal::new(egui::Id::new("openapi_import"))
+            .frame(crate::theme::modal_frame(&p))
+            .show(ctx, |ui| {
+                let width = 560.0_f32.min(ctx.content_rect().width() - 40.0).max(300.0);
+                ui.set_width(width);
+                crate::theme::section(ui, "Import OpenAPI specification");
+                ui.label(
+                    egui::RichText::new(
+                        "OpenAPI 3.0 / 3.1 (.yaml, .yml, or .json). Existing files are never overwritten.",
+                    )
+                    .small()
+                    .color(p.weak),
                 );
-                if self.focus_source {
-                    response.request_focus();
-                    self.focus_source = false;
-                }
-                if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    should_load = true;
-                }
-                if ui
-                    .add_enabled(self.picker.is_none(), egui::Button::new("Browse…"))
-                    .clicked()
-                {
-                    self.start_file_picker(ctx, workspace.root().map(Path::to_path_buf));
-                }
-                if ui.button("Load").clicked() {
-                    should_load = true;
-                }
-            });
-            if should_load {
-                let trimmed = self.source_path.trim().to_owned();
-                if trimmed.is_empty() {
-                    self.error = Some("Enter an OpenAPI specification file path".into());
-                } else {
-                    self.load_from_path(Path::new(&trimmed), workspace);
-                }
-            }
+                ui.add_space(6.0);
 
-            if self.spec.is_some() {
-                ui.add_space(8.0);
-                let mut options_changed = false;
+                // Source file row
+                let mut should_load = false;
                 ui.horizontal(|ui| {
-                    ui.label("Target folder:");
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.target_folder)
-                            .id_salt("openapi_target_folder")
-                            .desired_width(f32::INFINITY),
+                    ui.label(egui::RichText::new("Spec file:").color(p.weak));
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.source_path)
+                            .id_salt("openapi_source_path")
+                            .hint_text("/path/to/openapi.yaml")
+                            .desired_width((width - 230.0).max(140.0)),
                     );
-                    options_changed |= resp.changed();
+                    if self.focus_source {
+                        response.request_focus();
+                        self.focus_source = false;
+                    }
+                    if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        should_load = true;
+                    }
+                    if ui
+                        .add_enabled(
+                            self.picker.is_none(),
+                            egui::Button::new("Browse…").small(),
+                        )
+                        .clicked()
+                    {
+                        self.start_file_picker(ctx, workspace.root().map(Path::to_path_buf));
+                    }
+                    if ui.add(crate::theme::primary(&p, "Load")).clicked() {
+                        should_load = true;
+                    }
                 });
-                ui.horizontal(|ui| {
-                    options_changed |= ui
-                        .checkbox(&mut self.generate_env, "Generate environment file:")
-                        .changed();
-                    let resp = ui.add_enabled(
-                        self.generate_env,
-                        egui::TextEdit::singleline(&mut self.env_path)
-                            .id_salt("openapi_env_path")
-                            .desired_width(f32::INFINITY),
-                    );
-                    options_changed |= resp.changed();
-                });
-                if options_changed {
-                    self.recompute_plan(workspace);
+                if should_load {
+                    let trimmed = self.source_path.trim().to_owned();
+                    if trimmed.is_empty() {
+                        self.error = Some("Enter an OpenAPI specification file path".into());
+                    } else {
+                        self.load_from_path(Path::new(&trimmed), workspace);
+                    }
                 }
-            }
 
-            if let Some(plan) = &self.plan {
-                ui.add_space(8.0);
-                ui.separator();
-                let header = if plan.version.is_empty() {
-                    format!(
-                        "{} · {} endpoints → {} files",
-                        plan.title,
-                        plan.endpoint_count,
-                        plan.files.len()
-                    )
-                } else {
-                    format!(
-                        "{} v{} · {} endpoints → {} files",
-                        plan.title,
-                        plan.version,
-                        plan.endpoint_count,
-                        plan.files.len()
-                    )
-                };
-                ui.strong(header);
-                ui.add_space(4.0);
-
-                egui::ScrollArea::vertical()
-                    .id_salt("openapi_preview_list")
-                    .max_height(200.0)
-                    .show(ui, |ui| {
-                        for file in &plan.files {
-                            let err = self.path_errors.get(&file.path);
-                            ui.horizontal(|ui| {
-                                let label = if file.is_env {
-                                    format!("{}  (environment)", file.path.display())
-                                } else {
-                                    let noun = if file.endpoint_count == 1 {
-                                        "endpoint"
-                                    } else {
-                                        "endpoints"
-                                    };
-                                    format!(
-                                        "{}  ({} {noun})",
-                                        file.path.display(),
-                                        file.endpoint_count
-                                    )
-                                };
-                                if err.is_some() {
-                                    ui.colored_label(ui.visuals().error_fg_color, label);
-                                } else {
-                                    ui.label(label);
-                                }
-                            });
-                            if let Some(err) = err {
-                                ui.colored_label(ui.visuals().error_fg_color, format!("  ↳ {err}"));
-                            }
-                        }
+                if self.spec.is_some() {
+                    ui.add_space(8.0);
+                    let mut options_changed = false;
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Target folder:").color(p.weak));
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.target_folder)
+                                .id_salt("openapi_target_folder")
+                                .desired_width(f32::INFINITY),
+                        );
+                        options_changed |= resp.changed();
                     });
+                    ui.horizontal(|ui| {
+                        options_changed |= ui
+                            .checkbox(&mut self.generate_env, "Generate environment file:")
+                            .changed();
+                        let resp = ui.add_enabled(
+                            self.generate_env,
+                            egui::TextEdit::singleline(&mut self.env_path)
+                                .id_salt("openapi_env_path")
+                                .desired_width(f32::INFINITY),
+                        );
+                        options_changed |= resp.changed();
+                    });
+                    if options_changed {
+                        self.recompute_plan(workspace);
+                    }
+                }
 
-                if !plan.warnings.is_empty() {
-                    ui.add_space(6.0);
-                    egui::CollapsingHeader::new(format!("Warnings ({})", plan.warnings.len()))
+                if let Some(plan) = &self.plan {
+                    ui.add_space(8.0);
+                    ui.separator();
+                    let header = if plan.version.is_empty() {
+                        format!(
+                            "{} · {} endpoints → {} files",
+                            plan.title,
+                            plan.endpoint_count,
+                            plan.files.len()
+                        )
+                    } else {
+                        format!(
+                            "{} v{} · {} endpoints → {} files",
+                            plan.title,
+                            plan.version,
+                            plan.endpoint_count,
+                            plan.files.len()
+                        )
+                    };
+                    ui.label(egui::RichText::new(header).strong().color(p.text));
+                    ui.add_space(4.0);
+
+                    egui::ScrollArea::vertical()
+                        .id_salt("openapi_preview_list")
+                        .max_height(200.0)
+                        .show(ui, |ui| {
+                            for file in &plan.files {
+                                let err = self.path_errors.get(&file.path);
+                                ui.horizontal(|ui| {
+                                    let label = if file.is_env {
+                                        format!("{}  (environment)", file.path.display())
+                                    } else {
+                                        let noun = if file.endpoint_count == 1 {
+                                            "endpoint"
+                                        } else {
+                                            "endpoints"
+                                        };
+                                        format!(
+                                            "{}  ({} {noun})",
+                                            file.path.display(),
+                                            file.endpoint_count
+                                        )
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(label)
+                                            .monospace()
+                                            .color(if err.is_some() {
+                                                p.danger
+                                            } else {
+                                                p.text
+                                            }),
+                                    );
+                                });
+                                if let Some(err) = err {
+                                    ui.colored_label(
+                                        p.danger,
+                                        format!("  \u{21b3} {err}"),
+                                    );
+                                }
+                            }
+                        });
+
+                    if !plan.warnings.is_empty() {
+                        ui.add_space(6.0);
+                        egui::CollapsingHeader::new(format!(
+                            "Warnings ({})",
+                            plan.warnings.len()
+                        ))
                         .default_open(false)
                         .show(ui, |ui| {
                             egui::ScrollArea::vertical()
@@ -303,36 +323,40 @@ impl ImportDialog {
                                 .max_height(100.0)
                                 .show(ui, |ui| {
                                     for warning in &plan.warnings {
-                                        ui.weak(format!("• {warning}"));
+                                        ui.label(
+                                            egui::RichText::new(format!("\u{2022} {warning}"))
+                                                .small()
+                                                .color(p.warning),
+                                        );
                                     }
                                 });
                         });
+                    }
                 }
-            }
 
-            for err in &self.general_errors {
-                ui.colored_label(ui.visuals().error_fg_color, err);
-            }
-            if let Some(error) = &self.error {
-                ui.add_space(4.0);
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
+                for err in &self.general_errors {
+                    ui.colored_label(p.danger, err);
+                }
+                if let Some(error) = &self.error {
+                    ui.add_space(4.0);
+                    ui.colored_label(p.danger, error);
+                }
 
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if ui.button("Cancel").clicked() {
-                    action = Some(ImportAction::Cancel);
-                }
-                let can_import = self.can_import();
-                if ui
-                    .add_enabled(can_import, egui::Button::new("Import"))
-                    .clicked()
-                    && let Some(plan) = self.plan.clone()
-                {
-                    action = Some(ImportAction::Import(plan));
-                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel").clicked() {
+                        action = Some(ImportAction::Cancel);
+                    }
+                    let can_import = self.can_import();
+                    if ui
+                        .add_enabled(can_import, crate::theme::primary(&p, "Import"))
+                        .clicked()
+                        && let Some(plan) = self.plan.clone()
+                    {
+                        action = Some(ImportAction::Import(plan));
+                    }
+                });
             });
-        });
 
         if escape || modal.should_close() {
             Some(ImportAction::Cancel)

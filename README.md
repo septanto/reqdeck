@@ -3,7 +3,10 @@
 A local-only, file-based REST API client built with Rust and egui. **Milestones
 1–6** are implemented: a single highlighted editor with line numbers,
 request sending, variables/environments, pretty JSON responses, fuzzy navigation,
-safe explorer file actions, and OpenAPI 3.0 / 3.1 import.
+safe explorer file actions, and OpenAPI 3.0 / 3.1 import. The interface uses a
+modern flat design (see `crates/posterman-egui/src/theme.rs`): a dark theme by
+default with an accent-colored wordmark, panels, badges, and a light-mode
+toggle in the toolbar.
 
 Build targets: Linux / WSLg and native x64 Windows.
 

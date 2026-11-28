@@ -84,51 +84,87 @@ impl FileDialog {
             FileOperation::DeleteDir(_) => ("Delete folder?", "Delete permanently"),
         };
         let mut action = None;
-        let modal = egui::Modal::new(egui::Id::new("file_operation")).show(ctx, |ui| {
-            ui.set_width(480.0_f32.min(ctx.content_rect().width() - 40.0));
-            ui.heading(title);
-            if deleting {
-                ui.label(&self.inner.path);
-                match &self.inner.operation {
-                    FileOperation::DeleteDir(_) => {
-                        ui.label("This permanently deletes this empty folder only. A folder that contains anything is left untouched. There is no trash or undo.");
+        let modal = egui::Modal::new(egui::Id::new("file_operation"))
+            .frame(crate::theme::modal_frame(&crate::theme::Palette::of(ctx)))
+            .show(ctx, |ui| {
+                ui.set_width(480.0_f32.min(ctx.content_rect().width() - 40.0));
+                let p = crate::theme::Palette::of(ui.ctx());
+                ui.label(
+                    egui::RichText::new(title)
+                        .size(15.0)
+                        .strong()
+                        .color(if deleting { p.danger } else { p.text }),
+                );
+                ui.add_space(4.0);
+                if deleting {
+                    ui.label(
+                        egui::RichText::new(&self.inner.path)
+                            .monospace()
+                            .color(p.accent),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            match &self.inner.operation {
+                                FileOperation::DeleteDir(_) => "This permanently deletes this empty folder only. A folder that contains anything is left untouched. There is no trash or undo.",
+                                _ => "This permanently deletes this one file, not a folder. There is no trash or undo.",
+                            },
+                        )
+                        .color(p.text),
+                    );
+                    ui.label(
+                        egui::RichText::new("Modified buffers were saved before this confirmation opened.")
+                            .small()
+                            .color(p.weak),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("Workspace-relative path; parent folders must already exist.")
+                            .color(p.weak),
+                    );
+                    match &self.inner.operation {
+                        FileOperation::Rename(ticket) => {
+                            ui.label(
+                                egui::RichText::new(format!("From: {}", ticket.path.display()))
+                                    .small()
+                                    .color(p.weak),
+                            );
+                        }
+                        FileOperation::RenameDir(ticket) => {
+                            ui.label(
+                                egui::RichText::new(format!("From: {}", ticket.path.display()))
+                                    .small()
+                                    .color(p.weak),
+                            );
+                        }
+                        _ => {}
                     }
-                    _ => {
-                        ui.label("This permanently deletes this one file, not a folder. There is no trash or undo.");
+                    let mut output = egui::TextEdit::singleline(&mut self.inner.path).id_salt("file_path").desired_width(f32::INFINITY).show(ui);
+                    if self.focus {
+                        output.response.request_focus();
+                        output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                            egui::text::CCursor::new(0), egui::text::CCursor::new(self.inner.path.chars().count()))));
+                        output.state.store(ctx, output.response.id);
                     }
                 }
-                ui.weak("Modified buffers were saved before this confirmation opened.");
-            } else {
-                ui.label("Workspace-relative path; parent folders must already exist.");
-                match &self.inner.operation {
-                    FileOperation::Rename(ticket) => {
-                        ui.weak(format!("From: {}", ticket.path.display()));
+                if let Some(error) = &self.inner.error {
+                    ui.colored_label(p.danger, error);
+                }
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let cancel = ui.button("Cancel");
+                    if deleting && self.focus { cancel.request_focus(); }
+                    if cancel.clicked() { action = Some(DialogAction::Cancel); }
+                    let apply = if deleting {
+                        ui.add(crate::theme::danger(&p, button))
+                    } else {
+                        ui.add(crate::theme::primary(&p, button))
+                    };
+                    if apply.clicked() || (enter && !deleting) {
+                        action = Some(DialogAction::Apply(PathBuf::from(self.inner.path.as_str())));
                     }
-                    FileOperation::RenameDir(ticket) => {
-                        ui.weak(format!("From: {}", ticket.path.display()));
-                    }
-                    _ => {}
-                }
-                let mut output = egui::TextEdit::singleline(&mut self.inner.path).id_salt("file_path").desired_width(f32::INFINITY).show(ui);
-                if self.focus {
-                    output.response.request_focus();
-                    output.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
-                        egui::text::CCursor::new(0), egui::text::CCursor::new(self.inner.path.chars().count()))));
-                    output.state.store(ctx, output.response.id);
-                }
-            }
-            if let Some(error) = &self.inner.error { ui.colored_label(ui.visuals().error_fg_color, error); }
-            ui.horizontal(|ui| {
-                let cancel = ui.button("Cancel");
-                if deleting && self.focus { cancel.request_focus(); }
-                if cancel.clicked() { action = Some(DialogAction::Cancel); }
-                let apply = ui.button(button);
-                if apply.clicked() || (enter && !deleting) {
-                    action = Some(DialogAction::Apply(PathBuf::from(self.inner.path.as_str())));
-                }
+                });
+                self.focus = false;
             });
-            self.focus = false;
-        });
         if escape || modal.should_close() {
             Some(DialogAction::Cancel)
         } else {

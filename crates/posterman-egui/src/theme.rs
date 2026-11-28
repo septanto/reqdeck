@@ -1,0 +1,295 @@
+//! Posterman's visual design system.
+//!
+//! Everything that defines how the app looks lives here: the dark and light
+//! palettes, the egui [`Visuals`] they produce, panel/modal frames, and small
+//! styled-widget helpers (buttons, pills, section headers, status dots) that
+//! the rest of the UI composes. Behavior-neutral: labels and ids used by the
+//! click-through tests are preserved by the callers.
+
+use eframe::egui::{
+    self, Color32, CornerRadius, CursorIcon, FontId, Margin, Sense, Shadow, Stroke, Vec2, Visuals,
+    WidgetText, style::WidgetVisuals, text::LayoutJob,
+};
+
+/// `0xrrggbb` palette literal helper.
+const fn rgb(hex: u32) -> Color32 {
+    Color32::from_rgb(
+        ((hex >> 16) & 0xff) as u8,
+        ((hex >> 8) & 0xff) as u8,
+        (hex & 0xff) as u8,
+    )
+}
+
+/// The full Posterman color palette for one mode.
+#[derive(Clone, Copy)]
+pub struct Palette {
+    pub dark: bool,
+    /// Central (editor/response) background.
+    pub bg: Color32,
+    /// Side panels and popups.
+    pub panel: Color32,
+    /// Toolbar and status bar.
+    pub toolbar: Color32,
+    /// Modal windows.
+    pub window: Color32,
+    /// Interactive widgets at rest.
+    pub widget: Color32,
+    pub widget_hover: Color32,
+    pub widget_active: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub weak: Color32,
+    pub accent: Color32,
+    /// Text color on top of an accent/danger fill.
+    pub on_accent: Color32,
+    pub success: Color32,
+    pub warning: Color32,
+    pub danger: Color32,
+    pub faint: Color32,
+    /// Text edit (editor, fields) background.
+    pub text_edit: Color32,
+}
+
+impl Palette {
+    pub fn of(ctx: &egui::Context) -> Self {
+        Self::new(ctx.theme() == egui::Theme::Dark)
+    }
+
+    pub fn new(dark: bool) -> Self {
+        if dark {
+            Self {
+                dark: true,
+                bg: rgb(0x0e1018),
+                panel: rgb(0x13161f),
+                toolbar: rgb(0x171a24),
+                window: rgb(0x1a1e2a),
+                widget: rgb(0x1f2331),
+                widget_hover: rgb(0x292e40),
+                widget_active: rgb(0x31374d),
+                border: rgb(0x2c3142),
+                text: rgb(0xe0e4ee),
+                weak: rgb(0x8b92a2),
+                accent: rgb(0x8b7cf6),
+                on_accent: rgb(0x141028),
+                success: rgb(0x34c77b),
+                warning: rgb(0xf5b142),
+                danger: rgb(0xf87171),
+                faint: rgb(0x1c202c),
+                text_edit: rgb(0x0b0d13),
+            }
+        } else {
+            Self {
+                dark: false,
+                bg: rgb(0xf7f8fc),
+                panel: rgb(0xf0f2f7),
+                toolbar: rgb(0xeaedf4),
+                window: rgb(0xffffff),
+                widget: rgb(0xffffff),
+                widget_hover: rgb(0xf3f5fa),
+                widget_active: rgb(0xebeff8),
+                border: rgb(0xd6dbe6),
+                text: rgb(0x1e2330),
+                weak: rgb(0x7a8293),
+                accent: rgb(0x635bff),
+                on_accent: rgb(0xffffff),
+                success: rgb(0x168c54),
+                warning: rgb(0xc87c14),
+                danger: rgb(0xe03e3e),
+                faint: rgb(0xe9ecf3),
+                text_edit: rgb(0xffffff),
+            }
+        }
+    }
+
+    /// A translucent tint of `color`, for pill backgrounds and selection.
+    pub fn tint(&self, color: Color32, alpha: u8) -> Color32 {
+        let [red, green, blue, _] = color.to_array();
+        Color32::from_rgba_unmultiplied(red, green, blue, alpha)
+    }
+}
+
+/// Install the Posterman style for one mode. Re-run when toggling themes.
+pub fn apply(ctx: &egui::Context, dark: bool) {
+    let theme = if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    ctx.set_theme(theme);
+    let palette = Palette::new(dark);
+    let mut style = egui::Style {
+        visuals: visuals(&palette),
+        ..egui::Style::default()
+    };
+    style.text_styles = [
+        (egui::TextStyle::Heading, FontId::proportional(18.0)),
+        (egui::TextStyle::Body, FontId::proportional(13.5)),
+        (egui::TextStyle::Button, FontId::proportional(13.5)),
+        (egui::TextStyle::Monospace, FontId::monospace(13.5)),
+        (egui::TextStyle::Small, FontId::proportional(11.0)),
+    ]
+    .into();
+    style.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    style.spacing.button_padding = Vec2::new(10.0, 5.0);
+    style.spacing.window_margin = Margin::same(14);
+    style.spacing.menu_margin = Margin::same(10);
+    style.spacing.indent = 18.0;
+    style.spacing.interact_size.y = 22.0;
+    ctx.set_style_of(theme, style);
+}
+
+fn visuals(p: &Palette) -> Visuals {
+    let mut v = if p.dark {
+        Visuals::dark()
+    } else {
+        Visuals::light()
+    };
+    v.panel_fill = p.panel;
+    v.window_fill = p.window;
+    v.faint_bg_color = p.faint;
+    v.extreme_bg_color = p.text_edit;
+    v.text_edit_bg_color = Some(p.text_edit);
+    v.code_bg_color = p.faint;
+    v.hyperlink_color = p.accent;
+    v.error_fg_color = p.danger;
+    v.warn_fg_color = p.warning;
+    v.weak_text_color = Some(p.weak);
+    v.window_stroke = Stroke::new(1.0, p.border);
+    v.window_corner_radius = CornerRadius::same(12);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.window_shadow = Shadow {
+        offset: [0, 12],
+        blur: 40,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 190 } else { 90 }),
+    };
+    v.popup_shadow = Shadow {
+        offset: [0, 8],
+        blur: 24,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 150 } else { 70 }),
+    };
+    v.interact_cursor = Some(CursorIcon::PointingHand);
+    v.disabled_alpha = 0.45;
+    v.window_highlight_topmost = false;
+
+    let widget = |bg: Color32, weak_bg: Color32, stroke: Color32, fg: Color32| WidgetVisuals {
+        bg_fill: bg,
+        weak_bg_fill: weak_bg,
+        bg_stroke: Stroke::new(1.0, stroke),
+        corner_radius: CornerRadius::same(7),
+        fg_stroke: Stroke::new(1.0, fg),
+        expansion: 0.0,
+    };
+    v.widgets.noninteractive = widget(p.window, Color32::TRANSPARENT, p.border, p.text);
+    v.widgets.inactive = widget(p.widget, p.widget, p.border, p.text);
+    v.widgets.hovered = widget(p.widget_hover, p.widget_hover, p.border, p.text);
+    v.widgets.active = widget(p.widget_active, p.widget_active, p.accent, p.accent);
+    v.widgets.open = widget(p.widget_hover, p.widget_hover, p.accent, p.text);
+    v.selection.bg_fill = p.tint(p.accent, 64);
+    v.selection.stroke = Stroke::new(1.0, p.accent);
+    v
+}
+
+// Frames -----------------------------------------------------------------
+
+fn solid(fill: Color32) -> egui::Frame {
+    egui::Frame::new().fill(fill)
+}
+
+pub fn toolbar_frame(p: &Palette) -> egui::Frame {
+    solid(p.toolbar).inner_margin(Margin::symmetric(12, 7))
+}
+
+pub fn panel_frame(p: &Palette) -> egui::Frame {
+    solid(p.panel).inner_margin(Margin::symmetric(10, 9))
+}
+
+pub fn status_frame(p: &Palette) -> egui::Frame {
+    solid(p.toolbar).inner_margin(Margin::symmetric(12, 5))
+}
+
+pub fn editor_frame(p: &Palette) -> egui::Frame {
+    solid(p.bg).inner_margin(Margin::same(10))
+}
+
+pub fn modal_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.window)
+        .corner_radius(12)
+        .inner_margin(Margin::same(18))
+        .stroke(Stroke::new(1.0, p.border))
+        .shadow(Shadow {
+            offset: [0, 12],
+            blur: 40,
+            spread: 0,
+            color: Color32::from_black_alpha(if p.dark { 190 } else { 90 }),
+        })
+}
+
+// Buttons ----------------------------------------------------------------
+
+/// Accent-filled primary action button.
+pub fn primary(p: &Palette, text: impl Into<WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(text.into().color(p.on_accent).strong())
+        .fill(p.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(7.0)
+}
+
+/// Danger-filled destructive action button.
+pub fn danger(p: &Palette, text: impl Into<WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(text.into().color(p.on_accent).strong())
+        .fill(p.danger)
+        .stroke(Stroke::NONE)
+        .corner_radius(7.0)
+}
+
+// Small custom widgets ----------------------------------------------------
+
+/// A small non-interactive rounded badge, e.g. `200 OK` or `Modified`.
+pub fn pill(
+    ui: &mut egui::Ui,
+    text: impl Into<WidgetText>,
+    fg: Color32,
+    bg: Color32,
+) -> egui::Response {
+    let text: WidgetText = text.into();
+    let font = FontId::proportional(11.0);
+    let job = LayoutJob::simple(text.text().to_owned(), font, fg, f32::INFINITY);
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let size = galley.size() + Vec2::new(16.0, 7.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+    let pos = rect.left_top() + Vec2::new(8.0, (size.y - galley.size().y) / 2.0);
+    ui.painter().galley(pos, galley, fg);
+    response
+}
+
+/// A tiny status indicator dot.
+pub fn status_dot(ui: &mut egui::Ui, color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.5, color);
+    response
+}
+
+/// A small, quiet uppercase section header, e.g. `EXPLORER`.
+pub fn section(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let p = Palette::of(ui.ctx());
+    ui.label(
+        egui::RichText::new(text.to_ascii_uppercase())
+            .small()
+            .strong()
+            .color(p.weak),
+    )
+}
+
+/// Color for a response status code class.
+pub fn status_color(status: u16, p: &Palette) -> Color32 {
+    match status / 100 {
+        2 => p.success,
+        3 => p.accent,
+        4 => p.warning,
+        _ => p.danger,
+    }
+}

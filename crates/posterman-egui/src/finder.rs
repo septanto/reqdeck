@@ -33,6 +33,7 @@ impl FileFinder {
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<FinderAction> {
+        let p = crate::theme::Palette::of(ctx);
         let initial = self.focus_query;
         let escape =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -43,68 +44,86 @@ impl FileFinder {
         let down =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
         let mut action = None;
-        let modal = egui::Modal::new(egui::Id::new("file_finder")).show(ctx, |ui| {
-            ui.set_width(520.0_f32.min(ctx.content_rect().width() - 40.0));
-            ui.heading("Find file");
-            let mut query = self.inner.query().to_owned();
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut query)
-                    .id_salt("query")
-                    .hint_text("Fuzzy search workspace-relative paths…")
-                    .desired_width(f32::INFINITY),
-            );
-            if self.focus_query {
-                response.request_focus();
-                self.focus_query = false;
-            }
-            let changed = response.changed();
-            self.inner.set_query(query);
-            if up {
-                self.inner.move_selection(-1);
-            }
-            if down {
-                self.inner.move_selection(1);
-            }
-            if let Some(error) = &self.inner.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            ui.weak("Up / Down select · Enter opens · Esc cancels · Ctrl+P toggles");
-            ui.separator();
-            let match_count = self.inner.matched_paths().len();
-            if match_count == 0 {
-                ui.label(if self.inner.paths().is_empty() {
-                    "No visible files in this workspace."
-                } else {
-                    "No matching files."
-                });
-            } else {
-                let mut scroll = egui::ScrollArea::vertical()
-                    .id_salt("finder_results")
-                    .max_height(280.0);
-                if initial || changed {
-                    scroll = scroll.vertical_scroll_offset(0.0);
+        let modal = egui::Modal::new(egui::Id::new("file_finder"))
+            .frame(crate::theme::modal_frame(&p))
+            .show(ctx, |ui| {
+                ui.set_width(520.0_f32.min(ctx.content_rect().width() - 40.0));
+                crate::theme::section(ui, "Find file");
+                let mut query = self.inner.query().to_owned();
+                let response = ui.add(
+                    egui::TextEdit::singleline(&mut query)
+                        .id_salt("query")
+                        .hint_text("Fuzzy search workspace-relative paths…")
+                        .desired_width(f32::INFINITY),
+                );
+                if self.focus_query {
+                    response.request_focus();
+                    self.focus_query = false;
                 }
-                let selected = self.inner.selected_index();
-                scroll.show(ui, |ui| {
-                    for (row, path) in self.inner.matched_paths().enumerate() {
-                        let response =
-                            ui.selectable_label(row == selected, path.display().to_string());
-                        if row == selected && (up || down || changed) {
-                            response.scroll_to_me(Some(egui::Align::Center));
-                        }
-                        if response.clicked() {
-                            action = Some(FinderAction::Open(path.to_path_buf()));
-                        }
+                let changed = response.changed();
+                self.inner.set_query(query);
+                if up {
+                    self.inner.move_selection(-1);
+                }
+                if down {
+                    self.inner.move_selection(1);
+                }
+                if let Some(error) = &self.inner.error {
+                    ui.colored_label(p.danger, error);
+                }
+                ui.label(
+                    egui::RichText::new(
+                        "Up / Down select · Enter opens · Esc cancels · Ctrl+P toggles",
+                    )
+                    .small()
+                    .color(p.weak),
+                );
+                ui.add_space(4.0);
+                let match_count = self.inner.matched_paths().len();
+                if match_count == 0 {
+                    ui.label(
+                        egui::RichText::new(if self.inner.paths().is_empty() {
+                            "No visible files in this workspace."
+                        } else {
+                            "No matching files."
+                        })
+                        .color(p.weak),
+                    );
+                } else {
+                    let mut scroll = egui::ScrollArea::vertical()
+                        .id_salt("finder_results")
+                        .max_height(280.0);
+                    if initial || changed {
+                        scroll = scroll.vertical_scroll_offset(0.0);
                     }
-                });
-                ui.weak(format!(
-                    "{match_count} result(s) shown · at most {MAX_RESULTS}",
-                ));
-            }
-            if ui.button("Cancel").clicked() {
-                action = Some(FinderAction::Cancel);
-            }
-        });
+                    let selected = self.inner.selected_index();
+                    scroll.show(ui, |ui| {
+                        for (row, path) in self.inner.matched_paths().enumerate() {
+                            let response = ui.selectable_label(
+                                row == selected,
+                                egui::RichText::new(path.display().to_string()).monospace(),
+                            );
+                            if row == selected && (up || down || changed) {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            if response.clicked() {
+                                action = Some(FinderAction::Open(path.to_path_buf()));
+                            }
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{match_count} result(s) shown · at most {MAX_RESULTS}",
+                        ))
+                        .small()
+                        .color(p.weak),
+                    );
+                }
+                ui.add_space(6.0);
+                if ui.button("Cancel").clicked() {
+                    action = Some(FinderAction::Cancel);
+                }
+            });
         if escape || modal.should_close() {
             return Some(FinderAction::Cancel);
         }

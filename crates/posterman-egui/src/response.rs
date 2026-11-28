@@ -39,35 +39,63 @@ impl ResponseView {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
+        let p = crate::theme::Palette::of(ui.ctx());
         ui.horizontal(|ui| {
-            ui.heading("Response");
+            crate::theme::section(ui, "Response");
             if self.state.pending {
                 ui.spinner();
-                ui.label("Sending… (30 s timeout)");
+                ui.label(egui::RichText::new("Sending… (30 s timeout)").color(p.weak));
             } else if let Some(response) = &self.state.response {
-                ui.strong(format!("{} {}", response.status, response.reason));
-                ui.label(format!(
-                    "· {:.0} ms · {} bytes",
-                    response.elapsed.as_secs_f64() * 1000.0,
-                    response.body.len()
-                ));
+                let color = crate::theme::status_color(response.status, &p);
+                crate::theme::pill(
+                    ui,
+                    format!("{} {}", response.status, response.reason),
+                    color,
+                    p.tint(color, if p.dark { 44 } else { 30 }),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{:.0} ms · {} bytes",
+                        response.elapsed.as_secs_f64() * 1000.0,
+                        response.body.len()
+                    ))
+                    .small()
+                    .color(p.weak),
+                );
             }
         });
         if !self.state.origin.is_empty() {
-            ui.add(egui::Label::new(&self.state.origin).truncate())
-                .on_hover_text(&self.state.origin);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(self.state.origin.as_str())
+                        .small()
+                        .color(p.weak),
+                )
+                .truncate(),
+            )
+            .on_hover_text(&self.state.origin);
         }
         if let Some(error) = &self.state.error {
             egui::ScrollArea::vertical()
                 .id_salt("response_error")
                 .show(ui, |ui| {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
+                    ui.add(
+                        egui::Label::new(egui::RichText::new(error.as_str()).color(p.danger))
+                            .selectable(true)
+                            .extend(),
+                    );
                 });
             return;
         }
         let Some(response) = &self.state.response else {
             if !self.state.pending {
-                ui.weak("Place the cursor in a request and press Ctrl+Enter, or click Send.");
+                ui.add_space(6.0);
+                ui.label(
+                    egui::RichText::new(
+                        "Place the cursor in a request and press Ctrl+Enter, or click Send.",
+                    )
+                    .color(p.weak),
+                );
             }
             return;
         };
@@ -81,16 +109,17 @@ impl ResponseView {
                     ui.checkbox(&mut self.state.raw, "Raw")
                         .on_hover_text("Show the exact received text instead of pretty JSON");
                 }
-                if ui.small_button("Copy").clicked() {
-                    copy = self.state.copy_text();
-                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("Copy").clicked() {
+                        copy = self.state.copy_text();
+                    }
+                });
             });
             copy
         };
         if let Some(text) = copy_text {
             ui.ctx().copy_text(text);
         }
-        ui.separator();
         let Some(response) = &self.state.response else {
             return;
         };
@@ -100,7 +129,13 @@ impl ResponseView {
             .show(ui, |ui| match self.state.tab {
                 ResponseTab::Body => {
                     if self.state.binary {
-                        ui.weak("Binary/non-UTF-8 body · hex preview (first 4096 bytes)");
+                        ui.label(
+                            egui::RichText::new(
+                                "Binary/non-UTF-8 body · hex preview (first 4096 bytes)",
+                            )
+                            .small()
+                            .color(p.weak),
+                        );
                     }
                     if let Some(pretty) = response.pretty_json.as_ref().filter(|_| !self.state.raw)
                     {
@@ -125,11 +160,11 @@ impl ResponseView {
                                 .extend(),
                         );
                     } else if self.state.body_text.is_empty() {
-                        ui.weak("Empty body");
+                        ui.label(egui::RichText::new("Empty body").color(p.weak));
                     } else {
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new(&self.state.body_text).monospace(),
+                                egui::RichText::new(self.state.body_text.as_str()).monospace(),
                             )
                             .selectable(true)
                             .extend(),
@@ -137,7 +172,7 @@ impl ResponseView {
                     }
                 }
                 ResponseTab::Headers => {
-                    ui.label(format!("URL: {}", response.url));
+                    ui.label(egui::RichText::new(format!("URL: {}", response.url)).monospace());
                     for (name, value) in &response.headers {
                         ui.add(
                             egui::Label::new(
