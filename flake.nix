@@ -92,10 +92,19 @@
       packages = eachSystem (
         system:
         let
-          pkgs = import nixpkgs { inherit system; };
+          pkgs = import nixpkgs {
+            inherit system;
+            overlays = [ (import rust-overlay) ];
+          };
           lib = pkgs.lib;
 
-          posterman = pkgs.rustPlatform.buildRustPackage {
+          toolchain = pkgs.rust-bin.stable.latest.default;
+          rustPlatform = pkgs.makeRustPlatform {
+            cargo = toolchain;
+            rustc = toolchain;
+          };
+
+          posterman = rustPlatform.buildRustPackage {
             pname = "posterman";
             version = "0.1.0";
 

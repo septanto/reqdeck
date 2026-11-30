@@ -13,7 +13,7 @@ Build targets: Linux / WSLg and native x64 Windows.
 
 ## Run on Linux / WSLg
 
-Requires Rust 1.88 or newer and a graphical session (Wayland or X11).
+Requires Rust 1.100.1 or newer and a graphical session (Wayland or X11).
 On Ubuntu / Debian:
 
 ```sh
@@ -45,7 +45,7 @@ On Arch Linux, install `base-devel`, `libxkbcommon`, `libxkbcommon-x11`,
 
 ### Native build (recommended)
 
-Install [Rust via rustup](https://rustup.rs/) (Rust 1.88 or newer) and **Visual
+Install [Rust via rustup](https://rustup.rs/) (Rust 1.100.1 or newer) and **Visual
 Studio 2022 Build Tools** with the **Desktop development with C++** workload,
 including the MSVC x64 tools and Windows SDK. Use Rust's default Windows MSVC
 toolchain; MinGW, WSL, and Linux GUI libraries are not needed for a native build.
