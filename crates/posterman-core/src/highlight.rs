@@ -214,7 +214,9 @@ pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
                         push_variables(&mut spans, offset, line, TokenKind::Plain, known);
                     }
                 }
-                State::Preamble => push_variables(&mut spans, offset, line, TokenKind::Plain, known),
+                State::Preamble => {
+                    push_variables(&mut spans, offset, line, TokenKind::Plain, known)
+                }
             }
         }
         offset += line.len();
@@ -529,10 +531,7 @@ mod tests {
             kind_at(&spans, text.find("null").unwrap()),
             TokenKind::Method
         );
-        assert_eq!(
-            kind_at(&spans, text.find("123").unwrap()),
-            TokenKind::Plain
-        );
+        assert_eq!(kind_at(&spans, text.find("123").unwrap()), TokenKind::Plain);
         assert_eq!(
             kind_at(&spans, text.find("\"ok\"").unwrap()),
             TokenKind::Header

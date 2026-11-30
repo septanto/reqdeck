@@ -4,6 +4,7 @@ use crate::{
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FileFinder, FinderAction},
     import_dialog::{ImportAction, ImportDialog},
+    pins::{self, PinSidebarAction},
     response::{ResponseView, SplitDirection},
 };
 use anyhow::{Context, Result};
@@ -13,6 +14,7 @@ use posterman_core::{
     explorer,
     http::{self, HttpResponse},
     parser,
+    state::StateStore,
     workspace::Workspace,
 };
 use std::{
@@ -20,8 +22,15 @@ use std::{
     sync::mpsc,
 };
 
+struct RawJump {
+    path: PathBuf,
+    char_index: usize,
+    line: usize,
+}
+
 pub struct PostermanApp {
     workspace: Workspace,
+    state: StateStore,
     highlight: HighlightCache,
     cards: CardViewState,
     error: Option<String>,
@@ -31,6 +40,7 @@ pub struct PostermanApp {
     close_failed: bool,
     discard_on_exit: bool,
     focus_editor: bool,
+    pending_raw_jump: Option<RawJump>,
     http_worker: Option<mpsc::Receiver<Result<HttpResponse>>>,
     sending_block: Option<(PathBuf, usize)>,
     response: ResponseView,
@@ -44,8 +54,22 @@ pub struct PostermanApp {
 
 impl PostermanApp {
     pub fn new(initial_workspace: Option<PathBuf>) -> Self {
+        #[cfg(test)]
+        let storage_path = None;
+        #[cfg(not(test))]
+        let storage_path = posterman_core::state::default_storage_path();
+        Self::new_with_state_path(initial_workspace, storage_path)
+    }
+
+    pub fn new_with_state_path(
+        initial_workspace: Option<PathBuf>,
+        storage_path: Option<PathBuf>,
+    ) -> Self {
+        let mut state = StateStore::with_storage_path(storage_path);
+        let load_warning = state.take_load_warning();
         let mut app = Self {
             workspace: Workspace::default(),
+            state,
             highlight: HighlightCache::default(),
             cards: CardViewState::default(),
             error: None,
@@ -55,6 +79,7 @@ impl PostermanApp {
             close_failed: false,
             discard_on_exit: false,
             focus_editor: false,
+            pending_raw_jump: None,
             http_worker: None,
             sending_block: None,
             response: ResponseView::default(),
@@ -66,8 +91,17 @@ impl PostermanApp {
             split: SplitDirection::default(),
         };
         if let Some(path) = initial_workspace {
-            let result = app.workspace.open(&path);
+            let result = app.open_workspace(&path);
             app.report(result, "Workspace opened");
+        } else if let Some(last) = app.state.last_workspace().map(Path::to_path_buf)
+            && app.open_workspace(&last).is_ok()
+        {
+            app.status = "Restored last workspace".into();
+        }
+        if app.error.is_none()
+            && let Some(warning) = load_warning
+        {
+            app.error = Some(warning);
         }
         app
     }
@@ -82,19 +116,138 @@ impl PostermanApp {
         }
     }
 
+    fn flush_state(&mut self) {
+        if let Err(error) = self.state.flush()
+            && self.error.is_none()
+        {
+            self.error = Some(format!("Could not save state: {error:#}"));
+        }
+    }
+
+    fn reconcile_active_buffer(&mut self) {
+        if let Some(buffer) = self.workspace.buffer()
+            && buffer.syntax_kind() == SyntaxKind::Http
+        {
+            let doc = parser::parse_document(&buffer.text);
+            self.state.reconcile_file(&buffer.path, &doc);
+        }
+    }
+
+    fn active_pinned_target(&self) -> Option<(PathBuf, usize)> {
+        if self.state.pins().is_empty() {
+            return None;
+        }
+        let buffer = self.workspace.buffer()?;
+        if buffer.syntax_kind() != SyntaxKind::Http {
+            return None;
+        }
+        if !self.state.pins().iter().any(|pin| pin.path == buffer.path) {
+            return None;
+        }
+        let block_index = if self.cards.mode == EditorViewMode::Cards
+            && !self.cards.is_raw_fallback(&buffer.path)
+        {
+            self.cards.active_block(&buffer.path)?
+        } else {
+            let line = parser::cursor_line(&buffer.text, self.workspace.cursor_index());
+            let doc = parser::parse_document(&buffer.text);
+            doc.blocks
+                .iter()
+                .position(|block| block.lines.contains(&line))?
+        };
+        Some((buffer.path.clone(), block_index))
+    }
+
     fn save(&mut self) {
+        self.reconcile_active_buffer();
         let result = self.workspace.save();
         self.report(result, "Saved");
+        self.flush_state();
     }
 
     fn open_workspace(&mut self, path: &Path) -> Result<()> {
+        self.reconcile_active_buffer();
         self.workspace.open(path)?;
         self.cards.clear();
+        self.pending_raw_jump = None;
         self.finder = None;
         self.file_dialog = None;
         self.import_dialog = None;
         self.focus_editor = false;
+        if let Some(root) = self.workspace.root()
+            && let Err(error) = self.state.open_workspace(root)
+        {
+            self.error = Some(format!("Could not save state: {error:#}"));
+        }
         Ok(())
+    }
+
+    fn handle_pin_sidebar_action(&mut self, action: PinSidebarAction) {
+        match action {
+            PinSidebarAction::Unpin(index) => {
+                if self.state.unpin_at(index) {
+                    self.status = "Request unpinned".into();
+                    self.flush_state();
+                }
+            }
+            PinSidebarAction::MoveUp(index) => {
+                if self.state.move_up(index) {
+                    self.flush_state();
+                }
+            }
+            PinSidebarAction::MoveDown(index) => {
+                if self.state.move_down(index) {
+                    self.flush_state();
+                }
+            }
+            PinSidebarAction::Jump(index) => {
+                let Some(pin) = self.state.pins().get(index).cloned() else {
+                    return;
+                };
+                self.reconcile_active_buffer();
+                if let Err(error) = self.workspace.select(&pin.path) {
+                    self.error = Some(format!("{error:#}"));
+                    return;
+                }
+                let Some(buffer) = self.workspace.buffer() else {
+                    return;
+                };
+                let is_http = buffer.syntax_kind() == SyntaxKind::Http;
+                let doc = parser::parse_document(&buffer.text);
+                let Some(block_index) = self.state.resolve_for_jump(index, &doc) else {
+                    self.error = Some(format!(
+                        "Pinned request \"{}\" no longer exists in {}",
+                        pin.name,
+                        pin.path.display()
+                    ));
+                    return;
+                };
+                let block = &doc.blocks[block_index];
+                let char_index = buffer.text[..block.bytes.start].chars().count();
+                let target_line = block.lines.start;
+                let path = buffer.path.clone();
+                let block_name = block.name.clone();
+
+                self.workspace.set_cursor_index(char_index);
+                if is_http && self.cards.mode == EditorViewMode::Cards {
+                    self.cards.on_file_opened(&path);
+                    self.cards.jump_to_block(&path, block_index, block);
+                    self.pending_raw_jump = None;
+                    self.focus_editor = false;
+                } else {
+                    self.cards.on_file_opened(&path);
+                    self.pending_raw_jump = Some(RawJump {
+                        path,
+                        char_index,
+                        line: target_line,
+                    });
+                    self.focus_editor = true;
+                }
+                self.error = None;
+                self.status = format!("Jumped to {block_name}");
+                self.flush_state();
+            }
+        }
     }
 
     fn toggle_finder(&mut self) {
@@ -124,14 +277,18 @@ impl PostermanApp {
         );
         match action {
             explorer::Action::Open(path) => {
+                self.reconcile_active_buffer();
                 let result = self.workspace.select(&path);
                 if result.is_ok() {
                     self.cards.on_file_opened(&path);
+                    self.pending_raw_jump = None;
+                    self.reconcile_active_buffer();
                     self.focus_editor = true;
                 } else {
                     self.focus_editor = false;
                 }
                 self.report(result, "File opened · previous buffer saved");
+                self.flush_state();
             }
             explorer::Action::Create(parent) => {
                 self.file_dialog = Some(FileDialog::create(&parent))
@@ -169,17 +326,23 @@ impl PostermanApp {
     fn show_navigation_dialogs(&mut self, ctx: &egui::Context) {
         if let Some(mut finder) = self.finder.take() {
             match finder.show(ctx) {
-                Some(FinderAction::Open(path)) => match self.workspace.select(&path) {
-                    Ok(()) => {
-                        self.cards.on_file_opened(&path);
-                        self.focus_editor = true;
-                        self.report(Ok(()), "File opened · previous buffer saved");
+                Some(FinderAction::Open(path)) => {
+                    self.reconcile_active_buffer();
+                    match self.workspace.select(&path) {
+                        Ok(()) => {
+                            self.cards.on_file_opened(&path);
+                            self.pending_raw_jump = None;
+                            self.reconcile_active_buffer();
+                            self.focus_editor = true;
+                            self.report(Ok(()), "File opened · previous buffer saved");
+                            self.flush_state();
+                        }
+                        Err(error) => {
+                            finder.error = Some(format!("{error:#}"));
+                            self.finder = Some(finder);
+                        }
                     }
-                    Err(error) => {
-                        finder.error = Some(format!("{error:#}"));
-                        self.finder = Some(finder);
-                    }
-                },
+                }
                 Some(FinderAction::Cancel) => self.focus_editor = true,
                 None => self.finder = Some(finder),
             }
@@ -229,6 +392,7 @@ impl PostermanApp {
                                 FileOperation::CreateDir => {}
                                 FileOperation::Rename(ticket) => {
                                     self.cards.on_file_renamed(&ticket.path, &path);
+                                    self.state.on_file_renamed(&ticket.path, &path);
                                     if let Some((sending_path, _)) = &mut self.sending_block
                                         && *sending_path == ticket.path
                                     {
@@ -237,6 +401,7 @@ impl PostermanApp {
                                 }
                                 FileOperation::RenameDir(ticket) => {
                                     self.cards.on_dir_renamed(&ticket.path, &path);
+                                    self.state.on_dir_renamed(&ticket.path, &path);
                                     if let Some((sending_path, _)) = &mut self.sending_block
                                         && let Ok(rest) = sending_path.strip_prefix(&ticket.path)
                                     {
@@ -245,11 +410,14 @@ impl PostermanApp {
                                 }
                                 FileOperation::Delete(ticket) => {
                                     self.cards.on_file_deleted(&ticket.path);
+                                    self.state.on_file_deleted(&ticket.path);
                                 }
                                 FileOperation::DeleteDir(ticket) => {
                                     self.cards.on_dir_deleted(&ticket.path);
+                                    self.state.on_dir_deleted(&ticket.path);
                                 }
                             }
+                            self.flush_state();
                             if renaming_active
                                 && let Some(old_id) = old_id
                                 && let Some(state) =
@@ -674,6 +842,8 @@ impl PostermanApp {
                 });
             });
 
+        let active_pin = self.active_pinned_target();
+        let mut pin_action = None;
         let mut explorer_action = None;
         egui::Panel::left("explorer")
             .default_size(240.0)
@@ -683,6 +853,15 @@ impl PostermanApp {
             .show(ui, |ui| {
                 if navigation_modal {
                     ui.disable();
+                }
+                if let Some(action) = pins::show(
+                    ui,
+                    self.state.pins(),
+                    active_pin
+                        .as_ref()
+                        .map(|(path, idx)| (path.as_path(), *idx)),
+                ) {
+                    pin_action = Some(action);
                 }
                 ui.horizontal(|ui| {
                     crate::theme::section(ui, "Explorer");
@@ -758,6 +937,10 @@ impl PostermanApp {
                         }
                     });
             });
+        if let Some(action) = pin_action {
+            self.handle_pin_sidebar_action(action);
+            ctx.request_repaint();
+        }
         if let Some(action) = explorer_action {
             self.explorer_action(action);
         }
@@ -804,6 +987,7 @@ impl PostermanApp {
         let any_sending = self.http_worker.is_some();
         let sending_block_ref = self.sending_block.clone();
         let mut card_send_index: Option<usize> = None;
+        let mut pin_toggled: Option<bool> = None;
         egui::CentralPanel::default()
             .frame(crate::theme::editor_frame(&p))
             .show(ui, |ui| {
@@ -888,11 +1072,13 @@ impl PostermanApp {
                     ui.add_space(2.0);
                     if is_http && self.cards.mode == EditorViewMode::Cards {
                         let doc = doc.unwrap_or_else(|| parser::parse_document(&buffer.text));
+                        self.state.reconcile_file(&buffer.path, &doc);
+                        let pinned_blocks = self.state.pinned_indices_for_file(&buffer.path);
                         let sending_block = sending_block_ref
                             .as_ref()
                             .filter(|(path, _)| path == &buffer.path)
                             .map(|(_, idx)| *idx);
-                        if let Some(CardAction::Send(index)) = self.cards.show(
+                        let card_output = self.cards.show(
                             ui,
                             CardShowContext {
                                 root: root.as_deref(),
@@ -904,9 +1090,24 @@ impl PostermanApp {
                                 focus_editor: &mut self.focus_editor,
                                 any_sending,
                                 sending_block,
+                                pinned_blocks: &pinned_blocks,
                             },
-                        ) {
-                            card_send_index = Some(index);
+                        );
+                        if let Some((after_index, delta)) = card_output.blocks_inserted {
+                            self.state
+                                .on_blocks_inserted(&buffer.path, after_index, delta);
+                        }
+                        match card_output.action {
+                            Some(CardAction::Send(index)) => {
+                                card_send_index = Some(index);
+                            }
+                            Some(CardAction::TogglePin(index)) => {
+                                if let Some(block) = doc.blocks.get(index) {
+                                    let pinned = self.state.toggle(&buffer.path, index, block);
+                                    pin_toggled = Some(pinned);
+                                }
+                            }
+                            None => {}
                         }
                     } else {
                         egui::ScrollArea::both()
@@ -914,6 +1115,21 @@ impl PostermanApp {
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
                                 let id = egui::Id::new((&root, &buffer.path));
+                                let raw_jump = self
+                                    .pending_raw_jump
+                                    .as_ref()
+                                    .filter(|jump| jump.path == buffer.path)
+                                    .map(|jump| (jump.char_index, jump.line));
+                                if let Some((jump_char, _)) = raw_jump {
+                                    let mut state =
+                                        egui::text_edit::TextEditState::load(ui.ctx(), id)
+                                            .unwrap_or_default();
+                                    let ccursor = egui::text::CCursor::new(jump_char);
+                                    state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::one(ccursor),
+                                    ));
+                                    state.store(ui.ctx(), id);
+                                }
                                 let output = editor::show(
                                     ui,
                                     buffer,
@@ -921,12 +1137,24 @@ impl PostermanApp {
                                     id,
                                     layers.as_ref(),
                                 );
-                                if let Some(range) = output.cursor_range {
-                                    cursor_index = range.primary.index.0;
-                                }
-                                if self.focus_editor {
+                                if let Some((jump_char, jump_line)) = raw_jump {
                                     output.response.request_focus();
+                                    cursor_index = jump_char;
+                                    if let Some(row) = output.galley.rows.get(jump_line) {
+                                        let row_rect =
+                                            row.rect().translate(output.galley_pos.to_vec2());
+                                        ui.scroll_to_rect(row_rect, Some(egui::Align::Center));
+                                    }
+                                    self.pending_raw_jump = None;
                                     self.focus_editor = false;
+                                } else {
+                                    if let Some(range) = output.cursor_range {
+                                        cursor_index = range.primary.index.0;
+                                    }
+                                    if self.focus_editor {
+                                        output.response.request_focus();
+                                        self.focus_editor = false;
+                                    }
                                 }
                             });
                     }
@@ -959,6 +1187,16 @@ impl PostermanApp {
                 }
             });
         self.workspace.set_cursor_index(cursor_index);
+        if let Some(pinned) = pin_toggled {
+            self.status = if pinned {
+                "Request pinned"
+            } else {
+                "Request unpinned"
+            }
+            .into();
+            self.flush_state();
+            ctx.request_repaint();
+        }
 
         // Consume Ctrl+Enter before TextEdit, but send after rendering so the cursor
         // and buffer are current. A toolbar click uses the editor's remembered cursor
@@ -1067,6 +1305,8 @@ impl eframe::App for PostermanApp {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.reconcile_active_buffer();
+        let _ = self.state.flush();
         if !self.discard_on_exit
             && let Err(error) = self.workspace.save()
         {

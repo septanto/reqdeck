@@ -118,6 +118,12 @@ its executable as a GitHub Actions artifact.
 - **Ctrl+Enter / Send**: save and execute the active request card (in **Cards**
   view) or the request under the editor cursor (in **Raw** view). Each card also
   has its own inline **Send** button that works even when the card is collapsed.
+- **Pin / Pinned**: pin frequently used request cards across `.http` files into a
+  collapsible **PINNED** section at the top of the Explorer sidebar (hidden when
+  empty). Clicking a pin autosaves the current buffer and jumps straight to that
+  request—expanding and scrolling to it in **Cards** view, or staying in **Raw**
+  view and placing the cursor on its block line so **Ctrl+Enter** sends it right
+  away. Right-click a pinned item to reorder or unpin it.
 - **Cards / Raw**: in the `.http` editor header, switch between collapsible
   per-request cards (default) and full-file plain-text editing. Non-`.http`
   files always open in Raw view.
@@ -138,9 +144,13 @@ mixed endings are retained by line position. Posterman refuses to overwrite a fi
 that has changed externally since it was loaded. Copy your edits elsewhere before
 reopening such a file; the failed-close dialog also offers a clipboard copy.
 
-There are no tabs, accounts, telemetry, or hidden workspace state. No `.posterman`
-cache is created by these milestones. Autosave is not a substitute for backups;
-forced process termination cannot guarantee a save.
+There are no tabs, accounts, telemetry, or hidden `.posterman` workspace state.
+User-local UI state—the last opened workspace (reopened automatically when
+launching without a CLI path argument) and per-workspace pinned requests—is
+stored atomically outside workspaces in `$XDG_STATE_HOME/posterman/state.json`
+(`~/.local/state/posterman/state.json` on Linux/WSL, or
+`%LOCALAPPDATA%\posterman\state.json` on Windows). Autosave is not a substitute
+for backups; forced process termination cannot guarantee a save.
 
 ## Navigation and file actions
 

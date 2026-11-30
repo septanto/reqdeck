@@ -676,3 +676,286 @@ fn invalid_card_shows_err_badge_and_rename_preserves_card_state() {
         .expect("renamed.http should inherit card state");
     assert!(renamed_state.expanded_blocks.contains(&1));
 }
+
+fn harness_with_state(
+    root: Option<&Path>,
+    state_path: Option<&Path>,
+) -> Harness<'static, PostermanApp> {
+    let root = root.map(Path::to_path_buf);
+    let state_path = state_path.map(Path::to_path_buf);
+    let mut harness = Harness::builder()
+        .with_size([1000.0, 700.0])
+        .with_max_steps(60)
+        .build_eframe(move |_| PostermanApp::new_with_state_path(root, state_path));
+    harness.run_steps(3);
+    harness
+}
+
+fn click_leftmost(h: &mut Harness<'_, PostermanApp>, label: &str) {
+    let matches: Vec<_> = h.get_all_by_label(label).collect();
+    let item = *matches
+        .iter()
+        .min_by_key(|node| node.rect().min.x.to_bits())
+        .expect("leftmost matching item should exist");
+    item.click();
+    h.run_steps(3);
+}
+
+#[test]
+fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
+    let dir = workspace(&[
+        (
+            "auth/login.http",
+            "### Health\nGET https://api.test/health\n\n### Login\nPOST https://api.test/login\n",
+        ),
+        (
+            "users.http",
+            "### List users\nGET https://api.test/users\n\n### Create user\nPOST https://api.test/users\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Empty pin list hides the Pinned sidebar section.
+    assert!(h.query_by_label("PINNED (0)").is_none());
+
+    // Open auth/login.http and pin the second request ("Login").
+    click(&mut h, "login.http");
+    let mut pin_buttons: Vec<_> = h.get_all_by_label("Pin").collect();
+    pin_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    assert_eq!(pin_buttons.len(), 2);
+    pin_buttons[1].click();
+    h.run_steps(3);
+    assert!(h.query_by_label("PINNED (1)").is_some());
+    assert!(h.query_by_label("Pinned").is_some());
+
+    // Apply a filter that hides "Login" in auth/login.http.
+    h.get_by_role(Role::TextInput).click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("health".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("1 / 2 shown").is_some());
+
+    // Switch to users.http, pin "Create user", and make a dirty edit to "List users".
+    click(&mut h, "users.http");
+    let mut pin_buttons: Vec<_> = h.get_all_by_label("Pin").collect();
+    pin_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    pin_buttons[1].click();
+    h.run_steps(3);
+    assert!(h.query_by_label("PINNED (2)").is_some());
+
+    click(&mut h, "List users");
+    type_into_focused_editor(&mut h, "X-Edited: true\n");
+    assert!(h.state().workspace.buffer().unwrap().is_dirty());
+
+    // Click "Login" in the Pinned sidebar: autosaves users.http, switches to auth/login.http,
+    // clears the hiding filter, and expands & activates card 1.
+    click_leftmost(&mut h, "Login");
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().path,
+        Path::new("auth/login.http")
+    );
+    assert!(
+        fs::read_to_string(dir.path().join("users.http"))
+            .unwrap()
+            .contains("X-Edited: true")
+    );
+    let login_state = h
+        .state()
+        .cards
+        .file_state(Path::new("auth/login.http"))
+        .unwrap();
+    assert!(login_state.filter.is_empty());
+    assert_eq!(login_state.active_block, Some(1));
+    assert!(login_state.expanded_blocks.contains(&1));
+
+    // Unpin both items using the sidebar × buttons; section disappears when empty.
+    click_leftmost(&mut h, "×");
+    assert!(h.query_by_label("PINNED (1)").is_some());
+    click_leftmost(&mut h, "×");
+    assert!(h.state().state.pins().is_empty());
+    assert!(h.query_by_label("PINNED (1)").is_none());
+}
+
+#[test]
+fn jumping_to_pin_in_raw_view_stays_raw_moves_cursor_and_sends_pinned_request() {
+    let first_server = TestServer::start(200, "text/plain", "first").unwrap();
+    let second_server = TestServer::start(200, "text/plain", "second").unwrap();
+    let users = format!(
+        "### First\nGET {}/first\n\n### Target\nPOST {}/target\nContent-Type: text/plain\n\nhi\n",
+        first_server.url, second_server.url
+    );
+    let dir = workspace(&[
+        ("other.http", "### Other\nGET https://api.test/other\n"),
+        ("users.http", &users),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Pin "Target" (block 1) in users.http.
+    click(&mut h, "users.http");
+    let mut pin_buttons: Vec<_> = h.get_all_by_label("Pin").collect();
+    pin_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    pin_buttons[1].click();
+    h.run_steps(3);
+
+    // Switch to Raw view and open other.http.
+    click(&mut h, "Raw");
+    assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+    click(&mut h, "other.http");
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().path,
+        Path::new("other.http")
+    );
+
+    // Click the "Target" pin in the sidebar: must STAY in Raw view and move cursor to block 1.
+    click_leftmost(&mut h, "Target");
+    assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().path,
+        Path::new("users.http")
+    );
+    let cursor_line = parser::cursor_line(
+        &h.state().workspace.buffer().unwrap().text,
+        h.state().workspace.cursor_index(),
+    );
+    assert_eq!(cursor_line, 3, "cursor should land on ### Target line");
+
+    // Ctrl+Enter immediately sends the pinned request ("Target").
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    wait_for_response(&mut h);
+    let received = second_server.received();
+    assert_eq!(received.method, "POST");
+    assert_eq!(received.path, "/target");
+    assert_eq!(received.body, "hi\n");
+    drop(first_server);
+}
+
+#[test]
+fn persists_last_workspace_and_pins_across_restarts_with_cli_override_and_missing_fallback() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    let ws_a = workspace(&[("users.http", "### Get users\nGET https://api.test/users\n")]);
+    let ws_b = workspace(&[(
+        "orders.http",
+        "### Get orders\nGET https://api.test/orders\n",
+    )]);
+
+    // Session 1: open ws_a and pin "Get users".
+    {
+        let mut h = harness_with_state(Some(ws_a.path()), Some(&state_path));
+        click(&mut h, "users.http");
+        click(&mut h, "Pin");
+        assert!(h.query_by_label("PINNED (1)").is_some());
+    }
+
+    // Session 2: launch with NO CLI arg -> restores ws_a and its pin.
+    {
+        let h = harness_with_state(None, Some(&state_path));
+        assert_eq!(
+            h.state().workspace.root(),
+            Some(ws_a.path().canonicalize().unwrap().as_path())
+        );
+        assert_eq!(h.state().status, "Restored last workspace");
+        assert_eq!(h.state().state.pins().len(), 1);
+        assert_eq!(h.state().state.pins()[0].name, "Get users");
+        assert!(h.query_by_label("PINNED (1)").is_some());
+    }
+
+    // Session 3: explicit CLI arg overrides last_workspace and updates state.json.
+    let ws_b_path = ws_b.path().canonicalize().unwrap();
+    {
+        let h = harness_with_state(Some(ws_b.path()), Some(&state_path));
+        assert_eq!(h.state().workspace.root(), Some(ws_b_path.as_path()));
+        assert!(h.state().state.pins().is_empty());
+    }
+
+    // Drop ws_b so the saved last_workspace no longer exists on disk.
+    drop(ws_b);
+
+    // Session 4: launch with NO CLI arg -> graceful fallback to empty start screen.
+    {
+        let h = harness_with_state(None, Some(&state_path));
+        assert!(h.state().workspace.root().is_none());
+        assert!(h.state().error.is_none());
+        assert_eq!(h.state().status, "Open a workspace to get started");
+    }
+}
+
+#[test]
+fn file_and_folder_mutations_update_and_remove_pins() {
+    let dir = workspace(&[
+        (
+            "auth/login.http",
+            "### Login\nPOST https://api.test/login\n",
+        ),
+        ("users.http", "### Users\nGET https://api.test/users\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    click(&mut h, "login.http");
+    click(&mut h, "Pin");
+    click(&mut h, "users.http");
+    click(&mut h, "Pin");
+    assert_eq!(h.state().state.pins().len(), 2);
+
+    // Rename folder auth -> security.
+    context_menu(&mut h, "auth", "Rename…");
+    h.event(egui::Event::Text("security".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert_eq!(
+        h.state().state.pins()[0].path,
+        Path::new("security/login.http")
+    );
+
+    // Rename users.http -> people.http.
+    click(&mut h, "Rename…");
+    h.event(egui::Event::Text("people.http".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert_eq!(h.state().state.pins()[1].path, Path::new("people.http"));
+
+    // Delete people.http -> its pin is removed.
+    click(&mut h, "Delete…");
+    click(&mut h, "Delete permanently");
+    assert_eq!(h.state().state.pins().len(), 1);
+    assert_eq!(
+        h.state().state.pins()[0].path,
+        Path::new("security/login.http")
+    );
+}
+
+#[test]
+fn failed_autosave_blocks_jumping_to_pinned_request_in_another_file() {
+    let dir = workspace(&[
+        ("a.http", "### A\nGET https://api.test/a\n"),
+        ("b.http", "### B\nGET https://api.test/b\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Pin B, then open A and edit it.
+    click(&mut h, "b.http");
+    click(&mut h, "Pin");
+    click(&mut h, "a.http");
+    type_into_focused_editor(&mut h, "X-Local: 1\n");
+    assert!(h.state().workspace.buffer().unwrap().is_dirty());
+
+    // Externally modify a.http so autosave fails.
+    fs::write(dir.path().join("a.http"), "external edit\n").unwrap();
+
+    // Clicking pin B must abort the jump and keep a.http intact.
+    click_leftmost(&mut h, "B");
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().path,
+        Path::new("a.http")
+    );
+    assert!(h.state().workspace.buffer().unwrap().is_dirty());
+    assert!(
+        h.state()
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("changed outside")
+    );
+}

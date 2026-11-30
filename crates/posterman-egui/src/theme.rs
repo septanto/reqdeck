@@ -332,6 +332,42 @@ pub fn error_pill(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
     fixed_badge(ui, "ERR", p.danger, p)
 }
 
+/// Compact monospace HTTP method pill for the sidebar Pinned list.
+pub fn compact_method_pill(ui: &mut egui::Ui, method: Option<&str>, p: &Palette) -> egui::Response {
+    let (label, color) = match method {
+        Some(method) => (method, method_color(method, p)),
+        None => ("ERR", p.danger),
+    };
+    let font = FontId::monospace(10.0);
+    let job = LayoutJob::simple(label.to_owned(), font, color, f32::INFINITY);
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let min_width = 36.0_f32;
+    let size = Vec2::new(
+        (galley.size().x + 10.0).max(min_width),
+        galley.size().y + 5.0,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let bg = p.tint(color, if p.dark { 44 } else { 30 });
+    ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    let pos = rect.left_top() + (size - galley.size()) / 2.0;
+    ui.painter().galley(pos, galley, color);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), label));
+    response
+}
+
+/// Compact toggle button for pinning/unpinning a request card.
+pub fn pin_button(p: &Palette, pinned: bool) -> egui::Button<'static> {
+    if pinned {
+        egui::Button::new(egui::RichText::new("Pinned").color(p.accent))
+            .small()
+            .fill(p.tint(p.accent, if p.dark { 40 } else { 28 }))
+            .stroke(Stroke::new(1.0, p.accent))
+    } else {
+        egui::Button::new("Pin").small()
+    }
+}
+
 fn fixed_badge(ui: &mut egui::Ui, label: &str, color: Color32, p: &Palette) -> egui::Response {
     let font = FontId::monospace(11.0);
     let job = LayoutJob::simple(label.to_owned(), font, color, f32::INFINITY);

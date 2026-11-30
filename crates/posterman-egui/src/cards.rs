@@ -38,10 +38,18 @@ pub struct CardViewState {
     caches: HashMap<egui::Id, HighlightCache>,
     cached_file: Option<(Option<PathBuf>, PathBuf)>,
     pending_focus_block: Option<usize>,
+    pending_scroll_block: Option<usize>,
 }
 
 pub enum CardAction {
     Send(usize),
+    TogglePin(usize),
+}
+
+#[derive(Default)]
+pub struct CardShowOutput {
+    pub action: Option<CardAction>,
+    pub blocks_inserted: Option<(usize, usize)>,
 }
 
 pub struct CardShowContext<'a> {
@@ -54,6 +62,7 @@ pub struct CardShowContext<'a> {
     pub focus_editor: &'a mut bool,
     pub any_sending: bool,
     pub sending_block: Option<usize>,
+    pub pinned_blocks: &'a BTreeSet<usize>,
 }
 
 enum PendingEdit {
@@ -68,6 +77,7 @@ impl CardViewState {
         self.caches.clear();
         self.cached_file = None;
         self.pending_focus_block = None;
+        self.pending_scroll_block = None;
     }
 
     pub fn on_file_opened(&mut self, path: &Path) {
@@ -75,6 +85,20 @@ impl CardViewState {
             state.raw_fallback = false;
         }
         self.pending_focus_block = None;
+        self.pending_scroll_block = None;
+    }
+
+    pub fn jump_to_block(&mut self, path: &Path, block_index: usize, block: &RequestBlock) {
+        let state = self.per_file.entry(path.to_path_buf()).or_default();
+        state.initialized = true;
+        state.raw_fallback = false;
+        if !block_matches_filter(block, &state.filter) {
+            state.filter.clear();
+        }
+        state.expanded_blocks.insert(block_index);
+        state.active_block = Some(block_index);
+        self.pending_focus_block = None;
+        self.pending_scroll_block = Some(block_index);
     }
 
     pub fn on_file_renamed(&mut self, old: &Path, new: &Path) {
@@ -192,7 +216,7 @@ impl CardViewState {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, ctx: CardShowContext<'_>) -> Option<CardAction> {
+    pub fn show(&mut self, ui: &mut egui::Ui, ctx: CardShowContext<'_>) -> CardShowOutput {
         let p = Palette::of(ui.ctx());
         let CardShowContext {
             root,
@@ -204,6 +228,7 @@ impl CardViewState {
             focus_editor,
             any_sending,
             sending_block,
+            pinned_blocks,
         } = ctx;
 
         self.ensure_cache_file(root, &buffer.path);
@@ -289,7 +314,7 @@ impl CardViewState {
                 self.pending_focus_block = Some(new_idx);
                 ui.ctx().request_repaint();
             }
-            return None;
+            return CardShowOutput::default();
         }
 
         // Clamp persisted indices against the latest parse.
@@ -382,6 +407,7 @@ impl CardViewState {
         });
 
         let pending_focus_block = &mut self.pending_focus_block;
+        let pending_scroll_block = &mut self.pending_scroll_block;
         let caches = &mut self.caches;
 
         egui::ScrollArea::vertical()
@@ -551,221 +577,248 @@ impl CardViewState {
                         let is_expanded = file_state.expanded_blocks.contains(&index);
                         let is_active = file_state.active_block == Some(index);
                         let is_sending = sending_block == Some(index);
+                        let is_pinned = pinned_blocks.contains(&index);
 
-                        theme::card_frame(&p, is_active).show(ui, |ui| {
-                            let mut toggled = false;
-                            ui.horizontal(|ui| {
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        if is_sending {
-                                            ui.add_enabled(
-                                                false,
-                                                egui::Button::new("Sending…").small(),
-                                            );
-                                            ui.spinner();
-                                        } else if ui
-                                            .add_enabled(
-                                                !any_sending,
-                                                egui::Button::new("Send").small(),
-                                            )
-                                            .on_hover_text("Send this request · saves first")
-                                            .clicked()
-                                        {
-                                            file_state.active_block = Some(index);
-                                            action = Some(CardAction::Send(index));
-                                        }
+                        let card_resp = theme::card_frame(&p, is_active)
+                            .show(ui, |ui| {
+                                let mut toggled = false;
+                                ui.horizontal(|ui| {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if is_sending {
+                                                ui.add_enabled(
+                                                    false,
+                                                    egui::Button::new("Sending…").small(),
+                                                );
+                                                ui.spinner();
+                                            } else if ui
+                                                .add_enabled(
+                                                    !any_sending,
+                                                    egui::Button::new("Send").small(),
+                                                )
+                                                .on_hover_text("Send this request · saves first")
+                                                .clicked()
+                                            {
+                                                file_state.active_block = Some(index);
+                                                action = Some(CardAction::Send(index));
+                                            }
 
-                                        ui.with_layout(
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                let chevron =
-                                                    if is_expanded { "▾" } else { "▸" };
-                                                if ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(chevron)
-                                                                .color(p.weak),
+                                            if ui
+                                                .add(theme::pin_button(&p, is_pinned))
+                                                .on_hover_text(if is_pinned {
+                                                    "Unpin this request from sidebar"
+                                                } else {
+                                                    "Pin this request to sidebar"
+                                                })
+                                                .clicked()
+                                            {
+                                                action = Some(CardAction::TogglePin(index));
+                                            }
+
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    let chevron =
+                                                        if is_expanded { "▾" } else { "▸" };
+                                                    if ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(chevron)
+                                                                    .color(p.weak),
+                                                            )
+                                                            .sense(egui::Sense::click()),
                                                         )
-                                                        .sense(egui::Sense::click()),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    toggled = true;
-                                                }
+                                                        .clicked()
+                                                    {
+                                                        toggled = true;
+                                                    }
 
-                                                match &block.request {
-                                                    Ok(req) => {
-                                                        if theme::method_pill(ui, &req.method, &p)
+                                                    match &block.request {
+                                                        Ok(req) => {
+                                                            if theme::method_pill(
+                                                                ui,
+                                                                &req.method,
+                                                                &p,
+                                                            )
                                                             .clicked()
-                                                        {
-                                                            toggled = true;
+                                                            {
+                                                                toggled = true;
+                                                            }
+                                                        }
+                                                        Err(err) => {
+                                                            if theme::error_pill(ui, &p)
+                                                                .on_hover_text(err)
+                                                                .clicked()
+                                                            {
+                                                                toggled = true;
+                                                            }
                                                         }
                                                     }
-                                                    Err(err) => {
-                                                        if theme::error_pill(ui, &p)
-                                                            .on_hover_text(err)
-                                                            .clicked()
-                                                        {
-                                                            toggled = true;
-                                                        }
-                                                    }
-                                                }
 
-                                                if ui
-                                                    .add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(&block.name)
-                                                                .strong()
-                                                                .color(p.text),
+                                                    if ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&block.name)
+                                                                    .strong()
+                                                                    .color(p.text),
+                                                            )
+                                                            .sense(egui::Sense::click()),
                                                         )
-                                                        .sense(egui::Sense::click()),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    toggled = true;
-                                                }
+                                                        .clicked()
+                                                    {
+                                                        toggled = true;
+                                                    }
 
-                                                match &block.request {
-                                                    Ok(req) => {
-                                                        if ui
-                                                            .add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(&req.url)
+                                                    match &block.request {
+                                                        Ok(req) => {
+                                                            if ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            &req.url,
+                                                                        )
                                                                         .monospace()
                                                                         .small()
                                                                         .color(p.weak),
+                                                                    )
+                                                                    .truncate()
+                                                                    .sense(egui::Sense::click()),
                                                                 )
-                                                                .truncate()
-                                                                .sense(egui::Sense::click()),
-                                                            )
-                                                            .on_hover_text(&req.url)
-                                                            .clicked()
-                                                        {
-                                                            toggled = true;
+                                                                .on_hover_text(&req.url)
+                                                                .clicked()
+                                                            {
+                                                                toggled = true;
+                                                            }
+                                                        }
+                                                        Err(err) => {
+                                                            if ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(err)
+                                                                            .small()
+                                                                            .color(p.danger),
+                                                                    )
+                                                                    .truncate()
+                                                                    .sense(egui::Sense::click()),
+                                                                )
+                                                                .on_hover_text(err)
+                                                                .clicked()
+                                                            {
+                                                                toggled = true;
+                                                            }
                                                         }
                                                     }
-                                                    Err(err) => {
-                                                        if ui
-                                                            .add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(err)
-                                                                        .small()
-                                                                        .color(p.danger),
-                                                                )
-                                                                .truncate()
-                                                                .sense(egui::Sense::click()),
+
+                                                    let remaining = ui.available_width().max(0.0);
+                                                    if remaining > 0.0
+                                                        && ui
+                                                            .allocate_response(
+                                                                egui::vec2(
+                                                                    remaining,
+                                                                    ui.spacing().interact_size.y,
+                                                                ),
+                                                                egui::Sense::click(),
                                                             )
-                                                            .on_hover_text(err)
                                                             .clicked()
-                                                        {
-                                                            toggled = true;
-                                                        }
+                                                    {
+                                                        toggled = true;
                                                     }
-                                                }
+                                                },
+                                            );
+                                        },
+                                    );
+                                });
 
-                                                let remaining = ui.available_width().max(0.0);
-                                                if remaining > 0.0
-                                                    && ui
-                                                        .allocate_response(
-                                                            egui::vec2(
-                                                                remaining,
-                                                                ui.spacing().interact_size.y,
-                                                            ),
-                                                            egui::Sense::click(),
-                                                        )
-                                                        .clicked()
-                                                {
-                                                    toggled = true;
-                                                }
-                                            },
-                                        );
-                                    },
-                                );
-                            });
-
-                            if toggled {
-                                file_state.active_block = Some(index);
-                                if is_expanded {
-                                    file_state.expanded_blocks.remove(&index);
-                                } else {
-                                    file_state.expanded_blocks.insert(index);
-                                }
-                            }
-
-                            if is_expanded {
-                                ui.add_space(4.0);
-                                ui.separator();
-                                ui.add_space(2.0);
-                                let has_following = block.body_bytes.end < buffer.text.len();
-                                let raw_slice = &buffer.text[block.body_bytes.clone()];
-                                let (initial_slice, trimmed_nl) = if has_following {
-                                    match raw_slice.strip_suffix('\n') {
-                                        Some(stripped) => (stripped, true),
-                                        None => (raw_slice, false),
-                                    }
-                                } else {
-                                    (raw_slice, false)
-                                };
-                                let mut edit_text = initial_slice.to_owned();
-                                let line_count =
-                                    edit_text.bytes().filter(|&b| b == b'\n').count() + 1;
-                                let editor_id =
-                                    egui::Id::new(("card_editor", root, &buffer.path, index));
-                                let cache = caches.entry(editor_id).or_default();
-                                let output = egui::ScrollArea::horizontal()
-                                    .id_salt(("card_hscroll", root, &buffer.path, index))
-                                    .max_width(ui.available_width())
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        editor::show_slice(
-                                            ui,
-                                            &mut edit_text,
-                                            cache,
-                                            SliceConfig {
-                                                kind: SyntaxKind::Http,
-                                                id: editor_id,
-                                                known: known.as_ref(),
-                                                first_line_number: block.body_start_line + 1,
-                                                desired_rows: line_count.max(3),
-                                                min_gutter_digits,
-                                            },
-                                        )
-                                    })
-                                    .inner;
-
-                                if output.response.has_focus()
-                                    || output.response.gained_focus()
-                                    || output.response.clicked()
-                                {
+                                if toggled {
                                     file_state.active_block = Some(index);
-                                    if let Some(range) = output.cursor_range {
-                                        let prefix_chars =
-                                            buffer.text[..block.body_bytes.start].chars().count();
-                                        *cursor_index = prefix_chars + range.primary.index.0;
+                                    if is_expanded {
+                                        file_state.expanded_blocks.remove(&index);
+                                    } else {
+                                        file_state.expanded_blocks.insert(index);
                                     }
                                 }
 
-                                if *pending_focus_block == Some(index) {
-                                    output.response.request_focus();
-                                    output.response.scroll_to_me(Some(egui::Align::Center));
-                                    *pending_focus_block = None;
-                                } else if *focus_editor && is_active {
-                                    output.response.request_focus();
-                                    *focus_editor = false;
-                                }
+                                if is_expanded {
+                                    ui.add_space(4.0);
+                                    ui.separator();
+                                    ui.add_space(2.0);
+                                    let has_following = block.body_bytes.end < buffer.text.len();
+                                    let raw_slice = &buffer.text[block.body_bytes.clone()];
+                                    let (initial_slice, trimmed_nl) = if has_following {
+                                        match raw_slice.strip_suffix('\n') {
+                                            Some(stripped) => (stripped, true),
+                                            None => (raw_slice, false),
+                                        }
+                                    } else {
+                                        (raw_slice, false)
+                                    };
+                                    let mut edit_text = initial_slice.to_owned();
+                                    let line_count =
+                                        edit_text.bytes().filter(|&b| b == b'\n').count() + 1;
+                                    let editor_id =
+                                        egui::Id::new(("card_editor", root, &buffer.path, index));
+                                    let cache = caches.entry(editor_id).or_default();
+                                    let output = egui::ScrollArea::horizontal()
+                                        .id_salt(("card_hscroll", root, &buffer.path, index))
+                                        .max_width(ui.available_width())
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            editor::show_slice(
+                                                ui,
+                                                &mut edit_text,
+                                                cache,
+                                                SliceConfig {
+                                                    kind: SyntaxKind::Http,
+                                                    id: editor_id,
+                                                    known: known.as_ref(),
+                                                    first_line_number: block.body_start_line + 1,
+                                                    desired_rows: line_count.max(3),
+                                                    min_gutter_digits,
+                                                },
+                                            )
+                                        })
+                                        .inner;
 
-                                if edit_text != initial_slice {
-                                    if trimmed_nl {
-                                        edit_text.push('\n');
+                                    if output.response.has_focus()
+                                        || output.response.gained_focus()
+                                        || output.response.clicked()
+                                    {
+                                        file_state.active_block = Some(index);
+                                        if let Some(range) = output.cursor_range {
+                                            let prefix_chars = buffer.text
+                                                [..block.body_bytes.start]
+                                                .chars()
+                                                .count();
+                                            *cursor_index = prefix_chars + range.primary.index.0;
+                                        }
                                     }
-                                    pending_edit = Some(PendingEdit::Block {
-                                        index,
-                                        new_body: edit_text,
-                                    });
+
+                                    if *pending_focus_block == Some(index) {
+                                        output.response.request_focus();
+                                        output.response.scroll_to_me(Some(egui::Align::Center));
+                                        *pending_focus_block = None;
+                                    } else if *focus_editor && is_active {
+                                        output.response.request_focus();
+                                        *focus_editor = false;
+                                    }
+
+                                    if edit_text != initial_slice {
+                                        if trimmed_nl {
+                                            edit_text.push('\n');
+                                        }
+                                        pending_edit = Some(PendingEdit::Block {
+                                            index,
+                                            new_body: edit_text,
+                                        });
+                                    }
                                 }
-                            }
-                        });
+                            })
+                            .response;
+                        if *pending_scroll_block == Some(index) {
+                            card_resp.scroll_to_me(Some(egui::Align::Center));
+                            *pending_scroll_block = None;
+                        }
                         ui.add_space(6.0);
                     }
                 }
@@ -773,6 +826,8 @@ impl CardViewState {
 
         // Clear any unconsumed focus request (e.g. when a multi-request file opens collapsed).
         *focus_editor = false;
+
+        let mut blocks_inserted = None;
 
         // Apply any slice edit or append AFTER rendering all cards so byte ranges in `doc`
         // stay valid throughout the frame.
@@ -798,6 +853,7 @@ impl CardViewState {
                         for new_i in (index + 1)..=(index + delta) {
                             file_state.expanded_blocks.insert(new_i);
                         }
+                        blocks_inserted = Some((index, delta));
                     }
                 }
                 PendingEdit::Append => {
@@ -812,7 +868,10 @@ impl CardViewState {
             ui.ctx().request_repaint();
         }
 
-        action
+        CardShowOutput {
+            action,
+            blocks_inserted,
+        }
     }
 }
 

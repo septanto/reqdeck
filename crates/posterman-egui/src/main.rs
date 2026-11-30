@@ -8,6 +8,7 @@ mod file_dialog;
 mod finder;
 mod highlight;
 mod import_dialog;
+mod pins;
 mod response;
 mod theme;
 
