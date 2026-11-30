@@ -1,4 +1,5 @@
 use crate::{
+    cards::{CardAction, CardShowContext, CardViewState, EditorViewMode},
     editor::{self, HighlightCache},
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FileFinder, FinderAction},
@@ -8,7 +9,7 @@ use crate::{
 use anyhow::{Context, Result};
 use eframe::egui;
 use posterman_core::{
-    editor::EditorBuffer,
+    editor::{EditorBuffer, SyntaxKind},
     explorer,
     http::{self, HttpResponse},
     parser,
@@ -22,6 +23,7 @@ use std::{
 pub struct PostermanApp {
     workspace: Workspace,
     highlight: HighlightCache,
+    cards: CardViewState,
     error: Option<String>,
     status: String,
     folder_picker: Option<mpsc::Receiver<Option<PathBuf>>>,
@@ -30,6 +32,7 @@ pub struct PostermanApp {
     discard_on_exit: bool,
     focus_editor: bool,
     http_worker: Option<mpsc::Receiver<Result<HttpResponse>>>,
+    sending_block: Option<(PathBuf, usize)>,
     response: ResponseView,
     finder: Option<FileFinder>,
     file_dialog: Option<FileDialog>,
@@ -44,6 +47,7 @@ impl PostermanApp {
         let mut app = Self {
             workspace: Workspace::default(),
             highlight: HighlightCache::default(),
+            cards: CardViewState::default(),
             error: None,
             status: "Open a workspace to get started".into(),
             folder_picker: None,
@@ -52,6 +56,7 @@ impl PostermanApp {
             discard_on_exit: false,
             focus_editor: false,
             http_worker: None,
+            sending_block: None,
             response: ResponseView::default(),
             finder: None,
             file_dialog: None,
@@ -84,6 +89,7 @@ impl PostermanApp {
 
     fn open_workspace(&mut self, path: &Path) -> Result<()> {
         self.workspace.open(path)?;
+        self.cards.clear();
         self.finder = None;
         self.file_dialog = None;
         self.import_dialog = None;
@@ -119,7 +125,12 @@ impl PostermanApp {
         match action {
             explorer::Action::Open(path) => {
                 let result = self.workspace.select(&path);
-                self.focus_editor = result.is_ok();
+                if result.is_ok() {
+                    self.cards.on_file_opened(&path);
+                    self.focus_editor = true;
+                } else {
+                    self.focus_editor = false;
+                }
                 self.report(result, "File opened · previous buffer saved");
             }
             explorer::Action::Create(parent) => {
@@ -160,6 +171,7 @@ impl PostermanApp {
             match finder.show(ctx) {
                 Some(FinderAction::Open(path)) => match self.workspace.select(&path) {
                     Ok(()) => {
+                        self.cards.on_file_opened(&path);
                         self.focus_editor = true;
                         self.report(Ok(()), "File opened · previous buffer saved");
                     }
@@ -212,6 +224,32 @@ impl PostermanApp {
                     };
                     match result {
                         Ok(warning) => {
+                            match &dialog.operation {
+                                FileOperation::Create => self.cards.on_file_opened(&path),
+                                FileOperation::CreateDir => {}
+                                FileOperation::Rename(ticket) => {
+                                    self.cards.on_file_renamed(&ticket.path, &path);
+                                    if let Some((sending_path, _)) = &mut self.sending_block
+                                        && *sending_path == ticket.path
+                                    {
+                                        *sending_path = path.clone();
+                                    }
+                                }
+                                FileOperation::RenameDir(ticket) => {
+                                    self.cards.on_dir_renamed(&ticket.path, &path);
+                                    if let Some((sending_path, _)) = &mut self.sending_block
+                                        && let Ok(rest) = sending_path.strip_prefix(&ticket.path)
+                                    {
+                                        *sending_path = path.join(rest);
+                                    }
+                                }
+                                FileOperation::Delete(ticket) => {
+                                    self.cards.on_file_deleted(&ticket.path);
+                                }
+                                FileOperation::DeleteDir(ticket) => {
+                                    self.cards.on_dir_deleted(&ticket.path);
+                                }
+                            }
                             if renaming_active
                                 && let Some(old_id) = old_id
                                 && let Some(state) =
@@ -270,6 +308,9 @@ impl PostermanApp {
                                     summary.endpoint_count, summary.http_file_count
                                 ),
                             };
+                            if let Some(first) = &summary.first_http_file {
+                                self.cards.on_file_opened(first);
+                            }
                             self.error = summary.warning;
                             self.focus_editor = true;
                         }
@@ -326,7 +367,7 @@ impl PostermanApp {
         }
     }
 
-    fn start_request(&mut self, ctx: &egui::Context) {
+    fn start_request(&mut self, ctx: &egui::Context, block_index: Option<usize>) {
         if self.http_worker.is_some() {
             return;
         }
@@ -334,21 +375,24 @@ impl PostermanApp {
             (Some(root), Some(buffer)) => format!("{} · {}", root.display(), buffer.path.display()),
             _ => "No selected request".into(),
         };
+        let buffer_path = self.workspace.buffer().map(|buffer| buffer.path.clone());
         self.response.begin(origin.clone());
-        match self
-            .workspace
-            .prepare_request()
-            .and_then(|(request, name)| {
-                self.response.origin = format!(
-                    "{origin} · {name} · {} · env: {}",
-                    request.method,
-                    self.workspace.environment_label()
-                );
-                let repaint_ctx = ctx.clone();
-                http::spawn(request, move || repaint_ctx.request_repaint())
-            }) {
+        let prepared = match block_index {
+            Some(index) => self.workspace.prepare_request_by_index(index),
+            None => self.workspace.prepare_request(),
+        };
+        match prepared.and_then(|(request, name)| {
+            self.response.origin = format!(
+                "{origin} · {name} · {} · env: {}",
+                request.method,
+                self.workspace.environment_label()
+            );
+            let repaint_ctx = ctx.clone();
+            http::spawn(request, move || repaint_ctx.request_repaint())
+        }) {
             Ok(receiver) => {
                 self.http_worker = Some(receiver);
+                self.sending_block = block_index.zip(buffer_path).map(|(idx, path)| (path, idx));
                 self.error = None;
                 self.status = "Sending request…".into();
             }
@@ -380,6 +424,7 @@ impl PostermanApp {
         .into();
         self.response.finish(result);
         self.http_worker = None;
+        self.sending_block = None;
     }
 }
 
@@ -550,12 +595,21 @@ impl PostermanApp {
                                 .extension()
                                 .is_some_and(|extension| extension.eq_ignore_ascii_case("http"))
                         });
+                    let send_tooltip = if self.cards.mode == EditorViewMode::Cards
+                        && self.workspace.buffer().is_some_and(|buffer| {
+                            buffer.syntax_kind() == SyntaxKind::Http
+                                && !self.cards.is_raw_fallback(&buffer.path)
+                        }) {
+                        "Send active request · Ctrl+Enter · saves first"
+                    } else {
+                        "Send request under cursor · Ctrl+Enter · saves first"
+                    };
                     if ui
                         .add_enabled(
                             can_send,
                             crate::theme::primary(&p, "Send"),
                         )
-                        .on_hover_text("Send request under cursor · Ctrl+Enter · saves first")
+                        .on_hover_text(send_tooltip)
                         .clicked()
                     {
                         send_requested = true;
@@ -747,6 +801,9 @@ impl PostermanApp {
         let layers = self.workspace.env_names().cloned();
         let env_names_error = self.workspace.env_names_error().map(str::to_owned);
         let mut cursor_index = self.workspace.cursor_index();
+        let any_sending = self.http_worker.is_some();
+        let sending_block_ref = self.sending_block.clone();
+        let mut card_send_index: Option<usize> = None;
         egui::CentralPanel::default()
             .frame(crate::theme::editor_frame(&p))
             .show(ui, |ui| {
@@ -754,6 +811,9 @@ impl PostermanApp {
                     ui.disable();
                 }
                 if let Some(buffer) = self.workspace.buffer_mut() {
+                    let is_http = buffer.syntax_kind() == SyntaxKind::Http;
+                    let doc = (is_http && self.cards.mode == EditorViewMode::Cards)
+                        .then(|| parser::parse_document(&buffer.text));
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new(buffer.path.display().to_string())
@@ -770,35 +830,106 @@ impl PostermanApp {
                             .on_hover_text("Saves when switching files or closing the window");
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "line {}",
-                                    parser::cursor_line(&buffer.text, cursor_index) + 1
-                                ))
-                                .small()
-                                .color(p.weak),
-                            );
+                            if is_http {
+                                let summary = doc.as_ref().and_then(|doc| {
+                                    self.cards.header_summary(&buffer.path, doc)
+                                });
+                                if let Some(summary) = summary {
+                                    ui.label(egui::RichText::new(summary).small().color(p.weak));
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "line {}",
+                                            parser::cursor_line(&buffer.text, cursor_index) + 1
+                                        ))
+                                        .small()
+                                        .color(p.weak),
+                                    );
+                                }
+                                ui.add_space(6.0);
+                                let prev_mode = self.cards.mode;
+                                let raw_resp = ui
+                                    .selectable_value(
+                                        &mut self.cards.mode,
+                                        EditorViewMode::Raw,
+                                        egui::RichText::new("Raw").small(),
+                                    )
+                                    .on_hover_text("Edit full .http file as plain text");
+                                let cards_resp = ui
+                                    .selectable_value(
+                                        &mut self.cards.mode,
+                                        EditorViewMode::Cards,
+                                        egui::RichText::new("Cards").small(),
+                                    )
+                                    .on_hover_text("Show collapsible per-request cards");
+                                if cards_resp.clicked() {
+                                    self.cards.exit_raw_fallback(&buffer.path);
+                                }
+                                if (raw_resp.clicked() || cards_resp.clicked())
+                                    && self.cards.mode != prev_mode
+                                {
+                                    ui.ctx().request_repaint();
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "line {}",
+                                        parser::cursor_line(&buffer.text, cursor_index) + 1
+                                    ))
+                                    .small()
+                                    .color(p.weak),
+                                );
+                            }
                         });
                     });
                     if let Some(error) = &env_names_error {
                         ui.colored_label(p.danger, error);
                     }
                     ui.add_space(2.0);
-                    egui::ScrollArea::both()
-                        .id_salt((&root, &buffer.path))
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| {
-                            let id = egui::Id::new((&root, &buffer.path));
-                            let output =
-                                editor::show(ui, buffer, &mut self.highlight, id, layers.as_ref());
-                            if let Some(range) = output.cursor_range {
-                                cursor_index = range.primary.index.0;
-                            }
-                            if self.focus_editor {
-                                output.response.request_focus();
-                                self.focus_editor = false;
-                            }
-                        });
+                    if is_http && self.cards.mode == EditorViewMode::Cards {
+                        let doc = doc.unwrap_or_else(|| parser::parse_document(&buffer.text));
+                        let sending_block = sending_block_ref
+                            .as_ref()
+                            .filter(|(path, _)| path == &buffer.path)
+                            .map(|(_, idx)| *idx);
+                        if let Some(CardAction::Send(index)) = self.cards.show(
+                            ui,
+                            CardShowContext {
+                                root: root.as_deref(),
+                                buffer,
+                                doc: &doc,
+                                raw_cache: &mut self.highlight,
+                                layers: layers.as_ref(),
+                                cursor_index: &mut cursor_index,
+                                focus_editor: &mut self.focus_editor,
+                                any_sending,
+                                sending_block,
+                            },
+                        ) {
+                            card_send_index = Some(index);
+                        }
+                    } else {
+                        egui::ScrollArea::both()
+                            .id_salt((&root, &buffer.path))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let id = egui::Id::new((&root, &buffer.path));
+                                let output = editor::show(
+                                    ui,
+                                    buffer,
+                                    &mut self.highlight,
+                                    id,
+                                    layers.as_ref(),
+                                );
+                                if let Some(range) = output.cursor_range {
+                                    cursor_index = range.primary.index.0;
+                                }
+                                if self.focus_editor {
+                                    output.response.request_focus();
+                                    self.focus_editor = false;
+                                }
+                            });
+                    }
                 } else {
                     ui.vertical_centered(|ui| {
                         ui.add_space(ui.available_height() * 0.2);
@@ -830,9 +961,21 @@ impl PostermanApp {
         self.workspace.set_cursor_index(cursor_index);
 
         // Consume Ctrl+Enter before TextEdit, but send after rendering so the cursor
-        // and buffer are current. A toolbar click uses the editor's remembered cursor.
-        if send_requested {
-            self.start_request(&ctx);
+        // and buffer are current. A toolbar click uses the editor's remembered cursor
+        // or the active request card in Cards view.
+        if let Some(index) = card_send_index {
+            self.start_request(&ctx, Some(index));
+        } else if send_requested {
+            let block_index = self
+                .workspace
+                .buffer()
+                .filter(|buffer| {
+                    buffer.syntax_kind() == SyntaxKind::Http
+                        && self.cards.mode == EditorViewMode::Cards
+                        && !self.cards.is_raw_fallback(&buffer.path)
+                })
+                .and_then(|buffer| self.cards.active_block(&buffer.path));
+            self.start_request(&ctx, block_index);
         }
 
         if let Some(path) = &mut self.open_path {
@@ -967,7 +1110,7 @@ mod tests {
         fs::write(dir.path().join("a.http"), "external edit").unwrap();
         let mut app = PostermanApp::new(None);
         app.workspace = workspace;
-        app.start_request(&egui::Context::default());
+        app.start_request(&egui::Context::default(), None);
         assert!(app.http_worker.is_none());
         assert!(!app.response.pending);
         assert!(app.error.as_ref().unwrap().contains("changed outside"));

@@ -10,12 +10,36 @@ pub struct Request {
     pub body: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Preamble {
+    /// Zero-based line range of leading comments / `@var` lines before the first block.
+    pub lines: Range<usize>,
+    /// Byte range into the source string.
+    pub bytes: Range<usize>,
+    /// Variable names declared in the preamble (in appearance order, deduplicated).
+    pub variable_names: Vec<String>,
+}
+
 #[derive(Debug)]
 pub struct RequestBlock {
     pub name: String,
     /// Zero-based lines, including the separator and the final cursor position.
     pub lines: Range<usize>,
+    /// Byte range of the full block (including its `###` separator line, if any).
+    pub bytes: Range<usize>,
+    /// Byte range of the editable body after the `###` separator line (equals `bytes` when `has_separator` is false).
+    pub body_bytes: Range<usize>,
+    /// Zero-based starting line of `body_bytes` (used for real file line numbers in card gutters).
+    pub body_start_line: usize,
+    /// Whether this block starts with a `###` separator line.
+    pub has_separator: bool,
     pub request: Result<Request, String>,
+}
+
+#[derive(Debug)]
+pub struct Document {
+    pub preamble: Option<Preamble>,
+    pub blocks: Vec<RequestBlock>,
 }
 
 pub fn cursor_line(text: &str, character_index: usize) -> usize {
@@ -31,6 +55,12 @@ pub fn block_at_cursor(blocks: &[RequestBlock], line: usize) -> Option<&RequestB
 
 /// Parse blocks independently: a malformed neighbouring request must not prevent sending.
 pub fn parse(source: &str) -> Vec<RequestBlock> {
+    parse_document(source).blocks
+}
+
+/// Parse a `.http` document into an optional leading preamble and independent request blocks,
+/// recording exact byte and line ranges for lossless slice editing.
+pub fn parse_document(source: &str) -> Document {
     let mut lines: Vec<&str> = source.split_inclusive('\n').collect();
     if source.is_empty() || source.ends_with('\n') {
         lines.push("");
@@ -47,29 +77,133 @@ pub fn parse(source: &str) -> Vec<RequestBlock> {
         }
     }
     starts.push(lines.len());
-    starts
-        .windows(2)
-        .filter_map(|bounds| {
-            let range = bounds[0]..bounds[1];
-            let separator = lines[range.start].trim().strip_prefix("###");
-            if separator.is_none() && lines[range.clone()].iter().all(|line| is_preamble(line)) {
-                return None;
+
+    let mut preamble = None;
+    let mut blocks = Vec::new();
+    for bounds in starts.windows(2) {
+        let range = bounds[0]..bounds[1];
+        let separator = lines[range.start].trim().strip_prefix("###");
+        if separator.is_none() && lines[range.clone()].iter().all(|line| is_preamble(line)) {
+            let bytes = offsets[range.start]..offsets[range.end];
+            if !source[bytes.clone()].trim().is_empty() {
+                preamble = Some(Preamble {
+                    lines: range.clone(),
+                    bytes,
+                    variable_names: extract_preamble_variables(&lines[range]),
+                });
             }
-            let name = separator
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .unwrap_or("Unnamed request")
-                .to_owned();
-            let first = range.start + usize::from(separator.is_some());
-            let request = parse_request(source, &lines, &offsets, first..range.end)
-                .map_err(|error| format!("Line {}: {error:#}", range.start + 1));
-            Some(RequestBlock {
-                name,
-                lines: range,
-                request,
-            })
-        })
-        .collect()
+            continue;
+        }
+        let has_separator = separator.is_some();
+        let name = separator
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or("Unnamed request")
+            .to_owned();
+        let body_start_line = range.start + usize::from(has_separator);
+        let bytes = offsets[range.start]..offsets[range.end];
+        let body_bytes = offsets[body_start_line]..offsets[range.end];
+        let request = parse_request(source, &lines, &offsets, body_start_line..range.end)
+            .map_err(|error| format!("Line {}: {error:#}", range.start + 1));
+        blocks.push(RequestBlock {
+            name,
+            lines: range,
+            bytes,
+            body_bytes,
+            body_start_line,
+            has_separator,
+            request,
+        });
+    }
+    Document { preamble, blocks }
+}
+
+/// Replace the editable body slice of `block` inside `source`, preserving neighbouring
+/// `###` block boundaries and EOF trailing-newline fidelity.
+pub fn replace_block_body(source: &mut String, block: &RequestBlock, new_body: &str) {
+    let has_following = block.body_bytes.end < source.len();
+    let needs_leading_newline = block.has_separator
+        && !source[..block.body_bytes.start].ends_with('\n')
+        && !new_body.is_empty();
+    let needs_trailing_newline = has_following && !new_body.is_empty() && !new_body.ends_with('\n');
+    if !needs_leading_newline && !needs_trailing_newline {
+        source.replace_range(block.body_bytes.clone(), new_body);
+        return;
+    }
+    let mut replacement = String::with_capacity(
+        new_body.len() + usize::from(needs_leading_newline) + usize::from(needs_trailing_newline),
+    );
+    if needs_leading_newline {
+        replacement.push('\n');
+    }
+    replacement.push_str(new_body);
+    if needs_trailing_newline {
+        replacement.push('\n');
+    }
+    source.replace_range(block.body_bytes.clone(), &replacement);
+}
+
+/// Replace the leading preamble slice inside `source`, keeping a following `###`
+/// separator on its own line.
+pub fn replace_preamble(source: &mut String, preamble: &Preamble, new_preamble: &str) {
+    let has_following = preamble.bytes.end < source.len();
+    let needs_trailing_newline =
+        has_following && !new_preamble.is_empty() && !new_preamble.ends_with('\n');
+    if !needs_trailing_newline {
+        source.replace_range(preamble.bytes.clone(), new_preamble);
+        return;
+    }
+    let mut replacement = String::with_capacity(new_preamble.len() + 1);
+    replacement.push_str(new_preamble);
+    replacement.push('\n');
+    source.replace_range(preamble.bytes.clone(), &replacement);
+}
+
+/// Append a new `### <name>` request block at the end of `source` and return its
+/// zero-based block index.
+pub fn append_request(source: &mut String, name: &str) -> usize {
+    let heading = name.trim();
+    let heading = if heading.is_empty() {
+        "New request"
+    } else {
+        heading
+    };
+    if !source.is_empty() {
+        if !source.ends_with('\n') {
+            source.push('\n');
+        }
+        if !source.ends_with("\n\n") {
+            source.push('\n');
+        }
+    }
+    let starter_url = if source.contains("{{baseUrl}}") || source.contains("@baseUrl") {
+        "{{baseUrl}}/"
+    } else {
+        "https://example.com"
+    };
+    source.push_str("### ");
+    source.push_str(heading);
+    source.push('\n');
+    source.push_str("GET ");
+    source.push_str(starter_url);
+    source.push('\n');
+    parse_document(source).blocks.len().saturating_sub(1)
+}
+
+fn extract_preamble_variables(lines: &[&str]) -> Vec<String> {
+    let mut names = Vec::new();
+    for line in lines {
+        let trimmed = line.trim();
+        if let Some(declaration) = trimmed.strip_prefix('@')
+            && let Some((name, _)) = declaration.split_once('=')
+        {
+            let name = name.trim();
+            if crate::env::is_valid_name(name) && !names.iter().any(|existing| existing == name) {
+                names.push(name.to_owned());
+            }
+        }
+    }
+    names
 }
 
 fn comment(line: &str) -> bool {
@@ -301,5 +435,156 @@ mod tests {
         assert_eq!(request.headers, [("Accept".into(), "text/plain".into())]);
         assert_eq!(request.body.as_deref(), Some("?stay=body\n"));
         assert_eq!(block_at_cursor(&ok, 1).unwrap().lines.start, 0);
+    }
+
+    #[test]
+    fn parse_document_extracts_preamble_and_exact_byte_ranges() {
+        let text = "# Users API\n@id = 1\n@token = abc\n@id = 2\n\n### List users\nGET {{baseUrl}}/users\n\n### Get user\nGET {{baseUrl}}/users/{{id}}";
+        let doc = parse_document(text);
+        let preamble = doc.preamble.as_ref().expect("preamble should be captured");
+        assert_eq!(preamble.lines, 0..5);
+        assert_eq!(
+            &text[preamble.bytes.clone()],
+            "# Users API\n@id = 1\n@token = abc\n@id = 2\n\n"
+        );
+        assert_eq!(preamble.variable_names, vec!["id", "token"]);
+
+        assert_eq!(doc.blocks.len(), 2);
+        assert!(doc.blocks[0].has_separator);
+        assert_eq!(doc.blocks[0].body_start_line, 6);
+        assert_eq!(
+            &text[doc.blocks[0].bytes.clone()],
+            "### List users\nGET {{baseUrl}}/users\n\n"
+        );
+        assert_eq!(
+            &text[doc.blocks[0].body_bytes.clone()],
+            "GET {{baseUrl}}/users\n\n"
+        );
+
+        assert!(doc.blocks[1].has_separator);
+        assert_eq!(doc.blocks[1].body_start_line, 9);
+        assert_eq!(
+            &text[doc.blocks[1].bytes.clone()],
+            "### Get user\nGET {{baseUrl}}/users/{{id}}"
+        );
+        assert_eq!(
+            &text[doc.blocks[1].body_bytes.clone()],
+            "GET {{baseUrl}}/users/{{id}}"
+        );
+
+        // Byte ranges reconstruct the entire document losslessly.
+        let mut reconstructed = String::new();
+        reconstructed.push_str(&text[preamble.bytes.clone()]);
+        for block in &doc.blocks {
+            reconstructed.push_str(&text[block.bytes.clone()]);
+        }
+        assert_eq!(reconstructed, text);
+    }
+
+    #[test]
+    fn parse_document_handles_bare_url_crlf_whitespace_and_eof_separator() {
+        // Whitespace-only file has no preamble and no blocks.
+        let empty = parse_document("   \n\n");
+        assert!(empty.preamble.is_none());
+        assert!(empty.blocks.is_empty());
+
+        // Bare URL without `###` has `has_separator == false` and `body_bytes == bytes`.
+        let bare = "https://example.test/ping";
+        let doc = parse_document(bare);
+        assert!(doc.preamble.is_none());
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(!doc.blocks[0].has_separator);
+        assert_eq!(doc.blocks[0].body_start_line, 0);
+        assert_eq!(doc.blocks[0].bytes, 0..bare.len());
+        assert_eq!(doc.blocks[0].body_bytes, 0..bare.len());
+
+        // CRLF file byte ranges round-trip cleanly.
+        let crlf = "@a = 1\r\n### One\r\nGET https://a.test\r\n### Two\r\nPOST https://b.test";
+        let doc = parse_document(crlf);
+        let preamble = doc.preamble.as_ref().unwrap();
+        assert_eq!(&crlf[preamble.bytes.clone()], "@a = 1\r\n");
+        assert_eq!(
+            &crlf[doc.blocks[0].body_bytes.clone()],
+            "GET https://a.test\r\n"
+        );
+        assert_eq!(
+            &crlf[doc.blocks[1].body_bytes.clone()],
+            "POST https://b.test"
+        );
+
+        // Separator at EOF without trailing newline.
+        let mut eof_sep = "### Empty".to_owned();
+        let doc = parse_document(&eof_sep);
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(doc.blocks[0].has_separator);
+        assert_eq!(doc.blocks[0].body_bytes, eof_sep.len()..eof_sep.len());
+        replace_block_body(&mut eof_sep, &doc.blocks[0], "GET https://x.test");
+        assert_eq!(eof_sep, "### Empty\nGET https://x.test");
+    }
+
+    #[test]
+    fn replace_block_body_preserves_neighbor_boundaries_and_eof_newline() {
+        let mut source =
+            "### First\nGET https://a.test\n\n### Second\nPOST https://b.test".to_owned();
+        let doc = parse_document(&source);
+
+        // Replacing first block without trailing newline must still keep `### Second` on its own line.
+        replace_block_body(&mut source, &doc.blocks[0], "GET https://a.test/v2");
+        assert_eq!(
+            source,
+            "### First\nGET https://a.test/v2\n### Second\nPOST https://b.test"
+        );
+
+        // Replacing last block without trailing newline preserves absence of trailing newline.
+        let doc = parse_document(&source);
+        replace_block_body(&mut source, &doc.blocks[1], "DELETE https://b.test/1");
+        assert_eq!(
+            source,
+            "### First\nGET https://a.test/v2\n### Second\nDELETE https://b.test/1"
+        );
+
+        // Replacing last block with trailing newline preserves it.
+        let doc = parse_document(&source);
+        replace_block_body(&mut source, &doc.blocks[1], "DELETE https://b.test/1\n");
+        assert_eq!(
+            source,
+            "### First\nGET https://a.test/v2\n### Second\nDELETE https://b.test/1\n"
+        );
+    }
+
+    #[test]
+    fn replace_preamble_keeps_first_separator_on_its_own_line() {
+        let mut source = "@id = 1\n\n### Get\nGET https://x.test/{{id}}\n".to_owned();
+        let doc = parse_document(&source);
+        replace_preamble(&mut source, doc.preamble.as_ref().unwrap(), "@id = 42");
+        assert_eq!(source, "@id = 42\n### Get\nGET https://x.test/{{id}}\n");
+
+        // Clearing preamble removes it cleanly without touching the first block.
+        let doc = parse_document(&source);
+        replace_preamble(&mut source, doc.preamble.as_ref().unwrap(), "");
+        assert_eq!(source, "### Get\nGET https://x.test/{{id}}\n");
+    }
+
+    #[test]
+    fn append_request_handles_empty_plain_and_base_url_files() {
+        let mut empty = String::new();
+        let idx = append_request(&mut empty, "Health check");
+        assert_eq!(idx, 0);
+        assert_eq!(empty, "### Health check\nGET https://example.com\n");
+
+        let idx = append_request(&mut empty, "");
+        assert_eq!(idx, 1);
+        assert_eq!(
+            empty,
+            "### Health check\nGET https://example.com\n\n### New request\nGET https://example.com\n"
+        );
+
+        let mut openapi_style = "### List\nGET {{baseUrl}}/pets".to_owned();
+        let idx = append_request(&mut openapi_style, "Create pet");
+        assert_eq!(idx, 1);
+        assert_eq!(
+            openapi_style,
+            "### List\nGET {{baseUrl}}/pets\n\n### Create pet\nGET {{baseUrl}}/\n"
+        );
     }
 }

@@ -170,6 +170,28 @@ impl Workspace {
     }
 
     pub fn prepare_request(&mut self) -> Result<(parser::Request, String)> {
+        let cursor = self.cursor_index;
+        self.prepare_request_with(|text, blocks| {
+            let line = parser::cursor_line(text, cursor);
+            parser::block_at_cursor(blocks, line).context("No request under the cursor")
+        })
+    }
+
+    pub fn prepare_request_by_index(
+        &mut self,
+        block_index: usize,
+    ) -> Result<(parser::Request, String)> {
+        self.prepare_request_with(|_text, blocks| {
+            blocks
+                .get(block_index)
+                .with_context(|| format!("Request #{} does not exist", block_index + 1))
+        })
+    }
+
+    fn prepare_request_with<F>(&mut self, select: F) -> Result<(parser::Request, String)>
+    where
+        F: for<'a> FnOnce(&'a str, &'a [parser::RequestBlock]) -> Result<&'a parser::RequestBlock>,
+    {
         let buffer = self.buffer.as_ref().context("Select a .http file first")?;
         if !buffer
             .path
@@ -180,10 +202,8 @@ impl Workspace {
         }
         self.save()?;
         let buffer = self.buffer.as_ref().unwrap();
-        let line = parser::cursor_line(&buffer.text, self.cursor_index);
         let blocks = parser::parse(&buffer.text);
-        let block =
-            parser::block_at_cursor(&blocks, line).context("No request under the cursor")?;
+        let block = select(&buffer.text, &blocks)?;
         let request = block
             .request
             .as_ref()
@@ -895,5 +915,42 @@ paths:
             "keep"
         );
         assert!(!dir.path().join("env/demo.env").exists());
+    }
+
+    #[test]
+    fn prepare_request_by_index_autosaves_resolves_vars_and_isolates_neighbors() {
+        let (dir, mut workspace) = workspace();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(dir.path().join("env/dev.env"), "baseUrl=http://dev.test\n").unwrap();
+        workspace.refresh().unwrap();
+        workspace
+            .set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
+
+        let source = "@id = 42\n\n### Broken\nGET\n\n### Target\nPOST {{baseUrl}}/items/{{id}}\nX-Test: yes\n\nhello\n";
+        workspace.buffer.as_mut().unwrap().text = source.into();
+        // Cursor sits in the preamble (outside any request block).
+        workspace.cursor_index = 0;
+
+        let (req, name) = workspace.prepare_request_by_index(1).unwrap();
+        assert_eq!(name, "Target");
+        assert_eq!(req.method, "POST");
+        assert_eq!(req.url, "http://dev.test/items/42");
+        assert_eq!(req.body.as_deref(), Some("hello\n"));
+        // Autosaved before returning.
+        assert_eq!(
+            fs::read_to_string(dir.path().join("a.http")).unwrap(),
+            source
+        );
+        assert!(!workspace.buffer.as_ref().unwrap().is_dirty());
+
+        // Malformed target fails cleanly, out-of-range index fails cleanly.
+        assert!(workspace.prepare_request_by_index(0).is_err());
+        assert!(workspace.prepare_request_by_index(2).is_err());
+
+        // Non-.http files are rejected.
+        fs::write(dir.path().join("notes.txt"), "GET http://localhost").unwrap();
+        workspace.select(Path::new("notes.txt")).unwrap();
+        assert!(workspace.prepare_request_by_index(0).is_err());
     }
 }

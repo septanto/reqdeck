@@ -1,7 +1,8 @@
 # Posterman
 
 A local-only, file-based REST API client built with Rust and egui. **Milestones
-1–6** are implemented: a single highlighted editor with line numbers,
+1–7** are implemented: collapsible per-request cards with a raw-text toggle,
+a syntax-highlighted editor with line numbers,
 request sending, variables/environments, pretty JSON responses, fuzzy navigation,
 safe explorer file actions, and OpenAPI 3.0 / 3.1 import. The interface uses a
 modern flat design (see `crates/posterman-egui/src/theme.rs`): a dark theme by
@@ -114,7 +115,12 @@ its executable as a GitHub Actions artifact.
   specification into tag-grouped `.http` files plus an `env/<name>.env` file.
 - **New… / Rename… / Delete…** in the explorer operate on files; right-click a
   file for the same actions, or a directory for **New file here…**.
-- **Ctrl+Enter / Send**: save and execute the request under the editor cursor.
+- **Ctrl+Enter / Send**: save and execute the active request card (in **Cards**
+  view) or the request under the editor cursor (in **Raw** view). Each card also
+  has its own inline **Send** button that works even when the card is collapsed.
+- **Cards / Raw**: in the `.http` editor header, switch between collapsible
+  per-request cards (default) and full-file plain-text editing. Non-`.http`
+  files always open in Raw view.
 - **Split (Horizontal / Vertical)**: in the response pane header, switch between a
   horizontal split (request on top, response on bottom) and a vertical split
   (request on the left, response on the right).
@@ -281,6 +287,22 @@ Substitution never rewrites the editor buffer or saves expanded secrets to `.htt
 files. No variables or selected-environment state are written to a cache.
 
 ## Editor and response polish
+
+`.http` files open in **Cards** view by default (with a **Cards / Raw** toggle in
+the editor header):
+
+- Files with 2 or more `###` blocks open collapsed for a quick endpoint overview,
+  showing a color-coded HTTP method badge, request name, URL preview, parse-error
+  badge (if invalid), and an inline **Send** button that runs even while collapsed.
+- Single-request files open expanded and focused; empty or preamble-only files
+  render the full raw editor immediately so typing starts with zero extra clicks.
+- Leading comments and `@var = value` declarations appear in a collapsible
+  **File variables** / **File header** card at the top.
+- The card action bar provides a quick substring filter (matching name, method,
+  or URL), **Expand all** / **Collapse all**, and **+ Request** to append a new
+  block. Card edits splice directly into the single in-memory buffer with real
+  file line numbers, preserving line endings, BOMs, and atomic autosave, with no
+  on-disk `.posterman` state.
 
 The editor highlights `.http` separators, methods, URLs, header names, comments,
 declarations, and placeholders; `.env` files also highlight assignments. Line

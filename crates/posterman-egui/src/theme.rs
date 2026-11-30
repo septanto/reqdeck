@@ -213,6 +213,22 @@ pub fn editor_frame(p: &Palette) -> egui::Frame {
     solid(p.bg).inner_margin(Margin::same(10))
 }
 
+pub fn card_frame(p: &Palette, active: bool) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.panel)
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(12, 8))
+        .stroke(Stroke::new(1.0, if active { p.accent } else { p.border }))
+}
+
+pub fn preamble_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.faint)
+        .corner_radius(8)
+        .inner_margin(Margin::symmetric(12, 8))
+        .stroke(Stroke::new(1.0, p.border))
+}
+
 pub fn modal_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.window)
@@ -292,4 +308,45 @@ pub fn status_color(status: u16, p: &Palette) -> Color32 {
         4 => p.warning,
         _ => p.danger,
     }
+}
+
+/// Color for an HTTP method pill.
+pub fn method_color(method: &str, p: &Palette) -> Color32 {
+    match method.to_ascii_uppercase().as_str() {
+        "GET" => p.success,
+        "POST" => p.accent,
+        "PUT" | "PATCH" => p.warning,
+        "DELETE" => p.danger,
+        _ => p.weak,
+    }
+}
+
+/// Fixed-width centered monospace HTTP method pill for request cards.
+pub fn method_pill(ui: &mut egui::Ui, method: &str, p: &Palette) -> egui::Response {
+    let color = method_color(method, p);
+    fixed_badge(ui, method, color, p)
+}
+
+/// Fixed-width centered `ERR` pill for malformed request cards.
+pub fn error_pill(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
+    fixed_badge(ui, "ERR", p.danger, p)
+}
+
+fn fixed_badge(ui: &mut egui::Ui, label: &str, color: Color32, p: &Palette) -> egui::Response {
+    let font = FontId::monospace(11.0);
+    let job = LayoutJob::simple(label.to_owned(), font, color, f32::INFINITY);
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let min_width = 54.0_f32;
+    let size = Vec2::new(
+        (galley.size().x + 14.0).max(min_width),
+        galley.size().y + 7.0,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let bg = p.tint(color, if p.dark { 44 } else { 30 });
+    ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    let pos = rect.left_top() + (size - galley.size()) / 2.0;
+    ui.painter().galley(pos, galley, color);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), label));
+    response
 }

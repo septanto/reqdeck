@@ -24,6 +24,30 @@ impl Default for HighlightCache {
     }
 }
 
+pub struct SliceConfig<'a> {
+    pub kind: SyntaxKind,
+    pub id: egui::Id,
+    pub known: Option<&'a BTreeSet<String>>,
+    pub first_line_number: usize,
+    pub desired_rows: usize,
+    pub min_gutter_digits: usize,
+}
+
+/// Merge disk/process variable names with file-level `@var` declarations.
+/// Returns `None` when `layers` is `None` (snapshot failed to load, so unknown
+/// names are not painted red).
+pub fn known_variables(
+    full_text: &str,
+    layers: Option<&BTreeSet<String>>,
+) -> Option<BTreeSet<String>> {
+    let layers = layers?;
+    let mut known = layers.clone();
+    if let Ok(file) = posterman_core::env::file_variables(full_text) {
+        known.extend(file.into_keys());
+    }
+    Some(known)
+}
+
 /// One unwrapped row per logical line. The gutter uses the TextEdit's actual
 /// galley positions, so edits, empty lines, and scrolling cannot desynchronise it.
 ///
@@ -38,48 +62,83 @@ pub fn show(
     layers: Option<&BTreeSet<String>>,
 ) -> egui::text_edit::TextEditOutput {
     let kind = buffer.syntax_kind();
+    let known = known_variables(&buffer.text, layers);
+    show_slice(
+        ui,
+        &mut buffer.text,
+        cache,
+        SliceConfig {
+            kind,
+            id,
+            known: known.as_ref(),
+            first_line_number: 1,
+            desired_rows: 30,
+            min_gutter_digits: 1,
+        },
+    )
+}
+
+/// Render a syntax-highlighted, line-numbered `TextEdit` over an arbitrary string slice
+/// (used by both full-file Raw view and expanded collapsible request/preamble cards).
+pub fn show_slice(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    cache: &mut HighlightCache,
+    config: SliceConfig<'_>,
+) -> egui::text_edit::TextEditOutput {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let dark = ui.visuals().dark_mode;
-    let digits = (buffer.text.bytes().filter(|&byte| byte == b'\n').count() + 1)
+    let line_count = text.bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let max_line = config.first_line_number + line_count.saturating_sub(1);
+    let digits = max_line
+        .max(1)
         .to_string()
-        .len();
+        .len()
+        .max(config.min_gutter_digits);
     let gutter_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0')) * digits as f32 + 16.0;
-    let mut known = layers.cloned().unwrap_or_default();
-    if let Ok(file) = posterman_core::env::file_variables(&buffer.text) {
-        known.extend(file.into_keys());
-    }
-    let trust_known = layers.is_some();
-    let mut layouter = |ui: &egui::Ui, text: &dyn egui::TextBuffer, _width: f32| {
-        let text = text.as_str();
-        if cache.job.text != text
+    let trust_known = config.known.is_some();
+    let kind = config.kind;
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _width: f32| {
+        let content = buf.as_str();
+        let known_changed = match config.known {
+            Some(known) => !cache.trust_known || &cache.known != known,
+            None => cache.trust_known,
+        };
+        if cache.job.text != content
             || cache.font.as_ref() != Some(&font)
             || cache.dark != dark
             || cache.kind != kind
-            || cache.known != known
-            || cache.trust_known != trust_known
+            || known_changed
         {
-            let names = trust_known.then_some(&known);
             cache.job = match kind {
-                SyntaxKind::Http => crate::highlight::http_layout(text, font.clone(), dark, names),
-                SyntaxKind::Env => crate::highlight::env_layout(text, font.clone(), dark, names),
-                SyntaxKind::Plain => crate::highlight::plain_layout(text, font.clone(), dark),
+                SyntaxKind::Http => {
+                    crate::highlight::http_layout(content, font.clone(), dark, config.known)
+                }
+                SyntaxKind::Env => {
+                    crate::highlight::env_layout(content, font.clone(), dark, config.known)
+                }
+                SyntaxKind::Plain => crate::highlight::plain_layout(content, font.clone(), dark),
             };
             cache.font = Some(font.clone());
             cache.dark = dark;
             cache.kind = kind;
-            cache.known.clone_from(&known);
+            if let Some(known) = config.known {
+                cache.known.clone_from(known);
+            } else {
+                cache.known.clear();
+            }
             cache.trust_known = trust_known;
         }
         ui.fonts_mut(|fonts| fonts.layout_job(cache.job.clone()))
     };
     ui.horizontal_top(|ui| {
         let (_, gutter) = ui.allocate_space(egui::vec2(gutter_width, 0.0));
-        let output = egui::TextEdit::multiline(&mut buffer.text)
-            .id(id)
+        let output = egui::TextEdit::multiline(text)
+            .id(config.id)
             .font(font.clone())
             .code_editor()
             .desired_width(f32::INFINITY)
-            .desired_rows(30)
+            .desired_rows(config.desired_rows)
             .cursor_at_end(false)
             .lock_focus(true)
             .layouter(&mut layouter)
@@ -90,7 +149,7 @@ pub fn show(
                 ui.painter().text(
                     egui::pos2(gutter.right() - 6.0, y),
                     egui::Align2::RIGHT_CENTER,
-                    (index + 1).to_string(),
+                    (config.first_line_number + index).to_string(),
                     font.clone(),
                     ui.visuals().weak_text_color(),
                 );

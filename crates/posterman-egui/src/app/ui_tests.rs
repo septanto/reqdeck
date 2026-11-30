@@ -429,3 +429,250 @@ fn split_direction_switches_between_horizontal_and_vertical_layout() {
         "switching back to horizontal should place request above response: editor={editor_rect:?}, response={response_rect:?}"
     );
 }
+
+#[test]
+fn card_view_defaults_for_empty_single_multi_and_env_files() {
+    let dir = workspace(&[
+        ("empty.http", ""),
+        (
+            "single.http",
+            "### Only one\nGET https://example.test/one\n",
+        ),
+        (
+            "multi.http",
+            "# Header\n@id = 1\n\n### List users\nGET https://example.test/users\n\n### Create user\nPOST https://example.test/users\nContent-Type: application/json\n\n{}\n",
+        ),
+        ("env/dev.env", "baseUrl=https://example.test\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Empty .http file falls back to an immediately editable raw editor.
+    click(&mut h, "empty.http");
+    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+    assert!(h.state().cards.is_raw_fallback(Path::new("empty.http")));
+
+    // Single-request .http file opens expanded with its editor ready.
+    click(&mut h, "single.http");
+    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+    let single_state = h
+        .state()
+        .cards
+        .file_state(Path::new("single.http"))
+        .expect("single.http card state");
+    assert!(single_state.expanded_blocks.contains(&0));
+    assert_eq!(single_state.active_block, Some(0));
+
+    // Multi-request .http file opens collapsed showing all names and method pills.
+    click(&mut h, "multi.http");
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
+    assert!(h.query_by_label("File variables").is_some());
+    assert!(h.query_by_label("List users").is_some());
+    assert!(h.query_by_label("Create user").is_some());
+    assert!(h.query_by_label("GET").is_some());
+    assert!(h.query_by_label("POST").is_some());
+    assert!(h.query_by_label("2 requests").is_some());
+
+    // Non-.http files stay in Raw view without the Cards/Raw toggle.
+    click(&mut h, "dev.env");
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 1);
+    assert!(h.query_by_label("Cards").is_none());
+}
+
+#[test]
+fn card_expand_collapse_send_while_collapsed_and_ctrl_enter() {
+    let first_server = TestServer::start(200, "text/plain", "first-ok").unwrap();
+    let second_server = TestServer::start(200, "text/plain", "second-ok").unwrap();
+    let multi = format!(
+        "### First call\nGET {}/first\n\n### Second call\nPOST {}/second\nContent-Type: text/plain\n\npayload\n",
+        first_server.url, second_server.url
+    );
+    let dir = workspace(&[("multi.http", &multi)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "multi.http");
+
+    // Both cards start collapsed; no multiline editors are rendered.
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
+
+    // Click the second card's inline Send button while it is STILL collapsed.
+    // Toolbar Send is at the top; card 0 Send is below it; card 1 Send is lowest.
+    let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
+    send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    assert_eq!(send_buttons.len(), 3, "toolbar Send + 2 card Send buttons");
+    send_buttons[2].click();
+    h.run_steps(2);
+    wait_for_response(&mut h);
+
+    let received = second_server.received();
+    assert_eq!(received.method, "POST");
+    assert_eq!(received.path, "/second");
+    assert_eq!(received.body, "payload\n");
+    assert_eq!(
+        h.state().cards.active_block(Path::new("multi.http")),
+        Some(1)
+    );
+    // Card remains collapsed after clicking its Send button.
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
+
+    // Click first card header to expand it and make it active, then send via Ctrl+Enter.
+    click(&mut h, "First call");
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 1);
+    assert_eq!(
+        h.state().cards.active_block(Path::new("multi.http")),
+        Some(0)
+    );
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    wait_for_response(&mut h);
+    let received = first_server.received();
+    assert_eq!(received.method, "GET");
+    assert_eq!(received.path, "/first");
+
+    // Click Expand all -> both cards expanded.
+    click(&mut h, "Expand all");
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 2);
+
+    // Click Collapse all -> both cards collapsed.
+    click(&mut h, "Collapse all");
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
+}
+
+#[test]
+fn card_body_and_preamble_edits_autosave_losslessly_and_update_variables() {
+    let server = TestServer::start(200, "text/plain", "ok").unwrap();
+    let initial = format!(
+        "@slug = v1\n\n### First\nGET {}/items/{{{{slug}}}}\n\n### Second\nGET {}/other\n",
+        server.url, server.url
+    );
+    let dir = workspace(&[("api.http", &initial), ("other.http", "GET /ping\n")]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+
+    // Expand the preamble card and append an override `@slug = v2` (later duplicate wins).
+    click(&mut h, "File variables");
+    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+    type_into_focused_editor(&mut h, "\n@slug = v2");
+    assert!(h.state().workspace.buffer().unwrap().is_dirty());
+
+    // Collapse preamble, expand Second card, and append a custom header.
+    click(&mut h, "File variables");
+    click(&mut h, "Second");
+    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+    type_into_focused_editor(&mut h, "X-Added: yes\n");
+
+    // Send First card while collapsed — it must resolve the updated `@slug = v2`!
+    let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
+    send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    send_buttons[1].click();
+    h.run_steps(2);
+    wait_for_response(&mut h);
+
+    let received = server.received();
+    assert_eq!(received.method, "GET");
+    assert_eq!(received.path, "/items/v2");
+
+    // Switch files and verify exact autosaved contents without corrupting any block boundaries.
+    click(&mut h, "other.http");
+    let saved = fs::read_to_string(dir.path().join("api.http")).unwrap();
+    let doc = parser::parse_document(&saved);
+    assert_eq!(doc.blocks.len(), 2);
+    assert_eq!(doc.blocks[0].name, "First");
+    assert_eq!(doc.blocks[1].name, "Second");
+    assert!(saved.contains("@slug = v2\n"));
+    let second_req = doc.blocks[1].request.as_ref().unwrap();
+    assert_eq!(
+        second_req.headers,
+        vec![("X-Added".to_owned(), "yes".to_owned())]
+    );
+
+    // Returning to api.http remembers which cards were expanded in memory.
+    click(&mut h, "api.http");
+    let state = h.state().cards.file_state(Path::new("api.http")).unwrap();
+    assert!(state.expanded_blocks.contains(&1));
+    assert!(!state.expanded_blocks.contains(&0));
+}
+
+#[test]
+fn card_filter_append_request_and_cards_raw_view_switching() {
+    let source =
+        "### Get users\nGET {{baseUrl}}/users\n\n### Delete order\nDELETE {{baseUrl}}/orders/1\n";
+    let dir = workspace(&[("api.http", source)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+
+    // Filter by method ("delete") hides "Get users" and shows "1 / 2 shown".
+    h.get_by_role(Role::TextInput).click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("delete".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("Get users").is_none());
+    assert!(h.query_by_label("Delete order").is_some());
+    assert!(h.query_by_label("1 / 2 shown").is_some());
+
+    // Clear filter via × restores both cards.
+    click(&mut h, "×");
+    assert!(h.query_by_label("Get users").is_some());
+    assert!(h.query_by_label("Delete order").is_some());
+    assert!(h.query_by_label("2 requests").is_some());
+
+    // Click `+ Request` to append a 3rd block, automatically expanded and focused.
+    click(&mut h, "+ Request");
+    assert!(h.query_by_label("New request").is_some());
+    assert!(h.query_by_label("3 requests").is_some());
+    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+    let expected_after_append = h.state().workspace.buffer().unwrap().text.clone();
+    assert!(expected_after_append.contains("### New request\nGET {{baseUrl}}/\n"));
+
+    // Switch to Raw mode: full buffer is shown unchanged in one MultilineTextInput.
+    click(&mut h, "Raw");
+    assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text,
+        expected_after_append
+    );
+
+    // Switch back to Cards mode: buffer is untouched and 3 cards are shown.
+    click(&mut h, "Cards");
+    assert_eq!(h.state().cards.mode, EditorViewMode::Cards);
+    assert!(h.query_by_label("3 requests").is_some());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text,
+        expected_after_append
+    );
+}
+
+#[test]
+fn invalid_card_shows_err_badge_and_rename_preserves_card_state() {
+    let source = "### Broken\nGET\n\n### Healthy\nGET https://example.test/ok\n";
+    let dir = workspace(&[("api.http", source)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+
+    assert!(h.query_by_label("ERR").is_some());
+    assert!(h.query_by_label("GET").is_some());
+
+    // Expand the second card, then rename the active file via the explorer button.
+    click(&mut h, "Healthy");
+    assert!(
+        h.state()
+            .cards
+            .file_state(Path::new("api.http"))
+            .unwrap()
+            .expanded_blocks
+            .contains(&1)
+    );
+
+    click(&mut h, "Rename…");
+    h.event(egui::Event::Text("renamed.http".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+
+    assert!(h.state().file_dialog.is_none());
+    assert!(h.state().cards.file_state(Path::new("api.http")).is_none());
+    let renamed_state = h
+        .state()
+        .cards
+        .file_state(Path::new("renamed.http"))
+        .expect("renamed.http should inherit card state");
+    assert!(renamed_state.expanded_blocks.contains(&1));
+}
