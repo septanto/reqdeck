@@ -22,6 +22,13 @@ pub struct Span {
 
 fn push_span(spans: &mut Vec<Span>, start: usize, end: usize, kind: TokenKind) {
     if start < end {
+        if let Some(last) = spans.last_mut()
+            && last.kind == kind
+            && last.range.end == start
+        {
+            last.range.end = end;
+            return;
+        }
         spans.push(Span {
             range: start..end,
             kind,
@@ -89,11 +96,24 @@ fn push_assignment(
     }
 }
 
+fn is_json_content_type(value: &str) -> Option<bool> {
+    let media_type = value.split(';').next().unwrap_or(value).trim();
+    if media_type.is_empty() || media_type.starts_with("{{") {
+        None
+    } else if media_type.eq_ignore_ascii_case("application/json")
+        || media_type.to_ascii_lowercase().ends_with("+json")
+    {
+        Some(true)
+    } else {
+        Some(false)
+    }
+}
+
 pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
     enum State {
         Preamble,
-        Headers,
-        Body,
+        Headers { json_content_type: Option<bool> },
+        Body { is_json: Option<bool> },
     }
     let mut spans = Vec::new();
     let mut state = State::Preamble;
@@ -108,12 +128,12 @@ pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
                 offset + line.len(),
                 TokenKind::Separator,
             );
-        } else if !matches!(state, State::Body)
+        } else if !matches!(state, State::Body { .. })
             && (trimmed.starts_with('#') || trimmed.starts_with("//"))
         {
             push_span(&mut spans, offset, offset + line.len(), TokenKind::Comment);
         } else {
-            match state {
+            match &mut state {
                 State::Preamble if trimmed.starts_with('@') => {
                     push_assignment(&mut spans, offset, line, known)
                 }
@@ -135,17 +155,25 @@ pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
                         TokenKind::Url,
                         known,
                     );
-                    state = State::Headers;
+                    state = State::Headers {
+                        json_content_type: None,
+                    };
                 }
-                State::Headers if trimmed.trim().is_empty() => {
+                State::Headers { json_content_type } if trimmed.trim().is_empty() => {
+                    let is_json = *json_content_type;
                     push_span(&mut spans, offset, offset + line.len(), TokenKind::Plain);
-                    state = State::Body;
+                    state = State::Body { is_json };
                 }
-                State::Headers if trimmed.trim().starts_with(['?', '&']) => {
+                State::Headers { .. } if trimmed.trim().starts_with(['?', '&']) => {
                     push_variables(&mut spans, offset, line, TokenKind::Url, known);
                 }
-                State::Headers => {
+                State::Headers { json_content_type } => {
                     if let Some(colon) = line.find(':') {
+                        if line[..colon].trim().eq_ignore_ascii_case("content-type")
+                            && let Some(is_json) = is_json_content_type(&line[colon + 1..])
+                        {
+                            *json_content_type = Some(is_json);
+                        }
                         push_variables(
                             &mut spans,
                             offset,
@@ -164,7 +192,17 @@ pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
                         push_variables(&mut spans, offset, line, TokenKind::Plain, known);
                     }
                 }
-                _ => push_variables(&mut spans, offset, line, TokenKind::Plain, known),
+                State::Body { is_json } => {
+                    if is_json.is_none() && !trimmed.trim().is_empty() {
+                        *is_json = Some(trimmed.starts_with(['{', '[']));
+                    }
+                    if *is_json == Some(true) {
+                        push_json(&mut spans, offset, line, known, true);
+                    } else {
+                        push_variables(&mut spans, offset, line, TokenKind::Plain, known);
+                    }
+                }
+                State::Preamble => push_variables(&mut spans, offset, line, TokenKind::Plain, known),
             }
         }
         offset += line.len();
@@ -197,13 +235,41 @@ pub fn env_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
     spans
 }
 
-/// A small JSON lexer for response display; formatting/validity is handled by
-/// serde_json. Byte ranges always follow UTF-8 boundaries, including escapes.
+/// A small JSON lexer for request and response display; formatting/validity is
+/// handled by serde_json. Byte ranges always follow UTF-8 boundaries, including escapes.
 pub fn json_spans(text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
-    let mut offset = 0;
-    while offset < text.len() {
-        let rest = &text[offset..];
+    push_json(&mut spans, 0, text, None, false);
+    spans
+}
+
+fn push_json(
+    spans: &mut Vec<Span>,
+    offset: usize,
+    text: &str,
+    known: Option<&BTreeSet<String>>,
+    allow_variables: bool,
+) {
+    let mut pos = 0;
+    while pos < text.len() {
+        let rest = &text[pos..];
+        if allow_variables && rest.starts_with("{{") {
+            let after = &rest[2..];
+            let Some(close) = after.find("}}") else {
+                push_span(
+                    spans,
+                    offset + pos,
+                    offset + text.len(),
+                    TokenKind::MissingVariable,
+                );
+                return;
+            };
+            let length = 2 + close + 2;
+            let kind = placeholder_kind(known, after[..close].trim());
+            push_span(spans, offset + pos, offset + pos + length, kind);
+            pos += length;
+            continue;
+        }
         let ch = rest.chars().next().unwrap();
         let mut length = ch.len_utf8();
         let mut kind = TokenKind::Plain;
@@ -224,15 +290,23 @@ pub fn json_spans(text: &str) -> Vec<Span> {
             } else {
                 TokenKind::String
             };
-        } else if ch.is_ascii_digit() || ch == '-' {
+            if allow_variables {
+                push_variables(spans, offset + pos, &rest[..length], kind, known);
+                pos += length;
+                continue;
+            }
+        } else if ch.is_ascii_digit()
+            || (ch == '-' && rest[1..].starts_with(|c: char| c.is_ascii_digit()))
+        {
             length = rest
                 .find(|ch: char| !ch.is_ascii_digit() && !matches!(ch, '-' | '+' | '.' | 'e' | 'E'))
                 .unwrap_or(rest.len());
             kind = TokenKind::Number;
-        } else if let Some(keyword) = ["true", "false", "null"]
-            .into_iter()
-            .find(|word| rest.starts_with(word))
-        {
+        } else if let Some(keyword) = ["true", "false", "null"].into_iter().find(|word| {
+            rest.starts_with(word)
+                && !rest[word.len()..]
+                    .starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        }) {
             length = keyword.len();
             kind = TokenKind::Method;
         } else {
@@ -240,15 +314,17 @@ pub fn json_spans(text: &str) -> Vec<Span> {
                 .char_indices()
                 .skip(1)
                 .find(|(_, ch)| {
-                    *ch == '"' || ch.is_ascii_digit() || matches!(ch, '-' | 't' | 'f' | 'n')
+                    *ch == '"'
+                        || ch.is_ascii_digit()
+                        || matches!(ch, '-' | 't' | 'f' | 'n')
+                        || (allow_variables && *ch == '{')
                 })
                 .map(|(index, _)| index)
                 .unwrap_or(rest.len());
         }
-        push_span(&mut spans, offset, offset + length, kind);
-        offset += length;
+        push_span(spans, offset + pos, offset + pos + length, kind);
+        pos += length;
     }
-    spans
 }
 
 #[cfg(test)]
@@ -349,6 +425,58 @@ mod tests {
             TokenKind::MissingVariable
         );
         assert_eq!(kind_at(&spans, text.find("?id=").unwrap()), TokenKind::Url);
+    }
+
+    #[test]
+    fn http_json_body_highlights_keys_strings_numbers_keywords_and_variables() {
+        let text = "### Create user\nPOST {{base}}/users\nContent-Type: application/json; charset=utf-8\n\n{\n  \"name\": \"{{name}}\",\n  \"id\": {{user1}},\n  \"missing\": \"{{unknown}}\",\n  \"score\": -42.5,\n  \"active\": true,\n  \"deleted\": null\n}\n### Plain body\nPOST {{base}}/raw\nContent-Type: text/plain\n\nnot_json = 123\n### Inferred JSON body\nPOST {{base}}/auto\n\n[{\"ok\": false}]\n";
+        let known = BTreeSet::from(["base".into(), "name".into(), "user1".into()]);
+        let spans = http_spans(text, Some(&known));
+        assert_full_coverage(text, &spans);
+        assert_eq!(
+            kind_at(&spans, text.find("\"name\"").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("\"{{name}}\"").unwrap()),
+            TokenKind::String
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("{{name}}").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("{{user1}}").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("{{unknown}}").unwrap()),
+            TokenKind::MissingVariable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("-42.5").unwrap()),
+            TokenKind::Number
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("true").unwrap()),
+            TokenKind::Method
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("null").unwrap()),
+            TokenKind::Method
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("123").unwrap()),
+            TokenKind::Plain
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("\"ok\"").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("false").unwrap()),
+            TokenKind::Method
+        );
     }
 
     #[test]
