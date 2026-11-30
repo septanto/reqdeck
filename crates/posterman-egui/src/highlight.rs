@@ -83,6 +83,8 @@ fn spans_to_layout(
 ) -> LayoutJob {
     let palette = Palette::new(dark);
     let mut job = LayoutJob::default();
+    job.text.reserve(text.len());
+    job.sections.reserve(spans.len());
     for span in spans {
         job.append(
             &text[span.range.clone()],
