@@ -5,6 +5,7 @@ use crate::{
 use eframe::egui;
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
+    highlight::ResponseHighlightContext,
     parser::{self, Document, RequestBlock},
 };
 use std::{
@@ -58,6 +59,7 @@ pub struct CardShowContext<'a> {
     pub doc: &'a Document,
     pub raw_cache: &'a mut HighlightCache,
     pub layers: Option<&'a BTreeSet<String>>,
+    pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
     pub cursor_index: &'a mut usize,
     pub focus_editor: &'a mut bool,
     pub any_sending: bool,
@@ -224,6 +226,7 @@ impl CardViewState {
             doc,
             raw_cache,
             layers,
+            cached_responses,
             cursor_index,
             focus_editor,
             any_sending,
@@ -296,7 +299,14 @@ impl CardViewState {
                 .id_salt((root, &buffer.path))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let output = editor::show(ui, buffer, raw_cache, raw_id, layers);
+                    let output = editor::show(
+                        ui,
+                        buffer,
+                        raw_cache,
+                        raw_id,
+                        layers,
+                        Some(cached_responses),
+                    );
                     if let Some(range) = output.cursor_range {
                         *cursor_index = range.primary.index.0;
                     }
@@ -390,6 +400,10 @@ impl CardViewState {
         ui.add_space(4.0);
 
         let known = editor::known_variables(&buffer.text, layers);
+        let response_highlight = ResponseHighlightContext {
+            current_file: &buffer.path,
+            cached_responses,
+        };
         let min_gutter_digits = (buffer.text.bytes().filter(|&b| b == b'\n').count() + 1)
             .to_string()
             .len();
@@ -532,6 +546,7 @@ impl CardViewState {
                                             kind: SyntaxKind::Http,
                                             id: editor_id,
                                             known: known.as_ref(),
+                                            responses: Some(response_highlight),
                                             first_line_number: 1,
                                             desired_rows: line_count.max(2),
                                             min_gutter_digits,
@@ -670,6 +685,46 @@ impl CardViewState {
                                                         toggled = true;
                                                     }
 
+                                                    if let Some(request_id) = &block.request_id {
+                                                        let is_cached = cached_responses.contains(
+                                                            &(
+                                                                buffer.path.clone(),
+                                                                request_id.clone(),
+                                                            ),
+                                                        );
+                                                        let (fg, bg, tip) = if is_cached {
+                                                            (
+                                                                p.success,
+                                                                p.tint(
+                                                                    p.success,
+                                                                    if p.dark { 42 } else { 28 },
+                                                                ),
+                                                                format!(
+                                                                    "Named request @{request_id} · response cached in memory"
+                                                                ),
+                                                            )
+                                                        } else {
+                                                            (
+                                                                p.weak,
+                                                                p.widget,
+                                                                format!(
+                                                                    "Named request @{request_id} · run to cache response"
+                                                                ),
+                                                            )
+                                                        };
+                                                        if theme::clickable_pill(
+                                                            ui,
+                                                            format!("@{request_id}"),
+                                                            fg,
+                                                            bg,
+                                                        )
+                                                        .on_hover_text(tip)
+                                                        .clicked()
+                                                        {
+                                                            toggled = true;
+                                                        }
+                                                    }
+
                                                     match &block.request {
                                                         Ok(req) => {
                                                             if ui
@@ -772,6 +827,7 @@ impl CardViewState {
                                                     kind: SyntaxKind::Http,
                                                     id: editor_id,
                                                     known: known.as_ref(),
+                                                    responses: Some(response_highlight),
                                                     first_line_number: block.body_start_line + 1,
                                                     desired_rows: line_count.max(3),
                                                     min_gutter_digits,
@@ -882,6 +938,13 @@ pub fn block_matches_filter(block: &RequestBlock, filter: &str) -> bool {
     }
     let query = query.to_ascii_lowercase();
     if block.name.to_ascii_lowercase().contains(&query) {
+        return true;
+    }
+    if block
+        .request_id
+        .as_deref()
+        .is_some_and(|id| id.to_ascii_lowercase().contains(&query))
+    {
         return true;
     }
     if let Ok(req) = &block.request

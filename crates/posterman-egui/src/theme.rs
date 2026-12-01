@@ -270,15 +270,39 @@ pub fn pill(
     fg: Color32,
     bg: Color32,
 ) -> egui::Response {
+    pill_with_sense(ui, text, fg, bg, Sense::hover())
+}
+
+/// A small clickable rounded badge used inside clickable card headers.
+pub fn clickable_pill(
+    ui: &mut egui::Ui,
+    text: impl Into<WidgetText>,
+    fg: Color32,
+    bg: Color32,
+) -> egui::Response {
+    pill_with_sense(ui, text, fg, bg, Sense::click())
+}
+
+fn pill_with_sense(
+    ui: &mut egui::Ui,
+    text: impl Into<WidgetText>,
+    fg: Color32,
+    bg: Color32,
+    sense: Sense,
+) -> egui::Response {
     let text: WidgetText = text.into();
+    let label = text.text().to_owned();
     let font = FontId::proportional(11.0);
-    let job = LayoutJob::simple(text.text().to_owned(), font, fg, f32::INFINITY);
+    let job = LayoutJob::simple(label.clone(), font, fg, f32::INFINITY);
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let size = galley.size() + Vec2::new(16.0, 7.0);
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+    let (rect, response) = ui.allocate_exact_size(size, sense);
     ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
     let pos = rect.left_top() + Vec2::new(8.0, (size.y - galley.size().y) / 2.0);
     ui.painter().galley(pos, galley, fg);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), &label)
+    });
     response
 }
 

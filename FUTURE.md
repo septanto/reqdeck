@@ -15,7 +15,7 @@ Follow-up enhancements to the collapsible request cards introduced in Milestone 
 ## Request & Protocol Features
 
 - **cURL import & export**: paste a `curl` command to append a formatted `.http` request block, and copy any request (with or without resolved variables) as a `curl` command.
-- **Request chaining / response capture**: reference values from a prior response (e.g. JSONPath or header extraction) without writing secrets to disk.
+- **Request chaining / response capture (V2)**: file-scoped `# @name` response references (`{{[file.http#]req.response.body.<path>}}`, headers, status, raw body) are implemented; optional follow-ups include auto-running missing dependency requests on demand and richer JSONPath filters.
 - **Authentication helpers**: first-class ergonomic workflows for Bearer tokens, Basic auth, API keys, and OAuth2 token inspection while keeping credentials strictly in `.env.local` or process env.
 - **Multipart & binary request bodies**: support `multipart/form-data` file uploads (`< ./file.bin`) and binary payload references with workspace-containment safety checks.
 - **Configurable HTTP options**: per-request or session toggles for following redirects, custom timeouts, proxy support, and TLS certificate options.

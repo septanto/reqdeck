@@ -1,5 +1,7 @@
 use eframe::egui::{Color32, FontId, Stroke, TextFormat, text::LayoutJob};
-use posterman_core::highlight::{Span, TokenKind, env_spans, http_spans, json_spans};
+use posterman_core::highlight::{
+    ResponseHighlightContext, Span, TokenKind, env_spans, http_spans_with_responses, json_spans,
+};
 use std::collections::BTreeSet;
 
 struct Palette {
@@ -100,8 +102,9 @@ pub fn http_layout(
     font: FontId,
     dark: bool,
     known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
 ) -> LayoutJob {
-    let spans = http_spans(text, known);
+    let spans = http_spans_with_responses(text, known, responses);
     spans_to_layout(text, &spans, &font, dark, true)
 }
 
@@ -132,7 +135,7 @@ mod tests {
     fn maps_spans_to_colors_and_underlines_missing_variables() {
         let text = "# comment\nGET {{known}}/{{missing}}\n";
         let known = BTreeSet::from(["known".into()]);
-        let job = http_layout(text, FontId::monospace(14.0), true, Some(&known));
+        let job = http_layout(text, FontId::monospace(14.0), true, Some(&known), None);
         assert_eq!(job.text, text);
         let palette = Palette::new(true);
         let format_at = |offset: usize| {
@@ -161,7 +164,7 @@ mod tests {
         let env = "KEY=value\n# comment\n";
         let json = r#"{"a":1,"b":"x"}"#;
         let font = FontId::monospace(14.0);
-        assert_eq!(http_layout(http, font.clone(), true, None).text, http);
+        assert_eq!(http_layout(http, font.clone(), true, None, None).text, http);
         assert_eq!(env_layout(env, font.clone(), false, None).text, env);
         assert_eq!(json_layout(json, font, true).text, json);
     }

@@ -1,6 +1,9 @@
 use eframe::egui::{self, FontId, text::LayoutJob};
-use posterman_core::editor::{EditorBuffer, SyntaxKind};
-use std::collections::BTreeSet;
+use posterman_core::{
+    editor::{EditorBuffer, SyntaxKind},
+    highlight::ResponseHighlightContext,
+};
+use std::{collections::BTreeSet, path::PathBuf};
 
 pub struct HighlightCache {
     job: LayoutJob,
@@ -9,6 +12,8 @@ pub struct HighlightCache {
     kind: SyntaxKind,
     known: BTreeSet<String>,
     trust_known: bool,
+    current_file: Option<PathBuf>,
+    cached_responses: BTreeSet<(PathBuf, String)>,
 }
 
 impl Default for HighlightCache {
@@ -20,6 +25,8 @@ impl Default for HighlightCache {
             kind: SyntaxKind::Plain,
             known: BTreeSet::new(),
             trust_known: false,
+            current_file: None,
+            cached_responses: BTreeSet::new(),
         }
     }
 }
@@ -28,6 +35,7 @@ pub struct SliceConfig<'a> {
     pub kind: SyntaxKind,
     pub id: egui::Id,
     pub known: Option<&'a BTreeSet<String>>,
+    pub responses: Option<ResponseHighlightContext<'a>>,
     pub first_line_number: usize,
     pub desired_rows: usize,
     pub min_gutter_digits: usize,
@@ -60,9 +68,14 @@ pub fn show(
     cache: &mut HighlightCache,
     id: egui::Id,
     layers: Option<&BTreeSet<String>>,
+    cached_responses: Option<&BTreeSet<(PathBuf, String)>>,
 ) -> egui::text_edit::TextEditOutput {
     let kind = buffer.syntax_kind();
     let known = known_variables(&buffer.text, layers);
+    let responses = cached_responses.map(|cached_responses| ResponseHighlightContext {
+        current_file: &buffer.path,
+        cached_responses,
+    });
     show_slice(
         ui,
         &mut buffer.text,
@@ -71,6 +84,7 @@ pub fn show(
             kind,
             id,
             known: known.as_ref(),
+            responses,
             first_line_number: 1,
             desired_rows: 30,
             min_gutter_digits: 1,
@@ -104,16 +118,28 @@ pub fn show_slice(
             Some(known) => !cache.trust_known || &cache.known != known,
             None => cache.trust_known,
         };
+        let responses_changed = match config.responses {
+            Some(ctx) => {
+                cache.current_file.as_deref() != Some(ctx.current_file)
+                    || &cache.cached_responses != ctx.cached_responses
+            }
+            None => cache.current_file.is_some() || !cache.cached_responses.is_empty(),
+        };
         if cache.job.text != content
             || cache.font.as_ref() != Some(&font)
             || cache.dark != dark
             || cache.kind != kind
             || known_changed
+            || responses_changed
         {
             cache.job = match kind {
-                SyntaxKind::Http => {
-                    crate::highlight::http_layout(content, font.clone(), dark, config.known)
-                }
+                SyntaxKind::Http => crate::highlight::http_layout(
+                    content,
+                    font.clone(),
+                    dark,
+                    config.known,
+                    config.responses,
+                ),
                 SyntaxKind::Env => {
                     crate::highlight::env_layout(content, font.clone(), dark, config.known)
                 }
@@ -128,6 +154,13 @@ pub fn show_slice(
                 cache.known.clear();
             }
             cache.trust_known = trust_known;
+            if let Some(ctx) = config.responses {
+                cache.current_file = Some(ctx.current_file.to_path_buf());
+                cache.cached_responses.clone_from(ctx.cached_responses);
+            } else {
+                cache.current_file = None;
+                cache.cached_responses.clear();
+            }
         }
         ui.fonts_mut(|fonts| fonts.layout_job(cache.job.clone()))
     };
@@ -183,7 +216,14 @@ mod tests {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let output = show(ui, &mut buffer, &mut cache, egui::Id::new("test"), None);
+                    let output = show(
+                        ui,
+                        &mut buffer,
+                        &mut cache,
+                        egui::Id::new("test"),
+                        None,
+                        None,
+                    );
                     assert_eq!(output.galley.rows.len(), 4);
                 });
             },

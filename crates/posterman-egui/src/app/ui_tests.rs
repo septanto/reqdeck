@@ -959,3 +959,78 @@ fn failed_autosave_blocks_jumping_to_pinned_request_in_another_file() {
             .contains("changed outside")
     );
 }
+
+#[test]
+fn named_request_caches_response_for_cross_file_bearer_token_and_clears_via_popover() {
+    let auth_server =
+        TestServer::start(200, "application/json", r#"{"access_token":"tok-abc-123"}"#).unwrap();
+    let api_server = TestServer::start(200, "application/json", r#"{"ok":true}"#).unwrap();
+    let dir = workspace(&[
+        (
+            "auth/login.http",
+            &format!(
+                "### get token\n# @name getToken\nPOST {}/token\nContent-Type: application/json\n\n{{\"grant\":\"demo\"}}\n",
+                auth_server.url
+            ),
+        ),
+        (
+            "users.http",
+            &format!(
+                "@token = {{{{auth/login.http#getToken.response.body.access_token}}}}\n\n### List users\nGET {}/users\nAuthorization: Bearer {{{{token}}}}\nX-From-Header: {{{{auth/login.http#getToken.response.headers.x-test}}}}\n",
+                api_server.url
+            ),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Sending users.http before getToken runs fails cleanly before any network call.
+    click(&mut h, "users.http");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(4);
+    assert!(
+        h.state()
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("'getToken' in auth/login.http has not been run yet")
+    );
+    assert!(h.query_by_label("Cached (1)").is_none());
+
+    // Run get token in auth/login.http -> response is cached in memory.
+    click(&mut h, "login.http");
+    assert!(h.query_by_label("@getToken").is_some());
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = auth_server.received();
+    assert_eq!(h.state().workspace.cached_responses().len(), 1);
+    assert!(h.query_by_label("Cached (1)").is_some());
+    assert!(h.query_by_label("Cached as @getToken").is_some());
+
+    // Send users.http -> receives Bearer token and response header extracted from getToken.
+    click(&mut h, "users.http");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let received = api_server.received();
+    assert_eq!(received.header("authorization"), Some("Bearer tok-abc-123"));
+    assert_eq!(received.header("x-from-header"), Some("yes"));
+
+    // Open Cached (1) popover and clear all cached responses.
+    click(&mut h, "Cached (1)");
+    assert!(h.query_by_label("auth/login.http#getToken").is_some());
+    click(&mut h, "Clear all");
+    assert!(h.state().workspace.cached_responses().is_empty());
+    assert!(h.query_by_label("Cached (1)").is_none());
+
+    // Sending users.http after clearing fails cleanly again.
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(4);
+    assert!(
+        h.state()
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("'getToken' in auth/login.http has not been run yet")
+    );
+}

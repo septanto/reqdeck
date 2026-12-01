@@ -1,4 +1,7 @@
-use crate::parser::Request;
+use crate::{
+    parser::Request,
+    response_ref::{ResponseCache, ResponseRef},
+};
 use anyhow::{Context, Result, bail};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -226,10 +229,30 @@ impl Variables {
     }
 
     pub fn interpolate(&self, text: &str) -> Result<String> {
-        self.expand(text, &mut Vec::new(), &mut Values::new())
+        self.expand(text, &mut Vec::new(), &mut Values::new(), None)
     }
 
-    fn expand(&self, text: &str, stack: &mut Vec<String>, cache: &mut Values) -> Result<String> {
+    pub fn interpolate_with_responses(
+        &self,
+        text: &str,
+        current_file: &Path,
+        responses: &ResponseCache,
+    ) -> Result<String> {
+        self.expand(
+            text,
+            &mut Vec::new(),
+            &mut Values::new(),
+            Some((current_file, responses)),
+        )
+    }
+
+    fn expand(
+        &self,
+        text: &str,
+        stack: &mut Vec<String>,
+        cache: &mut Values,
+        response_ctx: Option<(&Path, &ResponseCache)>,
+    ) -> Result<String> {
         let mut output = String::new();
         let mut rest = text;
         while let Some(start) = rest.find("{{") {
@@ -239,6 +262,27 @@ impl Variables {
                 bail!("Unclosed variable placeholder");
             };
             let name = placeholder[..end].trim();
+            if let Some(reference) = ResponseRef::parse(name)? {
+                let value = match response_ctx {
+                    Some((current_file, responses)) => {
+                        let target_file = reference.target_file(current_file);
+                        let Some(cached) = responses.get(target_file, &reference.request_id) else {
+                            bail!(
+                                "Request {} has not been run yet",
+                                reference.display_target(current_file)
+                            );
+                        };
+                        reference.extract(cached)?
+                    }
+                    None => {
+                        bail!("Request '{}' has not been run yet", reference.request_id);
+                    }
+                };
+                // Extracted response values are inserted literally and never re-expanded.
+                push_bounded(&mut output, &value)?;
+                rest = &placeholder[end + 2..];
+                continue;
+            }
             if !is_valid_name(name) {
                 bail!("Invalid variable placeholder name");
             }
@@ -257,7 +301,7 @@ impl Variables {
                     .get(name)
                     .with_context(|| format!("Undefined variable: {name}"))?;
                 stack.push(name.into());
-                let expanded = self.expand(value, stack, cache)?;
+                let expanded = self.expand(value, stack, cache, response_ctx)?;
                 stack.pop();
                 cache.insert(name.into(), expanded);
             }
@@ -269,33 +313,43 @@ impl Variables {
     }
 
     pub fn resolve_request(&self, request: Request) -> Result<Request> {
+        self.resolve_request_inner(request, None)
+    }
+
+    pub fn resolve_request_with_responses(
+        &self,
+        request: Request,
+        current_file: &Path,
+        responses: &ResponseCache,
+    ) -> Result<Request> {
+        self.resolve_request_inner(request, Some((current_file, responses)))
+    }
+
+    fn resolve_request_inner(
+        &self,
+        request: Request,
+        response_ctx: Option<(&Path, &ResponseCache)>,
+    ) -> Result<Request> {
+        let interpolate =
+            |text: &str| self.expand(text, &mut Vec::new(), &mut Values::new(), response_ctx);
         Ok(Request {
-            method: self
-                .interpolate(&request.method)
-                .context("Could not resolve request method")?,
-            url: self
-                .interpolate(&request.url)
-                .context("Could not resolve request URL")?,
+            method: interpolate(&request.method).context("Could not resolve request method")?,
+            url: interpolate(&request.url).context("Could not resolve request URL")?,
             version: request.version,
             headers: request
                 .headers
                 .iter()
                 .map(|(name, value)| {
                     Ok((
-                        self.interpolate(name)
-                            .context("Could not resolve header name")?,
-                        self.interpolate(value)
-                            .context("Could not resolve header value")?,
+                        interpolate(name).context("Could not resolve header name")?,
+                        interpolate(value).context("Could not resolve header value")?,
                     ))
                 })
                 .collect::<Result<_>>()?,
             body: request
                 .body
                 .as_deref()
-                .map(|body| {
-                    self.interpolate(body)
-                        .context("Could not resolve request body")
-                })
+                .map(|body| interpolate(body).context("Could not resolve request body"))
                 .transpose()?,
         })
     }
@@ -470,5 +524,98 @@ mod tests {
         let error = format!("{:#}", known_names(dir.path(), None, "").unwrap_err());
         assert!(!error.contains("secret"), "{error}");
         assert!(Variables::load(dir.path(), None, "").is_err());
+    }
+
+    #[test]
+    fn resolves_same_file_and_cross_file_response_refs_lazily_without_reexpanding_secrets() {
+        use crate::response_ref::CachedResponse;
+
+        let vars = Variables::from_layers(
+            values(&[
+                ("token", "{{getToken.response.body.$.access_token}}"),
+                (
+                    "cross",
+                    "{{auth/login.http#getToken.response.body.access_token}}",
+                ),
+                ("injected", "{{evil.response.body.payload}}"),
+                ("wrapped", "Bearer {{injected}}"),
+            ]),
+            Values::new(),
+            values(&[("secret", "do-not-exfiltrate")]),
+            Values::new(),
+        );
+        let mut responses = ResponseCache::default();
+
+        // Lazy: resolving text that doesn't mention {{token}} succeeds before getToken runs.
+        assert_eq!(
+            vars.interpolate_with_responses(
+                "POST http://localhost/token",
+                Path::new("users.http"),
+                &responses
+            )
+            .unwrap(),
+            "POST http://localhost/token"
+        );
+
+        // Uncached request gives a clear actionable error.
+        let missing_err = format!(
+            "{:#}",
+            vars.interpolate_with_responses(
+                "Bearer {{cross}}",
+                Path::new("users.http"),
+                &responses
+            )
+            .unwrap_err()
+        );
+        assert!(
+            missing_err.contains("'getToken' in auth/login.http has not been run yet"),
+            "{missing_err}"
+        );
+
+        // Cache same-file, cross-file, and malicious server responses.
+        responses.insert(
+            PathBuf::from("users.http"),
+            "getToken".into(),
+            CachedResponse {
+                status: 200,
+                headers: vec![("X-Req-Id".into(), "req-99".into())],
+                body: br#"{"access_token":"same-file-jwt"}"#.to_vec(),
+            },
+        );
+        responses.insert(
+            PathBuf::from("auth/login.http"),
+            "getToken".into(),
+            CachedResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"access_token":"cross-file-jwt"}"#.to_vec(),
+            },
+        );
+        responses.insert(
+            PathBuf::from("users.http"),
+            "evil".into(),
+            CachedResponse {
+                status: 200,
+                headers: vec![],
+                body: br#"{"payload":"{{secret}}"}"#.to_vec(),
+            },
+        );
+
+        assert_eq!(
+            vars.interpolate_with_responses(
+                "Bearer {{token}} / {{cross}} / {{getToken.response.headers.x-req-id}}",
+                Path::new("users.http"),
+                &responses
+            )
+            .unwrap(),
+            "Bearer same-file-jwt / cross-file-jwt / req-99"
+        );
+
+        // Server-supplied `{{secret}}` must NEVER be expanded!
+        assert_eq!(
+            vars.interpolate_with_responses("{{wrapped}}", Path::new("users.http"), &responses)
+                .unwrap(),
+            "Bearer {{secret}}"
+        );
     }
 }

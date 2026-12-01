@@ -1,4 +1,14 @@
-use std::{collections::BTreeSet, ops::Range};
+use std::{
+    collections::BTreeSet,
+    ops::Range,
+    path::{Path, PathBuf},
+};
+
+#[derive(Clone, Copy, Debug)]
+pub struct ResponseHighlightContext<'a> {
+    pub current_file: &'a Path,
+    pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
@@ -41,6 +51,7 @@ fn push_placeholder(
     offset: usize,
     text: &str,
     known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
 ) -> usize {
     debug_assert!(text.starts_with("{{"));
     let after = &text[2..];
@@ -56,7 +67,7 @@ fn push_placeholder(
         return text.len();
     };
     let length = 2 + close + 2;
-    let kind = placeholder_kind(known, after[..close].trim());
+    let kind = placeholder_kind(known, responses, after[..close].trim());
     push_span(spans, offset, offset + length, kind);
     length
 }
@@ -67,23 +78,47 @@ fn push_variables(
     mut text: &str,
     base_kind: TokenKind,
     known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
 ) {
     while let Some(start) = text.find("{{") {
         push_span(spans, offset, offset + start, base_kind);
-        let consumed = push_placeholder(spans, offset + start, &text[start..], known);
+        let consumed = push_placeholder(spans, offset + start, &text[start..], known, responses);
         offset += start + consumed;
         text = &text[start + consumed..];
     }
     push_span(spans, offset, offset + text.len(), base_kind);
 }
 
-fn placeholder_kind(known: Option<&BTreeSet<String>>, name: &str) -> TokenKind {
-    let unresolved =
-        !crate::env::is_valid_name(name) || known.is_some_and(|known| !known.contains(name));
-    if unresolved {
-        TokenKind::MissingVariable
-    } else {
-        TokenKind::Variable
+fn placeholder_kind(
+    known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
+    name: &str,
+) -> TokenKind {
+    match crate::response_ref::ResponseRef::parse(name) {
+        Ok(Some(reference)) => match responses {
+            Some(ctx) => {
+                let key = (
+                    reference.target_file(ctx.current_file).to_path_buf(),
+                    reference.request_id,
+                );
+                if ctx.cached_responses.contains(&key) {
+                    TokenKind::Variable
+                } else {
+                    TokenKind::MissingVariable
+                }
+            }
+            None => TokenKind::Variable,
+        },
+        Err(_) => TokenKind::MissingVariable,
+        Ok(None) => {
+            let unresolved = !crate::env::is_valid_name(name)
+                || known.is_some_and(|known| !known.contains(name));
+            if unresolved {
+                TokenKind::MissingVariable
+            } else {
+                TokenKind::Variable
+            }
+        }
     }
 }
 
@@ -92,6 +127,7 @@ fn push_assignment(
     offset: usize,
     line: &str,
     known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
 ) {
     if let Some(equals) = line.find('=') {
         push_span(spans, offset, offset + equals + 1, TokenKind::Header);
@@ -101,10 +137,56 @@ fn push_assignment(
             &line[equals + 1..],
             TokenKind::String,
             known,
+            responses,
         );
     } else {
         push_span(spans, offset, offset + line.len(), TokenKind::Plain);
     }
+}
+
+fn push_name_directive(spans: &mut Vec<Span>, offset: usize, line: &str) -> bool {
+    let Some(parsed) = crate::parser::parse_name_directive(line) else {
+        return false;
+    };
+    let line_without_nl = line.trim_end_matches(['\r', '\n']);
+    let Some(tag_start) = line_without_nl.find("@name") else {
+        return false;
+    };
+    let tag_end = tag_start + "@name".len();
+    push_span(spans, offset, offset + tag_start, TokenKind::Comment);
+    push_span(
+        spans,
+        offset + tag_start,
+        offset + tag_end,
+        TokenKind::Header,
+    );
+    let rest = &line_without_nl[tag_end..];
+    let trimmed_rest = rest.trim_start();
+    let ws_len = rest.len() - trimmed_rest.len();
+    let val_start = tag_end + ws_len;
+    let val_trimmed = trimmed_rest.trim_end();
+    let val_end = val_start + val_trimmed.len();
+    push_span(
+        spans,
+        offset + tag_end,
+        offset + val_start,
+        TokenKind::Plain,
+    );
+    if val_start < val_end {
+        let kind = if parsed.is_ok() {
+            TokenKind::Variable
+        } else {
+            TokenKind::MissingVariable
+        };
+        push_span(spans, offset + val_start, offset + val_end, kind);
+    }
+    push_span(
+        spans,
+        offset + val_end,
+        offset + line.len(),
+        TokenKind::Plain,
+    );
+    true
 }
 
 fn is_json_content_type(value: &str) -> Option<bool> {
@@ -123,6 +205,14 @@ fn is_json_content_type(value: &str) -> Option<bool> {
 }
 
 pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
+    http_spans_with_responses(text, known, None)
+}
+
+pub fn http_spans_with_responses(
+    text: &str,
+    known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
+) -> Vec<Span> {
     enum State {
         Preamble,
         Headers { json_content_type: Option<bool> },
@@ -144,11 +234,15 @@ pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
         } else if !matches!(state, State::Body { .. })
             && (trimmed.starts_with('#') || trimmed.starts_with("//"))
         {
-            push_span(&mut spans, offset, offset + line.len(), TokenKind::Comment);
+            if matches!(state, State::Preamble) && push_name_directive(&mut spans, offset, line) {
+                // Highlighted as `# @name <id>` directive.
+            } else {
+                push_span(&mut spans, offset, offset + line.len(), TokenKind::Comment);
+            }
         } else {
             match &mut state {
                 State::Preamble if trimmed.starts_with('@') => {
-                    push_assignment(&mut spans, offset, line, known)
+                    push_assignment(&mut spans, offset, line, known, responses)
                 }
                 State::Preamble if !trimmed.is_empty() => {
                     let leading = line.len() - trimmed.len();
@@ -160,6 +254,7 @@ pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
                         &line[leading..end],
                         TokenKind::Method,
                         known,
+                        responses,
                     );
                     push_variables(
                         &mut spans,
@@ -167,6 +262,7 @@ pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
                         &line[end..],
                         TokenKind::Url,
                         known,
+                        responses,
                     );
                     state = State::Headers {
                         json_content_type: None,
@@ -178,7 +274,7 @@ pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
                     state = State::Body { is_json };
                 }
                 State::Headers { .. } if trimmed.starts_with(['?', '&']) => {
-                    push_variables(&mut spans, offset, line, TokenKind::Url, known);
+                    push_variables(&mut spans, offset, line, TokenKind::Url, known, responses);
                 }
                 State::Headers { json_content_type } => {
                     if let Some(colon) = line.find(':') {
@@ -191,6 +287,7 @@ pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
                             &line[..colon + 1],
                             TokenKind::Header,
                             known,
+                            responses,
                         );
                         push_variables(
                             &mut spans,
@@ -198,9 +295,17 @@ pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
                             &line[colon + 1..],
                             TokenKind::Plain,
                             known,
+                            responses,
                         );
                     } else {
-                        push_variables(&mut spans, offset, line, TokenKind::Plain, known);
+                        push_variables(
+                            &mut spans,
+                            offset,
+                            line,
+                            TokenKind::Plain,
+                            known,
+                            responses,
+                        );
                     }
                 }
                 State::Body { is_json } => {
@@ -209,13 +314,20 @@ pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
                             Some(!trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']));
                     }
                     if *is_json == Some(true) {
-                        push_json(&mut spans, offset, line, known, true);
+                        push_json(&mut spans, offset, line, known, responses, true);
                     } else {
-                        push_variables(&mut spans, offset, line, TokenKind::Plain, known);
+                        push_variables(
+                            &mut spans,
+                            offset,
+                            line,
+                            TokenKind::Plain,
+                            known,
+                            responses,
+                        );
                     }
                 }
                 State::Preamble => {
-                    push_variables(&mut spans, offset, line, TokenKind::Plain, known)
+                    push_variables(&mut spans, offset, line, TokenKind::Plain, known, responses)
                 }
             }
         }
@@ -242,7 +354,7 @@ pub fn env_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
         if line.trim_start().starts_with('#') || line.trim_start().starts_with("//") {
             push_span(&mut spans, offset, offset + line.len(), TokenKind::Comment);
         } else {
-            push_assignment(&mut spans, offset, line, known);
+            push_assignment(&mut spans, offset, line, known, None);
         }
         offset += line.len();
     }
@@ -253,7 +365,7 @@ pub fn env_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
 /// handled by serde_json. Byte ranges always follow UTF-8 boundaries, including escapes.
 pub fn json_spans(text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
-    push_json(&mut spans, 0, text, None, false);
+    push_json(&mut spans, 0, text, None, None, false);
     spans
 }
 
@@ -316,6 +428,7 @@ fn push_json(
     offset: usize,
     text: &str,
     known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
     allow_variables: bool,
 ) {
     let bytes = text.as_bytes();
@@ -323,7 +436,7 @@ fn push_json(
     while pos < bytes.len() {
         let b = bytes[pos];
         if allow_variables && b == b'{' && bytes.get(pos + 1) == Some(&b'{') {
-            pos += push_placeholder(spans, offset + pos, &text[pos..], known);
+            pos += push_placeholder(spans, offset + pos, &text[pos..], known, responses);
             continue;
         }
         if b == b'"' {
@@ -355,7 +468,7 @@ fn push_json(
                 TokenKind::String
             };
             if has_placeholder {
-                push_variables(spans, offset + pos, &text[pos..end], kind, known);
+                push_variables(spans, offset + pos, &text[pos..end], kind, known, responses);
             } else {
                 push_span(spans, offset + pos, offset + end, kind);
             }
@@ -654,5 +767,63 @@ mod tests {
         assert_full_coverage(json, &json_spans(json));
         assert_full_coverage("plain", &plain_spans("plain"));
         assert!(plain_spans("").is_empty());
+    }
+
+    #[test]
+    fn highlights_name_directives_and_cached_vs_uncached_response_refs() {
+        let text = concat!(
+            "@token = {{auth/login.http#getToken.response.body.access_token}}\n",
+            "@same = {{localReq.response.body.$.id}}\n",
+            "@broken = {{getToken.response.unknown}}\n",
+            "### Get token\n",
+            "# @name getToken\n",
+            "# @name bad name\n",
+            "# @namespace keep-as-comment\n",
+            "GET https://example.test/users\n",
+            "Authorization: Bearer {{token}}\n",
+        );
+        let known = BTreeSet::from(["token".into(), "same".into(), "broken".into()]);
+        let cached = BTreeSet::from([(PathBuf::from("auth/login.http"), "getToken".into())]);
+        let ctx = ResponseHighlightContext {
+            current_file: Path::new("users.http"),
+            cached_responses: &cached,
+        };
+        let spans = http_spans_with_responses(text, Some(&known), Some(ctx));
+        assert_full_coverage(text, &spans);
+        assert_eq!(
+            kind_at(
+                &spans,
+                text.find("{{auth/login.http#getToken.response.body.access_token}}")
+                    .unwrap()
+            ),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(
+                &spans,
+                text.find("{{localReq.response.body.$.id}}").unwrap()
+            ),
+            TokenKind::MissingVariable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("{{getToken.response.unknown}}").unwrap()),
+            TokenKind::MissingVariable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("@name getToken").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("getToken\n").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("bad name").unwrap()),
+            TokenKind::MissingVariable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("@namespace").unwrap()),
+            TokenKind::Comment
+        );
     }
 }

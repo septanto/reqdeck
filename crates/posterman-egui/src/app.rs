@@ -28,6 +28,14 @@ struct RawJump {
     line: usize,
 }
 
+struct InFlightRequest {
+    receiver: mpsc::Receiver<Result<HttpResponse>>,
+    workspace_root: PathBuf,
+    selected_environment: Option<PathBuf>,
+    file_path: PathBuf,
+    request_id: Option<String>,
+}
+
 pub struct PostermanApp {
     workspace: Workspace,
     state: StateStore,
@@ -41,9 +49,10 @@ pub struct PostermanApp {
     discard_on_exit: bool,
     focus_editor: bool,
     pending_raw_jump: Option<RawJump>,
-    http_worker: Option<mpsc::Receiver<Result<HttpResponse>>>,
+    http_worker: Option<InFlightRequest>,
     sending_block: Option<(PathBuf, usize)>,
     response: ResponseView,
+    show_cached: bool,
     finder: Option<FileFinder>,
     file_dialog: Option<FileDialog>,
     import_dialog: Option<ImportDialog>,
@@ -83,6 +92,7 @@ impl PostermanApp {
             http_worker: None,
             sending_block: None,
             response: ResponseView::default(),
+            show_cached: false,
             finder: None,
             file_dialog: None,
             import_dialog: None,
@@ -170,6 +180,7 @@ impl PostermanApp {
         self.workspace.open(path)?;
         self.cards.clear();
         self.pending_raw_jump = None;
+        self.show_cached = false;
         self.finder = None;
         self.file_dialog = None;
         self.import_dialog = None;
@@ -549,17 +560,25 @@ impl PostermanApp {
             Some(index) => self.workspace.prepare_request_by_index(index),
             None => self.workspace.prepare_request(),
         };
-        match prepared.and_then(|(request, name)| {
+        match prepared.and_then(|prepared| {
             self.response.origin = format!(
-                "{origin} · {name} · {} · env: {}",
-                request.method,
+                "{origin} · {} · {} · env: {}",
+                prepared.name,
+                prepared.request.method,
                 self.workspace.environment_label()
             );
             let repaint_ctx = ctx.clone();
-            http::spawn(request, move || repaint_ctx.request_repaint())
+            let receiver = http::spawn(prepared.request, move || repaint_ctx.request_repaint())?;
+            Ok(InFlightRequest {
+                receiver,
+                workspace_root: prepared.workspace_root,
+                selected_environment: prepared.selected_environment,
+                file_path: prepared.file_path,
+                request_id: prepared.request_id,
+            })
         }) {
-            Ok(receiver) => {
-                self.http_worker = Some(receiver);
+            Ok(in_flight) => {
+                self.http_worker = Some(in_flight);
                 self.sending_block = block_index.zip(buffer_path).map(|(idx, path)| (path, idx));
                 self.error = None;
                 self.status = "Sending request…".into();
@@ -574,24 +593,37 @@ impl PostermanApp {
     }
 
     fn poll_http_worker(&mut self) {
-        let Some(receiver) = &self.http_worker else {
+        let Some(in_flight) = &self.http_worker else {
             return;
         };
-        let result = match receiver.try_recv() {
+        let result = match in_flight.receiver.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
             Err(mpsc::TryRecvError::Disconnected) => {
                 Err(anyhow::anyhow!("HTTP worker stopped unexpectedly"))
             }
         };
-        self.status = if result.is_ok() {
-            "Response received"
-        } else {
-            "Request failed · see response pane"
+        let in_flight = self.http_worker.take().unwrap();
+        let mut cached_as = None;
+        if let Ok(response) = &result
+            && let Some(request_id) = in_flight.request_id
+            && self.workspace.record_named_response(
+                &in_flight.workspace_root,
+                in_flight.selected_environment.as_deref(),
+                in_flight.file_path,
+                request_id.clone(),
+                response,
+            )
+        {
+            cached_as = Some(request_id);
         }
-        .into();
+        self.status = match (&result, &cached_as) {
+            (Ok(_), Some(id)) => format!("Response received · cached as @{id}"),
+            (Ok(_), None) => "Response received".into(),
+            (Err(_), _) => "Request failed · see response pane".into(),
+        };
         self.response.finish(result);
-        self.http_worker = None;
+        self.response.cached_as = cached_as;
         self.sending_block = None;
     }
 }
@@ -753,8 +785,34 @@ impl PostermanApp {
                             "File variables → selected environment → .env.local → process environment",
                         );
                     if selected_environment != current_env {
+                        let had_cache = !self.workspace.cached_responses().is_empty();
                         let result = self.workspace.set_environment(selected_environment);
-                        self.report(result, "Environment selected · buffer saved");
+                        if result.is_ok() {
+                            self.show_cached = false;
+                        }
+                        self.report(
+                            result,
+                            if had_cache {
+                                "Environment selected · buffer saved · cached responses cleared"
+                            } else {
+                                "Environment selected · buffer saved"
+                            },
+                        );
+                    }
+                    let cached_count = self.workspace.cached_responses().len();
+                    if cached_count > 0 {
+                        let label = format!("Cached ({cached_count})");
+                        if ui
+                            .selectable_label(self.show_cached, label)
+                            .on_hover_text(
+                                "In-memory cached responses from # @name requests · cleared on env or workspace switch",
+                            )
+                            .clicked()
+                        {
+                            self.show_cached = !self.show_cached;
+                        }
+                    } else {
+                        self.show_cached = false;
                     }
                     let can_send = self.http_worker.is_none()
                         && self.workspace.buffer().is_some_and(|buffer| {
@@ -982,6 +1040,7 @@ impl PostermanApp {
 
         let root = self.workspace.root().map(Path::to_path_buf);
         let layers = self.workspace.env_names().cloned();
+        let cached_keys = self.workspace.cached_responses().keys();
         let env_names_error = self.workspace.env_names_error().map(str::to_owned);
         let mut cursor_index = self.workspace.cursor_index();
         let any_sending = self.http_worker.is_some();
@@ -1086,6 +1145,7 @@ impl PostermanApp {
                                 doc: &doc,
                                 raw_cache: &mut self.highlight,
                                 layers: layers.as_ref(),
+                                cached_responses: &cached_keys,
                                 cursor_index: &mut cursor_index,
                                 focus_editor: &mut self.focus_editor,
                                 any_sending,
@@ -1136,6 +1196,7 @@ impl PostermanApp {
                                     &mut self.highlight,
                                     id,
                                     layers.as_ref(),
+                                    Some(&cached_keys),
                                 );
                                 if let Some((jump_char, jump_line)) = raw_jump {
                                     output.response.request_focus();
@@ -1294,6 +1355,83 @@ impl PostermanApp {
                         }
                     });
                 });
+        }
+        if self.show_cached && !self.workspace.cached_responses().is_empty() && !modal_open {
+            let mut close = ui.input(|input| input.key_pressed(egui::Key::Escape));
+            let mut clear_all = false;
+            let mut remove_entry: Option<(PathBuf, String)> = None;
+            let entries: Vec<(PathBuf, String, u16)> = self
+                .workspace
+                .cached_responses()
+                .iter()
+                .map(|(path, id, response)| (path.to_path_buf(), id.to_owned(), response.status))
+                .collect();
+            egui::Window::new("Cached responses")
+                .collapsible(false)
+                .resizable(false)
+                .frame(crate::theme::modal_frame(&p))
+                .show(&ctx, |ui| {
+                    ui.label(
+                        egui::RichText::new(
+                            "In-memory responses from # @name requests (never saved to disk).",
+                        )
+                        .small()
+                        .color(p.weak),
+                    );
+                    ui.add_space(4.0);
+                    for (path, id, status) in &entries {
+                        ui.horizontal(|ui| {
+                            let color = crate::theme::status_color(*status, &p);
+                            crate::theme::pill(
+                                ui,
+                                status.to_string(),
+                                color,
+                                p.tint(color, if p.dark { 44 } else { 30 }),
+                            );
+                            let label = format!(
+                                "{}#{id}",
+                                posterman_core::response_ref::display_posix_path(path)
+                            );
+                            ui.label(egui::RichText::new(&label).monospace().color(p.text));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .small_button("×")
+                                        .on_hover_text(format!("Remove cached @{id}"))
+                                        .clicked()
+                                    {
+                                        remove_entry = Some((path.clone(), id.clone()));
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(crate::theme::danger(&p, "Clear all")).clicked() {
+                            clear_all = true;
+                        }
+                        if ui.button("Close").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            if clear_all {
+                self.workspace.clear_cached_responses();
+                self.show_cached = false;
+                self.status = "Cached responses cleared".into();
+                ctx.request_repaint();
+            } else if let Some((path, id)) = remove_entry {
+                self.workspace.remove_cached_response(&path, &id);
+                if self.workspace.cached_responses().is_empty() {
+                    self.show_cached = false;
+                }
+                self.status = format!("Removed cached @{id}");
+                ctx.request_repaint();
+            } else if close {
+                self.show_cached = false;
+            }
         }
         self.show_navigation_dialogs(&ctx);
     }

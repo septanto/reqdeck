@@ -3,14 +3,26 @@ use crate::{
     env,
     explorer::{self, Entry},
     file_ops::{self, DirTicket, FileTicket},
+    http::HttpResponse,
     openapi::{ImportPlan, ImportSummary},
     parser,
+    response_ref::{CachedResponse, ResponseCache},
 };
 use anyhow::{Context, Result, bail};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
 };
+
+#[derive(Clone, Debug)]
+pub struct PreparedRequest {
+    pub request: parser::Request,
+    pub name: String,
+    pub request_id: Option<String>,
+    pub file_path: PathBuf,
+    pub workspace_root: PathBuf,
+    pub selected_environment: Option<PathBuf>,
+}
 
 #[derive(Default)]
 pub struct Workspace {
@@ -25,6 +37,9 @@ pub struct Workspace {
     env_names: BTreeSet<String>,
     env_names_ok: bool,
     env_names_error: Option<String>,
+    /// In-memory cache of the latest HTTP response per `(file, @name)` request.
+    /// Cleared on workspace/environment switch and never persisted to disk.
+    cached_responses: ResponseCache,
 }
 
 impl Workspace {
@@ -68,6 +83,39 @@ impl Workspace {
         self.env_names_error.as_deref()
     }
 
+    pub fn cached_responses(&self) -> &ResponseCache {
+        &self.cached_responses
+    }
+
+    /// Store the latest HTTP response for a named (`# @name`) request if and only if
+    /// the workspace root and selected environment still match the snapshot taken at
+    /// send time. Returns `true` when stored.
+    pub fn record_named_response(
+        &mut self,
+        workspace_root: &Path,
+        selected_environment: Option<&Path>,
+        file_path: PathBuf,
+        request_id: String,
+        response: &HttpResponse,
+    ) -> bool {
+        if self.root.as_deref() != Some(workspace_root)
+            || self.selected_environment.as_deref() != selected_environment
+        {
+            return false;
+        }
+        self.cached_responses
+            .insert(file_path, request_id, CachedResponse::from_http(response));
+        true
+    }
+
+    pub fn remove_cached_response(&mut self, file_path: &Path, request_id: &str) -> bool {
+        self.cached_responses.remove(file_path, request_id)
+    }
+
+    pub fn clear_cached_responses(&mut self) {
+        self.cached_responses.clear();
+    }
+
     pub fn open(&mut self, path: &Path) -> Result<()> {
         let root = path.canonicalize().context("Could not open workspace")?;
         if !root.is_dir() {
@@ -82,6 +130,7 @@ impl Workspace {
         self.cursor_index = 0;
         self.environments = environments;
         self.selected_environment = None;
+        self.cached_responses.clear();
         self.reload_env_names()
     }
 
@@ -129,6 +178,9 @@ impl Workspace {
             bail!("Environment is not available; refresh the explorer");
         }
         self.save()?;
+        if self.selected_environment != selected {
+            self.cached_responses.clear();
+        }
         self.selected_environment = selected;
         self.reload_env_names()
     }
@@ -169,7 +221,7 @@ impl Workspace {
             .unwrap_or_else(|| "None".into())
     }
 
-    pub fn prepare_request(&mut self) -> Result<(parser::Request, String)> {
+    pub fn prepare_request(&mut self) -> Result<PreparedRequest> {
         let cursor = self.cursor_index;
         self.prepare_request_with(|text, blocks| {
             let line = parser::cursor_line(text, cursor);
@@ -177,10 +229,7 @@ impl Workspace {
         })
     }
 
-    pub fn prepare_request_by_index(
-        &mut self,
-        block_index: usize,
-    ) -> Result<(parser::Request, String)> {
+    pub fn prepare_request_by_index(&mut self, block_index: usize) -> Result<PreparedRequest> {
         self.prepare_request_with(|_text, blocks| {
             blocks
                 .get(block_index)
@@ -188,7 +237,7 @@ impl Workspace {
         })
     }
 
-    fn prepare_request_with<F>(&mut self, select: F) -> Result<(parser::Request, String)>
+    fn prepare_request_with<F>(&mut self, select: F) -> Result<PreparedRequest>
     where
         F: for<'a> FnOnce(&'a str, &'a [parser::RequestBlock]) -> Result<&'a parser::RequestBlock>,
     {
@@ -209,12 +258,22 @@ impl Workspace {
             .as_ref()
             .map_err(|error| anyhow::anyhow!("{error}"))?
             .clone();
-        let variables = env::Variables::load(
-            self.root.as_ref().unwrap(),
-            self.selected_environment.as_deref(),
-            &buffer.text,
+        let root = self.root.as_ref().unwrap();
+        let variables =
+            env::Variables::load(root, self.selected_environment.as_deref(), &buffer.text)?;
+        let resolved = variables.resolve_request_with_responses(
+            request,
+            &buffer.path,
+            &self.cached_responses,
         )?;
-        Ok((variables.resolve_request(request)?, block.name.clone()))
+        Ok(PreparedRequest {
+            request: resolved,
+            name: block.name.clone(),
+            request_id: block.request_id.clone(),
+            file_path: buffer.path.clone(),
+            workspace_root: root.clone(),
+            selected_environment: self.selected_environment.clone(),
+        })
     }
 
     /// Save before taking a confirmation snapshot; a failed save never opens a
@@ -278,12 +337,16 @@ impl Workspace {
         if active {
             self.buffer.as_mut().unwrap().path = destination.to_path_buf();
         }
+        self.cached_responses.rename_file(&ticket.path, destination);
         if self.selected_environment.as_deref() == Some(ticket.path.as_path()) {
             self.selected_environment = (destination.parent() == Some(Path::new("env"))
                 && destination
                     .extension()
                     .is_some_and(|extension| extension == "env"))
             .then(|| destination.to_path_buf());
+            if self.selected_environment.is_none() {
+                self.cached_responses.clear();
+            }
         }
         Ok(self.refresh_warning("File renamed"))
     }
@@ -307,8 +370,10 @@ impl Workspace {
             self.buffer = None;
             self.cursor_index = 0;
         }
+        self.cached_responses.remove_file(&ticket.path);
         if self.selected_environment.as_deref() == Some(ticket.path.as_path()) {
             self.selected_environment = None;
+            self.cached_responses.clear();
         }
         Ok(self.refresh_warning("File deleted"))
     }
@@ -352,6 +417,7 @@ impl Workspace {
         {
             buffer.path = destination.join(rest);
         }
+        self.cached_responses.rename_dir(&ticket.path, destination);
         if let Some(selected) = self.selected_environment.clone()
             && let Ok(rest) = selected.strip_prefix(&ticket.path)
         {
@@ -361,6 +427,9 @@ impl Workspace {
                     .extension()
                     .is_some_and(|extension| extension == "env"))
             .then_some(new_path);
+            if self.selected_environment.is_none() {
+                self.cached_responses.clear();
+            }
         }
         Ok(self.refresh_warning("Folder renamed"))
     }
@@ -384,12 +453,14 @@ impl Workspace {
             self.buffer = None;
             self.cursor_index = 0;
         }
+        self.cached_responses.remove_dir(&ticket.path);
         if self
             .selected_environment
             .as_ref()
             .is_some_and(|path| path.starts_with(&ticket.path))
         {
             self.selected_environment = None;
+            self.cached_responses.clear();
         }
         Ok(self.refresh_warning("Folder deleted"))
     }
@@ -458,6 +529,7 @@ impl Workspace {
             && self.environments.contains(env_path)
         {
             self.selected_environment = Some(env_path.clone());
+            self.cached_responses.clear();
             let _ = self.reload_env_names();
         }
 
@@ -540,10 +612,10 @@ mod tests {
         let text = "### First\nGET http://localhost/first\n\n### Second\nPOST http://localhost/second\nContent-Type: text/plain\n\nhello\n";
         workspace.buffer.as_mut().unwrap().text = text.into();
         workspace.cursor_index = text.find("POST").unwrap();
-        let (request, name) = workspace.prepare_request().unwrap();
-        assert_eq!(request.method, "POST");
-        assert_eq!(request.body.as_deref(), Some("hello\n"));
-        assert_eq!(name, "Second");
+        let prepared = workspace.prepare_request().unwrap();
+        assert_eq!(prepared.request.method, "POST");
+        assert_eq!(prepared.request.body.as_deref(), Some("hello\n"));
+        assert_eq!(prepared.name, "Second");
         assert_eq!(fs::read_to_string(dir.path().join("a.http")).unwrap(), text);
         assert!(!workspace.buffer.as_ref().unwrap().is_dirty());
     }
@@ -588,10 +660,10 @@ mod tests {
         workspace
             .set_environment(Some(PathBuf::from("env/dev.env")))
             .unwrap();
-        let (request, _) = workspace.prepare_request().unwrap();
-        assert_eq!(request.url, "http://dev/users");
-        assert_eq!(request.headers[0].1, "Bearer private-secret");
-        assert_eq!(request.body.as_deref(), Some("file\n"));
+        let prepared = workspace.prepare_request().unwrap();
+        assert_eq!(prepared.request.url, "http://dev/users");
+        assert_eq!(prepared.request.headers[0].1, "Bearer private-secret");
+        assert_eq!(prepared.request.body.as_deref(), Some("file\n"));
         assert_eq!(
             fs::read_to_string(dir.path().join("a.http")).unwrap(),
             source
@@ -601,7 +673,7 @@ mod tests {
             .set_environment(Some(PathBuf::from("env/prod.env")))
             .unwrap();
         assert_eq!(
-            workspace.prepare_request().unwrap().0.url,
+            workspace.prepare_request().unwrap().request.url,
             "http://prod/users"
         );
         fs::remove_file(dir.path().join("env/prod.env")).unwrap();
@@ -932,11 +1004,11 @@ paths:
         // Cursor sits in the preamble (outside any request block).
         workspace.cursor_index = 0;
 
-        let (req, name) = workspace.prepare_request_by_index(1).unwrap();
-        assert_eq!(name, "Target");
-        assert_eq!(req.method, "POST");
-        assert_eq!(req.url, "http://dev.test/items/42");
-        assert_eq!(req.body.as_deref(), Some("hello\n"));
+        let prepared = workspace.prepare_request_by_index(1).unwrap();
+        assert_eq!(prepared.name, "Target");
+        assert_eq!(prepared.request.method, "POST");
+        assert_eq!(prepared.request.url, "http://dev.test/items/42");
+        assert_eq!(prepared.request.body.as_deref(), Some("hello\n"));
         // Autosaved before returning.
         assert_eq!(
             fs::read_to_string(dir.path().join("a.http")).unwrap(),
@@ -952,5 +1024,118 @@ paths:
         fs::write(dir.path().join("notes.txt"), "GET http://localhost").unwrap();
         workspace.select(Path::new("notes.txt")).unwrap();
         assert!(workspace.prepare_request_by_index(0).is_err());
+    }
+
+    #[test]
+    fn named_response_cache_resolves_cross_file_and_clears_on_env_or_workspace_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::create_dir(dir.path().join("auth")).unwrap();
+        fs::write(dir.path().join("env/dev.env"), "baseUrl=http://dev.test\n").unwrap();
+        fs::write(
+            dir.path().join("env/prod.env"),
+            "baseUrl=http://prod.test\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("auth/login.http"),
+            "### get token\n# @name getToken\nPOST {{baseUrl}}/token\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("users.http"),
+            "@token = {{auth/login.http#getToken.response.body.access_token}}\n\n### List users\nGET {{baseUrl}}/users\nAuthorization: Bearer {{token}}\n",
+        )
+        .unwrap();
+
+        let mut workspace = Workspace::default();
+        workspace.open(dir.path()).unwrap();
+        workspace
+            .set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
+
+        // Before running getToken, users.http fails with a clear message.
+        workspace.select(Path::new("users.http")).unwrap();
+        let err = format!("{:#}", workspace.prepare_request_by_index(0).unwrap_err());
+        assert!(
+            err.contains("'getToken' in auth/login.http has not been run yet"),
+            "{err}"
+        );
+
+        // Prepare getToken and record its response.
+        workspace.select(Path::new("auth/login.http")).unwrap();
+        let login = workspace.prepare_request_by_index(0).unwrap();
+        assert_eq!(login.request_id.as_deref(), Some("getToken"));
+        let fake_response = HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            url: login.request.url.clone(),
+            elapsed: std::time::Duration::ZERO,
+            headers: vec![],
+            body: br#"{"access_token":"dev-jwt-123"}"#.to_vec(),
+            pretty_json: None,
+        };
+        assert!(workspace.record_named_response(
+            &login.workspace_root,
+            login.selected_environment.as_deref(),
+            login.file_path.clone(),
+            login.request_id.clone().unwrap(),
+            &fake_response,
+        ));
+
+        // Now users.http resolves Authorization: Bearer dev-jwt-123.
+        workspace.select(Path::new("users.http")).unwrap();
+        let users = workspace.prepare_request_by_index(0).unwrap();
+        assert_eq!(
+            users.request.headers,
+            [("Authorization".into(), "Bearer dev-jwt-123".into())]
+        );
+
+        // Renaming auth/login.http re-keys the cache entry.
+        let ticket = workspace
+            .prepare_file_action(Path::new("auth/login.http"))
+            .unwrap();
+        workspace
+            .rename_file(&ticket, Path::new("auth/token.http"))
+            .unwrap();
+        assert!(
+            workspace
+                .cached_responses()
+                .contains(Path::new("auth/token.http"), "getToken")
+        );
+
+        // Switching environment clears the cache and rejects stale in-flight responses.
+        workspace
+            .set_environment(Some(PathBuf::from("env/prod.env")))
+            .unwrap();
+        assert!(workspace.cached_responses().is_empty());
+        assert!(!workspace.record_named_response(
+            &login.workspace_root,
+            login.selected_environment.as_deref(),
+            login.file_path.clone(),
+            login.request_id.clone().unwrap(),
+            &fake_response,
+        ));
+        assert!(workspace.cached_responses().is_empty());
+
+        // Switching workspace clears the cache and rejects stale in-flight responses.
+        assert!(workspace.record_named_response(
+            &login.workspace_root,
+            Some(Path::new("env/prod.env")),
+            PathBuf::from("auth/token.http"),
+            "getToken".into(),
+            &fake_response,
+        ));
+        assert_eq!(workspace.cached_responses().len(), 1);
+        let other = tempfile::tempdir().unwrap();
+        workspace.open(other.path()).unwrap();
+        assert!(workspace.cached_responses().is_empty());
+        assert!(!workspace.record_named_response(
+            &login.workspace_root,
+            Some(Path::new("env/prod.env")),
+            PathBuf::from("auth/token.http"),
+            "getToken".into(),
+            &fake_response,
+        ));
     }
 }

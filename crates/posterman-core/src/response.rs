@@ -12,6 +12,7 @@ pub struct ResponseState {
     pub origin: String,
     pub pending: bool,
     pub response: Option<HttpResponse>,
+    pub cached_as: Option<String>,
     pub error: Option<String>,
     pub body_text: String,
     pub binary: bool,
@@ -44,6 +45,7 @@ impl ResponseState {
             }
             Err(error) => {
                 self.response = None;
+                self.cached_as = None;
                 self.body_text.clear();
                 self.binary = false;
                 self.error = Some(format!("{error:#}"));

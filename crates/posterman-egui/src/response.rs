@@ -99,6 +99,14 @@ impl ResponseView {
                             )
                             .truncate(),
                         );
+                        if let Some(request_id) = &self.state.cached_as {
+                            crate::theme::pill(
+                                ui,
+                                format!("Cached as @{request_id}"),
+                                p.accent,
+                                p.tint(p.accent, if p.dark { 40 } else { 26 }),
+                            );
+                        }
                     }
                 });
             });

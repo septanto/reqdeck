@@ -23,6 +23,8 @@ pub struct Preamble {
 #[derive(Debug)]
 pub struct RequestBlock {
     pub name: String,
+    /// Optional `# @name <id>` identifier declared in the block preamble.
+    pub request_id: Option<String>,
     /// Zero-based lines, including the separator and the final cursor position.
     pub lines: Range<usize>,
     /// Byte range of the full block (including its `###` separator line, if any).
@@ -103,10 +105,18 @@ pub fn parse_document(source: &str) -> Document {
         let body_start_line = range.start + usize::from(has_separator);
         let bytes = offsets[range.start]..offsets[range.end];
         let body_bytes = offsets[body_start_line]..offsets[range.end];
-        let request = parse_request(source, &lines, &offsets, body_start_line..range.end)
-            .map_err(|error| format!("Line {}: {error:#}", range.start + 1));
+        let (request_id, request) = match parse_block_request_id(&lines, body_start_line..range.end)
+        {
+            Ok(request_id) => {
+                let request = parse_request(source, &lines, &offsets, body_start_line..range.end)
+                    .map_err(|error| format!("Line {}: {error:#}", range.start + 1));
+                (request_id, request)
+            }
+            Err(error) => (None, Err(error)),
+        };
         blocks.push(RequestBlock {
             name,
+            request_id,
             lines: range,
             bytes,
             body_bytes,
@@ -213,6 +223,55 @@ fn comment(line: &str) -> bool {
 
 fn is_preamble(line: &str) -> bool {
     line.trim().is_empty() || comment(line) || line.trim_start().starts_with('@')
+}
+
+/// Inspect a comment line for `# @name <id>` / `// @name <id>`.
+/// Returns `None` for ordinary comments (including `# @namespace ...`).
+pub fn parse_name_directive(line: &str) -> Option<std::result::Result<&str, String>> {
+    let trimmed = line.trim();
+    if trimmed.starts_with("###") {
+        return None;
+    }
+    let after_comment = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("//"))?
+        .trim_start();
+    let after_tag = after_comment.strip_prefix("@name")?;
+    if !after_tag.is_empty() && !after_tag.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let id = after_tag.trim();
+    if id.is_empty() {
+        return Some(Err("Expected request name after @name".into()));
+    }
+    if !crate::response_ref::is_valid_request_id(id) {
+        return Some(Err(format!("Invalid @name identifier: {id}")));
+    }
+    Some(Ok(id))
+}
+
+fn parse_block_request_id(
+    lines: &[&str],
+    range: Range<usize>,
+) -> std::result::Result<Option<String>, String> {
+    let end = range
+        .clone()
+        .find(|&i| !is_preamble(lines[i]))
+        .unwrap_or(range.end);
+    let mut found: Option<String> = None;
+    for (i, line) in lines.iter().enumerate().take(end).skip(range.start) {
+        if let Some(directive) = parse_name_directive(line) {
+            let id = directive.map_err(|error| format!("Line {}: {error}", i + 1))?;
+            if found.is_some() {
+                return Err(format!(
+                    "Line {}: duplicate @name directive in block",
+                    i + 1
+                ));
+            }
+            found = Some(id.to_owned());
+        }
+    }
+    Ok(found)
 }
 
 const KNOWN_METHODS: &[&str] = &[
@@ -586,5 +645,68 @@ mod tests {
             openapi_style,
             "### List\nGET {{baseUrl}}/pets\n\n### Create pet\nGET {{baseUrl}}/\n"
         );
+    }
+
+    #[test]
+    fn parses_name_directives_in_block_preambles_and_isolates_invalid_ones() {
+        let text = concat!(
+            "### Get token\n",
+            "# @name getToken\n",
+            "# @namespace ignored-comment\n",
+            "POST https://example.test/token\n",
+            "# @name ignored-in-headers\n",
+            "Accept: application/json\n\n",
+            "# @name ignored-in-body\n",
+            "### Slash comment name\n",
+            "// @name list-users_2\n",
+            "GET https://example.test/users\n",
+            "### Invalid name\n",
+            "# @name bad name\n",
+            "GET https://example.test/bad\n",
+            "### Duplicate name\n",
+            "# @name first\n",
+            "# @name second\n",
+            "GET https://example.test/dup\n",
+            "### Still valid\n",
+            "GET https://example.test/ok\n",
+        );
+        let blocks = parse(text);
+        assert_eq!(blocks.len(), 5);
+        assert_eq!(blocks[0].request_id.as_deref(), Some("getToken"));
+        assert!(blocks[0].request.is_ok());
+        assert_eq!(
+            blocks[0].request.as_ref().unwrap().body.as_deref(),
+            Some("# @name ignored-in-body\n")
+        );
+
+        assert_eq!(blocks[1].request_id.as_deref(), Some("list-users_2"));
+        assert!(blocks[1].request.is_ok());
+
+        assert_eq!(blocks[2].request_id, None);
+        assert!(
+            blocks[2]
+                .request
+                .as_ref()
+                .unwrap_err()
+                .contains("Invalid @name")
+        );
+
+        assert_eq!(blocks[3].request_id, None);
+        assert!(
+            blocks[3]
+                .request
+                .as_ref()
+                .unwrap_err()
+                .contains("duplicate @name")
+        );
+
+        assert_eq!(blocks[4].request_id, None);
+        assert!(blocks[4].request.is_ok());
+
+        // Works without a `###` separator too.
+        let bare = parse("# @name solo\nGET https://example.test\n");
+        assert_eq!(bare.len(), 1);
+        assert_eq!(bare[0].request_id.as_deref(), Some("solo"));
+        assert!(bare[0].request.is_ok());
     }
 }

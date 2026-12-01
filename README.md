@@ -296,6 +296,47 @@ environment even if it is changed while the worker is running.
 Substitution never rewrites the editor buffer or saves expanded secrets to `.http`
 files. No variables or selected-environment state are written to a cache.
 
+### Referencing responses from named requests (`# @name`)
+
+To reuse a value returned by another request (such as a Bearer token from a login
+request) without global mutable state, add `# @name <id>` (or `// @name <id>`) in
+the source request's preamble, then bind a file-scoped `@var` (or reference it
+inline):
+
+```http
+### get token (in auth/login.http)
+# @name getToken
+POST {{baseUrl}}/oauth/token
+Content-Type: application/json
+
+{ "client_id": "{{clientId}}", "client_secret": "{{clientSecret}}" }
+```
+
+```http
+# In users.http — file-scoped variable referencing auth/login.http:
+@token = {{auth/login.http#getToken.response.body.access_token}}
+
+# Same-file references omit the file prefix (VS Code REST Client compatible):
+# @token = {{getToken.response.body.$.access_token}}
+
+### List users
+GET {{baseUrl}}/users
+Authorization: Bearer {{token}}
+```
+
+- Supported selectors: `response.body.<path>` / `response.body.$.<path>` (JSON
+  dot keys, `[index]`, and `["quoted-key"]`; strings are unquoted),
+  `response.headers.<Header-Name>` (case-insensitive), `response.body` (raw UTF-8),
+  and `response.status`.
+- Cross-file paths use workspace-relative POSIX paths ending in `.http`.
+- Named responses are cached **in memory only** (never written to disk, bounded to
+  32 entries / 32 MiB) when you run the named request—pinning your `get token`
+  request in the Explorer sidebar gives one-click refresh from any file.
+- Cached responses clear automatically when switching workspaces or environments,
+  or via the **Cached (N)** toolbar popover, and are re-keyed or evicted on file
+  and folder renames/deletes. Extracted response values are inserted literally and
+  are never re-expanded as variable templates.
+
 ## Editor and response polish
 
 `.http` files open in **Cards** view by default (with a **Cards / Raw** toggle in

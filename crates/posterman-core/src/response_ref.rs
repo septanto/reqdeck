@@ -1,0 +1,771 @@
+use crate::http::HttpResponse;
+use anyhow::{Context, Result, bail};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    path::{Path, PathBuf},
+};
+
+pub const MAX_CACHE_ENTRIES: usize = 32;
+pub const MAX_CACHE_TOTAL_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_EXTRACTED_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl CachedResponse {
+    pub fn from_http(response: &HttpResponse) -> Self {
+        Self {
+            status: response.status,
+            headers: response.headers.clone(),
+            body: response.body.clone(),
+        }
+    }
+}
+
+/// Bounded in-memory cache of the latest HTTP response per `(file, @name)` request.
+/// Never persisted to disk.
+#[derive(Clone, Debug, Default)]
+pub struct ResponseCache {
+    entries: BTreeMap<(PathBuf, String), CachedResponse>,
+    order: VecDeque<(PathBuf, String)>,
+    total_bytes: usize,
+}
+
+impl ResponseCache {
+    pub fn insert(&mut self, file: PathBuf, request_id: String, response: CachedResponse) {
+        let key = (file, request_id);
+        let body_len = response.body.len();
+        if let Some(old) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
+            self.order.retain(|existing| existing != &key);
+        }
+        if body_len > MAX_CACHE_TOTAL_BYTES {
+            return;
+        }
+        while self.entries.len() >= MAX_CACHE_ENTRIES
+            || self.total_bytes.saturating_add(body_len) > MAX_CACHE_TOTAL_BYTES
+        {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.entries.remove(&oldest) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
+            }
+        }
+        self.total_bytes = self.total_bytes.saturating_add(body_len);
+        self.order.push_back(key.clone());
+        self.entries.insert(key, response);
+    }
+
+    pub fn get(&self, file: &Path, request_id: &str) -> Option<&CachedResponse> {
+        self.entries
+            .get(&(file.to_path_buf(), request_id.to_owned()))
+    }
+
+    pub fn contains(&self, file: &Path, request_id: &str) -> bool {
+        self.get(file, request_id).is_some()
+    }
+
+    pub fn keys(&self) -> BTreeSet<(PathBuf, String)> {
+        self.entries.keys().cloned().collect()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Path, &str, &CachedResponse)> {
+        self.entries
+            .iter()
+            .map(|((path, id), response)| (path.as_path(), id.as_str(), response))
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn remove(&mut self, file: &Path, request_id: &str) -> bool {
+        let key = (file.to_path_buf(), request_id.to_owned());
+        if let Some(removed) = self.entries.remove(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
+            self.order.retain(|existing| existing != &key);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    pub fn rename_file(&mut self, old_path: &Path, new_path: &Path) {
+        if old_path == new_path {
+            return;
+        }
+        let matching: Vec<(PathBuf, String)> = self
+            .entries
+            .keys()
+            .filter(|(path, _)| path == old_path)
+            .cloned()
+            .collect();
+        for key in matching {
+            if let Some(value) = self.entries.remove(&key) {
+                let new_key = (new_path.to_path_buf(), key.1.clone());
+                self.entries.insert(new_key.clone(), value);
+                for item in &mut self.order {
+                    if *item == key {
+                        *item = new_key.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn remove_file(&mut self, path: &Path) {
+        let matching: Vec<(PathBuf, String)> = self
+            .entries
+            .keys()
+            .filter(|(entry_path, _)| entry_path == path)
+            .cloned()
+            .collect();
+        for key in matching {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
+                self.order.retain(|existing| existing != &key);
+            }
+        }
+    }
+
+    pub fn rename_dir(&mut self, old_dir: &Path, new_dir: &Path) {
+        if old_dir == new_dir {
+            return;
+        }
+        let matching: Vec<(PathBuf, String)> = self
+            .entries
+            .keys()
+            .filter(|(path, _)| path.starts_with(old_dir))
+            .cloned()
+            .collect();
+        for key in matching {
+            if let Ok(rest) = key.0.strip_prefix(old_dir)
+                && let Some(value) = self.entries.remove(&key)
+            {
+                let new_key = (new_dir.join(rest), key.1.clone());
+                self.entries.insert(new_key.clone(), value);
+                for item in &mut self.order {
+                    if *item == key {
+                        *item = new_key.clone();
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn remove_dir(&mut self, dir: &Path) {
+        let matching: Vec<(PathBuf, String)> = self
+            .entries
+            .keys()
+            .filter(|(path, _)| path.starts_with(dir))
+            .cloned()
+            .collect();
+        for key in matching {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
+                self.order.retain(|existing| existing != &key);
+            }
+        }
+    }
+}
+
+/// Request identifier used with `# @name <id>` and `{{<id>.response...}}`.
+/// Disallows dots, spaces, and `#` so `.response.` parsing is unambiguous.
+pub fn is_valid_request_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+        && chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum JsonSegment {
+    Key(String),
+    Index(usize),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResponseSelector {
+    Status,
+    BodyRaw,
+    BodyJson(Vec<JsonSegment>),
+    Header(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResponseRef {
+    pub file: Option<PathBuf>,
+    pub request_id: String,
+    pub selector: ResponseSelector,
+}
+
+impl ResponseRef {
+    /// Parse a placeholder body (trimmed text between `{{` and `}}`) as a response
+    /// reference.
+    ///
+    /// Returns:
+    /// - `Ok(None)` when `expr` is not a response reference (no `.response.` marker).
+    /// - `Ok(Some(ref))` when `expr` is a valid response reference.
+    /// - `Err(_)` when `expr` attempts a response reference with invalid syntax.
+    pub fn parse(expr: &str) -> Result<Option<Self>> {
+        let Some((target, selector_str)) = expr.split_once(".response.") else {
+            if expr.ends_with(".response") {
+                bail!(
+                    "Incomplete response reference: expected .response.body, .response.headers.<name>, or .response.status"
+                );
+            }
+            return Ok(None);
+        };
+
+        let (file, request_id) = if let Some((file_str, id_str)) = target.split_once('#') {
+            let file = parse_workspace_http_path(file_str)?;
+            if !is_valid_request_id(id_str) {
+                bail!("Invalid request name in response reference: {id_str}");
+            }
+            (Some(file), id_str.to_owned())
+        } else {
+            if !is_valid_request_id(target) {
+                bail!("Invalid request name in response reference: {target}");
+            }
+            (None, target.to_owned())
+        };
+
+        let selector = parse_selector(selector_str)?;
+        Ok(Some(Self {
+            file,
+            request_id,
+            selector,
+        }))
+    }
+
+    pub fn target_file<'a>(&'a self, current_file: &'a Path) -> &'a Path {
+        self.file.as_deref().unwrap_or(current_file)
+    }
+
+    pub fn display_target(&self, current_file: &Path) -> String {
+        let file = self.target_file(current_file);
+        format!("'{}' in {}", self.request_id, display_posix_path(file))
+    }
+
+    pub fn extract(&self, response: &CachedResponse) -> Result<String> {
+        let value = match &self.selector {
+            ResponseSelector::Status => response.status.to_string(),
+            ResponseSelector::BodyRaw => {
+                let text = std::str::from_utf8(&response.body).with_context(|| {
+                    format!(
+                        "Response body for '{}' (HTTP {}) is not UTF-8 text",
+                        self.request_id, response.status
+                    )
+                })?;
+                text.to_owned()
+            }
+            ResponseSelector::Header(name) => response
+                .headers
+                .iter()
+                .find(|(header_name, _)| header_name.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.clone())
+                .with_context(|| {
+                    format!(
+                        "Response header '{name}' not found on '{}' (HTTP {})",
+                        self.request_id, response.status
+                    )
+                })?,
+            ResponseSelector::BodyJson(segments) => {
+                let root: Value = serde_json::from_slice(&response.body).with_context(|| {
+                    format!(
+                        "Response body for '{}' (HTTP {}) is not valid JSON",
+                        self.request_id, response.status
+                    )
+                })?;
+                let mut current = &root;
+                for segment in segments {
+                    match segment {
+                        JsonSegment::Key(key) => {
+                            let Some(object) = current.as_object() else {
+                                bail!(
+                                    "Cannot access JSON field '{key}' on non-object value in '{}' (HTTP {})",
+                                    self.request_id,
+                                    response.status
+                                );
+                            };
+                            let Some(next) = object.get(key) else {
+                                bail!(
+                                    "JSON field '{key}' not found on '{}' (HTTP {})",
+                                    self.request_id,
+                                    response.status
+                                );
+                            };
+                            current = next;
+                        }
+                        JsonSegment::Index(index) => {
+                            let Some(array) = current.as_array() else {
+                                bail!(
+                                    "Cannot index [{index}] on non-array value in '{}' (HTTP {})",
+                                    self.request_id,
+                                    response.status
+                                );
+                            };
+                            let Some(next) = array.get(*index) else {
+                                bail!(
+                                    "JSON array index [{index}] out of bounds on '{}' (HTTP {})",
+                                    self.request_id,
+                                    response.status
+                                );
+                            };
+                            current = next;
+                        }
+                    }
+                }
+                match current {
+                    Value::String(s) => s.clone(),
+                    Value::Number(n) => n.to_string(),
+                    Value::Bool(b) => b.to_string(),
+                    Value::Null => {
+                        bail!(
+                            "JSON selector resolved to null on '{}' (HTTP {})",
+                            self.request_id,
+                            response.status
+                        );
+                    }
+                    Value::Array(_) | Value::Object(_) => serde_json::to_string(current)
+                        .context("Could not serialize extracted JSON value")?,
+                }
+            }
+        };
+
+        if value.contains('\0') {
+            bail!(
+                "Extracted value from '{}' cannot contain NUL bytes",
+                self.request_id
+            );
+        }
+        if value.len() > MAX_EXTRACTED_BYTES {
+            bail!(
+                "Extracted value from '{}' exceeds the 8 MiB limit",
+                self.request_id
+            );
+        }
+        Ok(value)
+    }
+}
+
+pub fn display_posix_path(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn parse_workspace_http_path(raw: &str) -> Result<PathBuf> {
+    if raw.is_empty() || raw.starts_with('/') || raw.contains('\\') {
+        bail!("Response reference file path must be a workspace-relative .http path: {raw}");
+    }
+    let mut path = PathBuf::new();
+    for segment in raw.split('/') {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || segment.contains('\0')
+            || segment.contains(':')
+        {
+            bail!("Invalid workspace-relative path in response reference: {raw}");
+        }
+        path.push(segment);
+    }
+    if !path
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("http"))
+    {
+        bail!("Response reference file must be a .http file: {raw}");
+    }
+    Ok(path)
+}
+
+fn parse_selector(selector: &str) -> Result<ResponseSelector> {
+    if selector == "status" {
+        return Ok(ResponseSelector::Status);
+    }
+    if selector == "body" {
+        return Ok(ResponseSelector::BodyRaw);
+    }
+    if let Some(header) = selector.strip_prefix("headers.") {
+        if header.is_empty()
+            || !header
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            bail!("Invalid response header name: {header}");
+        }
+        return Ok(ResponseSelector::Header(header.to_owned()));
+    }
+    if let Some(rest) = selector.strip_prefix("body.") {
+        let rest = if let Some(after_dollar) = rest.strip_prefix('$') {
+            if let Some(after_dot) = after_dollar.strip_prefix('.') {
+                after_dot
+            } else if after_dollar.starts_with('[') {
+                after_dollar
+            } else {
+                bail!("Invalid JSON path selector: {selector}");
+            }
+        } else {
+            rest
+        };
+        let segments = parse_json_path(rest)?;
+        return Ok(ResponseSelector::BodyJson(segments));
+    }
+    if let Some(rest) = selector.strip_prefix("body[") {
+        let bracketed = format!("[{rest}");
+        let segments = parse_json_path(&bracketed)?;
+        return Ok(ResponseSelector::BodyJson(segments));
+    }
+    bail!("Invalid response selector: {selector}");
+}
+
+fn parse_json_path(path: &str) -> Result<Vec<JsonSegment>> {
+    if path.is_empty() {
+        bail!("Empty JSON path in response selector");
+    }
+    let mut segments = Vec::new();
+    let bytes = path.as_bytes();
+    let mut pos = 0;
+
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'.' => {
+                if segments.is_empty() {
+                    bail!("Unexpected leading '.' in JSON path: {path}");
+                }
+                pos += 1;
+                if pos >= bytes.len() {
+                    bail!("Trailing '.' in JSON path: {path}");
+                }
+                if bytes[pos] == b'[' {
+                    bail!("Unexpected '[' after '.' in JSON path: {path}");
+                }
+                let (key, next) = read_bare_key(path, pos)?;
+                segments.push(JsonSegment::Key(key));
+                pos = next;
+            }
+            b'[' => {
+                let (segment, next) = read_bracket_segment(path, pos)?;
+                segments.push(segment);
+                pos = next;
+            }
+            _ if segments.is_empty() => {
+                let (key, next) = read_bare_key(path, pos)?;
+                segments.push(JsonSegment::Key(key));
+                pos = next;
+            }
+            _ => {
+                bail!("Expected '.' or '[' in JSON path: {path}");
+            }
+        }
+    }
+
+    if segments.is_empty() {
+        bail!("Empty JSON path in response selector");
+    }
+    Ok(segments)
+}
+
+fn read_bare_key(path: &str, start: usize) -> Result<(String, usize)> {
+    let mut end = start;
+    let bytes = path.as_bytes();
+    while end < bytes.len() && !matches!(bytes[end], b'.' | b'[') {
+        if matches!(bytes[end], b']' | b'"' | b'\'') || bytes[end].is_ascii_whitespace() {
+            bail!("Invalid character in JSON path: {path}");
+        }
+        end += 1;
+    }
+    if end == start {
+        bail!("Empty field name in JSON path: {path}");
+    }
+    Ok((path[start..end].to_owned(), end))
+}
+
+fn read_bracket_segment(path: &str, start: usize) -> Result<(JsonSegment, usize)> {
+    debug_assert_eq!(path.as_bytes()[start], b'[');
+    let rest = &path[start + 1..];
+    let Some(first) = rest.as_bytes().first().copied() else {
+        bail!("Unclosed '[' in JSON path: {path}");
+    };
+    if first == b'"' || first == b'\'' {
+        let quote = first;
+        let mut key = String::new();
+        let mut chars = rest[1..].char_indices();
+        let mut closed_at = None;
+        while let Some((idx, ch)) = chars.next() {
+            if ch == '\\' {
+                let Some((_, escaped)) = chars.next() else {
+                    bail!("Incomplete escape in JSON path: {path}");
+                };
+                match escaped {
+                    '\\' => key.push('\\'),
+                    '"' => key.push('"'),
+                    '\'' => key.push('\''),
+                    'n' => key.push('\n'),
+                    'r' => key.push('\r'),
+                    't' => key.push('\t'),
+                    _ => bail!("Unsupported escape in JSON path: {path}"),
+                }
+            } else if ch as u32 == quote as u32 {
+                closed_at = Some(1 + idx + 1);
+                break;
+            } else {
+                key.push(ch);
+            }
+        }
+        let Some(after_quote) = closed_at else {
+            bail!("Unclosed quoted key in JSON path: {path}");
+        };
+        if rest.as_bytes().get(after_quote) != Some(&b']') {
+            bail!("Expected ']' after quoted key in JSON path: {path}");
+        }
+        Ok((JsonSegment::Key(key), start + 1 + after_quote + 1))
+    } else {
+        let Some(close) = rest.find(']') else {
+            bail!("Unclosed '[' in JSON path: {path}");
+        };
+        let index_str = &rest[..close];
+        if index_str.is_empty() || !index_str.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("Invalid array index '[{index_str}]' in JSON path: {path}");
+        }
+        let index: usize = index_str
+            .parse()
+            .with_context(|| format!("Array index out of range in JSON path: {path}"))?;
+        Ok((JsonSegment::Index(index), start + 1 + close + 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn json_response(status: u16, body: &str) -> CachedResponse {
+        CachedResponse {
+            status,
+            headers: vec![
+                ("Content-Type".into(), "application/json".into()),
+                ("X-Auth-Token".into(), "hdr-secret-123".into()),
+                ("X-Multi".into(), "first".into()),
+                ("X-Multi".into(), "second".into()),
+            ],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn parses_same_file_and_cross_file_response_refs() {
+        assert_eq!(ResponseRef::parse("baseUrl").unwrap(), None);
+        assert_eq!(ResponseRef::parse("foo.bar").unwrap(), None);
+
+        let same = ResponseRef::parse("getToken.response.body.$.access_token")
+            .unwrap()
+            .unwrap();
+        assert_eq!(same.file, None);
+        assert_eq!(same.request_id, "getToken");
+        assert_eq!(
+            same.selector,
+            ResponseSelector::BodyJson(vec![JsonSegment::Key("access_token".into())])
+        );
+
+        let cross = ResponseRef::parse(
+            "auth/login.http#getToken.response.body.data.items[0][\"access-token\"]",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(cross.file, Some(PathBuf::from("auth/login.http")));
+        assert_eq!(cross.request_id, "getToken");
+        assert_eq!(
+            cross.selector,
+            ResponseSelector::BodyJson(vec![
+                JsonSegment::Key("data".into()),
+                JsonSegment::Key("items".into()),
+                JsonSegment::Index(0),
+                JsonSegment::Key("access-token".into()),
+            ])
+        );
+
+        let root_index = ResponseRef::parse("list.response.body[2].id")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            root_index.selector,
+            ResponseSelector::BodyJson(vec![JsonSegment::Index(2), JsonSegment::Key("id".into()),])
+        );
+
+        let dollar_index = ResponseRef::parse("list.response.body.$[0].id")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            dollar_index.selector,
+            ResponseSelector::BodyJson(vec![JsonSegment::Index(0), JsonSegment::Key("id".into()),])
+        );
+
+        let header = ResponseRef::parse("getToken.response.headers.X-Auth-Token")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            header.selector,
+            ResponseSelector::Header("X-Auth-Token".into())
+        );
+
+        assert_eq!(
+            ResponseRef::parse("getToken.response.body")
+                .unwrap()
+                .unwrap()
+                .selector,
+            ResponseSelector::BodyRaw
+        );
+        assert_eq!(
+            ResponseRef::parse("getToken.response.status")
+                .unwrap()
+                .unwrap()
+                .selector,
+            ResponseSelector::Status
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_paths_names_and_selectors() {
+        for bad in [
+            "getToken.response",
+            "getToken.response.",
+            "getToken.response.unknown",
+            "getToken.response.body.",
+            "getToken.response.body.$.",
+            "getToken.response.body..a",
+            "getToken.response.body.a.",
+            "getToken.response.body[abc]",
+            "getToken.response.body[0",
+            "getToken.response.body[\"unclosed]",
+            "getToken.response.headers.",
+            "getToken.response.headers.Bad Header",
+            "1bad.response.body.token",
+            "bad.name.response.body.token",
+            "../outside.http#getToken.response.body.token",
+            "/abs/login.http#getToken.response.body.token",
+            "auth\\login.http#getToken.response.body.token",
+            "auth/login.txt#getToken.response.body.token",
+            "auth//login.http#getToken.response.body.token",
+            "#getToken.response.body.token",
+        ] {
+            assert!(ResponseRef::parse(bad).is_err(), "expected error for {bad}");
+        }
+    }
+
+    #[test]
+    fn extracts_json_headers_body_and_status_safely() {
+        let resp = json_response(
+            200,
+            r#"{"access_token":"jwt-secret","count":42,"ok":true,"empty":null,"nested":{"items":[{"access-token":"nested-val"}]}}"#,
+        );
+        let extract = |expr: &str| ResponseRef::parse(expr).unwrap().unwrap().extract(&resp);
+        assert_eq!(
+            extract("r.response.body.access_token").unwrap(),
+            "jwt-secret"
+        );
+        assert_eq!(
+            extract("r.response.body.$.access_token").unwrap(),
+            "jwt-secret"
+        );
+        assert_eq!(extract("r.response.body.count").unwrap(), "42");
+        assert_eq!(extract("r.response.body.ok").unwrap(), "true");
+        assert_eq!(
+            extract("r.response.body.nested.items[0][\"access-token\"]").unwrap(),
+            "nested-val"
+        );
+        assert_eq!(
+            extract("r.response.headers.x-auth-token").unwrap(),
+            "hdr-secret-123"
+        );
+        assert_eq!(extract("r.response.headers.X-Multi").unwrap(), "first");
+        assert_eq!(extract("r.response.status").unwrap(), "200");
+        assert!(extract("r.response.body").unwrap().starts_with('{'));
+
+        // Missing, null, out-of-bounds, and binary errors never leak values.
+        let err = format!("{:#}", extract("r.response.body.missing").unwrap_err());
+        assert!(
+            err.contains("missing") && !err.contains("jwt-secret"),
+            "{err}"
+        );
+        assert!(extract("r.response.body.empty").is_err());
+        assert!(extract("r.response.body.nested.items[5]").is_err());
+        assert!(extract("r.response.headers.X-Missing").is_err());
+
+        let binary = CachedResponse {
+            status: 200,
+            headers: vec![],
+            body: vec![0xff, 0x00, 0x01],
+        };
+        assert!(
+            ResponseRef::parse("r.response.body")
+                .unwrap()
+                .unwrap()
+                .extract(&binary)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn cache_evicts_oldest_and_updates_on_file_and_dir_mutations() {
+        let mut cache = ResponseCache::default();
+        cache.insert(
+            PathBuf::from("auth/login.http"),
+            "getToken".into(),
+            json_response(200, r#"{"token":"one"}"#),
+        );
+        cache.insert(
+            PathBuf::from("auth/other.http"),
+            "other".into(),
+            json_response(200, r#"{"token":"two"}"#),
+        );
+        assert_eq!(cache.len(), 2);
+
+        cache.rename_file(Path::new("auth/login.http"), Path::new("auth/token.http"));
+        assert!(!cache.contains(Path::new("auth/login.http"), "getToken"));
+        assert!(cache.contains(Path::new("auth/token.http"), "getToken"));
+
+        cache.rename_dir(Path::new("auth"), Path::new("identity"));
+        assert!(cache.contains(Path::new("identity/token.http"), "getToken"));
+        assert!(cache.contains(Path::new("identity/other.http"), "other"));
+
+        cache.remove_file(Path::new("identity/other.http"));
+        assert_eq!(cache.len(), 1);
+
+        cache.remove_dir(Path::new("identity"));
+        assert!(cache.is_empty());
+
+        // Entry count cap evicts oldest entries.
+        for i in 0..(MAX_CACHE_ENTRIES + 5) {
+            cache.insert(
+                PathBuf::from("a.http"),
+                format!("req_{i}"),
+                json_response(200, "{}"),
+            );
+        }
+        assert_eq!(cache.len(), MAX_CACHE_ENTRIES);
+        assert!(!cache.contains(Path::new("a.http"), "req_0"));
+        assert!(cache.contains(
+            Path::new("a.http"),
+            &format!("req_{}", MAX_CACHE_ENTRIES + 4)
+        ));
+    }
+}
