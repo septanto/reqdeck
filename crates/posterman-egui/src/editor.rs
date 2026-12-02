@@ -184,7 +184,7 @@ pub fn show_slice(
                     egui::Align2::RIGHT_CENTER,
                     (config.first_line_number + index).to_string(),
                     font.clone(),
-                    ui.visuals().weak_text_color(),
+                    ui.visuals().weak_text_color().gamma_multiply(0.5),
                 );
             }
         }

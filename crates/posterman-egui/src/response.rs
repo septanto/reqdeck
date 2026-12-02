@@ -123,27 +123,44 @@ impl ResponseView {
             .on_hover_text(&self.state.origin);
         }
         if let Some(error) = &self.state.error {
-            egui::ScrollArea::vertical()
-                .id_salt("response_error")
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(egui::RichText::new(error.as_str()).color(p.danger))
-                            .selectable(true)
-                            .extend(),
-                    );
-                });
+            ui.add_space(2.0);
+            crate::theme::response_card_frame(&p).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("response_error")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        crate::theme::response_content_frame().show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(error.as_str()).color(p.danger),
+                                )
+                                .selectable(true)
+                                .wrap(),
+                            );
+                        });
+                    });
+            });
             return;
         }
         let Some(response) = &self.state.response else {
-            if !self.state.pending {
-                ui.add_space(6.0);
-                ui.label(
-                    egui::RichText::new(
-                        "Place the cursor in a request and press Ctrl+Enter, or click Send.",
-                    )
-                    .color(p.weak),
-                );
-            }
+            ui.add_space(2.0);
+            crate::theme::response_card_frame(&p).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("response_empty")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        crate::theme::response_content_frame().show(ui, |ui| {
+                            if !self.state.pending {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Place the cursor in a request and press Ctrl+Enter, or click Send.",
+                                    )
+                                    .color(p.weak),
+                                );
+                            }
+                        });
+                    });
+            });
             return;
         };
         let has_pretty = response.pretty_json.is_some();
@@ -170,65 +187,79 @@ impl ResponseView {
         let Some(response) = &self.state.response else {
             return;
         };
-        egui::ScrollArea::both()
-            .id_salt("response_content")
-            .auto_shrink([false, false])
-            .show(ui, |ui| match self.state.tab {
-                ResponseTab::Body => {
-                    if self.state.binary {
-                        ui.label(
-                            egui::RichText::new(
-                                "Binary/non-UTF-8 body · hex preview (first 4096 bytes)",
-                            )
-                            .small()
-                            .color(p.weak),
-                        );
-                    }
-                    if let Some(pretty) = response.pretty_json.as_ref().filter(|_| !self.state.raw)
-                    {
-                        let font = egui::TextStyle::Monospace.resolve(ui.style());
-                        let dark = ui.visuals().dark_mode;
-                        if self
-                            .json_job
-                            .as_ref()
-                            .is_none_or(|(cached_font, cached_dark, job)| {
-                                cached_font != &font || *cached_dark != dark || job.text != *pretty
-                            })
-                        {
-                            self.json_job = Some((
-                                font.clone(),
-                                dark,
-                                crate::highlight::json_layout(pretty, font, dark),
-                            ));
+        crate::theme::response_card_frame(&p).show(ui, |ui| {
+            egui::ScrollArea::both()
+                .id_salt("response_content")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    crate::theme::response_content_frame().show(ui, |ui| match self.state.tab {
+                        ResponseTab::Body => {
+                            if self.state.binary {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "Binary/non-UTF-8 body · hex preview (first 4096 bytes)",
+                                    )
+                                    .small()
+                                    .color(p.weak),
+                                );
+                            }
+                            if let Some(pretty) =
+                                response.pretty_json.as_ref().filter(|_| !self.state.raw)
+                            {
+                                let font = egui::TextStyle::Monospace.resolve(ui.style());
+                                let dark = ui.visuals().dark_mode;
+                                if self.json_job.as_ref().is_none_or(
+                                    |(cached_font, cached_dark, job)| {
+                                        cached_font != &font
+                                            || *cached_dark != dark
+                                            || job.text != *pretty
+                                    },
+                                ) {
+                                    self.json_job = Some((
+                                        font.clone(),
+                                        dark,
+                                        crate::highlight::json_layout(pretty, font, dark),
+                                    ));
+                                }
+                                ui.add(
+                                    egui::Label::new(self.json_job.as_ref().unwrap().2.clone())
+                                        .selectable(true)
+                                        .extend(),
+                                );
+                            } else if self.state.body_text.is_empty() {
+                                ui.label(egui::RichText::new("Empty body").color(p.weak));
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(self.state.body_text.as_str())
+                                            .monospace(),
+                                    )
+                                    .selectable(true)
+                                    .extend(),
+                                );
+                            }
                         }
-                        ui.add(
-                            egui::Label::new(self.json_job.as_ref().unwrap().2.clone())
+                        ResponseTab::Headers => {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!("URL: {}", response.url))
+                                        .monospace(),
+                                )
                                 .selectable(true)
                                 .extend(),
-                        );
-                    } else if self.state.body_text.is_empty() {
-                        ui.label(egui::RichText::new("Empty body").color(p.weak));
-                    } else {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(self.state.body_text.as_str()).monospace(),
-                            )
-                            .selectable(true)
-                            .extend(),
-                        );
-                    }
-                }
-                ResponseTab::Headers => {
-                    ui.label(egui::RichText::new(format!("URL: {}", response.url)).monospace());
-                    for (name, value) in &response.headers {
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!("{name}: {value}")).monospace(),
-                            )
-                            .selectable(true),
-                        );
-                    }
-                }
-            });
+                            );
+                            for (name, value) in &response.headers {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("{name}: {value}")).monospace(),
+                                    )
+                                    .selectable(true)
+                                    .extend(),
+                                );
+                            }
+                        }
+                    });
+                });
+        });
     }
 }

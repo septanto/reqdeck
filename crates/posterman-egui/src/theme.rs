@@ -229,6 +229,22 @@ pub fn preamble_frame(p: &Palette) -> egui::Frame {
         .stroke(Stroke::new(1.0, p.border))
 }
 
+/// Outer bordered, recessed card frame for the response output area.
+/// Pairs with [`response_content_frame`] inside its [`egui::ScrollArea`] so
+/// content has full card padding while scrollbars sit flush with the card edge.
+pub fn response_card_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.text_edit)
+        .corner_radius(8)
+        .inner_margin(Margin::same(2))
+        .stroke(Stroke::new(1.0, p.border))
+}
+
+/// Inner content padding inside the response card's [`egui::ScrollArea`].
+pub fn response_content_frame() -> egui::Frame {
+    egui::Frame::new().inner_margin(Margin::symmetric(10, 8))
+}
+
 pub fn modal_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.window)

@@ -1034,3 +1034,93 @@ fn named_request_caches_response_for_cross_file_bearer_token_and_clears_via_popo
             .contains("'getToken' in auth/login.http has not been run yet")
     );
 }
+
+#[test]
+fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
+    let server = TestServer::start(200, "application/json", r#"{"hello":"world"}"#).unwrap();
+    let dir = workspace(&[
+        ("ok.http", &format!("### Greet\nGET {}/greet\n", server.url)),
+        ("bad.http", "### Missing\nGET {{missing}}/greet\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Idle state: placeholder sits inside the padded response card relative to the panel header.
+    let header_rect = h.get_by_label("RESPONSE").rect();
+    let idle_rect = h
+        .get_by_label("Place the cursor in a request and press Ctrl+Enter, or click Send.")
+        .rect();
+    assert!(
+        idle_rect.min.x >= header_rect.min.x + 12.0,
+        "idle text should have horizontal card padding: header={header_rect:?}, idle={idle_rect:?}"
+    );
+    assert!(
+        idle_rect.min.y >= header_rect.max.y + 10.0,
+        "idle text should have vertical card padding: header={header_rect:?}, idle={idle_rect:?}"
+    );
+
+    // Error state: error text sits inside the padded response card.
+    click(&mut h, "bad.http");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(4);
+    let err_text = h.state().response.error.clone().expect("response error");
+    let header_rect = h.get_by_label("RESPONSE").rect();
+    let err_rect = h
+        .get_all_by_label(&err_text)
+        .map(|node| node.rect())
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("response error label");
+    assert!(
+        err_rect.min.x >= header_rect.min.x + 12.0,
+        "error text should have horizontal card padding: header={header_rect:?}, err={err_rect:?}"
+    );
+    assert!(
+        err_rect.min.y >= header_rect.max.y + 10.0,
+        "error text should have vertical card padding: header={header_rect:?}, err={err_rect:?}"
+    );
+
+    // Response Body & Headers tabs in both Horizontal and Vertical split.
+    click(&mut h, "ok.http");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    for split_label in [None, Some("Vertical")] {
+        if let Some(label) = split_label {
+            click(&mut h, label);
+        }
+        click(&mut h, "Body");
+        let header_rect = h.get_by_label("RESPONSE").rect();
+        let body_tab_rect = h.get_by_label("Body").rect();
+        let pretty = h
+            .state()
+            .response
+            .response
+            .as_ref()
+            .unwrap()
+            .pretty_json
+            .clone()
+            .unwrap();
+        let body_rect = h.get_by_label(&pretty).rect();
+        assert!(
+            body_rect.min.x >= header_rect.min.x + 12.0,
+            "body should have horizontal card padding ({split_label:?}): header={header_rect:?}, body={body_rect:?}"
+        );
+        assert!(
+            body_rect.min.y >= body_tab_rect.max.y + 10.0,
+            "body should have vertical card padding ({split_label:?}): tab={body_tab_rect:?}, body={body_rect:?}"
+        );
+
+        click(&mut h, "Headers");
+        let headers_tab_rect = h.get_by_label("Headers").rect();
+        let url_label = format!("URL: {}", h.state().response.response.as_ref().unwrap().url);
+        let url_rect = h.get_by_label(&url_label).rect();
+        assert!(
+            url_rect.min.x >= header_rect.min.x + 12.0,
+            "headers should have horizontal card padding ({split_label:?}): header={header_rect:?}, url={url_rect:?}"
+        );
+        assert!(
+            url_rect.min.y >= headers_tab_rect.max.y + 10.0,
+            "headers should have vertical card padding ({split_label:?}): tab={headers_tab_rect:?}, url={url_rect:?}"
+        );
+    }
+}
