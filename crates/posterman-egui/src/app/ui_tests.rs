@@ -1124,3 +1124,113 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
         );
     }
 }
+
+#[test]
+fn card_title_inline_rename_via_double_click_context_menu_escape_and_pin_sync() {
+    let dir = workspace(&[
+        (
+            "graphql.http",
+            "### Get user\nPOST https://api.test/graphql\n\n### List users\nPOST https://api.test/graphql\n",
+        ),
+        ("bare.http", "GET https://api.test/health\n"),
+    ]);
+    let root = dir.path().to_path_buf();
+    let mut h = Harness::builder()
+        .with_size([1000.0, 700.0])
+        .with_step_dt(1.0 / 60.0)
+        .with_max_steps(60)
+        .build_eframe(move |_| PostermanApp::new(Some(root)));
+    h.run_steps(3);
+    click(&mut h, "graphql.http");
+
+    // Pin the second card (shares method+URL with card 0).
+    let mut pin_buttons: Vec<_> = h.get_all_by_label("Pin").collect();
+    pin_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    pin_buttons[1].click();
+    h.run_steps(3);
+    assert_eq!(h.state().state.pins()[0].name, "List users");
+
+    // Rename card 1 via right-click context menu on the card title, then Escape to cancel.
+    let mut card_titles: Vec<_> = h.get_all_by_label("List users").collect();
+    card_titles.sort_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x));
+    // Rightmost "List users" is the card header (leftmost is the sidebar pin).
+    card_titles.last().unwrap().click_secondary();
+    h.run_steps(3);
+    click(&mut h, "Rename");
+    h.event(egui::Event::Text("Should cancel".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(
+        !h.state().workspace.buffer().unwrap().is_dirty(),
+        "canceling inline rename with Escape must not dirty the buffer"
+    );
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text
+            .contains("### List users\n")
+    );
+
+    // Rename card 1 again via context menu and commit with Enter.
+    let mut card_titles: Vec<_> = h.get_all_by_label("List users").collect();
+    card_titles.sort_by(|a, b| a.rect().min.x.total_cmp(&b.rect().min.x));
+    card_titles.last().unwrap().click_secondary();
+    h.run_steps(3);
+    click(&mut h, "Rename");
+    h.event(egui::Event::Text("All users".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text,
+        "### Get user\nPOST https://api.test/graphql\n\n### All users\nPOST https://api.test/graphql\n"
+    );
+    assert_eq!(
+        h.state().state.pins()[0].name,
+        "All users",
+        "pinned request name should sync immediately on inline rename"
+    );
+    // Card remains collapsed after context-menu rename.
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
+
+    // Switch to bare.http: graphql.http autosaves with the renamed heading.
+    click(&mut h, "bare.http");
+    assert_eq!(
+        fs::read_to_string(dir.path().join("graphql.http")).unwrap(),
+        "### Get user\nPOST https://api.test/graphql\n\n### All users\nPOST https://api.test/graphql\n"
+    );
+
+    // bare.http starts without `###` (rendered as "Unnamed request") and opens expanded.
+    assert!(h.query_by_label("Unnamed request").is_some());
+    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+
+    // Double-click "Unnamed request" to enter inline rename, type a title, and switch to Raw
+    // view to verify mid-rename commit and `### ` insertion.
+    h.get_by_label("Unnamed request").click();
+    h.run_steps(1);
+    h.get_by_label("Unnamed request").click();
+    h.run_steps(3);
+    assert_eq!(
+        h.query_all_by_role(Role::TextInput).count(),
+        2,
+        "double-clicking title should open inline rename TextEdit (filter + rename)"
+    );
+    // Card stays expanded after double-click.
+    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+    h.event(egui::Event::Text("Health check".into()));
+    h.run_steps(2);
+    click(&mut h, "Raw");
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text,
+        "### Health check\nGET https://api.test/health\n"
+    );
+
+    // Switch back to Cards and verify the new title label renders cleanly.
+    click(&mut h, "Cards");
+    assert!(h.query_by_label("Health check").is_some());
+    assert!(h.query_by_label("Unnamed request").is_none());
+}

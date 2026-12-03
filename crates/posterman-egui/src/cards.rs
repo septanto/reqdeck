@@ -32,6 +32,14 @@ pub struct FileCardState {
     pub raw_fallback: bool,
 }
 
+struct RenameState {
+    path: PathBuf,
+    block_index: usize,
+    draft: String,
+    initial: String,
+    needs_focus: bool,
+}
+
 #[derive(Default)]
 pub struct CardViewState {
     pub mode: EditorViewMode,
@@ -40,6 +48,7 @@ pub struct CardViewState {
     cached_file: Option<(Option<PathBuf>, PathBuf)>,
     pending_focus_block: Option<usize>,
     pending_scroll_block: Option<usize>,
+    renaming: Option<RenameState>,
 }
 
 pub enum CardAction {
@@ -51,6 +60,7 @@ pub enum CardAction {
 pub struct CardShowOutput {
     pub action: Option<CardAction>,
     pub blocks_inserted: Option<(usize, usize)>,
+    pub renamed_block: Option<usize>,
 }
 
 pub struct CardShowContext<'a> {
@@ -80,6 +90,7 @@ impl CardViewState {
         self.cached_file = None;
         self.pending_focus_block = None;
         self.pending_scroll_block = None;
+        self.renaming = None;
     }
 
     pub fn on_file_opened(&mut self, path: &Path) {
@@ -88,6 +99,7 @@ impl CardViewState {
         }
         self.pending_focus_block = None;
         self.pending_scroll_block = None;
+        self.renaming = None;
     }
 
     pub fn jump_to_block(&mut self, path: &Path, block_index: usize, block: &RequestBlock) {
@@ -101,11 +113,15 @@ impl CardViewState {
         state.active_block = Some(block_index);
         self.pending_focus_block = None;
         self.pending_scroll_block = Some(block_index);
+        self.renaming = None;
     }
 
     pub fn on_file_renamed(&mut self, old: &Path, new: &Path) {
         if let Some(state) = self.per_file.remove(old) {
             self.per_file.insert(new.to_path_buf(), state);
+        }
+        if self.renaming.as_ref().is_some_and(|r| r.path == old) {
+            self.renaming = None;
         }
         if self
             .cached_file
@@ -131,6 +147,13 @@ impl CardViewState {
             self.per_file.insert(key, value);
         }
         if self
+            .renaming
+            .as_ref()
+            .is_some_and(|r| r.path.starts_with(old))
+        {
+            self.renaming = None;
+        }
+        if self
             .cached_file
             .as_ref()
             .is_some_and(|(_, path)| path.starts_with(old))
@@ -142,6 +165,9 @@ impl CardViewState {
 
     pub fn on_file_deleted(&mut self, path: &Path) {
         self.per_file.remove(path);
+        if self.renaming.as_ref().is_some_and(|r| r.path == path) {
+            self.renaming = None;
+        }
         if self
             .cached_file
             .as_ref()
@@ -155,6 +181,13 @@ impl CardViewState {
     pub fn on_dir_deleted(&mut self, path: &Path) {
         self.per_file.retain(|key, _| !key.starts_with(path));
         if self
+            .renaming
+            .as_ref()
+            .is_some_and(|r| r.path.starts_with(path))
+        {
+            self.renaming = None;
+        }
+        if self
             .cached_file
             .as_ref()
             .is_some_and(|(_, cached)| cached.starts_with(path))
@@ -162,6 +195,18 @@ impl CardViewState {
             self.caches.clear();
             self.cached_file = None;
         }
+    }
+
+    /// Commit any active inline title rename for `path` into `text`, returning the renamed block
+    /// index if `text` changed.
+    pub fn commit_active_rename(&mut self, path: &Path, text: &mut String) -> Option<usize> {
+        let state = self.renaming.take()?;
+        if state.path != path || state.draft == state.initial {
+            return None;
+        }
+        let doc = parser::parse_document(text);
+        let block = doc.blocks.get(state.block_index)?;
+        parser::rename_block(text, block, &state.draft).then_some(state.block_index)
     }
 
     pub fn active_block(&self, path: &Path) -> Option<usize> {
@@ -273,6 +318,7 @@ impl CardViewState {
         }
 
         if file_state.raw_fallback {
+            self.renaming = None;
             let mut append_clicked = false;
             ui.horizontal(|ui| {
                 if doc.blocks.is_empty() {
@@ -349,8 +395,19 @@ impl CardViewState {
             })
             .collect();
 
+        if self.renaming.as_ref().is_some_and(|r| {
+            r.path != buffer.path
+                || r.block_index >= doc.blocks.len()
+                || !matching.contains(&r.block_index)
+        }) {
+            self.renaming = None;
+        }
+
         let mut pending_edit: Option<PendingEdit> = None;
         let mut action: Option<CardAction> = None;
+        let mut start_rename: Option<usize> = None;
+        let mut commit_rename = false;
+        let mut cancel_rename = false;
 
         // Card action bar (wraps cleanly in narrow vertical-split panes).
         let bar_width = ui.available_width();
@@ -423,6 +480,7 @@ impl CardViewState {
         let pending_focus_block = &mut self.pending_focus_block;
         let pending_scroll_block = &mut self.pending_scroll_block;
         let caches = &mut self.caches;
+        let renaming = &mut self.renaming;
 
         egui::ScrollArea::vertical()
             .id_salt(("cards_vscroll", root, &buffer.path))
@@ -593,6 +651,9 @@ impl CardViewState {
                         let is_active = file_state.active_block == Some(index);
                         let is_sending = sending_block == Some(index);
                         let is_pinned = pinned_blocks.contains(&index);
+                        let is_renaming = renaming
+                            .as_ref()
+                            .is_some_and(|r| r.block_index == index);
 
                         let card_resp = theme::card_frame(&p, is_active)
                             .show(ui, |ui| {
@@ -636,53 +697,135 @@ impl CardViewState {
                                                 |ui| {
                                                     let chevron =
                                                         if is_expanded { "▾" } else { "▸" };
-                                                    if ui
-                                                        .add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(chevron)
-                                                                    .color(p.weak),
-                                                            )
-                                                            .sense(egui::Sense::click()),
+                                                    let chevron_resp = ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(chevron)
+                                                                .color(p.weak),
                                                         )
-                                                        .clicked()
-                                                    {
+                                                        .sense(egui::Sense::click()),
+                                                    );
+                                                    if chevron_resp.clicked() {
                                                         toggled = true;
                                                     }
+                                                    attach_card_context_menu(
+                                                        &chevron_resp,
+                                                        index,
+                                                        is_expanded,
+                                                        &mut toggled,
+                                                        &mut start_rename,
+                                                    );
 
-                                                    match &block.request {
-                                                        Ok(req) => {
-                                                            if theme::method_pill(
-                                                                ui,
-                                                                &req.method,
-                                                                &p,
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                toggled = true;
-                                                            }
-                                                        }
-                                                        Err(err) => {
-                                                            if theme::error_pill(ui, &p)
-                                                                .on_hover_text(err)
-                                                                .clicked()
-                                                            {
-                                                                toggled = true;
-                                                            }
-                                                        }
+                                                    let pill_resp = match &block.request {
+                                                        Ok(req) => theme::method_pill(
+                                                            ui,
+                                                            &req.method,
+                                                            &p,
+                                                        ),
+                                                        Err(err) => theme::error_pill(ui, &p)
+                                                            .on_hover_text(err),
+                                                    };
+                                                    if pill_resp.clicked() {
+                                                        toggled = true;
                                                     }
+                                                    attach_card_context_menu(
+                                                        &pill_resp,
+                                                        index,
+                                                        is_expanded,
+                                                        &mut toggled,
+                                                        &mut start_rename,
+                                                    );
 
-                                                    if ui
-                                                        .add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(&block.name)
+                                                    if is_renaming {
+                                                        if let Some(rename) = renaming.as_mut() {
+                                                            let rename_id = egui::Id::new((
+                                                                "card_rename",
+                                                                root,
+                                                                &buffer.path,
+                                                                index,
+                                                            ));
+                                                            let escape_pressed = ui.input(|i| {
+                                                                i.key_pressed(egui::Key::Escape)
+                                                            });
+                                                            let enter_pressed = ui.input(|i| {
+                                                                i.key_pressed(egui::Key::Enter)
+                                                            });
+                                                            let max_width =
+                                                                ui.available_width().max(80.0);
+                                                            let desired_width = (max_width * 0.6)
+                                                                .clamp(140.0, 260.0)
+                                                                .min(max_width);
+                                                            let mut output =
+                                                                egui::TextEdit::singleline(
+                                                                    &mut rename.draft,
+                                                                )
+                                                                .id(rename_id)
+                                                                .hint_text("Request title…")
+                                                                .desired_width(desired_width)
+                                                                .show(ui);
+                                                            let just_focused = rename.needs_focus;
+                                                            if rename.needs_focus {
+                                                                output.response.request_focus();
+                                                                let len =
+                                                                    rename.draft.chars().count();
+                                                                output
+                                                                    .state
+                                                                    .cursor
+                                                                    .set_char_range(Some(
+                                                                        egui::text::CCursorRange::two(
+                                                                            egui::text::CCursor::new(0),
+                                                                            egui::text::CCursor::new(len),
+                                                                        ),
+                                                                    ));
+                                                                output.state.store(
+                                                                    ui.ctx(),
+                                                                    output.response.id,
+                                                                );
+                                                                rename.needs_focus = false;
+                                                            }
+                                                            if !just_focused {
+                                                                if escape_pressed {
+                                                                    cancel_rename = true;
+                                                                } else if output
+                                                                    .response
+                                                                    .lost_focus()
+                                                                    || (output.response.has_focus()
+                                                                        && enter_pressed)
+                                                                {
+                                                                    commit_rename = true;
+                                                                }
+                                                            }
+                                                        }
+                                                    } else {
+                                                        let title_resp = ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(
+                                                                        &block.name,
+                                                                    )
                                                                     .strong()
                                                                     .color(p.text),
+                                                                )
+                                                                .sense(egui::Sense::click()),
                                                             )
-                                                            .sense(egui::Sense::click()),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        toggled = true;
+                                                            .on_hover_text(
+                                                                "Double-click to rename",
+                                                            );
+                                                        if title_resp.double_clicked()
+                                                            || title_resp.triple_clicked()
+                                                        {
+                                                            // Revert the expand/collapse toggle triggered by the first click.
+                                                            toggled = true;
+                                                            start_rename = Some(index);
+                                                        } else if title_resp.clicked() {
+                                                            toggled = true;
+                                                        }
+                                                        attach_card_context_menu(
+                                                            &title_resp,
+                                                            index,
+                                                            is_expanded,
+                                                            &mut toggled,
+                                                            &mut start_rename,
+                                                        );
                                                     }
 
                                                     if let Some(request_id) = &block.request_id {
@@ -712,72 +855,80 @@ impl CardViewState {
                                                                 ),
                                                             )
                                                         };
-                                                        if theme::clickable_pill(
+                                                        let id_resp = theme::clickable_pill(
                                                             ui,
                                                             format!("@{request_id}"),
                                                             fg,
                                                             bg,
                                                         )
-                                                        .on_hover_text(tip)
-                                                        .clicked()
-                                                        {
+                                                        .on_hover_text(tip);
+                                                        if id_resp.clicked() {
                                                             toggled = true;
                                                         }
+                                                        attach_card_context_menu(
+                                                            &id_resp,
+                                                            index,
+                                                            is_expanded,
+                                                            &mut toggled,
+                                                            &mut start_rename,
+                                                        );
                                                     }
 
-                                                    match &block.request {
-                                                        Ok(req) => {
-                                                            if ui
-                                                                .add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(
-                                                                            &req.url,
-                                                                        )
+                                                    let url_resp = match &block.request {
+                                                        Ok(req) => ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&req.url)
                                                                         .monospace()
                                                                         .small()
                                                                         .color(p.weak),
-                                                                    )
-                                                                    .truncate()
-                                                                    .sense(egui::Sense::click()),
                                                                 )
-                                                                .on_hover_text(&req.url)
-                                                                .clicked()
-                                                            {
-                                                                toggled = true;
-                                                            }
-                                                        }
-                                                        Err(err) => {
-                                                            if ui
-                                                                .add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(err)
-                                                                            .small()
-                                                                            .color(p.danger),
-                                                                    )
-                                                                    .truncate()
-                                                                    .sense(egui::Sense::click()),
+                                                                .truncate()
+                                                                .sense(egui::Sense::click()),
+                                                            )
+                                                            .on_hover_text(&req.url),
+                                                        Err(err) => ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(err)
+                                                                        .small()
+                                                                        .color(p.danger),
                                                                 )
-                                                                .on_hover_text(err)
-                                                                .clicked()
-                                                            {
-                                                                toggled = true;
-                                                            }
-                                                        }
+                                                                .truncate()
+                                                                .sense(egui::Sense::click()),
+                                                            )
+                                                            .on_hover_text(err),
+                                                    };
+                                                    if url_resp.clicked() {
+                                                        toggled = true;
                                                     }
+                                                    attach_card_context_menu(
+                                                        &url_resp,
+                                                        index,
+                                                        is_expanded,
+                                                        &mut toggled,
+                                                        &mut start_rename,
+                                                    );
 
                                                     let remaining = ui.available_width().max(0.0);
-                                                    if remaining > 0.0
-                                                        && ui
-                                                            .allocate_response(
-                                                                egui::vec2(
-                                                                    remaining,
-                                                                    ui.spacing().interact_size.y,
-                                                                ),
-                                                                egui::Sense::click(),
-                                                            )
-                                                            .clicked()
-                                                    {
-                                                        toggled = true;
+                                                    if remaining > 0.0 {
+                                                        let filler = ui.allocate_response(
+                                                            egui::vec2(
+                                                                remaining,
+                                                                ui.spacing().interact_size.y,
+                                                            ),
+                                                            egui::Sense::click(),
+                                                        );
+                                                        if filler.clicked() {
+                                                            toggled = true;
+                                                        }
+                                                        attach_card_context_menu(
+                                                            &filler,
+                                                            index,
+                                                            is_expanded,
+                                                            &mut toggled,
+                                                            &mut start_rename,
+                                                        );
                                                     }
                                                 },
                                             );
@@ -884,19 +1035,35 @@ impl CardViewState {
         *focus_editor = false;
 
         let mut blocks_inserted = None;
+        let mut renamed_block = None;
 
-        // Apply any slice edit or append AFTER rendering all cards so byte ranges in `doc`
-        // stay valid throughout the frame.
+        // Resolve inline rename cancel/commit before applying buffer mutations.
+        let mut committed_rename = None;
+        if cancel_rename {
+            self.renaming = None;
+            ui.ctx().request_repaint();
+        } else if commit_rename && let Some(state) = self.renaming.take() {
+            if state.draft != state.initial {
+                committed_rename = Some((state.block_index, state.draft));
+            }
+            ui.ctx().request_repaint();
+        }
+
+        // Apply any slice edit, rename, or append AFTER rendering all cards so byte ranges in
+        // `doc` stay valid throughout the frame.
+        let mut buffer_mutated = false;
         if let Some(edit) = pending_edit {
             match edit {
                 PendingEdit::Preamble { new_preamble } => {
                     if let Some(preamble) = &doc.preamble {
                         parser::replace_preamble(&mut buffer.text, preamble, &new_preamble);
+                        buffer_mutated = true;
                     }
                 }
                 PendingEdit::Block { index, new_body } => {
                     let old_count = doc.blocks.len();
                     parser::replace_block_body(&mut buffer.text, &doc.blocks[index], &new_body);
+                    buffer_mutated = true;
                     let new_count = parser::parse_document(&buffer.text).blocks.len();
                     if new_count > old_count {
                         let delta = new_count - old_count;
@@ -910,25 +1077,100 @@ impl CardViewState {
                             file_state.expanded_blocks.insert(new_i);
                         }
                         blocks_inserted = Some((index, delta));
+                        self.renaming = None;
                     }
                 }
                 PendingEdit::Append => {
+                    if let Some((index, new_name)) = committed_rename.take()
+                        && let Some(block) = doc.blocks.get(index)
+                        && parser::rename_block(&mut buffer.text, block, &new_name)
+                    {
+                        renamed_block = Some(index);
+                    }
                     let new_idx = parser::append_request(&mut buffer.text, "New request");
                     file_state.filter.clear();
                     file_state.raw_fallback = false;
                     file_state.expanded_blocks.insert(new_idx);
                     file_state.active_block = Some(new_idx);
                     self.pending_focus_block = Some(new_idx);
+                    buffer_mutated = true;
                 }
             }
+        }
+
+        if let Some((index, new_name)) = committed_rename {
+            let changed = if buffer_mutated {
+                let fresh = parser::parse_document(&buffer.text);
+                fresh
+                    .blocks
+                    .get(index)
+                    .is_some_and(|block| parser::rename_block(&mut buffer.text, block, &new_name))
+            } else {
+                doc.blocks
+                    .get(index)
+                    .is_some_and(|block| parser::rename_block(&mut buffer.text, block, &new_name))
+            };
+            if changed {
+                renamed_block = Some(index);
+                buffer_mutated = true;
+            }
+        }
+
+        if let Some(index) = start_rename {
+            let initial = if buffer_mutated {
+                let fresh = parser::parse_document(&buffer.text);
+                fresh
+                    .blocks
+                    .get(index)
+                    .and_then(|block| parser::explicit_block_title(&buffer.text, block))
+                    .unwrap_or("")
+                    .to_owned()
+            } else {
+                doc.blocks
+                    .get(index)
+                    .and_then(|block| parser::explicit_block_title(&buffer.text, block))
+                    .unwrap_or("")
+                    .to_owned()
+            };
+            file_state.active_block = Some(index);
+            self.renaming = Some(RenameState {
+                path: buffer.path.clone(),
+                block_index: index,
+                draft: initial.clone(),
+                initial,
+                needs_focus: true,
+            });
+            ui.ctx().request_repaint();
+        } else if buffer_mutated {
             ui.ctx().request_repaint();
         }
 
         CardShowOutput {
             action,
             blocks_inserted,
+            renamed_block,
         }
     }
+}
+
+fn attach_card_context_menu(
+    response: &egui::Response,
+    index: usize,
+    is_expanded: bool,
+    toggled: &mut bool,
+    start_rename: &mut Option<usize>,
+) {
+    response.context_menu(|ui| {
+        if ui.button("Rename").clicked() {
+            *start_rename = Some(index);
+            ui.close();
+        }
+        let toggle_label = if is_expanded { "Collapse" } else { "Expand" };
+        if ui.button(toggle_label).clicked() {
+            *toggled = true;
+            ui.close();
+        }
+    });
 }
 
 pub fn block_matches_filter(block: &RequestBlock, filter: &str) -> bool {

@@ -135,10 +135,18 @@ impl PostermanApp {
     }
 
     fn reconcile_active_buffer(&mut self) {
-        if let Some(buffer) = self.workspace.buffer()
+        if let Some(buffer) = self.workspace.buffer_mut()
             && buffer.syntax_kind() == SyntaxKind::Http
         {
+            let renamed = self
+                .cards
+                .commit_active_rename(&buffer.path, &mut buffer.text);
             let doc = parser::parse_document(&buffer.text);
+            if let Some(index) = renamed
+                && let Some(block) = doc.blocks.get(index)
+            {
+                self.state.on_block_renamed(&buffer.path, index, block);
+            }
             self.state.reconcile_file(&buffer.path, &doc);
         }
     }
@@ -652,16 +660,16 @@ impl PostermanApp {
         let mut send_requested = ctx
             .input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter))
             && !modal_open;
-        if ctx.input(|input| input.viewport().close_requested())
-            && !self.discard_on_exit
-            && let Err(error) = self.workspace.save()
-        {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            self.error = Some(format!("{error:#}"));
-            self.close_failed = true;
-            self.finder = None;
-            self.file_dialog = None;
-            self.import_dialog = None;
+        if ctx.input(|input| input.viewport().close_requested()) && !self.discard_on_exit {
+            self.reconcile_active_buffer();
+            if let Err(error) = self.workspace.save() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.error = Some(format!("{error:#}"));
+                self.close_failed = true;
+                self.finder = None;
+                self.file_dialog = None;
+                self.import_dialog = None;
+            }
         }
 
         if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::S))
@@ -1047,6 +1055,7 @@ impl PostermanApp {
         let sending_block_ref = self.sending_block.clone();
         let mut card_send_index: Option<usize> = None;
         let mut pin_toggled: Option<bool> = None;
+        let mut pin_renamed = false;
         egui::CentralPanel::default()
             .frame(crate::theme::editor_frame(&p))
             .show(ui, |ui| {
@@ -1111,6 +1120,22 @@ impl PostermanApp {
                                 if (raw_resp.clicked() || cards_resp.clicked())
                                     && self.cards.mode != prev_mode
                                 {
+                                    if self.cards.mode == EditorViewMode::Raw
+                                        && let Some(index) = self
+                                            .cards
+                                            .commit_active_rename(&buffer.path, &mut buffer.text)
+                                    {
+                                        let updated_doc = parser::parse_document(&buffer.text);
+                                        if let Some(block) = updated_doc.blocks.get(index)
+                                            && self.state.on_block_renamed(
+                                                &buffer.path,
+                                                index,
+                                                block,
+                                            )
+                                        {
+                                            pin_renamed = true;
+                                        }
+                                    }
                                     ui.ctx().request_repaint();
                                 }
                             } else {
@@ -1156,6 +1181,14 @@ impl PostermanApp {
                         if let Some((after_index, delta)) = card_output.blocks_inserted {
                             self.state
                                 .on_blocks_inserted(&buffer.path, after_index, delta);
+                        }
+                        if let Some(index) = card_output.renamed_block {
+                            let updated_doc = parser::parse_document(&buffer.text);
+                            if let Some(block) = updated_doc.blocks.get(index)
+                                && self.state.on_block_renamed(&buffer.path, index, block)
+                            {
+                                pin_renamed = true;
+                            }
                         }
                         match card_output.action {
                             Some(CardAction::Send(index)) => {
@@ -1255,6 +1288,9 @@ impl PostermanApp {
                 "Request unpinned"
             }
             .into();
+            self.flush_state();
+            ctx.request_repaint();
+        } else if pin_renamed {
             self.flush_state();
             ctx.request_repaint();
         }

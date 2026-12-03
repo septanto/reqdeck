@@ -1,4 +1,4 @@
-use crate::parser::{Document, RequestBlock};
+use crate::parser::{Document, RequestBlock, UNNAMED_REQUEST};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value, json};
 use std::{
@@ -10,7 +10,6 @@ use std::{
 
 const STATE_VERSION: u64 = 1;
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
-const UNNAMED_REQUEST: &str = "Unnamed request";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedRequest {
@@ -321,6 +320,28 @@ impl StateStore {
         } else {
             None
         }
+    }
+
+    /// Update any pinned request at `(path, block_index)` when its `###` title is renamed inline.
+    pub fn on_block_renamed(
+        &mut self,
+        path: &Path,
+        block_index: usize,
+        block: &RequestBlock,
+    ) -> bool {
+        let mut changed = false;
+        for pin in &mut self.pins {
+            if pin.path == path
+                && pin.block_index == block_index
+                && pin.update_from_block(block_index, block)
+            {
+                changed = true;
+            }
+        }
+        if changed {
+            self.pins_dirty = true;
+        }
+        changed
     }
 
     /// Shift pin indices when a card body edit splits a block into additional `###` blocks.
@@ -881,5 +902,24 @@ mod tests {
 
         store.on_dir_deleted(Path::new("security"));
         assert!(store.pins().is_empty());
+    }
+
+    #[test]
+    fn on_block_renamed_updates_pin_even_with_duplicate_method_and_url() {
+        let path = Path::new("graphql.http");
+        let mut store = StateStore::with_storage_path(None);
+        let before = sample_doc(
+            "### Get user\nPOST https://api.test/graphql\n\n### List users\nPOST https://api.test/graphql\n",
+        );
+        store.toggle(path, 1, &before.blocks[1]);
+        assert_eq!(store.pins()[0].name, "List users");
+
+        let after = sample_doc(
+            "### Get user\nPOST https://api.test/graphql\n\n### All users\nPOST https://api.test/graphql\n",
+        );
+        assert!(store.on_block_renamed(path, 1, &after.blocks[1]));
+        assert_eq!(store.pins()[0].name, "All users");
+        assert_eq!(store.pins()[0].block_index, 1);
+        assert_eq!(store.resolve_for_jump(0, &after), Some(1));
     }
 }

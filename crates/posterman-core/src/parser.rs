@@ -1,6 +1,8 @@
 use anyhow::{Result, bail};
 use std::ops::Range;
 
+pub const UNNAMED_REQUEST: &str = "Unnamed request";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub method: String,
@@ -100,7 +102,7 @@ pub fn parse_document(source: &str) -> Document {
         let name = separator
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .unwrap_or("Unnamed request")
+            .unwrap_or(UNNAMED_REQUEST)
             .to_owned();
         let body_start_line = range.start + usize::from(has_separator);
         let bytes = offsets[range.start]..offsets[range.end];
@@ -126,6 +128,73 @@ pub fn parse_document(source: &str) -> Document {
         });
     }
     Document { preamble, blocks }
+}
+
+/// Return the explicit title written after `###` on `block`'s separator line,
+/// or `None` if the block has no `###` separator or has a bare `###` line.
+pub fn explicit_block_title<'a>(source: &'a str, block: &RequestBlock) -> Option<&'a str> {
+    if !block.has_separator {
+        return None;
+    }
+    source[block.bytes.start..block.body_bytes.start]
+        .trim()
+        .strip_prefix("###")
+        .map(str::trim)
+        .filter(|title| !title.is_empty())
+}
+
+/// Rename a request block's `###` heading in place, preserving line endings, body,
+/// and neighbouring block boundaries. When `block.has_separator` is `false`, a
+/// `### <title>` separator line is prepended if `new_name` is non-empty.
+/// Returns `true` if `source` was modified.
+pub fn rename_block(source: &mut String, block: &RequestBlock, new_name: &str) -> bool {
+    let title = sanitize_block_title(new_name);
+    if block.has_separator {
+        let sep_range = block.bytes.start..block.body_bytes.start;
+        let sep_line = &source[sep_range.clone()];
+        let line_ending = if sep_line.ends_with("\r\n") {
+            "\r\n"
+        } else if sep_line.ends_with('\n') {
+            "\n"
+        } else {
+            ""
+        };
+        let replacement = if title.is_empty() {
+            format!("###{line_ending}")
+        } else {
+            format!("### {title}{line_ending}")
+        };
+        if replacement == sep_line {
+            return false;
+        }
+        source.replace_range(sep_range, &replacement);
+        true
+    } else {
+        if title.is_empty() {
+            return false;
+        }
+        let line_ending = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let prefix = format!("### {title}{line_ending}");
+        source.insert_str(block.bytes.start, &prefix);
+        true
+    }
+}
+
+fn sanitize_block_title(raw: &str) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+        .collect();
+    let trimmed = single_line.trim();
+    let stripped = match trimmed.strip_prefix("###") {
+        Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => rest.trim(),
+        _ => trimmed,
+    };
+    stripped.to_owned()
 }
 
 /// Replace the editable body slice of `block` inside `source`, preserving neighbouring
@@ -708,5 +777,73 @@ mod tests {
         assert_eq!(bare.len(), 1);
         assert_eq!(bare[0].request_id.as_deref(), Some("solo"));
         assert!(bare[0].request.is_ok());
+    }
+
+    #[test]
+    fn rename_block_preserves_endings_neighbors_and_adds_missing_separator() {
+        // Rename existing `###` block preserving LF and neighboring blocks.
+        let mut source =
+            "@id = 1\n\n### First\nGET https://a.test\n\n### Second\nPOST https://b.test\n"
+                .to_owned();
+        let doc = parse_document(&source);
+        assert_eq!(explicit_block_title(&source, &doc.blocks[0]), Some("First"));
+        assert!(!rename_block(&mut source, &doc.blocks[0], "First"));
+        assert!(rename_block(&mut source, &doc.blocks[0], "  List items  "));
+        assert_eq!(
+            source,
+            "@id = 1\n\n### List items\nGET https://a.test\n\n### Second\nPOST https://b.test\n"
+        );
+
+        // Strips accidental leading `###` and embedded newlines.
+        let doc = parse_document(&source);
+        assert!(rename_block(
+            &mut source,
+            &doc.blocks[1],
+            "### Create\nitem"
+        ));
+        assert_eq!(
+            source,
+            "@id = 1\n\n### List items\nGET https://a.test\n\n### Create item\nPOST https://b.test\n"
+        );
+
+        // Clearing a title leaves a clean `###` separator line.
+        let doc = parse_document(&source);
+        assert!(rename_block(&mut source, &doc.blocks[0], "   "));
+        assert_eq!(
+            source,
+            "@id = 1\n\n###\nGET https://a.test\n\n### Create item\nPOST https://b.test\n"
+        );
+        let doc = parse_document(&source);
+        assert_eq!(doc.blocks[0].name, UNNAMED_REQUEST);
+        assert_eq!(explicit_block_title(&source, &doc.blocks[0]), None);
+
+        // CRLF line endings are preserved.
+        let mut crlf = "### Old\r\nGET https://a.test\r\n".to_owned();
+        let doc = parse_document(&crlf);
+        assert!(rename_block(&mut crlf, &doc.blocks[0], "New"));
+        assert_eq!(crlf, "### New\r\nGET https://a.test\r\n");
+
+        // Block without a `###` separator prepends one when given a non-empty title,
+        // and does nothing when cleared.
+        let mut bare = "GET https://example.test/ping\n".to_owned();
+        let doc = parse_document(&bare);
+        assert!(!doc.blocks[0].has_separator);
+        assert_eq!(explicit_block_title(&bare, &doc.blocks[0]), None);
+        assert!(!rename_block(&mut bare, &doc.blocks[0], "  "));
+        assert_eq!(bare, "GET https://example.test/ping\n");
+        assert!(rename_block(&mut bare, &doc.blocks[0], "Health check"));
+        assert_eq!(bare, "### Health check\nGET https://example.test/ping\n");
+
+        // Bare block in a CRLF file prepends `### <title>\r\n`.
+        let mut bare_crlf = "GET https://example.test/ping\r\n".to_owned();
+        let doc = parse_document(&bare_crlf);
+        assert!(rename_block(&mut bare_crlf, &doc.blocks[0], "Ping"));
+        assert_eq!(bare_crlf, "### Ping\r\nGET https://example.test/ping\r\n");
+
+        // Separator at EOF without trailing newline stays without trailing newline.
+        let mut eof_sep = "### Empty".to_owned();
+        let doc = parse_document(&eof_sep);
+        assert!(rename_block(&mut eof_sep, &doc.blocks[0], "Draft"));
+        assert_eq!(eof_sep, "### Draft");
     }
 }
