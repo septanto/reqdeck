@@ -189,7 +189,7 @@ fn push_name_directive(spans: &mut Vec<Span>, offset: usize, line: &str) -> bool
     true
 }
 
-fn is_json_content_type(value: &str) -> Option<bool> {
+pub fn is_json_content_type(value: &str) -> Option<bool> {
     let media_type = value.split(';').next().unwrap_or(value).trim();
     if media_type.is_empty() || media_type.contains("{{") {
         None
@@ -202,6 +202,57 @@ fn is_json_content_type(value: &str) -> Option<bool> {
     } else {
         Some(false)
     }
+}
+
+/// Inspect parsed request headers to determine whether the body should be highlighted as JSON.
+/// Follows the same last-header-wins rule as `http_spans_with_responses`.
+pub fn headers_json_content_type(headers: &[(String, String)]) -> Option<bool> {
+    let mut result = None;
+    for (name, value) in headers {
+        if name.trim().eq_ignore_ascii_case("content-type") {
+            result = is_json_content_type(value);
+        }
+    }
+    result
+}
+
+/// Highlight a standalone request body (JSON when indicated by `Content-Type` or sniffed from
+/// the first non-empty line, otherwise plain text), including `{{variable}}` and response-ref
+/// placeholders.
+pub fn body_spans_with_responses(
+    text: &str,
+    mut is_json: Option<bool>,
+    known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
+) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim_start();
+        if is_json.is_none() && !trimmed.is_empty() {
+            is_json = Some(!trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']));
+        }
+        if is_json == Some(true) {
+            push_json(&mut spans, offset, line, known, responses, true);
+        } else {
+            push_variables(&mut spans, offset, line, TokenKind::Plain, known, responses);
+        }
+        offset += line.len();
+    }
+    spans
+}
+
+/// Highlight `{{variable}}` and response-reference placeholders within a single value slice
+/// (such as a URL or HTTP header value) using `base_kind` for non-placeholder text.
+pub fn variable_spans_with_responses(
+    text: &str,
+    base_kind: TokenKind,
+    known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
+) -> Vec<Span> {
+    let mut spans = Vec::new();
+    push_variables(&mut spans, 0, text, base_kind, known, responses);
+    spans
 }
 
 pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
@@ -824,6 +875,87 @@ mod tests {
         assert_eq!(
             kind_at(&spans, text.find("@namespace").unwrap()),
             TokenKind::Comment
+        );
+    }
+
+    #[test]
+    fn standalone_body_and_variable_spans_cover_utf8_and_highlight_json_and_vars() {
+        let known = BTreeSet::from(["baseUrl".into(), "name".into()]);
+        let cached = BTreeSet::from([(PathBuf::from("auth/login.http"), "login".into())]);
+        let ctx = ResponseHighlightContext {
+            current_file: Path::new("users.http"),
+            cached_responses: &cached,
+        };
+
+        let url = "{{baseUrl}}/users/{{missing}}?token={{auth/login.http#login.response.body.tok}}";
+        let url_spans = variable_spans_with_responses(url, TokenKind::Url, Some(&known), Some(ctx));
+        assert_full_coverage(url, &url_spans);
+        assert_eq!(
+            kind_at(&url_spans, url.find("{{baseUrl}}").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(&url_spans, url.find("/users/").unwrap()),
+            TokenKind::Url
+        );
+        assert_eq!(
+            kind_at(&url_spans, url.find("{{missing}}").unwrap()),
+            TokenKind::MissingVariable
+        );
+        assert_eq!(
+            kind_at(&url_spans, url.find("{{auth/login.http").unwrap()),
+            TokenKind::Variable
+        );
+
+        let body = "{\n  \"name\": \"{{name}}\",\n  \"count\": 42,\n  \"ok\": true,\n  \"bad\": \"{{nope}}\"\n}";
+        let headers = vec![(
+            "Content-Type".into(),
+            "application/json; charset=utf-8".into(),
+        )];
+        assert_eq!(headers_json_content_type(&headers), Some(true));
+        let body_spans = body_spans_with_responses(
+            body,
+            headers_json_content_type(&headers),
+            Some(&known),
+            Some(ctx),
+        );
+        assert_full_coverage(body, &body_spans);
+        assert_eq!(
+            kind_at(&body_spans, body.find("\"name\"").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&body_spans, body.find("{{name}}").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(&body_spans, body.find("42").unwrap()),
+            TokenKind::Number
+        );
+        assert_eq!(
+            kind_at(&body_spans, body.find("true").unwrap()),
+            TokenKind::Method
+        );
+        assert_eq!(
+            kind_at(&body_spans, body.find("{{nope}}").unwrap()),
+            TokenKind::MissingVariable
+        );
+
+        // Plain body does not highlight JSON numbers/keywords.
+        let plain = "count=42 true {{name}}";
+        let plain_body = body_spans_with_responses(plain, Some(false), Some(&known), Some(ctx));
+        assert_full_coverage(plain, &plain_body);
+        assert_eq!(
+            kind_at(&plain_body, plain.find("42").unwrap()),
+            TokenKind::Plain
+        );
+        assert_eq!(
+            kind_at(&plain_body, plain.find("true").unwrap()),
+            TokenKind::Plain
+        );
+        assert_eq!(
+            kind_at(&plain_body, plain.find("{{name}}").unwrap()),
+            TokenKind::Variable
         );
     }
 }

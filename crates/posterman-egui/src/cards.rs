@@ -1,18 +1,27 @@
 use crate::{
-    editor::{self, HighlightCache, SliceConfig},
+    editor::{self, HighlightCache, SliceConfig, SliceSyntax, VariableFieldConfig},
     icons,
     theme::{self, Palette},
 };
 use eframe::egui;
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
-    highlight::ResponseHighlightContext,
-    parser::{self, Document, RequestBlock},
+    highlight::{ResponseHighlightContext, TokenKind, headers_json_content_type},
+    parser::{self, Document, Request, RequestBlock},
 };
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
 };
+
+const STANDARD_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+fn is_write_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "POST" | "PUT" | "PATCH"
+    )
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EditorViewMode {
@@ -22,15 +31,33 @@ pub enum EditorViewMode {
 }
 
 #[derive(Default)]
+struct BlockEditDraft {
+    /// Transient URL while the user clears or types whitespace mid-edit.
+    url: Option<String>,
+    /// Transient header names keyed by header row index (empty / trailing whitespace / contains `:`).
+    header_names: HashMap<usize, String>,
+    /// Transient header values keyed by header row index (leading/trailing whitespace mid-typing).
+    header_values: HashMap<usize, String>,
+    /// Pending new header row added via `+ Header` before a valid non-empty name is typed.
+    pending_header: Option<(String, String)>,
+    /// Request focus on the pending header's Name field on the next render.
+    focus_pending_header: bool,
+    /// Request focus on the request Body field right after clicking `+ Body`.
+    focus_body: bool,
+}
+
+#[derive(Default)]
 pub struct FileCardState {
     pub initialized: bool,
     pub preamble_expanded: bool,
     pub expanded_blocks: BTreeSet<usize>,
+    pub body_shown_blocks: BTreeSet<usize>,
     pub active_block: Option<usize>,
     pub filter: String,
     /// Stay in raw editor fallback while the user is actively typing in a
     /// newly opened empty/preamble-only file so typing `### Name` never loses focus.
     pub raw_fallback: bool,
+    drafts: HashMap<usize, BlockEditDraft>,
 }
 
 struct RenameState {
@@ -50,6 +77,9 @@ pub struct CardViewState {
     pending_focus_block: Option<usize>,
     pending_scroll_block: Option<usize>,
     renaming: Option<RenameState>,
+    /// Tracks the previous click on a card title so double-clicking still triggers inline
+    /// rename even when the first click hides/shows the method pill and shifts the title.
+    last_title_click: Option<(PathBuf, usize, f64)>,
 }
 
 pub enum CardAction {
@@ -79,8 +109,40 @@ pub struct CardShowContext<'a> {
 }
 
 enum PendingEdit {
-    Preamble { new_preamble: String },
-    Block { index: usize, new_body: String },
+    Preamble {
+        new_preamble: String,
+    },
+    BlockRaw {
+        index: usize,
+        new_body: String,
+    },
+    SetMethod {
+        index: usize,
+        method: String,
+    },
+    SetUrl {
+        index: usize,
+        url: String,
+    },
+    SetHeader {
+        index: usize,
+        header_index: usize,
+        name: String,
+        value: String,
+    },
+    AddHeader {
+        index: usize,
+        name: String,
+        value: String,
+    },
+    RemoveHeader {
+        index: usize,
+        header_index: usize,
+    },
+    SetBody {
+        index: usize,
+        new_body: String,
+    },
     Append,
 }
 
@@ -92,6 +154,7 @@ impl CardViewState {
         self.pending_focus_block = None;
         self.pending_scroll_block = None;
         self.renaming = None;
+        self.last_title_click = None;
     }
 
     pub fn on_file_opened(&mut self, path: &Path) {
@@ -101,6 +164,7 @@ impl CardViewState {
         self.pending_focus_block = None;
         self.pending_scroll_block = None;
         self.renaming = None;
+        self.last_title_click = None;
     }
 
     pub fn jump_to_block(&mut self, path: &Path, block_index: usize, block: &RequestBlock) {
@@ -115,6 +179,7 @@ impl CardViewState {
         self.pending_focus_block = None;
         self.pending_scroll_block = Some(block_index);
         self.renaming = None;
+        self.last_title_click = None;
     }
 
     pub fn on_file_renamed(&mut self, old: &Path, new: &Path) {
@@ -378,6 +443,10 @@ impl CardViewState {
         file_state
             .expanded_blocks
             .retain(|&idx| idx < doc.blocks.len());
+        file_state
+            .body_shown_blocks
+            .retain(|&idx| idx < doc.blocks.len());
+        file_state.drafts.retain(|&idx, _| idx < doc.blocks.len());
         if let Some(active) = file_state.active_block
             && active >= doc.blocks.len()
         {
@@ -462,9 +531,6 @@ impl CardViewState {
             current_file: &buffer.path,
             cached_responses,
         };
-        let min_gutter_digits = (buffer.text.bytes().filter(|&b| b == b'\n').count() + 1)
-            .to_string()
-            .len();
 
         let show_preamble = doc.preamble.as_ref().is_some_and(|preamble| {
             let query = file_state.filter.trim();
@@ -482,6 +548,8 @@ impl CardViewState {
         let pending_scroll_block = &mut self.pending_scroll_block;
         let caches = &mut self.caches;
         let renaming = &mut self.renaming;
+        let last_title_click = &mut self.last_title_click;
+        let now = ui.input(|i| i.time);
 
         egui::ScrollArea::vertical()
             .id_salt(("cards_vscroll", root, &buffer.path))
@@ -592,25 +660,32 @@ impl CardViewState {
                             let line_count = edit_text.bytes().filter(|&b| b == b'\n').count() + 1;
                             let editor_id = egui::Id::new(("preamble_editor", root, &buffer.path));
                             let cache = caches.entry(editor_id).or_default();
-                            let output = egui::ScrollArea::horizontal()
-                                .id_salt(("preamble_hscroll", root, &buffer.path))
-                                .max_width(ui.available_width())
-                                .auto_shrink([false, true])
+                            let output = theme::card_field_frame(&p)
                                 .show(ui, |ui| {
-                                    editor::show_slice(
-                                        ui,
-                                        &mut edit_text,
-                                        cache,
-                                        SliceConfig {
-                                            kind: SyntaxKind::Http,
-                                            id: editor_id,
-                                            known: known.as_ref(),
-                                            responses: Some(response_highlight),
-                                            first_line_number: 1,
-                                            desired_rows: line_count.max(2),
-                                            min_gutter_digits,
-                                        },
-                                    )
+                                    egui::ScrollArea::horizontal()
+                                        .id_salt(("preamble_hscroll", root, &buffer.path))
+                                        .max_width(ui.available_width())
+                                        .auto_shrink([false, true])
+                                        .show(ui, |ui| {
+                                            editor::show_slice(
+                                                ui,
+                                                &mut edit_text,
+                                                cache,
+                                                SliceConfig {
+                                                    syntax: SliceSyntax::File(SyntaxKind::Http),
+                                                    id: editor_id,
+                                                    known: known.as_ref(),
+                                                    responses: Some(response_highlight),
+                                                    first_line_number: 1,
+                                                    desired_rows: line_count.max(2),
+                                                    min_gutter_digits: 1,
+                                                    show_line_numbers: false,
+                                                    hint_text: None,
+                                                    frame: false,
+                                                },
+                                            )
+                                        })
+                                        .inner
                                 })
                                 .inner;
                             if (output.response.has_focus()
@@ -659,6 +734,8 @@ impl CardViewState {
                         let card_resp = theme::card_frame(&p, is_active)
                             .show(ui, |ui| {
                                 let mut toggled = false;
+                                let mut header_clicked = false;
+                                let mut title_clicked = false;
                                 ui.horizontal(|ui| {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
@@ -719,25 +796,28 @@ impl CardViewState {
                                                         &mut start_rename,
                                                     );
 
-                                                    let pill_resp = match &block.request {
-                                                        Ok(req) => theme::method_pill(
-                                                            ui,
-                                                            &req.method,
-                                                            &p,
-                                                        ),
-                                                        Err(err) => theme::error_pill(ui, &p)
-                                                            .on_hover_text(err),
-                                                    };
-                                                    if pill_resp.clicked() {
-                                                        toggled = true;
+                                                    if !is_expanded || block.request.is_err() {
+                                                        let pill_resp = match &block.request {
+                                                            Ok(req) => theme::method_pill(
+                                                                ui,
+                                                                &req.method,
+                                                                &p,
+                                                            ),
+                                                            Err(err) => theme::error_pill(ui, &p)
+                                                                .on_hover_text(err),
+                                                        };
+                                                        if pill_resp.clicked() {
+                                                            toggled = true;
+                                                            header_clicked = true;
+                                                        }
+                                                        attach_card_context_menu(
+                                                            &pill_resp,
+                                                            index,
+                                                            is_expanded,
+                                                            &mut toggled,
+                                                            &mut start_rename,
+                                                        );
                                                     }
-                                                    attach_card_context_menu(
-                                                        &pill_resp,
-                                                        index,
-                                                        is_expanded,
-                                                        &mut toggled,
-                                                        &mut start_rename,
-                                                    );
 
                                                     if is_renaming {
                                                         if let Some(rename) = renaming.as_mut() {
@@ -820,8 +900,10 @@ impl CardViewState {
                                                             // Revert the expand/collapse toggle triggered by the first click.
                                                             toggled = true;
                                                             start_rename = Some(index);
+                                                            *last_title_click = None;
                                                         } else if title_resp.clicked() {
                                                             toggled = true;
+                                                            title_clicked = true;
                                                         }
                                                         attach_card_context_menu(
                                                             &title_resp,
@@ -868,6 +950,7 @@ impl CardViewState {
                                                         .on_hover_text(tip);
                                                         if id_resp.clicked() {
                                                             toggled = true;
+                                                            header_clicked = true;
                                                         }
                                                         attach_card_context_menu(
                                                             &id_resp,
@@ -878,41 +961,46 @@ impl CardViewState {
                                                         );
                                                     }
 
-                                                    let url_resp = match &block.request {
-                                                        Ok(req) => ui
-                                                            .add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(&req.url)
+                                                    if !is_expanded || block.request.is_err() {
+                                                        let url_resp = match &block.request {
+                                                            Ok(req) => ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            &req.url,
+                                                                        )
                                                                         .monospace()
                                                                         .small()
                                                                         .color(p.weak),
+                                                                    )
+                                                                    .truncate()
+                                                                    .sense(egui::Sense::click()),
                                                                 )
-                                                                .truncate()
-                                                                .sense(egui::Sense::click()),
-                                                            )
-                                                            .on_hover_text(&req.url),
-                                                        Err(err) => ui
-                                                            .add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(err)
-                                                                        .small()
-                                                                        .color(p.danger),
+                                                                .on_hover_text(&req.url),
+                                                            Err(err) => ui
+                                                                .add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(err)
+                                                                            .small()
+                                                                            .color(p.danger),
+                                                                    )
+                                                                    .truncate()
+                                                                    .sense(egui::Sense::click()),
                                                                 )
-                                                                .truncate()
-                                                                .sense(egui::Sense::click()),
-                                                            )
-                                                            .on_hover_text(err),
-                                                    };
-                                                    if url_resp.clicked() {
-                                                        toggled = true;
+                                                                .on_hover_text(err),
+                                                        };
+                                                        if url_resp.clicked() {
+                                                            toggled = true;
+                                                            header_clicked = true;
+                                                        }
+                                                        attach_card_context_menu(
+                                                            &url_resp,
+                                                            index,
+                                                            is_expanded,
+                                                            &mut toggled,
+                                                            &mut start_rename,
+                                                        );
                                                     }
-                                                    attach_card_context_menu(
-                                                        &url_resp,
-                                                        index,
-                                                        is_expanded,
-                                                        &mut toggled,
-                                                        &mut start_rename,
-                                                    );
 
                                                     let remaining = ui.available_width().max(0.0);
                                                     if remaining > 0.0 {
@@ -925,6 +1013,7 @@ impl CardViewState {
                                                         );
                                                         if filler.clicked() {
                                                             toggled = true;
+                                                            header_clicked = true;
                                                         }
                                                         attach_card_context_menu(
                                                             &filler,
@@ -940,6 +1029,25 @@ impl CardViewState {
                                     );
                                 });
 
+                                if title_clicked || header_clicked {
+                                    let is_second_title_click = last_title_click.as_ref().is_some_and(
+                                        |(path, idx, prev_time)| {
+                                            path == &buffer.path
+                                                && *idx == index
+                                                && (now - prev_time) <= 0.45
+                                        },
+                                    );
+                                    if is_second_title_click {
+                                        start_rename = Some(index);
+                                        *last_title_click = None;
+                                    } else if title_clicked {
+                                        *last_title_click =
+                                            Some((buffer.path.clone(), index, now));
+                                    } else {
+                                        *last_title_click = None;
+                                    }
+                                }
+
                                 if toggled {
                                     file_state.active_block = Some(index);
                                     if is_expanded {
@@ -952,76 +1060,50 @@ impl CardViewState {
                                 if is_expanded {
                                     ui.add_space(4.0);
                                     ui.separator();
-                                    ui.add_space(2.0);
-                                    let has_following = block.body_bytes.end < buffer.text.len();
-                                    let raw_slice = &buffer.text[block.body_bytes.clone()];
-                                    let (initial_slice, trimmed_nl) = if has_following {
-                                        match raw_slice.strip_suffix('\n') {
-                                            Some(stripped) => (stripped, true),
-                                            None => (raw_slice, false),
-                                        }
-                                    } else {
-                                        (raw_slice, false)
-                                    };
-                                    let mut edit_text = initial_slice.to_owned();
-                                    let line_count =
-                                        edit_text.bytes().filter(|&b| b == b'\n').count() + 1;
-                                    let editor_id =
-                                        egui::Id::new(("card_editor", root, &buffer.path, index));
-                                    let cache = caches.entry(editor_id).or_default();
-                                    let output = egui::ScrollArea::horizontal()
-                                        .id_salt(("card_hscroll", root, &buffer.path, index))
-                                        .max_width(ui.available_width())
-                                        .auto_shrink([false, true])
-                                        .show(ui, |ui| {
-                                            editor::show_slice(
-                                                ui,
-                                                &mut edit_text,
-                                                cache,
-                                                SliceConfig {
-                                                    kind: SyntaxKind::Http,
-                                                    id: editor_id,
-                                                    known: known.as_ref(),
-                                                    responses: Some(response_highlight),
-                                                    first_line_number: block.body_start_line + 1,
-                                                    desired_rows: line_count.max(3),
-                                                    min_gutter_digits,
-                                                },
-                                            )
-                                        })
-                                        .inner;
-
-                                    if output.response.has_focus()
-                                        || output.response.gained_focus()
-                                        || output.response.clicked()
-                                    {
-                                        file_state.active_block = Some(index);
-                                        if let Some(range) = output.cursor_range {
-                                            let prefix_chars = buffer.text
-                                                [..block.body_bytes.start]
-                                                .chars()
-                                                .count();
-                                            *cursor_index = prefix_chars + range.primary.index.0;
-                                        }
-                                    }
-
-                                    if *pending_focus_block == Some(index) {
-                                        output.response.request_focus();
-                                        output.response.scroll_to_me(Some(egui::Align::Center));
-                                        *pending_focus_block = None;
-                                    } else if *focus_editor && is_active {
-                                        output.response.request_focus();
-                                        *focus_editor = false;
-                                    }
-
-                                    if edit_text != initial_slice {
-                                        if trimmed_nl {
-                                            edit_text.push('\n');
-                                        }
-                                        pending_edit = Some(PendingEdit::Block {
-                                            index,
-                                            new_body: edit_text,
-                                        });
+                                    ui.add_space(4.0);
+                                    match &block.request {
+                                        Ok(req) => show_structured_card_body(
+                                            ui,
+                                            &p,
+                                            StructuredCardParams {
+                                                root,
+                                                buffer_path: &buffer.path,
+                                                source: &buffer.text,
+                                                index,
+                                                block,
+                                                req,
+                                                is_active,
+                                                known: known.as_ref(),
+                                                response_highlight,
+                                                file_state,
+                                                caches,
+                                                cursor_index,
+                                                pending_focus_block,
+                                                focus_editor,
+                                                pending_edit: &mut pending_edit,
+                                            },
+                                        ),
+                                        Err(err) => show_malformed_card_body(
+                                            ui,
+                                            &p,
+                                            MalformedCardParams {
+                                                root,
+                                                buffer_path: &buffer.path,
+                                                source: &buffer.text,
+                                                index,
+                                                block,
+                                                err,
+                                                is_active,
+                                                known: known.as_ref(),
+                                                response_highlight,
+                                                file_state,
+                                                caches,
+                                                cursor_index,
+                                                pending_focus_block,
+                                                focus_editor,
+                                                pending_edit: &mut pending_edit,
+                                            },
+                                        ),
                                     }
                                 }
                             })
@@ -1064,24 +1146,77 @@ impl CardViewState {
                         buffer_mutated = true;
                     }
                 }
-                PendingEdit::Block { index, new_body } => {
+                PendingEdit::BlockRaw { index, new_body } => {
                     let old_count = doc.blocks.len();
                     parser::replace_block_body(&mut buffer.text, &doc.blocks[index], &new_body);
                     buffer_mutated = true;
                     let new_count = parser::parse_document(&buffer.text).blocks.len();
                     if new_count > old_count {
                         let delta = new_count - old_count;
-                        let shifted: BTreeSet<usize> = file_state
-                            .expanded_blocks
-                            .iter()
-                            .map(|&i| if i > index { i + delta } else { i })
-                            .collect();
-                        file_state.expanded_blocks = shifted;
-                        for new_i in (index + 1)..=(index + delta) {
-                            file_state.expanded_blocks.insert(new_i);
-                        }
+                        shift_card_indices(file_state, index, delta);
                         blocks_inserted = Some((index, delta));
                         self.renaming = None;
+                    }
+                }
+                PendingEdit::SetMethod { index, method } => {
+                    if parser::set_request_method(&mut buffer.text, &doc.blocks[index], &method) {
+                        buffer_mutated = true;
+                    }
+                }
+                PendingEdit::SetUrl { index, url } => {
+                    if parser::set_request_url(&mut buffer.text, &doc.blocks[index], &url) {
+                        buffer_mutated = true;
+                    }
+                }
+                PendingEdit::SetHeader {
+                    index,
+                    header_index,
+                    name,
+                    value,
+                } => {
+                    if parser::set_request_header(
+                        &mut buffer.text,
+                        &doc.blocks[index],
+                        header_index,
+                        &name,
+                        &value,
+                    ) {
+                        buffer_mutated = true;
+                    }
+                }
+                PendingEdit::AddHeader { index, name, value } => {
+                    if parser::add_request_header(
+                        &mut buffer.text,
+                        &doc.blocks[index],
+                        &name,
+                        &value,
+                    ) {
+                        buffer_mutated = true;
+                    }
+                }
+                PendingEdit::RemoveHeader {
+                    index,
+                    header_index,
+                } => {
+                    if parser::remove_request_header(
+                        &mut buffer.text,
+                        &doc.blocks[index],
+                        header_index,
+                    ) {
+                        buffer_mutated = true;
+                    }
+                }
+                PendingEdit::SetBody { index, new_body } => {
+                    let old_count = doc.blocks.len();
+                    if parser::set_request_body(&mut buffer.text, &doc.blocks[index], &new_body) {
+                        buffer_mutated = true;
+                        let new_count = parser::parse_document(&buffer.text).blocks.len();
+                        if new_count > old_count {
+                            let delta = new_count - old_count;
+                            shift_card_indices(file_state, index, delta);
+                            blocks_inserted = Some((index, delta));
+                            self.renaming = None;
+                        }
                     }
                 }
                 PendingEdit::Append => {
@@ -1154,6 +1289,759 @@ impl CardViewState {
             blocks_inserted,
             renamed_block,
         }
+    }
+}
+
+fn shift_card_indices(file_state: &mut FileCardState, index: usize, delta: usize) {
+    let shifted_expanded: BTreeSet<usize> = file_state
+        .expanded_blocks
+        .iter()
+        .map(|&i| if i > index { i + delta } else { i })
+        .collect();
+    file_state.expanded_blocks = shifted_expanded;
+    for new_i in (index + 1)..=(index + delta) {
+        file_state.expanded_blocks.insert(new_i);
+    }
+    let shifted_body: BTreeSet<usize> = file_state
+        .body_shown_blocks
+        .iter()
+        .map(|&i| if i > index { i + delta } else { i })
+        .collect();
+    file_state.body_shown_blocks = shifted_body;
+    file_state.drafts.clear();
+}
+
+struct StructuredCardParams<'a> {
+    root: Option<&'a Path>,
+    buffer_path: &'a Path,
+    source: &'a str,
+    index: usize,
+    block: &'a RequestBlock,
+    req: &'a Request,
+    is_active: bool,
+    known: Option<&'a BTreeSet<String>>,
+    response_highlight: ResponseHighlightContext<'a>,
+    file_state: &'a mut FileCardState,
+    caches: &'a mut HashMap<egui::Id, HighlightCache>,
+    cursor_index: &'a mut usize,
+    pending_focus_block: &'a mut Option<usize>,
+    focus_editor: &'a mut bool,
+    pending_edit: &'a mut Option<PendingEdit>,
+}
+
+fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredCardParams<'_>) {
+    let StructuredCardParams {
+        root,
+        buffer_path,
+        source,
+        index,
+        block,
+        req,
+        is_active,
+        known,
+        response_highlight,
+        file_state,
+        caches,
+        cursor_index,
+        pending_focus_block,
+        focus_editor,
+        pending_edit,
+    } = params;
+
+    let block_char_offset = || source[..block.body_bytes.start].chars().count();
+
+    // 1. Method selector + dedicated URL field.
+    ui.horizontal(|ui| {
+        let mut selected_method = req.method.clone();
+        let method_color = theme::method_color(&selected_method, p);
+        let combo = egui::ComboBox::from_id_salt(("card_method", root, buffer_path, index))
+            .width(88.0)
+            .selected_text(
+                egui::RichText::new(&selected_method)
+                    .monospace()
+                    .strong()
+                    .color(method_color),
+            )
+            .show_ui(ui, |ui| {
+                for &method in STANDARD_METHODS {
+                    let color = theme::method_color(method, p);
+                    ui.selectable_value(
+                        &mut selected_method,
+                        method.to_owned(),
+                        egui::RichText::new(method)
+                            .monospace()
+                            .strong()
+                            .color(color),
+                    );
+                }
+                if !STANDARD_METHODS
+                    .iter()
+                    .any(|&m| m.eq_ignore_ascii_case(&req.method))
+                {
+                    let color = theme::method_color(&req.method, p);
+                    ui.selectable_value(
+                        &mut selected_method,
+                        req.method.clone(),
+                        egui::RichText::new(&req.method)
+                            .monospace()
+                            .strong()
+                            .color(color),
+                    );
+                }
+            });
+        if combo.response.clicked() || combo.response.has_focus() {
+            file_state.active_block = Some(index);
+            *cursor_index = block_char_offset();
+        }
+        if selected_method != req.method {
+            file_state.active_block = Some(index);
+            *cursor_index = block_char_offset();
+            *pending_edit = Some(PendingEdit::SetMethod {
+                index,
+                method: selected_method,
+            });
+        }
+
+        let initial_url = file_state
+            .drafts
+            .get(&index)
+            .and_then(|d| d.url.as_ref())
+            .cloned()
+            .unwrap_or_else(|| req.url.clone());
+        let mut url_text = initial_url.clone();
+        let url_id = egui::Id::new(("card_url", root, buffer_path, index));
+        let url_width = ui.available_width().max(120.0);
+        let url_output = editor::show_variable_singleline(
+            ui,
+            &mut url_text,
+            VariableFieldConfig {
+                id: url_id,
+                base_kind: TokenKind::Url,
+                known,
+                responses: Some(response_highlight),
+                hint_text: "Request URL…",
+                desired_width: url_width,
+                frame: true,
+            },
+        );
+
+        if url_output.response.has_focus()
+            || url_output.response.gained_focus()
+            || url_output.response.clicked()
+        {
+            file_state.active_block = Some(index);
+            *cursor_index = block_char_offset();
+        }
+        if *pending_focus_block == Some(index) {
+            url_output.response.request_focus();
+            url_output.response.scroll_to_me(Some(egui::Align::Center));
+            *pending_focus_block = None;
+        } else if *focus_editor && is_active {
+            url_output.response.request_focus();
+            *focus_editor = false;
+        }
+
+        if url_text != initial_url {
+            let trimmed = url_text.trim();
+            if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+                file_state.drafts.entry(index).or_default().url = Some(url_text);
+            } else {
+                if url_text != trimmed {
+                    file_state.drafts.entry(index).or_default().url = Some(url_text.clone());
+                } else if let Some(draft) = file_state.drafts.get_mut(&index) {
+                    draft.url = None;
+                }
+                *pending_edit = Some(PendingEdit::SetUrl {
+                    index,
+                    url: trimmed.to_owned(),
+                });
+            }
+        }
+        if url_output.response.lost_focus()
+            && let Some(draft) = file_state.drafts.get_mut(&index)
+        {
+            draft.url = None;
+        }
+    });
+
+    // 2. Headers column view.
+    ui.add_space(6.0);
+    show_headers_table(
+        ui,
+        p,
+        root,
+        buffer_path,
+        index,
+        req,
+        known,
+        response_highlight,
+        file_state,
+        cursor_index,
+        block_char_offset,
+        pending_edit,
+    );
+
+    // 3. Request body field (no line numbers).
+    ui.add_space(6.0);
+    let editable_body = parser::editable_request_body(source, block);
+    let has_body = editable_body.is_some();
+    let show_body =
+        has_body || is_write_method(&req.method) || file_state.body_shown_blocks.contains(&index);
+    let json_content_type = headers_json_content_type(&req.headers);
+
+    if show_body {
+        let (initial_body, trimmed_nl) = editable_body.unwrap_or(("", false));
+        let trimmed_start = initial_body.trim_start();
+        let is_json_badge = json_content_type == Some(true)
+            || (json_content_type.is_none()
+                && !trimmed_start.starts_with("{{")
+                && trimmed_start.starts_with(['{', '[']));
+
+        ui.horizontal(|ui| {
+            theme::section(ui, "Body");
+            if is_json_badge {
+                theme::pill(
+                    ui,
+                    "JSON",
+                    p.accent,
+                    p.tint(p.accent, if p.dark { 40 } else { 26 }),
+                );
+            }
+        });
+        ui.add_space(2.0);
+
+        let mut body_text = initial_body.to_owned();
+        let line_count = body_text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let body_id = egui::Id::new(("card_body_editor", root, buffer_path, index));
+        let cache = caches.entry(body_id).or_default();
+        let output = theme::card_field_frame(p)
+            .show(ui, |ui| {
+                egui::ScrollArea::horizontal()
+                    .id_salt(("card_body_hscroll", root, buffer_path, index))
+                    .max_width(ui.available_width())
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        editor::show_slice(
+                            ui,
+                            &mut body_text,
+                            cache,
+                            SliceConfig {
+                                syntax: SliceSyntax::Body { json_content_type },
+                                id: body_id,
+                                known,
+                                responses: Some(response_highlight),
+                                first_line_number: 1,
+                                desired_rows: line_count.max(3),
+                                min_gutter_digits: 1,
+                                show_line_numbers: false,
+                                hint_text: Some("Request body…"),
+                                frame: false,
+                            },
+                        )
+                    })
+                    .inner
+            })
+            .inner;
+
+        if file_state
+            .drafts
+            .get_mut(&index)
+            .is_some_and(|d| std::mem::take(&mut d.focus_body))
+        {
+            output.response.request_focus();
+        }
+        if output.response.has_focus()
+            || output.response.gained_focus()
+            || output.response.clicked()
+        {
+            file_state.active_block = Some(index);
+            *cursor_index = block_char_offset();
+        }
+
+        if body_text != initial_body {
+            if body_text.is_empty() {
+                file_state.body_shown_blocks.insert(index);
+            } else if trimmed_nl {
+                body_text.push('\n');
+            }
+            *pending_edit = Some(PendingEdit::SetBody {
+                index,
+                new_body: body_text,
+            });
+        }
+    } else {
+        ui.horizontal(|ui| {
+            theme::section(ui, "Body");
+            ui.label(egui::RichText::new("None").small().color(p.weak));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("+ Body")
+                    .on_hover_text("Add a request body")
+                    .clicked()
+                {
+                    file_state.active_block = Some(index);
+                    *cursor_index = block_char_offset();
+                    file_state.body_shown_blocks.insert(index);
+                    file_state.drafts.entry(index).or_default().focus_body = true;
+                }
+            });
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_headers_table(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    root: Option<&Path>,
+    buffer_path: &Path,
+    index: usize,
+    req: &Request,
+    known: Option<&BTreeSet<String>>,
+    response_highlight: ResponseHighlightContext<'_>,
+    file_state: &mut FileCardState,
+    cursor_index: &mut usize,
+    block_char_offset: impl Fn() -> usize,
+    pending_edit: &mut Option<PendingEdit>,
+) {
+    let has_pending_header = file_state
+        .drafts
+        .get(&index)
+        .is_some_and(|d| d.pending_header.is_some());
+
+    ui.horizontal(|ui| {
+        theme::section(ui, "Headers");
+        if !req.headers.is_empty() {
+            theme::pill(ui, req.headers.len().to_string(), p.weak, p.widget);
+        } else if !has_pending_header {
+            ui.label(egui::RichText::new("None").small().color(p.weak));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("+ Header")
+                .on_hover_text("Add an HTTP request header")
+                .clicked()
+            {
+                file_state.active_block = Some(index);
+                *cursor_index = block_char_offset();
+                let draft = file_state.drafts.entry(index).or_default();
+                if draft.pending_header.is_none() {
+                    draft.pending_header = Some((String::new(), String::new()));
+                }
+                draft.focus_pending_header = true;
+            }
+        });
+    });
+
+    let has_pending_header = file_state
+        .drafts
+        .get(&index)
+        .is_some_and(|d| d.pending_header.is_some());
+    if req.headers.is_empty() && !has_pending_header {
+        return;
+    }
+
+    ui.add_space(2.0);
+    let total_w = ui.available_width().max(220.0);
+    let inner_w = (total_w - 2.0 - 16.0).max(180.0);
+    let item_gap = ui.spacing().item_spacing.x;
+    let action_w = 22.0;
+    let sep_w = 1.0;
+    // Row has 4 children (name, sep, value, action) -> 3 horizontal gaps.
+    let fixed_w = action_w + sep_w + item_gap * 3.0;
+    let name_w = (inner_w * 0.34)
+        .clamp(100.0, 240.0)
+        .min((inner_w - fixed_w - 60.0).max(60.0));
+    let val_w = (inner_w - fixed_w - name_w).max(60.0);
+    let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
+
+    theme::card_table_frame(p).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.0;
+
+        // Column header strip.
+        theme::table_header_frame(p).show(ui, |ui| {
+            ui.set_min_width(inner_w);
+            ui.horizontal(|ui| {
+                ui.allocate_ui_with_layout(
+                    egui::vec2(name_w, 16.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(name_w);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("NAME").small().strong().color(p.weak),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                let (sep_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(sep_w, 14.0), egui::Sense::hover());
+                ui.painter().vline(
+                    sep_rect.center().x,
+                    sep_rect.y_range(),
+                    egui::Stroke::new(1.0, p.border),
+                );
+                ui.allocate_ui_with_layout(
+                    egui::vec2(val_w, 16.0),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_width(val_w);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new("VALUE").small().strong().color(p.weak),
+                            )
+                            .truncate(),
+                        );
+                    },
+                );
+                ui.allocate_exact_size(egui::vec2(action_w, 16.0), egui::Sense::hover());
+            });
+        });
+
+        let row_h = ui.spacing().interact_size.y;
+
+        // Existing header rows.
+        for (h_idx, (orig_name, orig_val)) in req.headers.iter().enumerate() {
+            theme::hairline(ui, p);
+            theme::table_row_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let initial_name = file_state
+                        .drafts
+                        .get(&index)
+                        .and_then(|d| d.header_names.get(&h_idx))
+                        .cloned()
+                        .unwrap_or_else(|| orig_name.clone());
+                    let initial_val = file_state
+                        .drafts
+                        .get(&index)
+                        .and_then(|d| d.header_values.get(&h_idx))
+                        .cloned()
+                        .unwrap_or_else(|| orig_val.clone());
+
+                    let mut name_buf = initial_name.clone();
+                    let mut val_buf = initial_val.clone();
+
+                    let name_id = egui::Id::new(("card_hdr_name", root, buffer_path, index, h_idx));
+                    let name_resp = ui.add(
+                        egui::TextEdit::singleline(&mut name_buf)
+                            .id(name_id)
+                            .font(mono_font.clone())
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::symmetric(0, 2))
+                            .hint_text("Header name")
+                            .desired_width(name_w),
+                    );
+
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(sep_w, row_h), egui::Sense::hover());
+                    ui.painter().vline(
+                        sep_rect.center().x,
+                        sep_rect.y_range(),
+                        egui::Stroke::new(1.0, p.border),
+                    );
+
+                    let val_id = egui::Id::new(("card_hdr_val", root, buffer_path, index, h_idx));
+                    let val_output = editor::show_variable_singleline(
+                        ui,
+                        &mut val_buf,
+                        VariableFieldConfig {
+                            id: val_id,
+                            base_kind: TokenKind::Plain,
+                            known,
+                            responses: Some(response_highlight),
+                            hint_text: "Value",
+                            desired_width: val_w,
+                            frame: false,
+                        },
+                    );
+
+                    let remove_clicked = ui
+                        .add_sized(
+                            [action_w, row_h],
+                            egui::Button::new(egui::RichText::new("×").color(p.weak))
+                                .frame(false)
+                                .small(),
+                        )
+                        .on_hover_text("Remove header")
+                        .clicked();
+
+                    if name_resp.has_focus()
+                        || name_resp.clicked()
+                        || val_output.response.has_focus()
+                        || val_output.response.clicked()
+                    {
+                        file_state.active_block = Some(index);
+                        *cursor_index = block_char_offset();
+                    }
+
+                    if remove_clicked {
+                        file_state.active_block = Some(index);
+                        *cursor_index = block_char_offset();
+                        if let Some(draft) = file_state.drafts.get_mut(&index) {
+                            draft.header_names.clear();
+                            draft.header_values.clear();
+                        }
+                        *pending_edit = Some(PendingEdit::RemoveHeader {
+                            index,
+                            header_index: h_idx,
+                        });
+                    } else if name_buf != initial_name || val_buf != initial_val {
+                        let trimmed_name = name_buf.trim();
+                        if trimmed_name.is_empty() || trimmed_name.contains(':') {
+                            let draft = file_state.drafts.entry(index).or_default();
+                            draft.header_names.insert(h_idx, name_buf);
+                            if val_buf != *orig_val {
+                                draft.header_values.insert(h_idx, val_buf);
+                            }
+                        } else {
+                            let draft = file_state.drafts.entry(index).or_default();
+                            if name_buf != trimmed_name {
+                                draft.header_names.insert(h_idx, name_buf.clone());
+                            } else {
+                                draft.header_names.remove(&h_idx);
+                            }
+                            let trimmed_val = val_buf.trim();
+                            if val_buf != trimmed_val {
+                                draft.header_values.insert(h_idx, val_buf.clone());
+                            } else {
+                                draft.header_values.remove(&h_idx);
+                            }
+                            *pending_edit = Some(PendingEdit::SetHeader {
+                                index,
+                                header_index: h_idx,
+                                name: trimmed_name.to_owned(),
+                                value: trimmed_val.to_owned(),
+                            });
+                        }
+                    }
+
+                    if name_resp.lost_focus()
+                        && let Some(draft) = file_state.drafts.get_mut(&index)
+                    {
+                        draft.header_names.remove(&h_idx);
+                    }
+                    if val_output.response.lost_focus()
+                        && let Some(draft) = file_state.drafts.get_mut(&index)
+                    {
+                        draft.header_values.remove(&h_idx);
+                    }
+                });
+            });
+        }
+
+        // Pending new header row rendered at slot `req.headers.len()` so committing keeps the
+        // exact same egui::Id without losing keyboard focus.
+        if let Some((mut p_name, mut p_val)) = file_state
+            .drafts
+            .get_mut(&index)
+            .and_then(|d| d.pending_header.take())
+        {
+            let slot = req.headers.len();
+            let focus_now = file_state
+                .drafts
+                .get_mut(&index)
+                .is_some_and(|d| std::mem::take(&mut d.focus_pending_header));
+
+            theme::hairline(ui, p);
+            let mut keep_pending = true;
+            theme::table_row_frame().show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let name_id = egui::Id::new(("card_hdr_name", root, buffer_path, index, slot));
+                    let name_resp = ui.add(
+                        egui::TextEdit::singleline(&mut p_name)
+                            .id(name_id)
+                            .font(mono_font.clone())
+                            .frame(egui::Frame::NONE)
+                            .margin(egui::Margin::symmetric(0, 2))
+                            .hint_text("Header name")
+                            .desired_width(name_w),
+                    );
+                    if focus_now {
+                        name_resp.request_focus();
+                    }
+
+                    let (sep_rect, _) =
+                        ui.allocate_exact_size(egui::vec2(sep_w, row_h), egui::Sense::hover());
+                    ui.painter().vline(
+                        sep_rect.center().x,
+                        sep_rect.y_range(),
+                        egui::Stroke::new(1.0, p.border),
+                    );
+
+                    let val_id = egui::Id::new(("card_hdr_val", root, buffer_path, index, slot));
+                    let val_output = editor::show_variable_singleline(
+                        ui,
+                        &mut p_val,
+                        VariableFieldConfig {
+                            id: val_id,
+                            base_kind: TokenKind::Plain,
+                            known,
+                            responses: Some(response_highlight),
+                            hint_text: "Value",
+                            desired_width: val_w,
+                            frame: false,
+                        },
+                    );
+
+                    let cancel_clicked = ui
+                        .add_sized(
+                            [action_w, row_h],
+                            egui::Button::new(egui::RichText::new("×").color(p.weak))
+                                .frame(false)
+                                .small(),
+                        )
+                        .on_hover_text("Remove header")
+                        .clicked();
+
+                    if name_resp.has_focus()
+                        || name_resp.clicked()
+                        || val_output.response.has_focus()
+                        || val_output.response.clicked()
+                    {
+                        file_state.active_block = Some(index);
+                        *cursor_index = block_char_offset();
+                    }
+
+                    if cancel_clicked {
+                        keep_pending = false;
+                    } else {
+                        let trimmed_name = p_name.trim();
+                        if !trimmed_name.is_empty() && !trimmed_name.contains(':') {
+                            let trimmed_val = p_val.trim();
+                            let draft = file_state.drafts.entry(index).or_default();
+                            if p_name != trimmed_name {
+                                draft.header_names.insert(slot, p_name.clone());
+                            }
+                            if p_val != trimmed_val {
+                                draft.header_values.insert(slot, p_val.clone());
+                            }
+                            *pending_edit = Some(PendingEdit::AddHeader {
+                                index,
+                                name: trimmed_name.to_owned(),
+                                value: trimmed_val.to_owned(),
+                            });
+                            keep_pending = false;
+                        }
+                    }
+                });
+            });
+
+            if keep_pending {
+                file_state.drafts.entry(index).or_default().pending_header = Some((p_name, p_val));
+            }
+        }
+    });
+}
+
+struct MalformedCardParams<'a> {
+    root: Option<&'a Path>,
+    buffer_path: &'a Path,
+    source: &'a str,
+    index: usize,
+    block: &'a RequestBlock,
+    err: &'a str,
+    is_active: bool,
+    known: Option<&'a BTreeSet<String>>,
+    response_highlight: ResponseHighlightContext<'a>,
+    file_state: &'a mut FileCardState,
+    caches: &'a mut HashMap<egui::Id, HighlightCache>,
+    cursor_index: &'a mut usize,
+    pending_focus_block: &'a mut Option<usize>,
+    focus_editor: &'a mut bool,
+    pending_edit: &'a mut Option<PendingEdit>,
+}
+
+fn show_malformed_card_body(ui: &mut egui::Ui, p: &Palette, params: MalformedCardParams<'_>) {
+    let MalformedCardParams {
+        root,
+        buffer_path,
+        source,
+        index,
+        block,
+        err,
+        is_active,
+        known,
+        response_highlight,
+        file_state,
+        caches,
+        cursor_index,
+        pending_focus_block,
+        focus_editor,
+        pending_edit,
+    } = params;
+
+    ui.label(egui::RichText::new(err).small().color(p.danger));
+    ui.add_space(4.0);
+
+    let has_following = block.body_bytes.end < source.len();
+    let raw_slice = &source[block.body_bytes.clone()];
+    let (initial_slice, trimmed_nl) = if has_following {
+        match raw_slice.strip_suffix('\n') {
+            Some(stripped) => (stripped, true),
+            None => (raw_slice, false),
+        }
+    } else {
+        (raw_slice, false)
+    };
+    let mut edit_text = initial_slice.to_owned();
+    let line_count = edit_text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let editor_id = egui::Id::new(("card_editor", root, buffer_path, index));
+    let cache = caches.entry(editor_id).or_default();
+    let output = theme::card_field_frame(p)
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt(("card_hscroll", root, buffer_path, index))
+                .max_width(ui.available_width())
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    editor::show_slice(
+                        ui,
+                        &mut edit_text,
+                        cache,
+                        SliceConfig {
+                            syntax: SliceSyntax::File(SyntaxKind::Http),
+                            id: editor_id,
+                            known,
+                            responses: Some(response_highlight),
+                            first_line_number: block.body_start_line + 1,
+                            desired_rows: line_count.max(3),
+                            min_gutter_digits: 1,
+                            show_line_numbers: false,
+                            hint_text: None,
+                            frame: false,
+                        },
+                    )
+                })
+                .inner
+        })
+        .inner;
+
+    if output.response.has_focus() || output.response.gained_focus() || output.response.clicked() {
+        file_state.active_block = Some(index);
+        if let Some(range) = output.cursor_range {
+            let prefix_chars = source[..block.body_bytes.start].chars().count();
+            *cursor_index = prefix_chars + range.primary.index.0;
+        }
+    }
+
+    if *pending_focus_block == Some(index) {
+        output.response.request_focus();
+        output.response.scroll_to_me(Some(egui::Align::Center));
+        *pending_focus_block = None;
+    } else if *focus_editor && is_active {
+        output.response.request_focus();
+        *focus_editor = false;
+    }
+
+    if edit_text != initial_slice {
+        if trimmed_nl {
+            edit_text.push('\n');
+        }
+        *pending_edit = Some(PendingEdit::BlockRaw {
+            index,
+            new_body: edit_text,
+        });
     }
 }
 

@@ -92,7 +92,9 @@ fn opening_a_file_focuses_the_editor_and_autosaves_on_switch() {
         h.state().workspace.buffer().unwrap().path,
         Path::new("a.http")
     );
-    type_into_focused_editor(&mut h, "POST /typed\n");
+    // Single-request card opens expanded and focuses the URL input immediately.
+    h.event(egui::Event::Text("/edited".into()));
+    h.run_steps(3);
     click(&mut h, "b.http");
     assert_eq!(
         h.state().workspace.buffer().unwrap().path,
@@ -100,7 +102,7 @@ fn opening_a_file_focuses_the_editor_and_autosaves_on_switch() {
     );
     assert_eq!(
         fs::read_to_string(dir.path().join("a.http")).unwrap(),
-        "GET /a\nPOST /typed\n"
+        "GET /a/edited\n"
     );
     assert_eq!(
         fs::read_to_string(dir.path().join("b.http")).unwrap(),
@@ -401,7 +403,7 @@ fn split_direction_switches_between_horizontal_and_vertical_layout() {
     click(&mut h, "a.http");
     assert_eq!(h.state().split, SplitDirection::Horizontal);
 
-    let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    let editor_rect = h.get_by_label("HEADERS").rect();
     let response_rect = h.get_by_label("RESPONSE").rect();
     assert!(
         editor_rect.center().y < response_rect.min.y,
@@ -411,7 +413,7 @@ fn split_direction_switches_between_horizontal_and_vertical_layout() {
     click(&mut h, "Vertical");
     assert_eq!(h.state().split, SplitDirection::Vertical);
 
-    let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    let editor_rect = h.get_by_label("HEADERS").rect();
     let response_rect = h.get_by_label("RESPONSE").rect();
     assert!(
         editor_rect.max.x < response_rect.min.x,
@@ -425,7 +427,7 @@ fn split_direction_switches_between_horizontal_and_vertical_layout() {
     click(&mut h, "Horizontal");
     assert_eq!(h.state().split, SplitDirection::Horizontal);
 
-    let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    let editor_rect = h.get_by_label("HEADERS").rect();
     let response_rect = h.get_by_label("RESPONSE").rect();
     assert!(
         editor_rect.center().y < response_rect.min.y,
@@ -454,9 +456,12 @@ fn card_view_defaults_for_empty_single_multi_and_env_files() {
     assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
     assert!(h.state().cards.is_raw_fallback(Path::new("empty.http")));
 
-    // Single-request .http file opens expanded with its editor ready.
+    // Single-request GET .http file opens expanded with structured URL, Headers, and `+ Body`.
     click(&mut h, "single.http");
-    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+    assert!(h.query_by_label("HEADERS").is_some());
+    assert!(h.query_by_label("+ Header").is_some());
+    assert!(h.query_by_label("+ Body").is_some());
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
     let single_state = h
         .state()
         .cards
@@ -468,6 +473,7 @@ fn card_view_defaults_for_empty_single_multi_and_env_files() {
     // Multi-request .http file opens collapsed showing all names and method pills.
     click(&mut h, "multi.http");
     assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
+    assert!(h.query_by_label("HEADERS").is_none());
     assert!(h.query_by_label("File variables").is_some());
     assert!(h.query_by_label("List users").is_some());
     assert!(h.query_by_label("Create user").is_some());
@@ -493,8 +499,9 @@ fn card_expand_collapse_send_while_collapsed_and_ctrl_enter() {
     let mut h = harness(dir.path());
     click(&mut h, "multi.http");
 
-    // Both cards start collapsed; no multiline editors are rendered.
+    // Both cards start collapsed; no card sections or multiline editors are rendered.
     assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
+    assert!(h.query_by_label("HEADERS").is_none());
 
     // Click the second card's inline Send button while it is STILL collapsed.
     // Toolbar Send is at the top; card 0 Send is below it; card 1 Send is lowest.
@@ -514,11 +521,11 @@ fn card_expand_collapse_send_while_collapsed_and_ctrl_enter() {
         Some(1)
     );
     // Card remains collapsed after clicking its Send button.
-    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
+    assert!(h.query_by_label("HEADERS").is_none());
 
     // Click first card header to expand it and make it active, then send via Ctrl+Enter.
     click(&mut h, "First call");
-    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 1);
+    assert_eq!(h.query_all_by_label("HEADERS").count(), 1);
     assert_eq!(
         h.state().cards.active_block(Path::new("multi.http")),
         Some(0)
@@ -529,12 +536,14 @@ fn card_expand_collapse_send_while_collapsed_and_ctrl_enter() {
     assert_eq!(received.method, "GET");
     assert_eq!(received.path, "/first");
 
-    // Click Expand all -> both cards expanded.
+    // Click Expand all -> both cards expanded (POST card also renders its Body multiline editor).
     click(&mut h, "Expand all");
-    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 2);
+    assert_eq!(h.query_all_by_label("HEADERS").count(), 2);
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 1);
 
     // Click Collapse all -> both cards collapsed.
     click(&mut h, "Collapse all");
+    assert_eq!(h.query_all_by_label("HEADERS").count(), 0);
     assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
 }
 
@@ -555,11 +564,27 @@ fn card_body_and_preamble_edits_autosave_losslessly_and_update_variables() {
     type_into_focused_editor(&mut h, "\n@slug = v2");
     assert!(h.state().workspace.buffer().unwrap().is_dirty());
 
-    // Collapse preamble, expand Second card, and append a custom header.
+    // Collapse preamble, expand Second card, and add a custom header via the Headers column view.
     click(&mut h, "File variables");
     click(&mut h, "Second");
-    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
-    type_into_focused_editor(&mut h, "X-Added: yes\n");
+    click(&mut h, "+ Header");
+    // `+ Header` focuses the new row's Name field immediately; typing commits without losing focus.
+    h.event(egui::Event::Text("X-Added".into()));
+    h.run_steps(3);
+    // Click the header Value field (rightmost TextInput in the card's header row) and type value.
+    let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    inputs.sort_by(|a, b| {
+        a.rect()
+            .min
+            .y
+            .total_cmp(&b.rect().min.y)
+            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
+    });
+    // Row order: filter, URL, header Name, header Value.
+    inputs.last().unwrap().click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("yes".into()));
+    h.run_steps(3);
 
     // Send First card while collapsed — it must resolve the updated `@slug = v2`!
     let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
@@ -616,11 +641,11 @@ fn card_filter_append_request_and_cards_raw_view_switching() {
     assert!(h.query_by_label("Delete order").is_some());
     assert!(h.query_by_label("2 requests").is_some());
 
-    // Click `+ Request` to append a 3rd block, automatically expanded and focused.
+    // Click `+ Request` to append a 3rd block, automatically expanded with URL field focused.
     click(&mut h, "+ Request");
     assert!(h.query_by_label("New request").is_some());
     assert!(h.query_by_label("3 requests").is_some());
-    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+    assert_eq!(h.query_all_by_label("HEADERS").count(), 1);
     let expected_after_append = h.state().workspace.buffer().unwrap().text.clone();
     assert!(expected_after_append.contains("### New request\nGET {{baseUrl}}/\n"));
 
@@ -750,7 +775,21 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
     assert!(h.query_by_label("PINNED (2)").is_some());
 
     click(&mut h, "List users");
-    type_into_focused_editor(&mut h, "X-Edited: true\n");
+    click(&mut h, "+ Header");
+    h.event(egui::Event::Text("X-Edited".into()));
+    h.run_steps(3);
+    let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    inputs.sort_by(|a, b| {
+        a.rect()
+            .min
+            .y
+            .total_cmp(&b.rect().min.y)
+            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
+    });
+    inputs.last().unwrap().click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("true".into()));
+    h.run_steps(3);
     assert!(h.state().workspace.buffer().unwrap().is_dirty());
 
     // Click "Login" in the Pinned sidebar: autosaves users.http, switches to auth/login.http,
@@ -940,11 +979,12 @@ fn failed_autosave_blocks_jumping_to_pinned_request_in_another_file() {
     ]);
     let mut h = harness(dir.path());
 
-    // Pin B, then open A and edit it.
+    // Pin B, then open A and edit its URL field (auto-focused on open).
     click(&mut h, "b.http");
     click(&mut h, "Pin");
     click(&mut h, "a.http");
-    type_into_focused_editor(&mut h, "X-Local: 1\n");
+    h.event(egui::Event::Text("/local".into()));
+    h.run_steps(3);
     assert!(h.state().workspace.buffer().unwrap().is_dirty());
 
     // Externally modify a.http so autosave fails.
@@ -1087,6 +1127,7 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
     // Response Body & Headers tabs in both Horizontal and Vertical split.
     click(&mut h, "ok.http");
     h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server.received();
 
@@ -1215,7 +1256,7 @@ fn card_title_inline_rename_via_double_click_context_menu_escape_and_pin_sync() 
 
     // bare.http starts without `###` (rendered as "Unnamed request") and opens expanded.
     assert!(h.query_by_label("Unnamed request").is_some());
-    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+    assert!(h.query_by_label("HEADERS").is_some());
 
     // Double-click "Unnamed request" to enter inline rename, type a title, and switch to Raw
     // view to verify mid-rename commit and `### ` insertion.
@@ -1225,11 +1266,11 @@ fn card_title_inline_rename_via_double_click_context_menu_escape_and_pin_sync() 
     h.run_steps(3);
     assert_eq!(
         h.query_all_by_role(Role::TextInput).count(),
-        2,
-        "double-clicking title should open inline rename TextEdit (filter + rename)"
+        3,
+        "double-clicking title should open inline rename TextEdit (filter + rename + card URL)"
     );
     // Card stays expanded after double-click.
-    assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
+    assert!(h.query_by_label("HEADERS").is_some());
     h.event(egui::Event::Text("Health check".into()));
     h.run_steps(2);
     click(&mut h, "Raw");
@@ -1242,4 +1283,206 @@ fn card_title_inline_rename_via_double_click_context_menu_escape_and_pin_sync() 
     click(&mut h, "Cards");
     assert!(h.query_by_label("Health check").is_some());
     assert!(h.query_by_label("Unnamed request").is_none());
+}
+
+#[test]
+fn card_structured_method_url_headers_and_body_editing_roundtrip_and_send() {
+    let server = TestServer::start(200, "application/json", r#"{"saved":true}"#).unwrap();
+    let initial = format!(
+        "@tok = secret-42\n\n### Update item\nGET {}/items\nAccept: text/plain\nX-Remove: bye\n",
+        server.url
+    );
+    let dir = workspace(&[("items.http", &initial)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "items.http");
+
+    // Single-request GET opens expanded with structured URL, Headers column view (NAME/VALUE),
+    // and compact `+ Body` button (no body field yet), without duplicating the method pill in the header.
+    assert!(h.query_by_label("GET").is_none());
+    let name_hdr_rect = h.get_by_label("NAME").rect();
+    let value_hdr_rect = h.get_by_label("VALUE").rect();
+    assert!(h.query_by_label("+ Body").is_some());
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
+
+    // Verify NAME and VALUE column headers align directly above the header Name and Value inputs.
+    let mut initial_inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    initial_inputs.sort_by(|a, b| {
+        a.rect()
+            .min
+            .y
+            .total_cmp(&b.rect().min.y)
+            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
+    });
+    let accept_rect = initial_inputs[2].rect();
+    let accept_val_rect = initial_inputs[3].rect();
+    assert!(
+        (name_hdr_rect.min.x - accept_rect.min.x).abs() <= 1.0,
+        "NAME header should align with name column: hdr={name_hdr_rect:?}, cell={accept_rect:?}"
+    );
+    assert!(
+        (value_hdr_rect.min.x - accept_val_rect.min.x).abs() <= 1.0,
+        "VALUE header should align with value column: hdr={value_hdr_rect:?}, cell={accept_val_rect:?}"
+    );
+
+    // Change HTTP method from GET -> POST using the card's method ComboBox.
+    // Toolbar Env ComboBox is at top; card method ComboBox is below it.
+    let mut combos: Vec<_> = h.get_all_by_role(Role::ComboBox).collect();
+    combos.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    combos.last().unwrap().click();
+    h.run_steps(3);
+    click(&mut h, "POST");
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text
+            .contains(&format!("POST {}/items\n", server.url))
+    );
+    // Switching to POST automatically reveals the Request Body field.
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 1);
+    assert!(h.query_by_label("+ Body").is_none());
+
+    // Edit the dedicated URL field (append `/42`).
+    let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    inputs.sort_by(|a, b| {
+        a.rect()
+            .min
+            .y
+            .total_cmp(&b.rect().min.y)
+            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
+    });
+    // Order: [0] filter, [1] URL, [2] Accept, [3] text/plain, [4] X-Remove, [5] bye.
+    assert_eq!(inputs.len(), 6);
+    inputs[1].click();
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    h.event(egui::Event::Text("/42".into()));
+    h.run_steps(3);
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text
+            .contains(&format!("POST {}/items/42\n", server.url))
+    );
+
+    // Remove the second header (`X-Remove`) via its row `×` button (lowest `×`).
+    let mut remove_buttons: Vec<_> = h.get_all_by_label("×").collect();
+    remove_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    remove_buttons.last().unwrap().click();
+    h.run_steps(3);
+    assert!(
+        !h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text
+            .contains("X-Remove")
+    );
+
+    // Add a new header `Authorization: Bearer {{tok}}` via `+ Header` (tests typing a space
+    // in the header value and keeping focus across the first keystroke in Name).
+    click(&mut h, "+ Header");
+    h.event(egui::Event::Text("Authorization".into()));
+    h.run_steps(3);
+    let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    inputs.sort_by(|a, b| {
+        a.rect()
+            .min
+            .y
+            .total_cmp(&b.rect().min.y)
+            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
+    });
+    // Last TextInput is the newly added header's Value cell.
+    inputs.last().unwrap().click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("Bearer ".into()));
+    h.run_steps(2);
+    h.event(egui::Event::Text("{{tok}}".into()));
+    h.run_steps(3);
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text
+            .contains("Authorization: Bearer {{tok}}\n")
+    );
+
+    // Switch to Vertical split so the full card (URL, Headers table, and Body) fits without scrolling.
+    click(&mut h, "Vertical");
+
+    // Type a JSON body into the card's Body text field.
+    type_into_focused_editor(&mut h, "{\"ok\":true}");
+    let buf_text = h.state().workspace.buffer().unwrap().text.clone();
+    assert!(
+        buf_text.contains("\n\n{\"ok\":true}"),
+        "unexpected buffer text after typing body: {buf_text:?}"
+    );
+
+    // Send via Ctrl+Enter and verify the server received every structured edit.
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let received = server.received();
+    assert_eq!(received.method, "POST");
+    assert_eq!(received.path, "/items/42");
+    assert_eq!(received.header("accept"), Some("text/plain"));
+    assert_eq!(received.header("x-remove"), None);
+    assert_eq!(received.header("authorization"), Some("Bearer secret-42"));
+    assert_eq!(received.body, "{\"ok\":true}");
+}
+
+#[test]
+fn card_body_toggle_on_get_and_malformed_card_fallback_upgrade() {
+    let source = "### Fetch\nGET https://example.test/data\n\n### Broken\nGET\n";
+    let dir = workspace(&[("mix.http", source)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "mix.http");
+
+    // Expand bodyless GET card -> `+ Body` button reveals and focuses the Body field.
+    click(&mut h, "Fetch");
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
+    click(&mut h, "+ Body");
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 1);
+    h.event(egui::Event::Text("custom-payload".into()));
+    h.run_steps(3);
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text
+            .contains("GET https://example.test/data\n\ncustom-payload\n### Broken\n")
+    );
+
+    // Collapse Fetch and expand malformed Broken card -> renders fallback raw editor.
+    click(&mut h, "Fetch");
+    click(&mut h, "Broken");
+    assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 1);
+    assert!(h.query_by_label("HEADERS").is_none());
+
+    // Fixing the malformed block transitions it directly to the structured card view!
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    h.key_press(egui::Key::ArrowUp);
+    h.key_press(egui::Key::End);
+    h.event(egui::Event::Text(" https://example.test/fixed".into()));
+    h.run_steps(3);
+    let broken_buf = h.state().workspace.buffer().unwrap().text.clone();
+    assert!(
+        h.query_by_label("ERR").is_none(),
+        "expected malformed block to become valid, buffer was: {broken_buf:?}"
+    );
+    assert!(h.query_by_label("HEADERS").is_some());
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text
+            .contains("### Broken\nGET https://example.test/fixed")
+    );
 }

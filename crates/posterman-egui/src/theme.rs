@@ -229,6 +229,51 @@ pub fn preamble_frame(p: &Palette) -> egui::Frame {
         .stroke(Stroke::new(1.0, p.border))
 }
 
+/// Recessed bordered container for standalone text fields inside Cards view
+/// (request body, preamble variables, malformed fallback).
+pub fn card_field_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.text_edit)
+        .corner_radius(6)
+        .inner_margin(Margin::symmetric(8, 6))
+        .stroke(Stroke::new(1.0, p.border))
+}
+
+/// Outer bordered container for the two-column Headers table inside an expanded request card.
+pub fn card_table_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.text_edit)
+        .corner_radius(6)
+        .inner_margin(Margin::same(0))
+        .stroke(Stroke::new(1.0, p.border))
+}
+
+/// Column header bar inside [`card_table_frame`].
+pub fn table_header_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.faint)
+        .corner_radius(CornerRadius {
+            nw: 5,
+            ne: 5,
+            sw: 0,
+            se: 0,
+        })
+        .inner_margin(Margin::symmetric(8, 4))
+}
+
+/// Compact padding for each row inside [`card_table_frame`].
+pub fn table_row_frame() -> egui::Frame {
+    egui::Frame::new().inner_margin(Margin::symmetric(8, 3))
+}
+
+/// Crisp 1px horizontal divider spanning the current available width.
+pub fn hairline(ui: &mut egui::Ui, p: &Palette) {
+    let width = ui.available_width().max(0.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.border));
+}
+
 /// Outer bordered, recessed card frame for the response output area.
 /// Pairs with [`response_content_frame`] inside its [`egui::ScrollArea`] so
 /// content has full card padding while scrollbars sit flush with the card edge.

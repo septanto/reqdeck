@@ -1,6 +1,7 @@
 use eframe::egui::{Color32, FontId, Stroke, TextFormat, text::LayoutJob};
 use posterman_core::highlight::{
-    ResponseHighlightContext, Span, TokenKind, env_spans, http_spans_with_responses, json_spans,
+    ResponseHighlightContext, Span, TokenKind, body_spans_with_responses, env_spans,
+    http_spans_with_responses, json_spans, variable_spans_with_responses,
 };
 use std::collections::BTreeSet;
 
@@ -124,6 +125,30 @@ pub fn env_layout(
 
 pub fn json_layout(text: &str, font: FontId, dark: bool) -> LayoutJob {
     let spans = json_spans(text);
+    spans_to_layout(text, &spans, &font, dark, false)
+}
+
+pub fn body_layout(
+    text: &str,
+    font: FontId,
+    dark: bool,
+    json_content_type: Option<bool>,
+    known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
+) -> LayoutJob {
+    let spans = body_spans_with_responses(text, json_content_type, known, responses);
+    spans_to_layout(text, &spans, &font, dark, false)
+}
+
+pub fn variable_layout(
+    text: &str,
+    font: FontId,
+    dark: bool,
+    base_kind: TokenKind,
+    known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
+) -> LayoutJob {
+    let spans = variable_spans_with_responses(text, base_kind, known, responses);
     spans_to_layout(text, &spans, &font, dark, false)
 }
 

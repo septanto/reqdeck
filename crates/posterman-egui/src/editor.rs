@@ -1,44 +1,45 @@
 use eframe::egui::{self, FontId, text::LayoutJob};
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
-    highlight::ResponseHighlightContext,
+    highlight::{ResponseHighlightContext, TokenKind},
 };
 use std::{collections::BTreeSet, path::PathBuf};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SliceSyntax {
+    File(SyntaxKind),
+    Body { json_content_type: Option<bool> },
+}
+
+impl Default for SliceSyntax {
+    fn default() -> Self {
+        Self::File(SyntaxKind::Plain)
+    }
+}
+
+#[derive(Default)]
 pub struct HighlightCache {
     job: LayoutJob,
     font: Option<FontId>,
     dark: bool,
-    kind: SyntaxKind,
+    syntax: SliceSyntax,
     known: BTreeSet<String>,
     trust_known: bool,
     current_file: Option<PathBuf>,
     cached_responses: BTreeSet<(PathBuf, String)>,
 }
 
-impl Default for HighlightCache {
-    fn default() -> Self {
-        Self {
-            job: LayoutJob::default(),
-            font: None,
-            dark: false,
-            kind: SyntaxKind::Plain,
-            known: BTreeSet::new(),
-            trust_known: false,
-            current_file: None,
-            cached_responses: BTreeSet::new(),
-        }
-    }
-}
-
 pub struct SliceConfig<'a> {
-    pub kind: SyntaxKind,
+    pub syntax: SliceSyntax,
     pub id: egui::Id,
     pub known: Option<&'a BTreeSet<String>>,
     pub responses: Option<ResponseHighlightContext<'a>>,
     pub first_line_number: usize,
     pub desired_rows: usize,
     pub min_gutter_digits: usize,
+    pub show_line_numbers: bool,
+    pub hint_text: Option<&'a str>,
+    pub frame: bool,
 }
 
 /// Merge disk/process variable names with file-level `@var` declarations.
@@ -81,19 +82,22 @@ pub fn show(
         &mut buffer.text,
         cache,
         SliceConfig {
-            kind,
+            syntax: SliceSyntax::File(kind),
             id,
             known: known.as_ref(),
             responses,
             first_line_number: 1,
             desired_rows: 30,
             min_gutter_digits: 1,
+            show_line_numbers: true,
+            hint_text: None,
+            frame: true,
         },
     )
 }
 
-/// Render a syntax-highlighted, line-numbered `TextEdit` over an arbitrary string slice
-/// (used by both full-file Raw view and expanded collapsible request/preamble cards).
+/// Render a syntax-highlighted `TextEdit` over an arbitrary string slice, optionally with
+/// line numbers (used by full-file Raw view and expanded collapsible request/preamble cards).
 pub fn show_slice(
     ui: &mut egui::Ui,
     text: &mut String,
@@ -102,16 +106,8 @@ pub fn show_slice(
 ) -> egui::text_edit::TextEditOutput {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let dark = ui.visuals().dark_mode;
-    let line_count = text.bytes().filter(|&byte| byte == b'\n').count() + 1;
-    let max_line = config.first_line_number + line_count.saturating_sub(1);
-    let digits = max_line
-        .max(1)
-        .to_string()
-        .len()
-        .max(config.min_gutter_digits);
-    let gutter_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0')) * digits as f32 + 16.0;
     let trust_known = config.known.is_some();
-    let kind = config.kind;
+    let syntax = config.syntax;
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _width: f32| {
         let content = buf.as_str();
         let known_changed = match config.known {
@@ -128,26 +124,36 @@ pub fn show_slice(
         if cache.job.text != content
             || cache.font.as_ref() != Some(&font)
             || cache.dark != dark
-            || cache.kind != kind
+            || cache.syntax != syntax
             || known_changed
             || responses_changed
         {
-            cache.job = match kind {
-                SyntaxKind::Http => crate::highlight::http_layout(
+            cache.job = match syntax {
+                SliceSyntax::File(SyntaxKind::Http) => crate::highlight::http_layout(
                     content,
                     font.clone(),
                     dark,
                     config.known,
                     config.responses,
                 ),
-                SyntaxKind::Env => {
+                SliceSyntax::File(SyntaxKind::Env) => {
                     crate::highlight::env_layout(content, font.clone(), dark, config.known)
                 }
-                SyntaxKind::Plain => crate::highlight::plain_layout(content, font.clone(), dark),
+                SliceSyntax::File(SyntaxKind::Plain) => {
+                    crate::highlight::plain_layout(content, font.clone(), dark)
+                }
+                SliceSyntax::Body { json_content_type } => crate::highlight::body_layout(
+                    content,
+                    font.clone(),
+                    dark,
+                    json_content_type,
+                    config.known,
+                    config.responses,
+                ),
             };
             cache.font = Some(font.clone());
             cache.dark = dark;
-            cache.kind = kind;
+            cache.syntax = syntax;
             if let Some(known) = config.known {
                 cache.known.clone_from(known);
             } else {
@@ -164,18 +170,40 @@ pub fn show_slice(
         }
         ui.fonts_mut(|fonts| fonts.layout_job(cache.job.clone()))
     };
+
+    let line_count = text.bytes().filter(|&byte| byte == b'\n').count() + 1;
+
+    let mut edit = egui::TextEdit::multiline(text)
+        .id(config.id)
+        .font(font.clone())
+        .code_editor()
+        .desired_width(f32::INFINITY)
+        .desired_rows(config.desired_rows)
+        .cursor_at_end(false)
+        .lock_focus(true)
+        .layouter(&mut layouter);
+    if !config.frame {
+        edit = edit.frame(egui::Frame::NONE);
+    }
+    if let Some(hint) = config.hint_text {
+        edit = edit.hint_text(hint);
+    }
+
+    if !config.show_line_numbers {
+        return edit.show(ui);
+    }
+
+    let max_line = config.first_line_number + line_count.saturating_sub(1);
+    let digits = max_line
+        .max(1)
+        .to_string()
+        .len()
+        .max(config.min_gutter_digits);
+    let gutter_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0')) * digits as f32 + 16.0;
+
     ui.horizontal_top(|ui| {
         let (_, gutter) = ui.allocate_space(egui::vec2(gutter_width, 0.0));
-        let output = egui::TextEdit::multiline(text)
-            .id(config.id)
-            .font(font.clone())
-            .code_editor()
-            .desired_width(f32::INFINITY)
-            .desired_rows(config.desired_rows)
-            .cursor_at_end(false)
-            .lock_focus(true)
-            .layouter(&mut layouter)
-            .show(ui);
+        let output = edit.show(ui);
         for (index, row) in output.galley.rows.iter().enumerate() {
             let y = output.galley_pos.y + row.rect().center().y;
             if ui.clip_rect().y_range().contains(y) {
@@ -191,6 +219,50 @@ pub fn show_slice(
         output
     })
     .inner
+}
+
+pub struct VariableFieldConfig<'a> {
+    pub id: egui::Id,
+    pub base_kind: TokenKind,
+    pub known: Option<&'a BTreeSet<String>>,
+    pub responses: Option<ResponseHighlightContext<'a>>,
+    pub hint_text: &'a str,
+    pub desired_width: f32,
+    pub frame: bool,
+}
+
+/// Render a single-line monospace `TextEdit` with live `{{variable}}` and response-reference
+/// syntax highlighting (used for URL and HTTP header value fields in Cards view).
+pub fn show_variable_singleline(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    config: VariableFieldConfig<'_>,
+) -> egui::text_edit::TextEditOutput {
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let dark = ui.visuals().dark_mode;
+    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _width: f32| {
+        let job = crate::highlight::variable_layout(
+            buf.as_str(),
+            font.clone(),
+            dark,
+            config.base_kind,
+            config.known,
+            config.responses,
+        );
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
+    };
+    let mut edit = egui::TextEdit::singleline(text)
+        .id(config.id)
+        .font(font.clone())
+        .hint_text(config.hint_text)
+        .desired_width(config.desired_width)
+        .layouter(&mut layouter);
+    if !config.frame {
+        edit = edit
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::symmetric(0, 2));
+    }
+    edit.show(ui)
 }
 
 #[cfg(test)]
@@ -232,5 +304,78 @@ mod tests {
         .clear();
         assert_eq!(buffer.text, text);
         assert!(!buffer.is_dirty());
+    }
+
+    #[test]
+    fn show_slice_without_line_numbers_omits_gutter_space() {
+        let ctx = egui::Context::default();
+        let mut with_gutter_x = 0.0;
+        let mut without_gutter_x = 0.0;
+        let mut text_a = "{\n  \"a\": 1\n}".to_owned();
+        let mut text_b = text_a.clone();
+        let mut cache_a = HighlightCache::default();
+        let mut cache_b = HighlightCache::default();
+
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let out_a = show_slice(
+                        ui,
+                        &mut text_a,
+                        &mut cache_a,
+                        SliceConfig {
+                            syntax: SliceSyntax::Body {
+                                json_content_type: Some(true),
+                            },
+                            id: egui::Id::new("with_gutter"),
+                            known: None,
+                            responses: None,
+                            first_line_number: 1,
+                            desired_rows: 3,
+                            min_gutter_digits: 2,
+                            show_line_numbers: true,
+                            hint_text: None,
+                            frame: false,
+                        },
+                    );
+                    with_gutter_x = out_a.galley_pos.x;
+
+                    let out_b = show_slice(
+                        ui,
+                        &mut text_b,
+                        &mut cache_b,
+                        SliceConfig {
+                            syntax: SliceSyntax::Body {
+                                json_content_type: Some(true),
+                            },
+                            id: egui::Id::new("without_gutter"),
+                            known: None,
+                            responses: None,
+                            first_line_number: 1,
+                            desired_rows: 3,
+                            min_gutter_digits: 2,
+                            show_line_numbers: false,
+                            hint_text: Some("Request body…"),
+                            frame: false,
+                        },
+                    );
+                    without_gutter_x = out_b.galley_pos.x;
+                });
+            },
+        )
+        .textures_delta
+        .clear();
+
+        assert!(
+            with_gutter_x > without_gutter_x + 20.0,
+            "gutter should offset galley horizontally when line numbers are enabled: with={with_gutter_x}, without={without_gutter_x}"
+        );
     }
 }
