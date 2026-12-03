@@ -1,5 +1,6 @@
 use crate::{
     editor::{self, HighlightCache, SliceConfig},
+    icons,
     theme::{self, Palette},
 };
 use eframe::egui;
@@ -492,13 +493,13 @@ impl CardViewState {
                         let mut toggled = false;
                         ui.horizontal(|ui| {
                             let chevron = if file_state.preamble_expanded {
-                                "▾"
+                                icons::CHEVRON_DOWN
                             } else {
-                                "▸"
+                                icons::CHEVRON_RIGHT
                             };
                             if ui
                                 .add(
-                                    egui::Label::new(egui::RichText::new(chevron).color(p.weak))
+                                    egui::Label::new(icons::rich(ui.ctx(), chevron).color(p.weak))
                                         .sense(egui::Sense::click()),
                                 )
                                 .clicked()
@@ -695,11 +696,14 @@ impl CardViewState {
                                             ui.with_layout(
                                                 egui::Layout::left_to_right(egui::Align::Center),
                                                 |ui| {
-                                                    let chevron =
-                                                        if is_expanded { "▾" } else { "▸" };
+                                                    let chevron = if is_expanded {
+                                                        icons::CHEVRON_DOWN
+                                                    } else {
+                                                        icons::CHEVRON_RIGHT
+                                                    };
                                                     let chevron_resp = ui.add(
                                                         egui::Label::new(
-                                                            egui::RichText::new(chevron)
+                                                            icons::rich(ui.ctx(), chevron)
                                                                 .color(p.weak),
                                                         )
                                                         .sense(egui::Sense::click()),

@@ -1,0 +1,97 @@
+//! Embedded [Lucide](https://lucide.dev) v1.86.0 icon font (`assets/lucide.ttf`).
+//!
+//! Codepoints correspond to Lucide v1.86.0's `codepoints.json` mapping (for example,
+//! `send` = `"\u{e152}"`, `pin` = `"\u{e259}"`, `pin-off` = `"\u{e2b6}"`).
+
+use eframe::egui::{
+    self, FontData, FontFamily, RichText,
+    epaint::text::{FontInsert, FontPriority, InsertFontFamily},
+};
+
+const FONT_NAME: &str = "lucide";
+const LUCIDE_TTF: &[u8] = include_bytes!("../assets/lucide.ttf");
+
+pub const CHEVRON_DOWN: &str = "\u{e06d}";
+pub const CHEVRON_RIGHT: &str = "\u{e06f}";
+
+pub fn family() -> FontFamily {
+    FontFamily::Name(FONT_NAME.into())
+}
+
+/// Register the embedded Lucide icon font on `ctx` once.
+///
+/// Safe to call before the first frame (e.g. on `eframe::CreationContext::egui_ctx`)
+/// as well as inside a frame pass.
+pub fn install(ctx: &egui::Context) {
+    let marker = egui::Id::new("posterman_lucide_installed");
+    let already_queued = ctx.data_mut(|data| {
+        if data.get_temp::<bool>(marker).unwrap_or(false) {
+            true
+        } else {
+            data.insert_temp(marker, true);
+            false
+        }
+    });
+    if already_queued {
+        return;
+    }
+
+    ctx.add_font(FontInsert::new(
+        FONT_NAME,
+        FontData::from_static(LUCIDE_TTF),
+        vec![
+            InsertFontFamily {
+                family: family(),
+                priority: FontPriority::Highest,
+            },
+            InsertFontFamily {
+                family: FontFamily::Proportional,
+                priority: FontPriority::Lowest,
+            },
+        ],
+    ));
+    ctx.request_repaint();
+}
+
+/// Create [`RichText`] styled with the dedicated `"lucide"` font family when active.
+pub fn rich(ctx: &egui::Context, icon: &str) -> RichText {
+    let lucide_family = family();
+    let has_family = ctx.fonts(|fonts| fonts.definitions().families.contains_key(&lucide_family));
+    let text = RichText::new(icon);
+    if has_family {
+        text.family(lucide_family)
+    } else {
+        text
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eframe::egui::FontId;
+
+    #[test]
+    fn embedded_lucide_font_resolves_defined_icons() {
+        let ctx = egui::Context::default();
+        install(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_ui| {})
+            .textures_delta
+            .clear();
+
+        let lucide_font = FontId::new(13.5, family());
+        let proportional_font = FontId::proportional(13.5);
+
+        ctx.fonts_mut(|fonts| {
+            for icon in [CHEVRON_DOWN, CHEVRON_RIGHT] {
+                assert!(
+                    fonts.has_glyphs(&lucide_font, icon),
+                    "missing glyph {icon:?} in lucide family"
+                );
+                assert!(
+                    fonts.has_glyphs(&proportional_font, icon),
+                    "missing glyph {icon:?} in proportional fallback"
+                );
+            }
+        });
+    }
+}

@@ -7,6 +7,7 @@ mod explorer;
 mod file_dialog;
 mod finder;
 mod highlight;
+mod icons;
 mod import_dialog;
 mod pins;
 mod response;
@@ -24,6 +25,9 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Posterman",
         options,
-        Box::new(move |_cc| Ok(Box::new(app::PostermanApp::new(workspace)))),
+        Box::new(move |cc| {
+            icons::install(&cc.egui_ctx);
+            Ok(Box::new(app::PostermanApp::new(workspace)))
+        }),
     )
 }

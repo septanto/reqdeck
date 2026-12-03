@@ -30,7 +30,10 @@ fn harness(root: &Path) -> Harness<'static, PostermanApp> {
     let mut harness = Harness::builder()
         .with_size([1000.0, 700.0])
         .with_max_steps(60)
-        .build_eframe(move |_| PostermanApp::new(Some(root)));
+        .build_eframe(move |cc| {
+            crate::icons::install(&cc.egui_ctx);
+            PostermanApp::new(Some(root))
+        });
     harness.run_steps(3);
     harness
 }
@@ -686,7 +689,10 @@ fn harness_with_state(
     let mut harness = Harness::builder()
         .with_size([1000.0, 700.0])
         .with_max_steps(60)
-        .build_eframe(move |_| PostermanApp::new_with_state_path(root, state_path));
+        .build_eframe(move |cc| {
+            crate::icons::install(&cc.egui_ctx);
+            PostermanApp::new_with_state_path(root, state_path)
+        });
     harness.run_steps(3);
     harness
 }
@@ -1139,7 +1145,10 @@ fn card_title_inline_rename_via_double_click_context_menu_escape_and_pin_sync() 
         .with_size([1000.0, 700.0])
         .with_step_dt(1.0 / 60.0)
         .with_max_steps(60)
-        .build_eframe(move |_| PostermanApp::new(Some(root)));
+        .build_eframe(move |cc| {
+            crate::icons::install(&cc.egui_ctx);
+            PostermanApp::new(Some(root))
+        });
     h.run_steps(3);
     click(&mut h, "graphql.http");
 

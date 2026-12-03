@@ -640,6 +640,7 @@ impl PostermanApp {
     fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if !self.styled {
+            crate::icons::install(&ctx);
             crate::theme::apply(&ctx, self.dark);
             self.styled = true;
         }
