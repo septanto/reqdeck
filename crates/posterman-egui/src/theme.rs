@@ -10,6 +10,7 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Margin, Sense, Shadow, Stroke, Vec2, Visuals,
     WidgetText, style::WidgetVisuals, text::LayoutJob,
 };
+use std::path::Path;
 
 /// `0xrrggbb` palette literal helper.
 const fn rgb(hex: u32) -> Color32 {
@@ -365,6 +366,171 @@ fn pill_with_sense(
         egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), &label)
     });
     response
+}
+
+/// Toolbar chip showing the open workspace.
+///
+/// Paints `icon name …/parent/path`: the folder name is always visible while
+/// the dimmed parent path elides from the left, so the directories nearest to
+/// the workspace survive when the path is long. Hovering shows the full path;
+/// clicking is left to the caller (the app opens a small actions menu).
+pub fn workspace_chip(ui: &mut egui::Ui, root: Option<&Path>, p: &Palette) -> egui::Response {
+    let icon_font = crate::icons::font(ui.ctx(), 13.0);
+    let name_font = FontId::proportional(12.5);
+    let parent_font = FontId::proportional(11.5);
+
+    let has_workspace = root.is_some();
+    let (icon, name, parent, full, hint) = match root {
+        Some(root) => {
+            let name = root
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| root.display().to_string());
+            let parent = root
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .map(Path::to_path_buf);
+            (
+                crate::icons::FOLDER,
+                name,
+                parent,
+                root.display().to_string(),
+                "Click for workspace actions",
+            )
+        }
+        None => (
+            crate::icons::FOLDER_PLUS,
+            "Open workspace…".to_owned(),
+            None,
+            "No workspace open".to_owned(),
+            "Click to open a workspace folder (Ctrl+O)",
+        ),
+    };
+    let icon_color = if has_workspace { p.accent } else { p.weak };
+    let name_color = if has_workspace { p.text } else { p.weak };
+
+    let pad = Vec2::new(7.0, 4.0);
+    let gap = 6.0;
+    let icon_size = text_size(ui, icon, &icon_font);
+    // Keep the chip compact on wide windows; the remainder is for the toolbar.
+    let available = ui.available_width().clamp(0.0, 430.0);
+    let content = (available - 2.0 * pad.x - icon_size.x - gap).max(0.0);
+
+    let name = truncate_end(ui, &name, content.min(190.0), &name_font);
+    let name_size = text_size(ui, &name, &name_font);
+    let parent_budget = (content - name_size.x - gap).max(0.0);
+    let parent = parent
+        .filter(|_| parent_budget > 40.0)
+        .map(|parent| elide_left(ui, &parent, parent_budget, &parent_font));
+    let parent_size = parent
+        .as_ref()
+        .map(|parent| text_size(ui, parent, &parent_font));
+
+    let size = Vec2::new(
+        2.0 * pad.x
+            + icon_size.x
+            + gap
+            + name_size.x
+            + parent_size.map_or(0.0, |size| gap + size.x),
+        icon_size.y.max(name_size.y) + 2.0 * pad.y,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    let bg = if response.hovered() {
+        p.tint(p.accent, if p.dark { 36 } else { 24 })
+    } else {
+        p.tint(p.weak, if p.dark { 16 } else { 12 })
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), bg);
+
+    let mut x = rect.left() + pad.x;
+    let center_y = rect.center().y;
+    let icon_galley = galley(ui, icon, &icon_font, icon_color);
+    painter.galley(
+        egui::pos2(x, center_y - icon_galley.size().y / 2.0),
+        icon_galley,
+        icon_color,
+    );
+    x += icon_size.x + gap;
+
+    let name_galley = galley(ui, &name, &name_font, name_color);
+    painter.galley(
+        egui::pos2(x, center_y - name_galley.size().y / 2.0),
+        name_galley,
+        name_color,
+    );
+    x += name_size.x;
+
+    if let Some(parent) = &parent {
+        x += gap;
+        let parent_galley = galley(ui, parent, &parent_font, p.weak);
+        painter.galley(
+            egui::pos2(x, center_y - parent_galley.size().y / 2.0),
+            parent_galley,
+            p.weak,
+        );
+    }
+
+    let response = response.on_hover_ui(|ui| {
+        ui.add(egui::Label::new(egui::RichText::new(&full).monospace()));
+        ui.label(egui::RichText::new(hint).small().color(p.weak));
+    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), &full));
+    response
+}
+
+fn galley(
+    ui: &egui::Ui,
+    text: &str,
+    font: &FontId,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    ui.ctx()
+        .fonts_mut(|fonts| fonts.layout_no_wrap(text.to_owned(), font.clone(), color))
+}
+
+fn text_size(ui: &egui::Ui, text: &str, font: &FontId) -> Vec2 {
+    galley(ui, text, font, Color32::WHITE).size()
+}
+
+/// Truncate `text` at a character boundary, appending an ellipsis.
+fn truncate_end(ui: &egui::Ui, text: &str, max_width: f32, font: &FontId) -> String {
+    if text_size(ui, text, font).x <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis_width = text_size(ui, "…", font).x;
+    let mut width = ellipsis_width;
+    let mut out = String::new();
+    for ch in text.chars() {
+        let mut buffer = [0_u8; 4];
+        let ch_width = text_size(ui, ch.encode_utf8(&mut buffer), font).x;
+        if width + ch_width > max_width {
+            break;
+        }
+        out.push(ch);
+        width += ch_width;
+    }
+    out.push('…');
+    out
+}
+
+/// Elide `path` from the left, keeping the nearest directories.
+///
+/// `/home/me/src/posterman` becomes e.g. `…/src/posterman` when space is tight.
+fn elide_left(ui: &egui::Ui, path: &Path, max_width: f32, font: &FontId) -> String {
+    let full = path.display().to_string();
+    if text_size(ui, &full, font).x <= max_width {
+        return full;
+    }
+    for ancestor in path.ancestors().skip(1) {
+        let candidate = format!("…{}", ancestor.display());
+        if text_size(ui, &candidate, font).x <= max_width {
+            return candidate;
+        }
+    }
+    "…".to_owned()
 }
 
 /// A tiny status indicator dot.

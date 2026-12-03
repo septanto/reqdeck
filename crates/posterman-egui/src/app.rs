@@ -849,17 +849,30 @@ impl PostermanApp {
                     {
                         send_requested = true;
                     }
-                    // Right-aligned workspace path.
+                    // Right-aligned workspace chip: folder icon, name, dimmed parent path.
                     ui.with_layout(
                         egui::Layout::right_to_left(egui::Align::Center),
                         |ui| {
-                            let path = self
-                                .workspace
-                                .root()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_else(|| "No workspace".into());
-                            ui.add(egui::Label::new(path.clone()).truncate())
-                                .on_hover_text(&path);
+                            let root = self.workspace.root().map(Path::to_path_buf);
+                            let chip = crate::theme::workspace_chip(ui, root.as_deref(), &p);
+                            let Some(root) = root else {
+                                if chip.clicked() {
+                                    self.pick_folder(&ctx);
+                                }
+                                return;
+                            };
+                            egui::Popup::menu(&chip).show(|ui| {
+                                if ui.button("Copy path").clicked() {
+                                    ui.ctx().copy_text(root.display().to_string());
+                                    self.error = None;
+                                    self.status = "Workspace path copied".into();
+                                    ui.close();
+                                }
+                                if ui.button("Open folder…").clicked() {
+                                    self.pick_folder(&ctx);
+                                    ui.close();
+                                }
+                            });
                         },
                     );
                 });

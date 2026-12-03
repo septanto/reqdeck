@@ -1486,3 +1486,32 @@ fn card_body_toggle_on_get_and_malformed_card_fallback_upgrade() {
             .contains("### Broken\nGET https://example.test/fixed")
     );
 }
+
+#[test]
+fn workspace_chip_keeps_name_and_offers_path_actions() {
+    // A deep workspace path: the chip keeps the folder name and elides the
+    // parent, while the full path stays available for actions and tooltips.
+    let dir = workspace(&[("nested/deep/a.http", "GET /a\n")]);
+    let nested = dir.path().join("nested/deep");
+    let mut h = harness(&nested);
+
+    let root = h.state().workspace.root().unwrap().display().to_string();
+    let chip = h.get_by_label(&root).rect();
+    let send = h.get_by_label("Send").rect();
+    assert!(
+        chip.min.x >= send.max.x,
+        "workspace chip must not overlap the toolbar buttons: chip={chip:?} send={send:?}"
+    );
+    assert!(
+        chip.max.x <= 1000.0,
+        "workspace chip should stay inside the window: {chip:?}"
+    );
+
+    h.get_by_label(&root).click();
+    h.run_steps(3);
+
+    assert!(
+        h.query_by_label("Copy path").is_some(),
+        "clicking the workspace chip should open its actions menu"
+    );
+}

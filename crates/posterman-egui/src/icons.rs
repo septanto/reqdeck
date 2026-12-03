@@ -13,6 +13,8 @@ const LUCIDE_TTF: &[u8] = include_bytes!("../assets/lucide.ttf");
 
 pub const CHEVRON_DOWN: &str = "\u{e06d}";
 pub const CHEVRON_RIGHT: &str = "\u{e06f}";
+pub const FOLDER: &str = "\u{e0d7}";
+pub const FOLDER_PLUS: &str = "\u{e0d9}";
 
 pub fn family() -> FontFamily {
     FontFamily::Name(FONT_NAME.into())
@@ -65,6 +67,24 @@ pub fn rich(ctx: &egui::Context, icon: &str) -> RichText {
     }
 }
 
+/// Font for laying out or painting an icon at `size`.
+///
+/// Falls back to the proportional family (where the icon font is registered as a
+/// lowest-priority fallback) while the dedicated family is not bound yet, e.g.
+/// when [`install`] ran earlier in the same frame.
+pub fn font(ctx: &egui::Context, size: f32) -> eframe::egui::FontId {
+    let lucide_family = family();
+    let has_family = ctx.fonts(|fonts| fonts.definitions().families.contains_key(&lucide_family));
+    eframe::egui::FontId::new(
+        size,
+        if has_family {
+            lucide_family
+        } else {
+            FontFamily::Proportional
+        },
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,7 +102,7 @@ mod tests {
         let proportional_font = FontId::proportional(13.5);
 
         ctx.fonts_mut(|fonts| {
-            for icon in [CHEVRON_DOWN, CHEVRON_RIGHT] {
+            for icon in [CHEVRON_DOWN, CHEVRON_RIGHT, FOLDER, FOLDER_PLUS] {
                 assert!(
                     fonts.has_glyphs(&lucide_font, icon),
                     "missing glyph {icon:?} in lucide family"
