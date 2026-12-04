@@ -45,13 +45,6 @@ pub fn directory_paths(entries: &[Entry]) -> Vec<PathBuf> {
 }
 
 /// Filter a workspace tree by a case-insensitive substring query against relative paths.
-///
-/// For `.http` files, the trailing `.http` extension is ignored unless the query
-/// explicitly includes `.http` with a filename prefix (e.g. `login.http`), so queries
-/// like `http` match only file stems or folders containing `http`.
-///
-/// If a directory itself matches, its entire subtree is kept; otherwise, it is included
-/// only when at least one descendant matches.
 pub fn filter_tree(entries: &[Entry], query: &str) -> Vec<Entry> {
     let needle = query.trim().to_ascii_lowercase();
     if needle.is_empty() {
