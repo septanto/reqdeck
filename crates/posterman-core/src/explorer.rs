@@ -46,6 +46,10 @@ pub fn directory_paths(entries: &[Entry]) -> Vec<PathBuf> {
 
 /// Filter a workspace tree by a case-insensitive substring query against relative paths.
 ///
+/// For `.http` files, the trailing `.http` extension is ignored unless the query
+/// explicitly includes `.http` with a filename prefix (e.g. `login.http`), so queries
+/// like `http` match only file stems or folders containing `http`.
+///
 /// If a directory itself matches, its entire subtree is kept; otherwise, it is included
 /// only when at least one descendant matches.
 pub fn filter_tree(entries: &[Entry], query: &str) -> Vec<Entry> {
@@ -59,11 +63,7 @@ pub fn filter_tree(entries: &[Entry], query: &str) -> Vec<Entry> {
 fn filter_entries(entries: &[Entry], needle: &str) -> Vec<Entry> {
     let mut out = Vec::new();
     for entry in entries {
-        let path_matches = entry
-            .path
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .contains(needle);
+        let path_matches = entry_matches(entry, needle);
         if entry.is_directory {
             if path_matches {
                 out.push(entry.clone());
@@ -82,6 +82,22 @@ fn filter_entries(entries: &[Entry], needle: &str) -> Vec<Entry> {
         }
     }
     out
+}
+
+fn entry_matches(entry: &Entry, needle: &str) -> bool {
+    let path = entry.path.to_string_lossy().to_ascii_lowercase();
+    let has_http_ext = !entry.is_directory
+        && entry
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("http"));
+    let keep_http_ext = needle.contains(".http") && needle != ".http";
+    let candidate = if has_http_ext && !keep_http_ext {
+        path.strip_suffix(".http").unwrap_or(&path)
+    } else {
+        path.as_str()
+    };
+    candidate.contains(needle)
 }
 
 pub fn scan(root: &Path) -> Result<Vec<Entry>> {
@@ -254,5 +270,21 @@ mod tests {
 
         // Unmatched query yields an empty tree.
         assert!(filter_tree(&tree, "nonexistent").is_empty());
+
+        // Querying "http" does not match every file via the `.http` extension.
+        assert!(filter_tree(&tree, "http").is_empty());
+
+        // A file whose stem actually contains "http" still matches "http".
+        fs::write(dir.path().join("auth/httpbin.http"), "").unwrap();
+        let tree_with_http = scan(dir.path()).unwrap();
+        assert_eq!(
+            file_paths(&filter_tree(&tree_with_http, "http")),
+            vec![PathBuf::from("auth/httpbin.http")]
+        );
+        // Explicit `filename.http` queries still match that specific file.
+        assert_eq!(
+            file_paths(&filter_tree(&tree_with_http, "login.http")),
+            vec![PathBuf::from("auth/login.http")]
+        );
     }
 }

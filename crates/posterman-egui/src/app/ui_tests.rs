@@ -1555,10 +1555,15 @@ fn explorer_collapse_expand_header_actions_and_filter_bar() {
     assert!(h.query_by_label("login.http").is_some());
     assert!(h.query_by_label("users.http").is_none());
 
-    // Non-matching query shows empty filter state; Clear filter clears query, Close filter closes bar.
-    h.event(egui::Event::Text("zzzz".into()));
+    // Non-matching query (including "http", which must ignore `.http` extensions) shows empty filter state;
+    // Clear filter clears query, Close filter closes bar.
+    click(&mut h, "Close filter");
+    click(&mut h, "Filter files");
+    h.event(egui::Event::Text("http".into()));
     h.run_steps(3);
     assert!(h.query_by_label("No matching files").is_some());
+    assert!(h.query_by_label("users.http").is_none());
+    assert!(h.query_by_label("login.http").is_none());
     click(&mut h, "Clear filter");
     assert!(h.state().explorer_ui.filter_open);
     assert!(h.state().explorer_ui.filter_query.is_empty());
