@@ -207,7 +207,12 @@ fn folders_are_created_renamed_and_deleted_through_context_menus() {
 }
 
 fn context_menu(h: &mut Harness<'_, PostermanApp>, target: &str, item: &str) {
-    h.get_by_label(target).click_secondary();
+    let matches: Vec<_> = h.get_all_by_label(target).collect();
+    let node = *matches
+        .iter()
+        .min_by_key(|node| node.rect().min.x.to_bits())
+        .expect("context menu target should exist");
+    node.click_secondary();
     h.run_steps(4);
     popup_item(h, item);
 }
@@ -678,7 +683,7 @@ fn invalid_card_shows_err_badge_and_rename_preserves_card_state() {
     assert!(h.query_by_label("ERR").is_some());
     assert!(h.query_by_label("GET").is_some());
 
-    // Expand the second card, then rename the active file via the explorer button.
+    // Expand the second card, then rename the active file via its explorer context menu.
     click(&mut h, "Healthy");
     assert!(
         h.state()
@@ -689,7 +694,7 @@ fn invalid_card_shows_err_badge_and_rename_preserves_card_state() {
             .contains(&1)
     );
 
-    click(&mut h, "Rename…");
+    context_menu(&mut h, "api.http", "Rename…");
     h.event(egui::Event::Text("renamed.http".into()));
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
@@ -954,7 +959,7 @@ fn file_and_folder_mutations_update_and_remove_pins() {
     );
 
     // Rename users.http -> people.http.
-    click(&mut h, "Rename…");
+    context_menu(&mut h, "users.http", "Rename…");
     h.event(egui::Event::Text("people.http".into()));
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
@@ -962,7 +967,7 @@ fn file_and_folder_mutations_update_and_remove_pins() {
     assert_eq!(h.state().state.pins()[1].path, Path::new("people.http"));
 
     // Delete people.http -> its pin is removed.
-    click(&mut h, "Delete…");
+    context_menu(&mut h, "people.http", "Delete…");
     click(&mut h, "Delete permanently");
     assert_eq!(h.state().state.pins().len(), 1);
     assert_eq!(
@@ -1514,4 +1519,84 @@ fn workspace_chip_keeps_name_and_offers_path_actions() {
         h.query_by_label("Copy path").is_some(),
         "clicking the workspace chip should open its actions menu"
     );
+}
+
+#[test]
+fn explorer_collapse_expand_header_actions_and_filter_bar() {
+    let dir = workspace(&[
+        ("auth/login.http", "POST https://api.test/login\n"),
+        ("env/dev.env", "baseUrl=https://api.test\n"),
+        ("users.http", "GET https://api.test/users\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Folders start expanded, so nested files are visible.
+    assert!(h.query_by_label("login.http").is_some());
+    assert!(h.query_by_label("dev.env").is_some());
+
+    // Clicking a single folder row collapses and re-expands it.
+    click(&mut h, "auth");
+    assert!(h.query_by_label("login.http").is_none());
+    assert!(h.query_by_label("dev.env").is_some());
+    click(&mut h, "auth");
+    assert!(h.query_by_label("login.http").is_some());
+
+    // Collapse all folders hides all nested files and switches button to Expand all folders.
+    click(&mut h, "Collapse all folders");
+    assert!(h.query_by_label("login.http").is_none());
+    assert!(h.query_by_label("dev.env").is_none());
+    assert!(h.query_by_label("users.http").is_some());
+    assert!(h.query_by_label("Expand all folders").is_some());
+
+    // Filtering auto-expands matching branches even while folders are collapsed.
+    click(&mut h, "Filter files");
+    h.event(egui::Event::Text("login".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("login.http").is_some());
+    assert!(h.query_by_label("users.http").is_none());
+
+    // Non-matching query shows empty filter state; Clear filter clears query, Close filter closes bar.
+    h.event(egui::Event::Text("zzzz".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("No matching files").is_some());
+    click(&mut h, "Clear filter");
+    assert!(h.state().explorer_ui.filter_open);
+    assert!(h.state().explorer_ui.filter_query.is_empty());
+    assert!(h.query_by_label("users.http").is_some());
+    click(&mut h, "Close filter");
+    assert!(!h.state().explorer_ui.filter_open);
+
+    // Expand all folders restores nested files.
+    click(&mut h, "Expand all folders");
+    assert!(h.query_by_label("login.http").is_some());
+    assert!(h.query_by_label("dev.env").is_some());
+
+    // Header New folder… icon button creates a folder at workspace root.
+    click(&mut h, "New folder…");
+    h.event(egui::Event::Text("billing".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert!(dir.path().join("billing").is_dir());
+    assert!(h.query_by_label("billing").is_some());
+}
+
+#[test]
+fn sidebar_toggles_via_ctrl_b_and_toolbar_button() {
+    let dir = workspace(&[("users.http", "GET https://api.test/users\n")]);
+    let mut h = harness(dir.path());
+
+    assert!(h.state().sidebar_open);
+    assert!(h.query_by_label("users.http").is_some());
+
+    // Ctrl+B collapses the sidebar.
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::B);
+    h.run_steps(3);
+    assert!(!h.state().sidebar_open);
+    assert!(h.query_by_label("users.http").is_none());
+
+    // Toolbar icon button reopens it.
+    click(&mut h, "Toggle sidebar");
+    assert!(h.state().sidebar_open);
+    assert!(h.query_by_label("users.http").is_some());
 }

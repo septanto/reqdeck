@@ -496,7 +496,7 @@ fn text_size(ui: &egui::Ui, text: &str, font: &FontId) -> Vec2 {
 }
 
 /// Truncate `text` at a character boundary, appending an ellipsis.
-fn truncate_end(ui: &egui::Ui, text: &str, max_width: f32, font: &FontId) -> String {
+pub(crate) fn truncate_end(ui: &egui::Ui, text: &str, max_width: f32, font: &FontId) -> String {
     if text_size(ui, text, font).x <= max_width {
         return text.to_owned();
     }
@@ -514,6 +514,84 @@ fn truncate_end(ui: &egui::Ui, text: &str, max_width: f32, font: &FontId) -> Str
     }
     out.push('…');
     out
+}
+
+/// Compact borderless Lucide icon button used in panel headers and toolbars.
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    let size = Vec2::splat(22.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+
+    let bg = if !enabled {
+        Color32::TRANSPARENT
+    } else if active {
+        p.tint(p.accent, if p.dark { 42 } else { 28 })
+    } else if response.is_pointer_button_down_on() {
+        p.widget_active
+    } else if response.hovered() {
+        p.tint(p.text, if p.dark { 20 } else { 14 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(6), bg);
+    }
+
+    let fg = if !enabled {
+        p.tint(p.weak, 95)
+    } else if active {
+        p.accent
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.weak
+    };
+    let icon_font = crate::icons::font(ui.ctx(), 13.5);
+    let icon_galley = galley(ui, icon, &icon_font, fg);
+    let pos = rect.center() - icon_galley.size() / 2.0;
+    ui.painter().galley(pos, icon_galley, fg);
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
+}
+
+/// Paint a full-width rounded sidebar row background with hover state and an optional
+/// active accent highlight + left accent bar.
+pub fn paint_sidebar_row_bg(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    active: bool,
+    hovered: bool,
+    p: &Palette,
+) {
+    let bg = if active {
+        p.tint(p.accent, if p.dark { 34 } else { 22 })
+    } else if hovered {
+        p.tint(p.text, if p.dark { 14 } else { 10 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(6), bg);
+    }
+    if active {
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 1.0, rect.top() + 4.0),
+            egui::pos2(rect.left() + 3.5, rect.bottom() - 4.0),
+        );
+        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+    }
 }
 
 /// Elide `path` from the left, keeping the nearest directories.
