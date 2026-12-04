@@ -389,16 +389,13 @@ impl CardViewState {
             ui.horizontal(|ui| {
                 if doc.blocks.is_empty() {
                     ui.label(
-                        egui::RichText::new(
-                            "Type a request below, or click + Request to add a card.",
-                        )
-                        .small()
-                        .color(p.weak),
+                        egui::RichText::new("Type a request below, or click + to add a card.")
+                            .small()
+                            .color(p.weak),
                     );
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui
-                        .small_button("+ Request")
+                    if theme::accent_icon_button(ui, icons::PLUS, "+ Request", true, &p)
                         .on_hover_text("Append a new request block")
                         .clicked()
                     {
@@ -479,50 +476,117 @@ impl CardViewState {
         let mut commit_rename = false;
         let mut cancel_rename = false;
 
-        // Card action bar (wraps cleanly in narrow vertical-split panes).
-        let bar_width = ui.available_width();
-        let filter_width = (bar_width - 250.0).clamp(110.0, 220.0);
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                egui::TextEdit::singleline(&mut file_state.filter)
-                    .id(egui::Id::new(("card_filter", root, &buffer.path)))
-                    .hint_text("Filter requests…")
-                    .desired_width(filter_width),
-            );
-            if !file_state.filter.is_empty()
-                && ui.small_button("×").on_hover_text("Clear filter").clicked()
-            {
-                file_state.filter.clear();
-            }
-            if ui
-                .small_button("Expand all")
-                .on_hover_text("Expand all shown request cards")
-                .clicked()
-            {
-                for &index in &matching {
-                    file_state.expanded_blocks.insert(index);
+        // Card action bar: Explorer-style inline filter + compact Lucide icon actions.
+        let can_expand = matching
+            .iter()
+            .any(|idx| !file_state.expanded_blocks.contains(idx))
+            || (file_state.filter.trim().is_empty()
+                && doc.preamble.is_some()
+                && !file_state.preamble_expanded);
+        let can_collapse = matching
+            .iter()
+            .any(|idx| file_state.expanded_blocks.contains(idx))
+            || file_state.preamble_expanded;
+
+        ui.horizontal(|ui| {
+            let filter_id = egui::Id::new(("card_filter", root, &buffer.path));
+            let filter_focused = ui.ctx().memory(|mem| mem.has_focus(filter_id));
+            let icons_reserve = 92.0;
+            let bar_width = (ui.available_width() - icons_reserve).clamp(110.0, 340.0);
+            theme::inline_input_frame(&p, filter_focused).show(ui, |ui| {
+                ui.set_width((bar_width - 16.0).max(94.0));
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    ui.label(
+                        icons::rich(ui.ctx(), icons::SEARCH)
+                            .size(12.5)
+                            .color(if filter_focused { p.accent } else { p.weak }),
+                    );
+                    let has_query = !file_state.filter.is_empty();
+                    let clear_reserve = if has_query { 22.0 } else { 0.0 };
+                    let edit_w = (ui.available_width() - clear_reserve).max(40.0);
+                    let output = egui::TextEdit::singleline(&mut file_state.filter)
+                        .id(filter_id)
+                        .frame(egui::Frame::NONE)
+                        .hint_text(egui::RichText::new("Filter requests…").color(p.weak))
+                        .desired_width(edit_w)
+                        .show(ui);
+                    if (output.response.has_focus() || output.response.lost_focus())
+                        && !file_state.filter.is_empty()
+                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                    {
+                        file_state.filter.clear();
+                    }
+                    if has_query {
+                        let clear_resp = ui.add(
+                            egui::Button::new(
+                                icons::rich(ui.ctx(), icons::X).size(12.0).color(p.weak),
+                            )
+                            .frame(false)
+                            .min_size(egui::Vec2::splat(16.0)),
+                        );
+                        clear_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                ui.is_enabled(),
+                                "×",
+                            )
+                        });
+                        if clear_resp.on_hover_text("Clear filter").clicked() {
+                            file_state.filter.clear();
+                        }
+                    }
+                });
+            });
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+
+                if theme::accent_icon_button(ui, icons::PLUS, "+ Request", true, &p)
+                    .on_hover_text("Append a new request block")
+                    .clicked()
+                {
+                    pending_edit = Some(PendingEdit::Append);
                 }
-                if file_state.filter.trim().is_empty() && doc.preamble.is_some() {
-                    file_state.preamble_expanded = true;
-                }
-            }
-            if ui
-                .small_button("Collapse all")
+
+                theme::vertical_hairline(ui, 14.0, &p);
+
+                if theme::icon_button(
+                    ui,
+                    icons::CHEVRONS_DOWN_UP,
+                    "Collapse all",
+                    false,
+                    can_collapse,
+                    &p,
+                )
                 .on_hover_text("Collapse all shown request cards")
                 .clicked()
-            {
-                for &index in &matching {
-                    file_state.expanded_blocks.remove(&index);
+                {
+                    for &index in &matching {
+                        file_state.expanded_blocks.remove(&index);
+                    }
+                    file_state.preamble_expanded = false;
                 }
-                file_state.preamble_expanded = false;
-            }
-            if ui
-                .small_button("+ Request")
-                .on_hover_text("Append a new request block")
+
+                if theme::icon_button(
+                    ui,
+                    icons::CHEVRONS_UP_DOWN,
+                    "Expand all",
+                    false,
+                    can_expand,
+                    &p,
+                )
+                .on_hover_text("Expand all shown request cards")
                 .clicked()
-            {
-                pending_edit = Some(PendingEdit::Append);
-            }
+                {
+                    for &index in &matching {
+                        file_state.expanded_blocks.insert(index);
+                    }
+                    if file_state.filter.trim().is_empty() && doc.preamble.is_some() {
+                        file_state.preamble_expanded = true;
+                    }
+                }
+            });
         });
         ui.add_space(4.0);
 
@@ -557,9 +621,13 @@ impl CardViewState {
             .show(ui, |ui| {
                 // Preamble card.
                 if show_preamble && let Some(preamble) = &doc.preamble {
-                    theme::preamble_frame(&p).show(ui, |ui| {
+                    let preamble_bg_idx = ui.painter().add(egui::Shape::Noop);
+                    let mut preamble_frame = theme::preamble_container_frame().begin(ui);
+                    {
+                        let ui = &mut preamble_frame.content_ui;
                         let mut toggled = false;
-                        ui.horizontal(|ui| {
+                        let header_bg_idx = ui.painter().add(egui::Shape::Noop);
+                        let header_resp = ui.horizontal(|ui| {
                             let chevron = if file_state.preamble_expanded {
                                 icons::CHEVRON_DOWN
                             } else {
@@ -567,8 +635,30 @@ impl CardViewState {
                             };
                             if ui
                                 .add(
-                                    egui::Label::new(icons::rich(ui.ctx(), chevron).color(p.weak))
-                                        .sense(egui::Sense::click()),
+                                    egui::Label::new(
+                                        icons::rich(ui.ctx(), chevron)
+                                            .size(12.0)
+                                            .color(p.weak),
+                                    )
+                                    .sense(egui::Sense::click()),
+                                )
+                                .clicked()
+                            {
+                                toggled = true;
+                            }
+                            let var_color = if preamble.variable_names.is_empty() {
+                                p.weak
+                            } else {
+                                p.accent
+                            };
+                            if ui
+                                .add(
+                                    egui::Label::new(
+                                        icons::rich(ui.ctx(), icons::VARIABLE)
+                                            .size(13.0)
+                                            .color(var_color),
+                                    )
+                                    .sense(egui::Sense::click()),
                                 )
                                 .clicked()
                             {
@@ -638,14 +728,25 @@ impl CardViewState {
                                 toggled = true;
                             }
                         });
+                        let header_rect = header_resp.response.rect.expand2(egui::vec2(4.0, 2.0));
+                        if ui.rect_contains_pointer(header_rect) {
+                            ui.painter().set(
+                                header_bg_idx,
+                                egui::Shape::rect_filled(
+                                    header_rect,
+                                    egui::CornerRadius::same(6),
+                                    p.tint(p.text, if p.dark { 10 } else { 7 }),
+                                ),
+                            );
+                        }
                         if toggled {
                             file_state.preamble_expanded = !file_state.preamble_expanded;
                         }
 
                         if file_state.preamble_expanded {
+                            ui.add_space(3.0);
+                            theme::hairline(ui, &p);
                             ui.add_space(4.0);
-                            ui.separator();
-                            ui.add_space(2.0);
                             let has_following = preamble.bytes.end < buffer.text.len();
                             let raw_slice = &buffer.text[preamble.bytes.clone()];
                             let (initial_slice, trimmed_nl) = if has_following {
@@ -659,8 +760,9 @@ impl CardViewState {
                             let mut edit_text = initial_slice.to_owned();
                             let line_count = edit_text.bytes().filter(|&b| b == b'\n').count() + 1;
                             let editor_id = egui::Id::new(("preamble_editor", root, &buffer.path));
+                            let editor_focused = ui.ctx().memory(|mem| mem.has_focus(editor_id));
                             let cache = caches.entry(editor_id).or_default();
-                            let output = theme::card_field_frame(&p)
+                            let output = theme::card_field_frame_focused(&p, editor_focused)
                                 .show(ui, |ui| {
                                     egui::ScrollArea::horizontal()
                                         .id_salt(("preamble_hscroll", root, &buffer.path))
@@ -704,18 +806,40 @@ impl CardViewState {
                                 });
                             }
                         }
-                    });
-                    ui.add_space(6.0);
+                    }
+                    let preamble_resp = preamble_frame.end(ui);
+                    let is_hovered = ui.rect_contains_pointer(preamble_resp.rect);
+                    theme::paint_preamble_surface(
+                        ui.painter(),
+                        preamble_bg_idx,
+                        preamble_resp.rect,
+                        is_hovered,
+                        &p,
+                    );
+                    ui.add_space(5.0);
                 }
 
                 // Request cards.
                 if matching.is_empty() {
                     ui.vertical_centered(|ui| {
-                        ui.add_space(24.0);
+                        ui.add_space(28.0);
                         ui.label(
-                            egui::RichText::new("No requests match the filter.").color(p.weak),
+                            icons::rich(ui.ctx(), icons::SEARCH)
+                                .size(22.0)
+                                .color(p.weak),
                         );
                         ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new("No matching requests")
+                                .strong()
+                                .color(p.text),
+                        );
+                        ui.label(
+                            egui::RichText::new("Try a different name, method, or URL.")
+                                .small()
+                                .color(p.weak),
+                        );
+                        ui.add_space(8.0);
                         if ui.small_button("Clear filter").clicked() {
                             file_state.filter.clear();
                         }
@@ -731,388 +855,428 @@ impl CardViewState {
                             .as_ref()
                             .is_some_and(|r| r.block_index == index);
 
-                        let card_resp = theme::card_frame(&p, is_active)
-                            .show(ui, |ui| {
-                                let mut toggled = false;
-                                let mut header_clicked = false;
-                                let mut title_clicked = false;
-                                ui.horizontal(|ui| {
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if is_sending {
-                                                ui.add_enabled(
-                                                    false,
-                                                    egui::Button::new("Sending…").small(),
-                                                );
-                                                ui.spinner();
-                                            } else if ui
-                                                .add_enabled(
-                                                    !any_sending,
-                                                    egui::Button::new("Send").small(),
-                                                )
-                                                .on_hover_text("Send this request · saves first")
-                                                .clicked()
-                                            {
-                                                file_state.active_block = Some(index);
-                                                action = Some(CardAction::Send(index));
-                                            }
-
-                                            if ui
-                                                .add(theme::pin_button(&p, is_pinned))
-                                                .on_hover_text(if is_pinned {
-                                                    "Unpin this request from sidebar"
-                                                } else {
-                                                    "Pin this request to sidebar"
-                                                })
-                                                .clicked()
-                                            {
-                                                action = Some(CardAction::TogglePin(index));
-                                            }
-
-                                            ui.with_layout(
-                                                egui::Layout::left_to_right(egui::Align::Center),
+                        let bg_idx = ui.painter().add(egui::Shape::Noop);
+                        let mut card_frame = theme::card_container_frame().begin(ui);
+                        {
+                            let ui = &mut card_frame.content_ui;
+                            let mut toggled = false;
+                            let mut header_clicked = false;
+                            let mut title_clicked = false;
+                            let header_bg_idx = ui.painter().add(egui::Shape::Noop);
+                            let header_resp = ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        if is_sending {
+                                            ui.allocate_ui_with_layout(
+                                                egui::Vec2::splat(22.0),
+                                                egui::Layout::centered_and_justified(
+                                                    egui::Direction::LeftToRight,
+                                                ),
                                                 |ui| {
-                                                    let chevron = if is_expanded {
-                                                        icons::CHEVRON_DOWN
-                                                    } else {
-                                                        icons::CHEVRON_RIGHT
+                                                    ui.spinner()
+                                                        .on_hover_text("Sending request…");
+                                                },
+                                            );
+                                        } else if theme::accent_icon_button(
+                                            ui,
+                                            icons::SEND,
+                                            "Send",
+                                            !any_sending,
+                                            &p,
+                                        )
+                                        .on_hover_text("Send this request · saves first")
+                                        .clicked()
+                                        {
+                                            file_state.active_block = Some(index);
+                                            action = Some(CardAction::Send(index));
+                                        }
+
+                                        if theme::icon_button(
+                                            ui,
+                                            icons::PIN,
+                                            if is_pinned { "Pinned" } else { "Pin" },
+                                            is_pinned,
+                                            true,
+                                            &p,
+                                        )
+                                        .on_hover_text(if is_pinned {
+                                            "Unpin this request from sidebar"
+                                        } else {
+                                            "Pin this request to sidebar"
+                                        })
+                                        .clicked()
+                                        {
+                                            action = Some(CardAction::TogglePin(index));
+                                        }
+
+                                        ui.add_space(4.0);
+
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 7.0;
+                                                let chevron = if is_expanded {
+                                                    icons::CHEVRON_DOWN
+                                                } else {
+                                                    icons::CHEVRON_RIGHT
+                                                };
+                                                let chevron_resp = ui.add(
+                                                    egui::Label::new(
+                                                        icons::rich(ui.ctx(), chevron)
+                                                            .size(12.0)
+                                                            .color(p.weak),
+                                                    )
+                                                    .sense(egui::Sense::click()),
+                                                );
+                                                if chevron_resp.clicked() {
+                                                    toggled = true;
+                                                }
+                                                attach_card_context_menu(
+                                                    &chevron_resp,
+                                                    index,
+                                                    is_expanded,
+                                                    &mut toggled,
+                                                    &mut start_rename,
+                                                );
+
+                                                if !is_expanded || block.request.is_err() {
+                                                    let pill_resp = match &block.request {
+                                                        Ok(req) => theme::method_pill(
+                                                            ui,
+                                                            &req.method,
+                                                            &p,
+                                                        ),
+                                                        Err(err) => theme::error_pill(ui, &p)
+                                                            .on_hover_text(err),
                                                     };
-                                                    let chevron_resp = ui.add(
-                                                        egui::Label::new(
-                                                            icons::rich(ui.ctx(), chevron)
-                                                                .color(p.weak),
-                                                        )
-                                                        .sense(egui::Sense::click()),
-                                                    );
-                                                    if chevron_resp.clicked() {
+                                                    if pill_resp.clicked() {
                                                         toggled = true;
+                                                        header_clicked = true;
                                                     }
                                                     attach_card_context_menu(
-                                                        &chevron_resp,
+                                                        &pill_resp,
                                                         index,
                                                         is_expanded,
                                                         &mut toggled,
                                                         &mut start_rename,
                                                     );
+                                                }
 
-                                                    if !is_expanded || block.request.is_err() {
-                                                        let pill_resp = match &block.request {
-                                                            Ok(req) => theme::method_pill(
-                                                                ui,
-                                                                &req.method,
-                                                                &p,
-                                                            ),
-                                                            Err(err) => theme::error_pill(ui, &p)
-                                                                .on_hover_text(err),
-                                                        };
-                                                        if pill_resp.clicked() {
-                                                            toggled = true;
-                                                            header_clicked = true;
-                                                        }
-                                                        attach_card_context_menu(
-                                                            &pill_resp,
+                                                if is_renaming {
+                                                    if let Some(rename) = renaming.as_mut() {
+                                                        let rename_id = egui::Id::new((
+                                                            "card_rename",
+                                                            root,
+                                                            &buffer.path,
                                                             index,
-                                                            is_expanded,
-                                                            &mut toggled,
-                                                            &mut start_rename,
-                                                        );
-                                                    }
-
-                                                    if is_renaming {
-                                                        if let Some(rename) = renaming.as_mut() {
-                                                            let rename_id = egui::Id::new((
-                                                                "card_rename",
-                                                                root,
-                                                                &buffer.path,
-                                                                index,
-                                                            ));
-                                                            let escape_pressed = ui.input(|i| {
-                                                                i.key_pressed(egui::Key::Escape)
-                                                            });
-                                                            let enter_pressed = ui.input(|i| {
-                                                                i.key_pressed(egui::Key::Enter)
-                                                            });
-                                                            let max_width =
-                                                                ui.available_width().max(80.0);
-                                                            let desired_width = (max_width * 0.6)
-                                                                .clamp(140.0, 260.0)
-                                                                .min(max_width);
-                                                            let mut output =
-                                                                egui::TextEdit::singleline(
-                                                                    &mut rename.draft,
-                                                                )
-                                                                .id(rename_id)
-                                                                .hint_text("Request title…")
-                                                                .desired_width(desired_width)
-                                                                .show(ui);
-                                                            let just_focused = rename.needs_focus;
-                                                            if rename.needs_focus {
-                                                                output.response.request_focus();
-                                                                let len =
-                                                                    rename.draft.chars().count();
-                                                                output
-                                                                    .state
-                                                                    .cursor
-                                                                    .set_char_range(Some(
-                                                                        egui::text::CCursorRange::two(
-                                                                            egui::text::CCursor::new(0),
-                                                                            egui::text::CCursor::new(len),
+                                                        ));
+                                                        let escape_pressed = ui.input(|i| {
+                                                            i.key_pressed(egui::Key::Escape)
+                                                        });
+                                                        let enter_pressed = ui.input(|i| {
+                                                            i.key_pressed(egui::Key::Enter)
+                                                        });
+                                                        let max_width =
+                                                            ui.available_width().max(80.0);
+                                                        let desired_width = (max_width * 0.6)
+                                                            .clamp(140.0, 260.0)
+                                                            .min(max_width);
+                                                        let mut output =
+                                                            theme::inline_input_frame(&p, true)
+                                                                .show(ui, |ui| {
+                                                                    egui::TextEdit::singleline(
+                                                                        &mut rename.draft,
+                                                                    )
+                                                                    .id(rename_id)
+                                                                    .frame(egui::Frame::NONE)
+                                                                    .hint_text("Request title…")
+                                                                    .desired_width(
+                                                                        (desired_width - 14.0)
+                                                                            .max(66.0),
+                                                                    )
+                                                                    .show(ui)
+                                                                })
+                                                                .inner;
+                                                        let just_focused = rename.needs_focus;
+                                                        if rename.needs_focus {
+                                                            output.response.request_focus();
+                                                            let len = rename.draft.chars().count();
+                                                            output
+                                                                .state
+                                                                .cursor
+                                                                .set_char_range(Some(
+                                                                    egui::text::CCursorRange::two(
+                                                                        egui::text::CCursor::new(0),
+                                                                        egui::text::CCursor::new(
+                                                                            len,
                                                                         ),
-                                                                    ));
-                                                                output.state.store(
-                                                                    ui.ctx(),
-                                                                    output.response.id,
-                                                                );
-                                                                rename.needs_focus = false;
-                                                            }
-                                                            if !just_focused {
-                                                                if escape_pressed {
-                                                                    cancel_rename = true;
-                                                                } else if output
-                                                                    .response
-                                                                    .lost_focus()
-                                                                    || (output.response.has_focus()
-                                                                        && enter_pressed)
-                                                                {
-                                                                    commit_rename = true;
-                                                                }
+                                                                    ),
+                                                                ));
+                                                            output.state.store(
+                                                                ui.ctx(),
+                                                                output.response.id,
+                                                            );
+                                                            rename.needs_focus = false;
+                                                        }
+                                                        if !just_focused {
+                                                            if escape_pressed {
+                                                                cancel_rename = true;
+                                                            } else if output.response.lost_focus()
+                                                                || (output.response.has_focus()
+                                                                    && enter_pressed)
+                                                            {
+                                                                commit_rename = true;
                                                             }
                                                         }
-                                                    } else {
-                                                        let title_resp = ui
-                                                            .add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(
-                                                                        &block.name,
-                                                                    )
+                                                    }
+                                                } else {
+                                                    let title_resp = ui
+                                                        .add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(&block.name)
                                                                     .strong()
                                                                     .color(p.text),
-                                                                )
-                                                                .sense(egui::Sense::click()),
                                                             )
-                                                            .on_hover_text(
-                                                                "Double-click to rename",
-                                                            );
-                                                        if title_resp.double_clicked()
-                                                            || title_resp.triple_clicked()
-                                                        {
-                                                            // Revert the expand/collapse toggle triggered by the first click.
-                                                            toggled = true;
-                                                            start_rename = Some(index);
-                                                            *last_title_click = None;
-                                                        } else if title_resp.clicked() {
-                                                            toggled = true;
-                                                            title_clicked = true;
-                                                        }
-                                                        attach_card_context_menu(
-                                                            &title_resp,
-                                                            index,
-                                                            is_expanded,
-                                                            &mut toggled,
-                                                            &mut start_rename,
-                                                        );
-                                                    }
-
-                                                    if let Some(request_id) = &block.request_id {
-                                                        let is_cached = cached_responses.contains(
-                                                            &(
-                                                                buffer.path.clone(),
-                                                                request_id.clone(),
-                                                            ),
-                                                        );
-                                                        let (fg, bg, tip) = if is_cached {
-                                                            (
-                                                                p.success,
-                                                                p.tint(
-                                                                    p.success,
-                                                                    if p.dark { 42 } else { 28 },
-                                                                ),
-                                                                format!(
-                                                                    "Named request @{request_id} · response cached in memory"
-                                                                ),
-                                                            )
-                                                        } else {
-                                                            (
-                                                                p.weak,
-                                                                p.widget,
-                                                                format!(
-                                                                    "Named request @{request_id} · run to cache response"
-                                                                ),
-                                                            )
-                                                        };
-                                                        let id_resp = theme::clickable_pill(
-                                                            ui,
-                                                            format!("@{request_id}"),
-                                                            fg,
-                                                            bg,
+                                                            .sense(egui::Sense::click()),
                                                         )
-                                                        .on_hover_text(tip);
-                                                        if id_resp.clicked() {
-                                                            toggled = true;
-                                                            header_clicked = true;
-                                                        }
-                                                        attach_card_context_menu(
-                                                            &id_resp,
-                                                            index,
-                                                            is_expanded,
-                                                            &mut toggled,
-                                                            &mut start_rename,
-                                                        );
+                                                        .on_hover_text("Double-click to rename");
+                                                    if title_resp.double_clicked()
+                                                        || title_resp.triple_clicked()
+                                                    {
+                                                        // Revert the expand/collapse toggle triggered by the first click.
+                                                        toggled = true;
+                                                        start_rename = Some(index);
+                                                        *last_title_click = None;
+                                                    } else if title_resp.clicked() {
+                                                        toggled = true;
+                                                        title_clicked = true;
                                                     }
+                                                    attach_card_context_menu(
+                                                        &title_resp,
+                                                        index,
+                                                        is_expanded,
+                                                        &mut toggled,
+                                                        &mut start_rename,
+                                                    );
+                                                }
 
-                                                    if !is_expanded || block.request.is_err() {
-                                                        let url_resp = match &block.request {
-                                                            Ok(req) => ui
-                                                                .add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(
-                                                                            &req.url,
-                                                                        )
+                                                if let Some(request_id) = &block.request_id {
+                                                    let is_cached = cached_responses.contains(&(
+                                                        buffer.path.clone(),
+                                                        request_id.clone(),
+                                                    ));
+                                                    let (fg, bg, tip) = if is_cached {
+                                                        (
+                                                            p.success,
+                                                            p.tint(
+                                                                p.success,
+                                                                if p.dark { 42 } else { 28 },
+                                                            ),
+                                                            format!(
+                                                                "Named request @{request_id} · response cached in memory"
+                                                            ),
+                                                        )
+                                                    } else {
+                                                        (
+                                                            p.weak,
+                                                            p.widget,
+                                                            format!(
+                                                                "Named request @{request_id} · run to cache response"
+                                                            ),
+                                                        )
+                                                    };
+                                                    let id_resp = theme::clickable_pill(
+                                                        ui,
+                                                        format!("@{request_id}"),
+                                                        fg,
+                                                        bg,
+                                                    )
+                                                    .on_hover_text(tip);
+                                                    if id_resp.clicked() {
+                                                        toggled = true;
+                                                        header_clicked = true;
+                                                    }
+                                                    attach_card_context_menu(
+                                                        &id_resp,
+                                                        index,
+                                                        is_expanded,
+                                                        &mut toggled,
+                                                        &mut start_rename,
+                                                    );
+                                                }
+
+                                                if !is_expanded || block.request.is_err() {
+                                                    let url_resp = match &block.request {
+                                                        Ok(req) => ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&req.url)
                                                                         .monospace()
                                                                         .small()
                                                                         .color(p.weak),
-                                                                    )
-                                                                    .truncate()
-                                                                    .sense(egui::Sense::click()),
                                                                 )
-                                                                .on_hover_text(&req.url),
-                                                            Err(err) => ui
-                                                                .add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(err)
-                                                                            .small()
-                                                                            .color(p.danger),
-                                                                    )
-                                                                    .truncate()
-                                                                    .sense(egui::Sense::click()),
+                                                                .truncate()
+                                                                .sense(egui::Sense::click()),
+                                                            )
+                                                            .on_hover_text(&req.url),
+                                                        Err(err) => ui
+                                                            .add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(err)
+                                                                        .small()
+                                                                        .color(p.danger),
                                                                 )
-                                                                .on_hover_text(err),
-                                                        };
-                                                        if url_resp.clicked() {
-                                                            toggled = true;
-                                                            header_clicked = true;
-                                                        }
-                                                        attach_card_context_menu(
-                                                            &url_resp,
-                                                            index,
-                                                            is_expanded,
-                                                            &mut toggled,
-                                                            &mut start_rename,
-                                                        );
+                                                                .truncate()
+                                                                .sense(egui::Sense::click()),
+                                                            )
+                                                            .on_hover_text(err),
+                                                    };
+                                                    if url_resp.clicked() {
+                                                        toggled = true;
+                                                        header_clicked = true;
                                                     }
+                                                    attach_card_context_menu(
+                                                        &url_resp,
+                                                        index,
+                                                        is_expanded,
+                                                        &mut toggled,
+                                                        &mut start_rename,
+                                                    );
+                                                }
 
-                                                    let remaining = ui.available_width().max(0.0);
-                                                    if remaining > 0.0 {
-                                                        let filler = ui.allocate_response(
-                                                            egui::vec2(
-                                                                remaining,
-                                                                ui.spacing().interact_size.y,
-                                                            ),
-                                                            egui::Sense::click(),
-                                                        );
-                                                        if filler.clicked() {
-                                                            toggled = true;
-                                                            header_clicked = true;
-                                                        }
-                                                        attach_card_context_menu(
-                                                            &filler,
-                                                            index,
-                                                            is_expanded,
-                                                            &mut toggled,
-                                                            &mut start_rename,
-                                                        );
+                                                let remaining = ui.available_width().max(0.0);
+                                                if remaining > 0.0 {
+                                                    let filler = ui.allocate_response(
+                                                        egui::vec2(
+                                                            remaining,
+                                                            ui.spacing().interact_size.y,
+                                                        ),
+                                                        egui::Sense::click(),
+                                                    );
+                                                    if filler.clicked() {
+                                                        toggled = true;
+                                                        header_clicked = true;
                                                     }
-                                                },
-                                            );
-                                        },
-                                    );
-                                });
+                                                    attach_card_context_menu(
+                                                        &filler,
+                                                        index,
+                                                        is_expanded,
+                                                        &mut toggled,
+                                                        &mut start_rename,
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    },
+                                );
+                            });
 
-                                if title_clicked || header_clicked {
-                                    let is_second_title_click = last_title_click.as_ref().is_some_and(
-                                        |(path, idx, prev_time)| {
-                                            path == &buffer.path
-                                                && *idx == index
-                                                && (now - prev_time) <= 0.45
-                                        },
-                                    );
-                                    if is_second_title_click {
-                                        start_rename = Some(index);
-                                        *last_title_click = None;
-                                    } else if title_clicked {
-                                        *last_title_click =
-                                            Some((buffer.path.clone(), index, now));
-                                    } else {
-                                        *last_title_click = None;
-                                    }
+                            let header_rect = header_resp.response.rect.expand2(egui::vec2(4.0, 2.0));
+                            if !is_renaming && ui.rect_contains_pointer(header_rect) {
+                                ui.painter().set(
+                                    header_bg_idx,
+                                    egui::Shape::rect_filled(
+                                        header_rect,
+                                        egui::CornerRadius::same(6),
+                                        p.tint(p.text, if p.dark { 10 } else { 7 }),
+                                    ),
+                                );
+                            }
+
+                            if title_clicked || header_clicked {
+                                let is_second_title_click = last_title_click.as_ref().is_some_and(
+                                    |(path, idx, prev_time)| {
+                                        path == &buffer.path
+                                            && *idx == index
+                                            && (now - prev_time) <= 0.45
+                                    },
+                                );
+                                if is_second_title_click {
+                                    start_rename = Some(index);
+                                    *last_title_click = None;
+                                } else if title_clicked {
+                                    *last_title_click = Some((buffer.path.clone(), index, now));
+                                } else {
+                                    *last_title_click = None;
                                 }
+                            }
 
-                                if toggled {
-                                    file_state.active_block = Some(index);
-                                    if is_expanded {
-                                        file_state.expanded_blocks.remove(&index);
-                                    } else {
-                                        file_state.expanded_blocks.insert(index);
-                                    }
-                                }
-
+                            if toggled {
+                                file_state.active_block = Some(index);
                                 if is_expanded {
-                                    ui.add_space(4.0);
-                                    ui.separator();
-                                    ui.add_space(4.0);
-                                    match &block.request {
-                                        Ok(req) => show_structured_card_body(
-                                            ui,
-                                            &p,
-                                            StructuredCardParams {
-                                                root,
-                                                buffer_path: &buffer.path,
-                                                source: &buffer.text,
-                                                index,
-                                                block,
-                                                req,
-                                                is_active,
-                                                known: known.as_ref(),
-                                                response_highlight,
-                                                file_state,
-                                                caches,
-                                                cursor_index,
-                                                pending_focus_block,
-                                                focus_editor,
-                                                pending_edit: &mut pending_edit,
-                                            },
-                                        ),
-                                        Err(err) => show_malformed_card_body(
-                                            ui,
-                                            &p,
-                                            MalformedCardParams {
-                                                root,
-                                                buffer_path: &buffer.path,
-                                                source: &buffer.text,
-                                                index,
-                                                block,
-                                                err,
-                                                is_active,
-                                                known: known.as_ref(),
-                                                response_highlight,
-                                                file_state,
-                                                caches,
-                                                cursor_index,
-                                                pending_focus_block,
-                                                focus_editor,
-                                                pending_edit: &mut pending_edit,
-                                            },
-                                        ),
-                                    }
+                                    file_state.expanded_blocks.remove(&index);
+                                } else {
+                                    file_state.expanded_blocks.insert(index);
                                 }
-                            })
-                            .response;
+                            }
+
+                            if is_expanded {
+                                ui.add_space(3.0);
+                                theme::hairline(ui, &p);
+                                ui.add_space(4.0);
+                                match &block.request {
+                                    Ok(req) => show_structured_card_body(
+                                        ui,
+                                        &p,
+                                        StructuredCardParams {
+                                            root,
+                                            buffer_path: &buffer.path,
+                                            source: &buffer.text,
+                                            index,
+                                            block,
+                                            req,
+                                            is_active,
+                                            known: known.as_ref(),
+                                            response_highlight,
+                                            file_state,
+                                            caches,
+                                            cursor_index,
+                                            pending_focus_block,
+                                            focus_editor,
+                                            pending_edit: &mut pending_edit,
+                                        },
+                                    ),
+                                    Err(err) => show_malformed_card_body(
+                                        ui,
+                                        &p,
+                                        MalformedCardParams {
+                                            root,
+                                            buffer_path: &buffer.path,
+                                            source: &buffer.text,
+                                            index,
+                                            block,
+                                            err,
+                                            is_active,
+                                            known: known.as_ref(),
+                                            response_highlight,
+                                            file_state,
+                                            caches,
+                                            cursor_index,
+                                            pending_focus_block,
+                                            focus_editor,
+                                            pending_edit: &mut pending_edit,
+                                        },
+                                    ),
+                                }
+                            }
+                        }
+                        let card_resp = card_frame.end(ui);
+                        let card_hovered = ui.rect_contains_pointer(card_resp.rect);
+                        theme::paint_card_surface(
+                            ui.painter(),
+                            bg_idx,
+                            card_resp.rect,
+                            is_active,
+                            card_hovered,
+                            &p,
+                        );
                         if *pending_scroll_block == Some(index) {
                             card_resp.scroll_to_me(Some(egui::Align::Center));
                             *pending_scroll_block = None;
                         }
-                        ui.add_space(6.0);
+                        ui.add_space(5.0);
                     }
                 }
             });
@@ -1410,20 +1574,25 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
             .unwrap_or_else(|| req.url.clone());
         let mut url_text = initial_url.clone();
         let url_id = egui::Id::new(("card_url", root, buffer_path, index));
-        let url_width = ui.available_width().max(120.0);
-        let url_output = editor::show_variable_singleline(
-            ui,
-            &mut url_text,
-            VariableFieldConfig {
-                id: url_id,
-                base_kind: TokenKind::Url,
-                known,
-                responses: Some(response_highlight),
-                hint_text: "Request URL…",
-                desired_width: url_width,
-                frame: true,
-            },
-        );
+        let url_focused = ui.ctx().memory(|mem| mem.has_focus(url_id));
+        let url_outer_w = ui.available_width().max(120.0);
+        let url_output = theme::inline_input_frame(p, url_focused)
+            .show(ui, |ui| {
+                editor::show_variable_singleline(
+                    ui,
+                    &mut url_text,
+                    VariableFieldConfig {
+                        id: url_id,
+                        base_kind: TokenKind::Url,
+                        known,
+                        responses: Some(response_highlight),
+                        hint_text: "Request URL…",
+                        desired_width: (url_outer_w - 16.0).max(104.0),
+                        frame: false,
+                    },
+                )
+            })
+            .inner;
 
         if url_output.response.has_focus()
             || url_output.response.gained_focus()
@@ -1513,8 +1682,9 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
         let mut body_text = initial_body.to_owned();
         let line_count = body_text.bytes().filter(|&b| b == b'\n').count() + 1;
         let body_id = egui::Id::new(("card_body_editor", root, buffer_path, index));
+        let body_focused = ui.ctx().memory(|mem| mem.has_focus(body_id));
         let cache = caches.entry(body_id).or_default();
-        let output = theme::card_field_frame(p)
+        let output = theme::card_field_frame_focused(p, body_focused)
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
                     .id_salt(("card_body_hscroll", root, buffer_path, index))
@@ -1574,8 +1744,7 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
             theme::section(ui, "Body");
             ui.label(egui::RichText::new("None").small().color(p.weak));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .small_button("+ Body")
+                if theme::ghost_action_button(ui, icons::PLUS, "Body", "+ Body", p)
                     .on_hover_text("Add a request body")
                     .clicked()
                 {
@@ -1612,13 +1781,17 @@ fn show_headers_table(
     ui.horizontal(|ui| {
         theme::section(ui, "Headers");
         if !req.headers.is_empty() {
-            theme::pill(ui, req.headers.len().to_string(), p.weak, p.widget);
+            theme::pill(
+                ui,
+                req.headers.len().to_string(),
+                p.weak,
+                p.tint(p.text, if p.dark { 20 } else { 12 }),
+            );
         } else if !has_pending_header {
             ui.label(egui::RichText::new("None").small().color(p.weak));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if ui
-                .small_button("+ Header")
+            if theme::ghost_action_button(ui, icons::PLUS, "Header", "+ Header", p)
                 .on_hover_text("Add an HTTP request header")
                 .clicked()
             {
@@ -1756,15 +1929,15 @@ fn show_headers_table(
                         },
                     );
 
-                    let remove_clicked = ui
-                        .add_sized(
-                            [action_w, row_h],
-                            egui::Button::new(egui::RichText::new("×").color(p.weak))
-                                .frame(false)
-                                .small(),
-                        )
-                        .on_hover_text("Remove header")
-                        .clicked();
+                    let remove_clicked = theme::danger_icon_button(
+                        ui,
+                        icons::X,
+                        "×",
+                        egui::vec2(action_w, row_h),
+                        p,
+                    )
+                    .on_hover_text("Remove header")
+                    .clicked();
 
                     if name_resp.has_focus()
                         || name_resp.clicked()
@@ -1884,15 +2057,15 @@ fn show_headers_table(
                         },
                     );
 
-                    let cancel_clicked = ui
-                        .add_sized(
-                            [action_w, row_h],
-                            egui::Button::new(egui::RichText::new("×").color(p.weak))
-                                .frame(false)
-                                .small(),
-                        )
-                        .on_hover_text("Remove header")
-                        .clicked();
+                    let cancel_clicked = theme::danger_icon_button(
+                        ui,
+                        icons::X,
+                        "×",
+                        egui::vec2(action_w, row_h),
+                        p,
+                    )
+                    .on_hover_text("Remove header")
+                    .clicked();
 
                     if name_resp.has_focus()
                         || name_resp.clicked()
@@ -1987,8 +2160,9 @@ fn show_malformed_card_body(ui: &mut egui::Ui, p: &Palette, params: MalformedCar
     let mut edit_text = initial_slice.to_owned();
     let line_count = edit_text.bytes().filter(|&b| b == b'\n').count() + 1;
     let editor_id = egui::Id::new(("card_editor", root, buffer_path, index));
+    let editor_focused = ui.ctx().memory(|mem| mem.has_focus(editor_id));
     let cache = caches.entry(editor_id).or_default();
-    let output = theme::card_field_frame(p)
+    let output = theme::card_field_frame_focused(p, editor_focused)
         .show(ui, |ui| {
             egui::ScrollArea::horizontal()
                 .id_salt(("card_hscroll", root, buffer_path, index))
