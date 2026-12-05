@@ -1,8 +1,10 @@
 use crate::{
     cards::{CardAction, CardShowContext, CardViewState, EditorViewMode},
     editor::{self, HighlightCache},
+    explorer::{ExplorerContext, ExplorerState, ExplorerUiAction},
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FileFinder, FinderAction},
+    icons,
     import_dialog::{ImportAction, ImportDialog},
     pins::{self, PinSidebarAction},
     response::{ResponseView, SplitDirection},
@@ -41,6 +43,8 @@ pub struct PostermanApp {
     state: StateStore,
     highlight: HighlightCache,
     cards: CardViewState,
+    explorer_ui: ExplorerState,
+    sidebar_open: bool,
     error: Option<String>,
     status: String,
     folder_picker: Option<mpsc::Receiver<Option<PathBuf>>>,
@@ -81,6 +85,8 @@ impl PostermanApp {
             state,
             highlight: HighlightCache::default(),
             cards: CardViewState::default(),
+            explorer_ui: ExplorerState::default(),
+            sidebar_open: true,
             error: None,
             status: "Open a workspace to get started".into(),
             folder_picker: None,
@@ -187,6 +193,7 @@ impl PostermanApp {
         self.reconcile_active_buffer();
         self.workspace.open(path)?;
         self.cards.clear();
+        self.explorer_ui.reset();
         self.pending_raw_jump = None;
         self.show_cached = false;
         self.finder = None;
@@ -421,6 +428,7 @@ impl PostermanApp {
                                 FileOperation::RenameDir(ticket) => {
                                     self.cards.on_dir_renamed(&ticket.path, &path);
                                     self.state.on_dir_renamed(&ticket.path, &path);
+                                    self.explorer_ui.on_dir_renamed(&ticket.path, &path);
                                     if let Some((sending_path, _)) = &mut self.sending_block
                                         && let Ok(rest) = sending_path.strip_prefix(&ticket.path)
                                     {
@@ -434,6 +442,7 @@ impl PostermanApp {
                                 FileOperation::DeleteDir(ticket) => {
                                     self.cards.on_dir_deleted(&ticket.path);
                                     self.state.on_dir_deleted(&ticket.path);
+                                    self.explorer_ui.on_dir_deleted(&ticket.path);
                                 }
                             }
                             self.flush_state();
@@ -683,6 +692,11 @@ impl PostermanApp {
         {
             self.pick_folder(&ctx);
         }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::B))
+            && !modal_open
+        {
+            self.sidebar_open = !self.sidebar_open;
+        }
 
         egui::Panel::top("toolbar")
             .frame(crate::theme::toolbar_frame(&p))
@@ -710,7 +724,26 @@ impl PostermanApp {
                         .small()
                         .color(p.weak),
                     );
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
+                    let sidebar_icon = if self.sidebar_open {
+                        icons::PANEL_LEFT_CLOSE
+                    } else {
+                        icons::PANEL_LEFT_OPEN
+                    };
+                    if crate::theme::icon_button(
+                        ui,
+                        sidebar_icon,
+                        "Toggle sidebar",
+                        false,
+                        true,
+                        &p,
+                    )
+                    .on_hover_text("Toggle sidebar (Ctrl+B)")
+                    .clicked()
+                    {
+                        self.sidebar_open = !self.sidebar_open;
+                    }
+                    ui.add_space(4.0);
                     if ui
                         .add_enabled(
                             self.folder_picker.is_none(),
@@ -924,105 +957,53 @@ impl PostermanApp {
 
         let active_pin = self.active_pinned_target();
         let mut pin_action = None;
-        let mut explorer_action = None;
-        egui::Panel::left("explorer")
-            .default_size(240.0)
-            .min_size(160.0)
-            .max_size(480.0)
-            .frame(crate::theme::panel_frame(&p))
-            .show(ui, |ui| {
-                if navigation_modal {
-                    ui.disable();
-                }
-                if let Some(action) = pins::show(
-                    ui,
-                    self.state.pins(),
-                    active_pin
-                        .as_ref()
-                        .map(|(path, idx)| (path.as_path(), *idx)),
-                ) {
-                    pin_action = Some(action);
-                }
-                ui.horizontal(|ui| {
-                    crate::theme::section(ui, "Explorer");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                self.workspace.root().is_some(),
-                                egui::Button::new("Refresh").small(),
-                            )
-                            .on_hover_text("Reload the workspace tree from disk")
-                            .clicked()
-                        {
-                            let result = self.workspace.refresh();
-                            self.report(result, "Explorer refreshed");
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.workspace.root().is_some(),
-                            egui::Button::new("New…").small(),
-                        )
-                        .clicked()
-                    {
-                        explorer_action = Some(explorer::Action::Create(PathBuf::new()));
+        let mut explorer_ui_action = None;
+        if self.sidebar_open {
+            egui::Panel::left("explorer")
+                .default_size(248.0)
+                .min_size(170.0)
+                .max_size(480.0)
+                .frame(crate::theme::panel_frame(&p))
+                .show(ui, |ui| {
+                    if navigation_modal {
+                        ui.disable();
                     }
-                    let active = self.workspace.buffer().map(|buffer| buffer.path.clone());
-                    if ui
-                        .add_enabled(active.is_some(), egui::Button::new("Rename…").small())
-                        .clicked()
-                    {
-                        explorer_action = active.clone().map(explorer::Action::Rename);
+                    if let Some(action) = pins::show(
+                        ui,
+                        self.state.pins(),
+                        active_pin
+                            .as_ref()
+                            .map(|(path, idx)| (path.as_path(), *idx)),
+                    ) {
+                        pin_action = Some(action);
                     }
-                    if ui
-                        .add_enabled(active.is_some(), egui::Button::new("Delete…").small())
-                        .clicked()
+                    let explorer_ctx = ExplorerContext {
+                        has_workspace: self.workspace.root().is_some(),
+                        entries: self.workspace.tree(),
+                        selected: self.workspace.buffer().map(|buffer| buffer.path.as_path()),
+                        selected_dirty: self.workspace.buffer().is_some_and(EditorBuffer::is_dirty),
+                        selected_env: self.workspace.selected_environment(),
+                    };
+                    if let Some(action) =
+                        crate::explorer::show_panel(ui, &mut self.explorer_ui, &explorer_ctx)
                     {
-                        explorer_action = active.map(explorer::Action::Delete);
+                        explorer_ui_action = Some(action);
                     }
                 });
-                ui.add_space(2.0);
-                egui::ScrollArea::both()
-                    .id_salt("explorer_tree")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.workspace.root().is_none() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(16.0);
-                                ui.label(
-                                    egui::RichText::new("No workspace open")
-                                        .color(p.weak)
-                                        .strong(),
-                                );
-                                ui.label(
-                                    egui::RichText::new("Open a folder with Ctrl+O.").color(p.weak),
-                                );
-                            });
-                        } else if self.workspace.tree().is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(16.0);
-                                ui.label(
-                                    egui::RichText::new("This workspace has no visible files.")
-                                        .color(p.weak),
-                                );
-                            });
-                        } else if let Some(action) = crate::explorer::show(
-                            ui,
-                            self.workspace.tree(),
-                            self.workspace.buffer().map(|buffer| buffer.path.as_path()),
-                        ) {
-                            explorer_action = Some(action);
-                        }
-                    });
-            });
+        }
         if let Some(action) = pin_action {
             self.handle_pin_sidebar_action(action);
             ctx.request_repaint();
         }
-        if let Some(action) = explorer_action {
-            self.explorer_action(action);
+        if let Some(action) = explorer_ui_action {
+            match action {
+                ExplorerUiAction::Core(core_action) => self.explorer_action(core_action),
+                ExplorerUiAction::Refresh => {
+                    let result = self.workspace.refresh();
+                    self.report(result, "Explorer refreshed");
+                }
+                ExplorerUiAction::OpenWorkspace => self.pick_folder(&ctx),
+            }
         }
 
         match self.split {

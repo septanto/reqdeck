@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use ignore::WalkBuilder;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub path: PathBuf,
     pub is_directory: bool,
@@ -31,6 +31,66 @@ pub fn file_paths(entries: &[Entry]) -> Vec<PathBuf> {
     }
     paths.sort();
     paths
+}
+
+pub fn directory_paths(entries: &[Entry]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for entry in entries {
+        if entry.is_directory {
+            paths.push(entry.path.clone());
+            paths.extend(directory_paths(&entry.children));
+        }
+    }
+    paths
+}
+
+/// Filter a workspace tree by a case-insensitive substring query against relative paths.
+pub fn filter_tree(entries: &[Entry], query: &str) -> Vec<Entry> {
+    let needle = query.trim().to_ascii_lowercase();
+    if needle.is_empty() {
+        return entries.to_vec();
+    }
+    filter_entries(entries, &needle)
+}
+
+fn filter_entries(entries: &[Entry], needle: &str) -> Vec<Entry> {
+    let mut out = Vec::new();
+    for entry in entries {
+        let path_matches = entry_matches(entry, needle);
+        if entry.is_directory {
+            if path_matches {
+                out.push(entry.clone());
+            } else {
+                let children = filter_entries(&entry.children, needle);
+                if !children.is_empty() {
+                    out.push(Entry {
+                        path: entry.path.clone(),
+                        is_directory: true,
+                        children,
+                    });
+                }
+            }
+        } else if path_matches {
+            out.push(entry.clone());
+        }
+    }
+    out
+}
+
+fn entry_matches(entry: &Entry, needle: &str) -> bool {
+    let path = entry.path.to_string_lossy().to_ascii_lowercase();
+    let has_http_ext = !entry.is_directory
+        && entry
+            .path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("http"));
+    let keep_http_ext = needle.contains(".http") && needle != ".http";
+    let candidate = if has_http_ext && !keep_http_ext {
+        path.strip_suffix(".http").unwrap_or(&path)
+    } else {
+        path.as_str()
+    };
+    candidate.contains(needle)
 }
 
 pub fn scan(root: &Path) -> Result<Vec<Entry>> {
@@ -150,5 +210,74 @@ mod tests {
         assert!(!paths.contains(&PathBuf::from("auth")));
         assert!(!paths.contains(&PathBuf::from(".posterman/cache")));
         assert!(!paths.contains(&PathBuf::from("ignored.http")));
+    }
+
+    #[test]
+    fn filter_tree_matches_nested_files_and_whole_matching_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["auth/nested", "env"] {
+            fs::create_dir_all(dir.path().join(path)).unwrap();
+        }
+        for path in [
+            "users.http",
+            "auth/login.http",
+            "auth/nested/refresh.http",
+            "env/dev.env",
+        ] {
+            fs::write(dir.path().join(path), "").unwrap();
+        }
+        let tree = scan(dir.path()).unwrap();
+
+        assert_eq!(
+            directory_paths(&tree),
+            vec![
+                PathBuf::from("auth"),
+                PathBuf::from("auth/nested"),
+                PathBuf::from("env"),
+            ]
+        );
+
+        // Blank query returns the full tree unchanged.
+        assert_eq!(filter_tree(&tree, "   "), tree);
+
+        // File match keeps ancestor directories and prunes siblings.
+        let filtered = filter_tree(&tree, "REFRESH");
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].path, Path::new("auth"));
+        assert_eq!(filtered[0].children.len(), 1);
+        assert_eq!(filtered[0].children[0].path, Path::new("auth/nested"));
+        assert_eq!(
+            file_paths(&filtered),
+            vec![PathBuf::from("auth/nested/refresh.http")]
+        );
+
+        // Directory match keeps its entire subtree.
+        let auth_only = filter_tree(&tree, "auth");
+        assert_eq!(
+            file_paths(&auth_only),
+            vec![
+                PathBuf::from("auth/login.http"),
+                PathBuf::from("auth/nested/refresh.http"),
+            ]
+        );
+
+        // Unmatched query yields an empty tree.
+        assert!(filter_tree(&tree, "nonexistent").is_empty());
+
+        // Querying "http" does not match every file via the `.http` extension.
+        assert!(filter_tree(&tree, "http").is_empty());
+
+        // A file whose stem actually contains "http" still matches "http".
+        fs::write(dir.path().join("auth/httpbin.http"), "").unwrap();
+        let tree_with_http = scan(dir.path()).unwrap();
+        assert_eq!(
+            file_paths(&filter_tree(&tree_with_http, "http")),
+            vec![PathBuf::from("auth/httpbin.http")]
+        );
+        // Explicit `filename.http` queries still match that specific file.
+        assert_eq!(
+            file_paths(&filter_tree(&tree_with_http, "login.http")),
+            vec![PathBuf::from("auth/login.http")]
+        );
     }
 }

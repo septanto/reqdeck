@@ -917,6 +917,34 @@ pub fn file_icon(path: &Path, is_active_env: bool, p: &Palette) -> (&'static str
     }
 }
 
+/// Paint a full-width rounded sidebar row background with hover state and an optional
+/// active accent highlight + left accent bar.
+pub fn paint_sidebar_row_bg(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    active: bool,
+    hovered: bool,
+    p: &Palette,
+) {
+    let bg = if active {
+        p.tint(p.accent, if p.dark { 34 } else { 22 })
+    } else if hovered {
+        p.tint(p.text, if p.dark { 14 } else { 10 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(6), bg);
+    }
+    if active {
+        let bar = egui::Rect::from_min_max(
+            egui::pos2(rect.left() + 1.0, rect.top() + 4.0),
+            egui::pos2(rect.left() + 3.5, rect.bottom() - 4.0),
+        );
+        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
+    }
+}
+
 /// Elide `path` from the left, keeping the nearest directories.
 ///
 /// `/home/me/src/posterman` becomes e.g. `…/src/posterman` when space is tight.
