@@ -15,6 +15,7 @@ pub const CHEVRON_DOWN: &str = "\u{e06d}";
 pub const CHEVRON_RIGHT: &str = "\u{e06f}";
 pub const CHEVRONS_DOWN_UP: &str = "\u{e228}";
 pub const CHEVRONS_UP_DOWN: &str = "\u{e211}";
+pub const CODE: &str = "\u{e093}";
 pub const FILE: &str = "\u{e0c0}";
 pub const FILE_BRACES: &str = "\u{e36b}";
 pub const FILE_KEY: &str = "\u{e31d}";
@@ -24,11 +25,15 @@ pub const FOLDER: &str = "\u{e0d7}";
 pub const FOLDER_OPEN: &str = "\u{e247}";
 pub const FOLDER_PLUS: &str = "\u{e0d9}";
 pub const GLOBE: &str = "\u{e0e8}";
+pub const LAYOUT_LIST: &str = "\u{e1d9}";
 pub const PANEL_LEFT_CLOSE: &str = "\u{e21c}";
 pub const PANEL_LEFT_OPEN: &str = "\u{e21d}";
+pub const PIN: &str = "\u{e259}";
 pub const PLUS: &str = "\u{e13d}";
 pub const REFRESH_CW: &str = "\u{e145}";
 pub const SEARCH: &str = "\u{e151}";
+pub const SEND: &str = "\u{e152}";
+pub const VARIABLE: &str = "\u{e473}";
 pub const X: &str = "\u{e1b2}";
 
 pub fn family() -> FontFamily {
@@ -122,6 +127,7 @@ mod tests {
                 CHEVRON_RIGHT,
                 CHEVRONS_DOWN_UP,
                 CHEVRONS_UP_DOWN,
+                CODE,
                 FILE,
                 FILE_BRACES,
                 FILE_KEY,
@@ -131,11 +137,15 @@ mod tests {
                 FOLDER_OPEN,
                 FOLDER_PLUS,
                 GLOBE,
+                LAYOUT_LIST,
                 PANEL_LEFT_CLOSE,
                 PANEL_LEFT_OPEN,
+                PIN,
                 PLUS,
                 REFRESH_CW,
                 SEARCH,
+                SEND,
+                VARIABLE,
                 X,
             ] {
                 assert!(

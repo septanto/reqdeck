@@ -1522,6 +1522,108 @@ fn workspace_chip_keeps_name_and_offers_path_actions() {
 }
 
 #[test]
+fn request_panel_and_cards_follow_explorer_icon_layout_and_filter_escape() {
+    let dir = workspace(&[
+        ("empty.http", ""),
+        (
+            "api/endpoints.http",
+            "### List items\nGET https://api.test/items\n\n### Create item\nPOST https://api.test/items\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Empty .http file uses the compact icon `+ Request` button and upgrades to Cards on click.
+    click(&mut h, "empty.http");
+    let raw_add_rect = h.get_by_label("+ Request").rect();
+    assert!(
+        (raw_add_rect.width() - 22.0).abs() <= 1.0 && (raw_add_rect.height() - 22.0).abs() <= 1.0,
+        "empty-file + Request should be a 22x22 icon button: {raw_add_rect:?}"
+    );
+    click(&mut h, "+ Request");
+    assert!(!h.state().cards.is_raw_fallback(Path::new("empty.http")));
+    assert!(h.query_by_label("New request").is_some());
+
+    // Open nested multi-request file and verify panel header + action bar + card icon geometry.
+    click(&mut h, "endpoints.http");
+    let path_rect = h.get_by_label("api/endpoints.http").rect();
+    let summary_rect = h.get_by_label("2 requests").rect();
+    let cards_rect = h.get_by_label("Cards").rect();
+    let raw_rect = h.get_by_label("Raw").rect();
+    assert!(
+        path_rect.max.x < summary_rect.min.x
+            && summary_rect.max.x < cards_rect.min.x
+            && cards_rect.max.x <= raw_rect.min.x
+            && raw_rect.max.x <= 1000.0,
+        "panel header items should align left-to-right cleanly: path={path_rect:?}, summary={summary_rect:?}, cards={cards_rect:?}, raw={raw_rect:?}"
+    );
+
+    let filter_rect = h.get_by_role(Role::TextInput).rect();
+    let expand_rect = h.get_by_label("Expand all").rect();
+    let collapse_rect = h.get_by_label("Collapse all").rect();
+    let add_rect = h.get_by_label("+ Request").rect();
+    for (name, rect) in [
+        ("Expand all", expand_rect),
+        ("Collapse all", collapse_rect),
+        ("+ Request", add_rect),
+    ] {
+        assert!(
+            (rect.width() - 22.0).abs() <= 1.0 && (rect.height() - 22.0).abs() <= 1.0,
+            "{name} should be a compact 22x22 Explorer-style icon button: {rect:?}"
+        );
+    }
+    assert!(
+        filter_rect.max.x < expand_rect.min.x
+            && expand_rect.max.x < collapse_rect.min.x
+            && collapse_rect.max.x < add_rect.min.x
+            && add_rect.max.x <= 1000.0,
+        "action bar should place filter on left and icon buttons on right: filter={filter_rect:?}, expand={expand_rect:?}, collapse={collapse_rect:?}, add={add_rect:?}"
+    );
+
+    // Per-card Pin and Send buttons use labeled pills with generous click targets.
+    let mut card_pins: Vec<_> = h.get_all_by_label("Pin").collect();
+    card_pins.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    let mut sends: Vec<_> = h.get_all_by_label("Send").collect();
+    sends.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    let first_title_rect = h.get_by_label("List items").rect();
+    let first_pin_rect = card_pins[0].rect();
+    let first_send_rect = sends[1].rect();
+    assert!(
+        first_pin_rect.width() >= 50.0
+            && first_send_rect.width() >= 60.0
+            && (first_pin_rect.height() - 26.0).abs() <= 1.0
+            && (first_send_rect.height() - 26.0).abs() <= 1.0,
+        "card Pin and Send should be labeled 26px-high pills: pin={first_pin_rect:?}, send={first_send_rect:?}"
+    );
+    assert!(
+        first_title_rect.max.x < first_pin_rect.min.x
+            && first_pin_rect.max.x < first_send_rect.min.x,
+        "card Pin and Send icons should sit to the right of title: title={first_title_rect:?}, pin={first_pin_rect:?}, send={first_send_rect:?}"
+    );
+
+    // Escape clears a focused card filter, and empty query state offers Clear filter.
+    h.get_by_role(Role::TextInput).click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("zzzz".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("No matching requests").is_some());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("List items").is_some());
+    assert!(h.query_by_label("Create item").is_some());
+
+    // Vertical split keeps panel header and card action bar cleanly separated.
+    click(&mut h, "Vertical");
+    let v_filter = h.get_by_role(Role::TextInput).rect();
+    let v_expand = h.get_by_label("Expand all").rect();
+    let v_add = h.get_by_label("+ Request").rect();
+    let v_resp = h.get_by_label("RESPONSE").rect();
+    assert!(
+        v_filter.max.x < v_expand.min.x && v_add.max.x < v_resp.min.x,
+        "vertical split action bar should stay inside request pane: filter={v_filter:?}, expand={v_expand:?}, add={v_add:?}, resp={v_resp:?}"
+    );
+}
+
+#[test]
 fn explorer_collapse_expand_header_actions_and_filter_bar() {
     let dir = workspace(&[
         ("auth/login.http", "POST https://api.test/login\n"),

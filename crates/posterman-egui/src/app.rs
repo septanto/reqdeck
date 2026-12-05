@@ -1042,6 +1042,7 @@ impl PostermanApp {
         }
 
         let root = self.workspace.root().map(Path::to_path_buf);
+        let selected_env = self.workspace.selected_environment().map(Path::to_path_buf);
         let layers = self.workspace.env_names().cloned();
         let cached_keys = self.workspace.cached_responses().keys();
         let env_names_error = self.workspace.env_names_error().map(str::to_owned);
@@ -1059,62 +1060,40 @@ impl PostermanApp {
                 }
                 if let Some(buffer) = self.workspace.buffer_mut() {
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
+                    let is_active_env = selected_env.as_deref() == Some(buffer.path.as_path());
                     let doc = (is_http && self.cards.mode == EditorViewMode::Cards)
                         .then(|| parser::parse_document(&buffer.text));
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(buffer.path.display().to_string())
-                                .strong()
-                                .color(p.text),
-                        );
-                        if buffer.is_dirty() {
-                            crate::theme::pill(
-                                ui,
-                                "Modified",
-                                p.warning,
-                                p.tint(p.warning, if p.dark { 40 } else { 28 }),
-                            )
-                            .on_hover_text("Saves when switching files or closing the window");
-                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if is_http {
-                                let summary = doc.as_ref().and_then(|doc| {
-                                    self.cards.header_summary(&buffer.path, doc)
-                                });
-                                if let Some(summary) = summary {
-                                    ui.label(egui::RichText::new(summary).small().color(p.weak));
-                                } else {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "line {}",
-                                            parser::cursor_line(&buffer.text, cursor_index) + 1
-                                        ))
-                                        .small()
-                                        .color(p.weak),
-                                    );
-                                }
-                                ui.add_space(6.0);
                                 let prev_mode = self.cards.mode;
-                                let raw_resp = ui
-                                    .selectable_value(
-                                        &mut self.cards.mode,
-                                        EditorViewMode::Raw,
-                                        egui::RichText::new("Raw").small(),
-                                    )
-                                    .on_hover_text("Edit full .http file as plain text");
-                                let cards_resp = ui
-                                    .selectable_value(
-                                        &mut self.cards.mode,
-                                        EditorViewMode::Cards,
-                                        egui::RichText::new("Cards").small(),
-                                    )
-                                    .on_hover_text("Show collapsible per-request cards");
-                                if cards_resp.clicked() {
+                                let (cards_resp, raw_resp) = crate::theme::segmented_toggle(
+                                    ui,
+                                    (
+                                        crate::icons::LAYOUT_LIST,
+                                        "Cards",
+                                        self.cards.mode == EditorViewMode::Cards,
+                                    ),
+                                    (
+                                        crate::icons::CODE,
+                                        "Raw",
+                                        self.cards.mode == EditorViewMode::Raw,
+                                    ),
+                                    &p,
+                                );
+                                let cards_clicked = cards_resp
+                                    .on_hover_text("Show collapsible per-request cards")
+                                    .clicked();
+                                let raw_clicked = raw_resp
+                                    .on_hover_text("Edit full .http file as plain text")
+                                    .clicked();
+                                if cards_clicked {
+                                    self.cards.mode = EditorViewMode::Cards;
                                     self.cards.exit_raw_fallback(&buffer.path);
+                                } else if raw_clicked {
+                                    self.cards.mode = EditorViewMode::Raw;
                                 }
-                                if (raw_resp.clicked() || cards_resp.clicked())
-                                    && self.cards.mode != prev_mode
-                                {
+                                if (raw_clicked || cards_clicked) && self.cards.mode != prev_mode {
                                     if self.cards.mode == EditorViewMode::Raw
                                         && let Some(index) = self
                                             .cards
@@ -1133,6 +1112,22 @@ impl PostermanApp {
                                     }
                                     ui.ctx().request_repaint();
                                 }
+                                ui.add_space(4.0);
+                                let summary = doc.as_ref().and_then(|doc| {
+                                    self.cards.header_summary(&buffer.path, doc)
+                                });
+                                if let Some(summary) = summary {
+                                    ui.label(egui::RichText::new(summary).small().color(p.weak));
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "line {}",
+                                            parser::cursor_line(&buffer.text, cursor_index) + 1
+                                        ))
+                                        .small()
+                                        .color(p.weak),
+                                    );
+                                }
                             } else {
                                 ui.label(
                                     egui::RichText::new(format!(
@@ -1143,12 +1138,63 @@ impl PostermanApp {
                                     .color(p.weak),
                                 );
                             }
+
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let (file_glyph, file_color) =
+                                    crate::theme::file_icon(&buffer.path, is_active_env, &p);
+                                ui.label(
+                                    crate::icons::rich(ui.ctx(), file_glyph)
+                                        .size(14.0)
+                                        .color(file_color),
+                                );
+                                let full_display = buffer.path.display().to_string();
+                                let mut path_job = egui::text::LayoutJob::default();
+                                let body_font = egui::TextStyle::Body.resolve(ui.style());
+                                if let Some(parent) = buffer
+                                    .path
+                                    .parent()
+                                    .filter(|parent| !parent.as_os_str().is_empty())
+                                    && let Some(file_name) = buffer.path.file_name()
+                                {
+                                    path_job.append(
+                                        &format!("{}/", parent.display()),
+                                        0.0,
+                                        egui::TextFormat::simple(body_font.clone(), p.weak),
+                                    );
+                                    path_job.append(
+                                        &file_name.to_string_lossy(),
+                                        0.0,
+                                        egui::TextFormat::simple(body_font, p.text),
+                                    );
+                                } else {
+                                    path_job.append(
+                                        &full_display,
+                                        0.0,
+                                        egui::TextFormat::simple(body_font, p.text),
+                                    );
+                                }
+                                ui.add(egui::Label::new(path_job).truncate())
+                                    .on_hover_text(&full_display);
+                                if buffer.is_dirty() {
+                                    crate::theme::pill(
+                                        ui,
+                                        "Modified",
+                                        p.warning,
+                                        p.tint(p.warning, if p.dark { 40 } else { 28 }),
+                                    )
+                                    .on_hover_text(
+                                        "Saves when switching files or closing the window",
+                                    );
+                                }
+                            });
                         });
                     });
                     if let Some(error) = &env_names_error {
                         ui.colored_label(p.danger, error);
                     }
                     ui.add_space(2.0);
+                    crate::theme::hairline(ui, &p);
+                    ui.add_space(4.0);
                     if is_http && self.cards.mode == EditorViewMode::Cards {
                         let doc = doc.unwrap_or_else(|| parser::parse_document(&buffer.text));
                         self.state.reconcile_file(&buffer.path, &doc);
@@ -1250,6 +1296,12 @@ impl PostermanApp {
                 } else {
                     ui.vertical_centered(|ui| {
                         ui.add_space(ui.available_height() * 0.2);
+                        ui.label(
+                            crate::icons::rich(ui.ctx(), crate::icons::GLOBE)
+                                .size(28.0)
+                                .color(p.tint(p.accent, 160)),
+                        );
+                        ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new("One workspace. One buffer.")
                                 .size(21.0)
