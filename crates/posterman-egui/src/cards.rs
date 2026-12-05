@@ -870,7 +870,7 @@ impl CardViewState {
                                         ui.spacing_mut().item_spacing.x = 3.0;
                                         if is_sending {
                                             ui.allocate_ui_with_layout(
-                                                egui::Vec2::splat(22.0),
+                                                egui::Vec2::new(64.0, 26.0),
                                                 egui::Layout::centered_and_justified(
                                                     egui::Direction::LeftToRight,
                                                 ),
@@ -879,7 +879,7 @@ impl CardViewState {
                                                         .on_hover_text("Sending request…");
                                                 },
                                             );
-                                        } else if theme::accent_icon_button(
+                                        } else if theme::accent_labeled_icon_button(
                                             ui,
                                             icons::SEND,
                                             "Send",
@@ -893,7 +893,7 @@ impl CardViewState {
                                             action = Some(CardAction::Send(index));
                                         }
 
-                                        if theme::icon_button(
+                                        if theme::labeled_icon_button(
                                             ui,
                                             icons::PIN,
                                             if is_pinned { "Pinned" } else { "Pin" },

@@ -692,6 +692,111 @@ pub fn accent_icon_button(
     response
 }
 
+/// Pill-shaped Lucide icon and text button with a generous click target.
+pub fn labeled_icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    labeled_icon_button_impl(ui, icon, label, active, false, enabled, p)
+}
+
+/// Accent-tinted variant of [`labeled_icon_button`] for primary inline actions.
+pub fn accent_labeled_icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    labeled_icon_button_impl(ui, icon, label, false, true, enabled, p)
+}
+
+fn labeled_icon_button_impl(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    active: bool,
+    accent: bool,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    let icon_font = crate::icons::font(ui.ctx(), 13.5);
+    let label_font = FontId::proportional(12.0);
+    let icon_size = text_size(ui, icon, &icon_font);
+    let label_size = text_size(ui, label, &label_font);
+    let gap = 5.0;
+    let size = Vec2::new(20.0 + icon_size.x + gap + label_size.x, 26.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let pressed = response.is_pointer_button_down_on();
+
+    let bg = if !enabled {
+        p.tint(p.weak, if p.dark { 10 } else { 8 })
+    } else if accent {
+        if pressed {
+            p.accent
+        } else if response.hovered() {
+            p.tint(p.accent, if p.dark { 62 } else { 44 })
+        } else {
+            p.tint(p.accent, if p.dark { 34 } else { 22 })
+        }
+    } else if active {
+        if pressed {
+            p.widget_active
+        } else if response.hovered() {
+            p.tint(p.accent, if p.dark { 62 } else { 44 })
+        } else {
+            p.tint(p.accent, if p.dark { 42 } else { 28 })
+        }
+    } else if pressed {
+        p.widget_active
+    } else if response.hovered() {
+        p.widget_hover
+    } else {
+        p.widget
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
+
+    let fg = if !enabled {
+        p.tint(p.weak, 95)
+    } else if accent && pressed {
+        p.on_accent
+    } else if active || accent {
+        p.accent
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.weak
+    };
+    let content_width = icon_size.x + gap + label_size.x;
+    let mut x = rect.center().x - content_width / 2.0;
+    let center_y = rect.center().y;
+    let icon_galley = galley(ui, icon, &icon_font, fg);
+    ui.painter().galley(
+        egui::pos2(x, center_y - icon_galley.size().y / 2.0),
+        icon_galley,
+        fg,
+    );
+    x += icon_size.x + gap;
+    let label_galley = galley(ui, label, &label_font, fg);
+    ui.painter().galley(
+        egui::pos2(x, center_y - label_galley.size().y / 2.0),
+        label_galley,
+        fg,
+    );
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
+}
+
 /// Compact borderless dismiss/remove Lucide icon button that highlights with `p.danger` on hover.
 pub fn danger_icon_button(
     ui: &mut egui::Ui,
