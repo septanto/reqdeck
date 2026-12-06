@@ -1985,3 +1985,31 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
             .contains("/ping/v2")
     );
 }
+
+#[test]
+fn escape_closes_explorer_filter_and_open_path_modal() {
+    let dir = workspace(&[
+        ("auth/login.http", "POST https://api.test/login\n"),
+        ("users.http", "GET https://api.test/users\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Pressing Escape inside the Explorer filter bar clears and closes it.
+    click(&mut h, "Filter files");
+    h.event(egui::Event::Text("login".into()));
+    h.run_steps(3);
+    assert!(h.state().explorer_ui.filter_open);
+    assert_eq!(h.state().explorer_ui.filter_query, "login");
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(!h.state().explorer_ui.filter_open);
+    assert!(h.state().explorer_ui.filter_query.is_empty());
+
+    // Pressing Escape closes the Open workspace path modal.
+    click(&mut h, "Main menu");
+    click(&mut h, "Open path…");
+    assert!(h.state().open_path.is_some());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().open_path.is_none());
+}

@@ -513,7 +513,9 @@ impl CardViewState {
                         .show(ui);
                     if (output.response.has_focus() || output.response.lost_focus())
                         && !file_state.filter.is_empty()
-                        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+                        && ui
+                            .ctx()
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
                     {
                         file_state.filter.clear();
                     }

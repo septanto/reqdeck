@@ -362,7 +362,14 @@ pub fn editable_request_body<'a>(source: &'a str, block: &RequestBlock) -> Optio
 /// comments, headers, body, and line endings. Returns `true` if `source` changed.
 pub fn set_request_method(source: &mut String, block: &RequestBlock, new_method: &str) -> bool {
     let trimmed = new_method.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+    if trimmed.is_empty()
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with('@')
+        || trimmed.starts_with("http://")
+        || trimmed.starts_with("https://")
+    {
         return false;
     }
     let normalized = if KNOWN_METHODS
@@ -410,7 +417,13 @@ pub fn set_request_url(source: &mut String, block: &RequestBlock, new_url: &str)
     for range in layout.query_continuations.into_iter().rev() {
         source.replace_range(range, "");
     }
-    source.replace_range(layout.url_range, trimmed);
+    if layout.method_range.is_none()
+        && !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+    {
+        source.replace_range(layout.url_range, &format!("GET {trimmed}"));
+    } else {
+        source.replace_range(layout.url_range, trimmed);
+    }
     true
 }
 
@@ -420,6 +433,14 @@ fn sanitize_header_part(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains(':')
+        && !name.starts_with('#')
+        && !name.starts_with("//")
+        && !name.starts_with(['?', '&'])
 }
 
 /// Update header `header_index` of a valid request block in place, preserving surrounding
@@ -432,7 +453,7 @@ pub fn set_request_header(
     new_value: &str,
 ) -> bool {
     let name = sanitize_header_part(new_name);
-    if name.is_empty() || name.contains(':') {
+    if !is_valid_header_name(&name) {
         return false;
     }
     let value = sanitize_header_part(new_value);
@@ -463,7 +484,7 @@ pub fn add_request_header(
     value: &str,
 ) -> bool {
     let name = sanitize_header_part(name);
-    if name.is_empty() || name.contains(':') {
+    if !is_valid_header_name(&name) {
         return false;
     }
     let value = sanitize_header_part(value);
@@ -547,8 +568,15 @@ pub fn set_request_body(source: &mut String, block: &RequestBlock, new_body: &st
     }
 
     if let Some(sep_range) = layout.body_separator {
-        let mut insertion =
-            String::with_capacity(new_body.len() + if needs_trailing_nl { eol.len() } else { 0 });
+        let needs_sep_nl = !source[..sep_range.end].ends_with('\n');
+        let mut insertion = String::with_capacity(
+            new_body.len()
+                + if needs_sep_nl { eol.len() } else { 0 }
+                + if needs_trailing_nl { eol.len() } else { 0 },
+        );
+        if needs_sep_nl {
+            insertion.push_str(eol);
+        }
         insertion.push_str(new_body);
         if needs_trailing_nl {
             insertion.push_str(eol);
@@ -1394,5 +1422,57 @@ mod tests {
             source,
             "### First\nPOST https://a.test\n\n### Second\nGET https://b.test\n"
         );
+    }
+
+    #[test]
+    fn structured_edits_guard_bare_url_prefixes_and_eof_separator() {
+        // Editing a bare-URL block to a template URL prepends `GET ` so it stays parseable.
+        let mut bare = "https://example.test/users\n".to_owned();
+        let doc = parse_document(&bare);
+        assert!(set_request_url(
+            &mut bare,
+            &doc.blocks[0],
+            "{{baseUrl}}/users"
+        ));
+        assert_eq!(bare, "GET {{baseUrl}}/users\n");
+        let reparsed = parse_document(&bare);
+        let req = reparsed.blocks[0].request.as_ref().unwrap();
+        assert_eq!(req.method, "GET");
+        assert_eq!(req.url, "{{baseUrl}}/users");
+
+        // Invalid method and header prefixes are rejected rather than corrupting syntax.
+        for bad_method in [
+            "###",
+            "#comment",
+            "//comment",
+            "@var",
+            "https://example.test",
+        ] {
+            assert!(!set_request_method(
+                &mut bare,
+                &reparsed.blocks[0],
+                bad_method
+            ));
+        }
+        for bad_header in ["#comment", "//comment", "?query", "&query", "###"] {
+            assert!(!add_request_header(
+                &mut bare,
+                &reparsed.blocks[0],
+                bad_header,
+                "v"
+            ));
+        }
+
+        // Setting a body on a block ending with a whitespace-only separator line inserts EOL.
+        let mut trailing_ws = "POST https://a.test\n  ".to_owned();
+        let doc = parse_document(&trailing_ws);
+        assert!(set_request_body(
+            &mut trailing_ws,
+            &doc.blocks[0],
+            "{\"a\":1}"
+        ));
+        let reparsed = parse_document(&trailing_ws);
+        let req = reparsed.blocks[0].request.as_ref().unwrap();
+        assert_eq!(req.body.as_deref(), Some("{\"a\":1}"));
     }
 }

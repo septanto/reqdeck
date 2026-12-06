@@ -44,10 +44,11 @@ impl FileFinder {
         let down =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
         let mut action = None;
+        let mut cancel_focused = false;
         let modal = egui::Modal::new(egui::Id::new("file_finder"))
             .frame(crate::theme::modal_frame(&p))
             .show(ctx, |ui| {
-                ui.set_width(520.0_f32.min(ctx.content_rect().width() - 40.0));
+                ui.set_width(520.0_f32.min((ctx.content_rect().width() - 40.0).max(200.0)));
                 crate::theme::section(ui, "Find file");
                 let mut query = self.inner.query().to_owned();
                 let response = ui.add(
@@ -120,15 +121,21 @@ impl FileFinder {
                     );
                 }
                 ui.add_space(6.0);
-                if ui.button("Cancel").clicked() {
+                let cancel = ui.button("Cancel");
+                cancel_focused = cancel.has_focus();
+                if cancel.clicked() {
                     action = Some(FinderAction::Cancel);
                 }
             });
         if escape || modal.should_close() {
             return Some(FinderAction::Cancel);
         }
-        if enter && let Some(path) = self.inner.selected_path() {
-            action = Some(FinderAction::Open(path.to_path_buf()));
+        if enter {
+            if cancel_focused {
+                action = Some(FinderAction::Cancel);
+            } else if let Some(path) = self.inner.selected_path() {
+                action = Some(FinderAction::Open(path.to_path_buf()));
+            }
         }
         action
     }
@@ -174,5 +181,49 @@ mod tests {
             .textures_delta
             .clear();
         }
+    }
+
+    #[test]
+    fn enter_on_focused_cancel_button_cancels_finder() {
+        let ctx = egui::Context::default();
+        let mut finder = FileFinder::new(vec![PathBuf::from("users.http")]);
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            finder.show(ui.ctx());
+        })
+        .textures_delta
+        .clear();
+        // Tab from query input -> selectable result -> Cancel button.
+        for _ in 0..2 {
+            let tab = egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: egui::Key::Tab,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            };
+            ctx.run_ui(tab, |ui| {
+                finder.show(ui.ctx());
+            })
+            .textures_delta
+            .clear();
+        }
+        let enter = egui::RawInput {
+            events: vec![egui::Event::Key {
+                key: egui::Key::Enter,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        };
+        ctx.run_ui(enter, |ui| {
+            assert_eq!(finder.show(ui.ctx()), Some(FinderAction::Cancel));
+        })
+        .textures_delta
+        .clear();
     }
 }

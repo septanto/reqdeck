@@ -303,7 +303,7 @@ fn show_filter_bar(ui: &mut egui::Ui, state: &mut ExplorerState, p: &Palette) {
                     state.focus_filter = false;
                 }
 
-                if output.response.has_focus()
+                if (output.response.has_focus() || output.response.lost_focus())
                     && ui
                         .ctx()
                         .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))

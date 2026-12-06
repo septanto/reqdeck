@@ -106,6 +106,20 @@ impl ResponseCache {
         self.total_bytes = 0;
     }
 
+    fn rekey(&mut self, old_key: &(PathBuf, String), new_key: (PathBuf, String)) {
+        if let Some(value) = self.entries.remove(old_key) {
+            if let Some(displaced) = self.entries.insert(new_key.clone(), value) {
+                self.total_bytes = self.total_bytes.saturating_sub(displaced.body.len());
+                self.order.retain(|existing| existing != &new_key);
+            }
+            for item in &mut self.order {
+                if item == old_key {
+                    *item = new_key.clone();
+                }
+            }
+        }
+    }
+
     pub fn rename_file(&mut self, old_path: &Path, new_path: &Path) {
         if old_path == new_path {
             return;
@@ -117,15 +131,8 @@ impl ResponseCache {
             .cloned()
             .collect();
         for key in matching {
-            if let Some(value) = self.entries.remove(&key) {
-                let new_key = (new_path.to_path_buf(), key.1.clone());
-                self.entries.insert(new_key.clone(), value);
-                for item in &mut self.order {
-                    if *item == key {
-                        *item = new_key.clone();
-                    }
-                }
-            }
+            let new_key = (new_path.to_path_buf(), key.1.clone());
+            self.rekey(&key, new_key);
         }
     }
 
@@ -155,16 +162,9 @@ impl ResponseCache {
             .cloned()
             .collect();
         for key in matching {
-            if let Ok(rest) = key.0.strip_prefix(old_dir)
-                && let Some(value) = self.entries.remove(&key)
-            {
+            if let Ok(rest) = key.0.strip_prefix(old_dir) {
                 let new_key = (new_dir.join(rest), key.1.clone());
-                self.entries.insert(new_key.clone(), value);
-                for item in &mut self.order {
-                    if *item == key {
-                        *item = new_key.clone();
-                    }
-                }
+                self.rekey(&key, new_key);
             }
         }
     }
@@ -225,6 +225,31 @@ impl ResponseRef {
     /// - `Ok(Some(ref))` when `expr` is a valid response reference.
     /// - `Err(_)` when `expr` attempts a response reference with invalid syntax.
     pub fn parse(expr: &str) -> Result<Option<Self>> {
+        // Split a cross-file `<path>#<id>.response.<selector>` prefix before looking for
+        // `.response.`, so filenames containing `.response.` (e.g. `api.response.http#req...`)
+        // still parse while `#` inside JSON bracket keys (e.g. `req.response.body["a#b"]`) is
+        // left untouched.
+        if let Some((before_hash, after_hash)) = expr.split_once('#')
+            && !before_hash.contains(['[', '"', '\''])
+            && (after_hash.contains(".response.") || after_hash.ends_with(".response"))
+        {
+            let Some((id_str, selector_str)) = after_hash.split_once(".response.") else {
+                bail!(
+                    "Incomplete response reference: expected .response.body, .response.headers.<name>, or .response.status"
+                );
+            };
+            let file = parse_workspace_http_path(before_hash)?;
+            if !is_valid_request_id(id_str) {
+                bail!("Invalid request name in response reference: {id_str}");
+            }
+            let selector = parse_selector(selector_str)?;
+            return Ok(Some(Self {
+                file: Some(file),
+                request_id: id_str.to_owned(),
+                selector,
+            }));
+        }
+
         let Some((target, selector_str)) = expr.split_once(".response.") else {
             if expr.ends_with(".response") {
                 bail!(
@@ -234,23 +259,14 @@ impl ResponseRef {
             return Ok(None);
         };
 
-        let (file, request_id) = if let Some((file_str, id_str)) = target.split_once('#') {
-            let file = parse_workspace_http_path(file_str)?;
-            if !is_valid_request_id(id_str) {
-                bail!("Invalid request name in response reference: {id_str}");
-            }
-            (Some(file), id_str.to_owned())
-        } else {
-            if !is_valid_request_id(target) {
-                bail!("Invalid request name in response reference: {target}");
-            }
-            (None, target.to_owned())
-        };
+        if !is_valid_request_id(target) {
+            bail!("Invalid request name in response reference: {target}");
+        }
 
         let selector = parse_selector(selector_str)?;
         Ok(Some(Self {
-            file,
-            request_id,
+            file: None,
+            request_id: target.to_owned(),
             selector,
         }))
     }
@@ -416,13 +432,17 @@ fn parse_selector(selector: &str) -> Result<ResponseSelector> {
         return Ok(ResponseSelector::Header(header.to_owned()));
     }
     if let Some(rest) = selector.strip_prefix("body.") {
+        if rest == "$" {
+            return Ok(ResponseSelector::BodyJson(Vec::new()));
+        }
         let rest = if let Some(after_dollar) = rest.strip_prefix('$') {
             if let Some(after_dot) = after_dollar.strip_prefix('.') {
                 after_dot
             } else if after_dollar.starts_with('[') {
                 after_dollar
             } else {
-                bail!("Invalid JSON path selector: {selector}");
+                // Treat keys starting with `$` (such as `$id` or `$schema`) as bare object keys.
+                rest
             }
         } else {
             rest
@@ -767,5 +787,60 @@ mod tests {
             Path::new("a.http"),
             &format!("req_{}", MAX_CACHE_ENTRIES + 4)
         ));
+    }
+
+    #[test]
+    fn parses_dot_response_filenames_root_dollar_and_dollar_keys() {
+        let parsed = ResponseRef::parse("api.response.http#getToken.response.body.id")
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.file, Some(PathBuf::from("api.response.http")));
+        assert_eq!(parsed.request_id, "getToken");
+        assert_eq!(
+            parsed.selector,
+            ResponseSelector::BodyJson(vec![JsonSegment::Key("id".into())])
+        );
+
+        let hash_in_key = ResponseRef::parse(r#"getToken.response.body["a#b.response.c"]"#)
+            .unwrap()
+            .unwrap();
+        assert_eq!(hash_in_key.file, None);
+        assert_eq!(
+            hash_in_key.selector,
+            ResponseSelector::BodyJson(vec![JsonSegment::Key("a#b.response.c".into())])
+        );
+
+        let root_ref = ResponseRef::parse("getToken.response.body.$")
+            .unwrap()
+            .unwrap();
+        let resp = json_response(200, r#"{"$id":"abc"}"#);
+        assert_eq!(root_ref.extract(&resp).unwrap(), r#"{"$id":"abc"}"#);
+
+        let dollar_key = ResponseRef::parse("getToken.response.body.$id")
+            .unwrap()
+            .unwrap();
+        assert_eq!(dollar_key.extract(&resp).unwrap(), "abc");
+    }
+
+    #[test]
+    fn rename_collision_keeps_total_bytes_and_order_consistent() {
+        let mut cache = ResponseCache::default();
+        cache.insert(
+            PathBuf::from("a.http"),
+            "r".into(),
+            json_response(200, "12345"),
+        );
+        cache.insert(
+            PathBuf::from("b.http"),
+            "r".into(),
+            json_response(200, "1234567890"),
+        );
+        assert_eq!(cache.total_bytes, 15);
+
+        cache.rename_file(Path::new("a.http"), Path::new("b.http"));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes, 5);
+        assert_eq!(cache.order.len(), 1);
+        assert_eq!(cache.get(Path::new("b.http"), "r").unwrap().body, b"12345");
     }
 }
