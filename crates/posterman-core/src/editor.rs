@@ -163,11 +163,14 @@ fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
     {
         bail!("Invalid workspace-relative path");
     }
+    let canonical_root = root
+        .canonicalize()
+        .context("Workspace folder is no longer available")?;
     let path = root
         .join(relative)
         .canonicalize()
         .context("File is no longer available")?;
-    if !path.starts_with(root) {
+    if !path.starts_with(&canonical_root) {
         bail!("File is outside the workspace");
     }
     Ok(path)

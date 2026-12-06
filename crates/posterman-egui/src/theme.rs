@@ -1723,8 +1723,16 @@ fn elide_left(ui: &egui::Ui, path: &Path, max_width: f32, font: &FontId) -> Stri
     if text_size(ui, &full, font).x <= max_width {
         return full;
     }
-    for ancestor in path.ancestors().skip(1) {
-        let candidate = format!("…{}", ancestor.display());
+    let parts: Vec<String> = path
+        .components()
+        .filter_map(|component| match component {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+    let start_min = usize::from(parts.len() > 1);
+    for start in start_min..parts.len() {
+        let candidate = format!("…/{}", parts[start..].join("/"));
         if text_size(ui, &candidate, font).x <= max_width {
             return candidate;
         }
@@ -1753,8 +1761,8 @@ pub fn section(ui: &mut egui::Ui, text: &str) -> egui::Response {
 /// Color for a response status code class.
 pub fn status_color(status: u16, p: &Palette) -> Color32 {
     match status / 100 {
+        1 | 3 => p.accent,
         2 => p.success,
-        3 => p.accent,
         4 => p.warning,
         _ => p.danger,
     }
@@ -1823,4 +1831,38 @@ fn fixed_badge(ui: &mut egui::Ui, label: &str, color: Color32, p: &Palette) -> e
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), label));
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn elide_left_keeps_nearest_rightmost_directories() {
+        let ctx = egui::Context::default();
+        let path = Path::new("/home/developer/projects/posterman");
+        let font = FontId::proportional(13.0);
+        let mut elided = String::new();
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let full_w = text_size(ui, &path.display().to_string(), &font).x;
+            let short_w = text_size(ui, "…/projects/posterman", &font).x + 2.0;
+            assert!(short_w < full_w);
+            elided = elide_left(ui, path, short_w, &font);
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(elided, "…/projects/posterman");
+    }
+
+    #[test]
+    fn status_color_treats_1xx_as_informational_not_danger() {
+        for dark in [true, false] {
+            let p = Palette::new(dark);
+            assert_eq!(status_color(101, &p), p.accent);
+            assert_eq!(status_color(200, &p), p.success);
+            assert_eq!(status_color(302, &p), p.accent);
+            assert_eq!(status_color(404, &p), p.warning);
+            assert_eq!(status_color(500, &p), p.danger);
+        }
+    }
 }

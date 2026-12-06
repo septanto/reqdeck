@@ -34,7 +34,7 @@ impl FileFinder {
 
     fn rebuild(&mut self) {
         let matcher = SkimMatcherV2::default().ignore_case();
-        let query = self.query.trim();
+        let query = self.query.trim().replace('\\', "/");
         self.matches = self
             .paths
             .iter()
@@ -43,7 +43,8 @@ impl FileFinder {
                 let score = if query.is_empty() {
                     Some(0)
                 } else {
-                    matcher.fuzzy_match(&path.to_string_lossy(), query)
+                    let normalized = path.to_string_lossy().replace('\\', "/");
+                    matcher.fuzzy_match(&normalized, &query)
                 }?;
                 Some((score, index))
             })

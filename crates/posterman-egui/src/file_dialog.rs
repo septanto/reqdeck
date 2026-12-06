@@ -87,7 +87,7 @@ impl FileDialog {
         let modal = egui::Modal::new(egui::Id::new("file_operation"))
             .frame(crate::theme::modal_frame(&crate::theme::Palette::of(ctx)))
             .show(ctx, |ui| {
-                ui.set_width(480.0_f32.min(ctx.content_rect().width() - 40.0));
+                ui.set_width(480.0_f32.min((ctx.content_rect().width() - 40.0).max(200.0)));
                 let p = crate::theme::Palette::of(ui.ctx());
                 ui.label(
                     egui::RichText::new(title)
