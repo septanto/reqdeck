@@ -4,10 +4,10 @@ use crate::{
     explorer::{ExplorerContext, ExplorerState, ExplorerUiAction},
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FileFinder, FinderAction},
-    icons,
     import_dialog::{ImportAction, ImportDialog},
     pins::{self, PinSidebarAction},
     response::{ResponseView, SplitDirection},
+    toolbar::{self, ToolbarAction, ToolbarContext},
 };
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -698,218 +698,99 @@ impl PostermanApp {
             self.sidebar_open = !self.sidebar_open;
         }
 
+        let cached_count = self.workspace.cached_responses().len();
+        if cached_count == 0 {
+            self.show_cached = false;
+        }
+        let can_send = self.http_worker.is_none()
+            && self.workspace.buffer().is_some_and(|buffer| {
+                buffer
+                    .path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("http"))
+            });
+        let send_tooltip = if self.cards.mode == EditorViewMode::Cards
+            && self.workspace.buffer().is_some_and(|buffer| {
+                buffer.syntax_kind() == SyntaxKind::Http
+                    && !self.cards.is_raw_fallback(&buffer.path)
+            }) {
+            "Send active request · Ctrl+Enter · saves first"
+        } else {
+            "Send request under cursor · Ctrl+Enter · saves first"
+        };
+        let env_label = self.workspace.environment_label();
+        let mut toolbar_action = None;
         egui::Panel::top("toolbar")
             .frame(crate::theme::toolbar_frame(&p))
             .show(ui, |ui| {
                 if navigation_modal {
                     ui.disable();
                 }
-                ui.horizontal(|ui| {
-                    // Title mark and wordmark.
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, egui::CornerRadius::same(3), p.accent);
-                    ui.label(
-                        egui::RichText::new("Posterman")
-                            .strong()
-                            .size(15.0)
-                            .color(p.text),
+                let toolbar_ctx = ToolbarContext {
+                    workspace_root: self.workspace.root(),
+                    environments: self.workspace.environments(),
+                    selected_environment: self.workspace.selected_environment(),
+                    environment_label: &env_label,
+                    has_buffer: self.workspace.buffer().is_some(),
+                    buffer_dirty: self.workspace.buffer().is_some_and(EditorBuffer::is_dirty),
+                    folder_picker_busy: self.folder_picker.is_some(),
+                    can_send,
+                    send_tooltip,
+                    cached_count,
+                    show_cached: self.show_cached,
+                    sidebar_open: self.sidebar_open,
+                    dark: self.dark,
+                    split: self.split,
+                };
+                toolbar_action = toolbar::show(ui, &toolbar_ctx);
+            });
+        if let Some(action) = toolbar_action {
+            match action {
+                ToolbarAction::OpenFolder => self.pick_folder(&ctx),
+                ToolbarAction::OpenPath => {
+                    self.open_path = Some(
+                        self.workspace
+                            .root()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default(),
                     );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "v{}",
-                            env!("CARGO_PKG_VERSION")
-                        ))
-                        .small()
-                        .color(p.weak),
-                    );
-                    ui.add_space(4.0);
-                    let sidebar_icon = if self.sidebar_open {
-                        icons::PANEL_LEFT_CLOSE
-                    } else {
-                        icons::PANEL_LEFT_OPEN
-                    };
-                    if crate::theme::icon_button(
-                        ui,
-                        sidebar_icon,
-                        "Toggle sidebar",
-                        false,
-                        true,
-                        &p,
-                    )
-                    .on_hover_text("Toggle sidebar (Ctrl+B)")
-                    .clicked()
-                    {
-                        self.sidebar_open = !self.sidebar_open;
-                    }
-                    ui.add_space(4.0);
-                    if ui
-                        .add_enabled(
-                            self.folder_picker.is_none(),
-                            egui::Button::new("Open folder…"),
-                        )
-                        .on_hover_text("Ctrl+O")
-                        .clicked()
-                    {
-                        self.pick_folder(&ctx);
-                    }
-                    if ui
-                        .button("Open path…")
-                        .on_hover_text("Open a folder without a desktop portal")
-                        .clicked()
-                    {
-                        self.open_path = Some(
-                            self.workspace
-                                .root()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_default(),
-                        );
-                    }
-                    if ui
-                        .add_enabled(self.workspace.buffer().is_some(), egui::Button::new("Save"))
-                        .on_hover_text("Ctrl+S")
-                        .clicked()
-                    {
-                        self.save();
-                    }
-                    if ui
-                        .add_enabled(self.workspace.root().is_some(), egui::Button::new("Find…"))
-                        .on_hover_text("Ctrl+P · fuzzy file finder")
-                        .clicked()
-                    {
-                        self.toggle_finder();
-                    }
-                    if ui
-                        .add_enabled(
-                            self.workspace.root().is_some(),
-                            egui::Button::new("Import…"),
-                        )
-                        .on_hover_text("Import OpenAPI 3.0 / 3.1 (YAML or JSON)")
-                        .clicked()
-                    {
-                        self.import_dialog = Some(ImportDialog::new());
-                    }
-                    let mode = if self.dark { "Light" } else { "Dark" };
-                    if ui
-                        .button(mode)
-                        .on_hover_text("Toggle light/dark theme")
-                        .clicked()
-                    {
-                        self.dark = !self.dark;
-                        crate::theme::apply(&ctx, self.dark);
-                    }
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new("Env:").color(p.weak),
-                    );
-                    let current_env = self.workspace.selected_environment().map(Path::to_path_buf);
-                    let mut selected_environment = current_env.clone();
-                    egui::ComboBox::from_id_salt(("environment", self.workspace.root()))
-                        .width(110.0)
-                        .selected_text(
-                            egui::RichText::new(self.workspace.environment_label())
-                                .color(p.accent),
-                        )
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut selected_environment, None, "None");
-                            for path in self.workspace.environments() {
-                                let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                                ui.selectable_value(
-                                    &mut selected_environment,
-                                    Some(path.clone()),
-                                    name.as_ref(),
-                                );
-                            }
-                        })
-                        .response
-                        .on_hover_text(
-                            "File variables → selected environment → .env.local → process environment",
-                        );
-                    if selected_environment != current_env {
-                        let had_cache = !self.workspace.cached_responses().is_empty();
-                        let result = self.workspace.set_environment(selected_environment);
-                        if result.is_ok() {
-                            self.show_cached = false;
-                        }
-                        self.report(
-                            result,
-                            if had_cache {
-                                "Environment selected · buffer saved · cached responses cleared"
-                            } else {
-                                "Environment selected · buffer saved"
-                            },
-                        );
-                    }
-                    let cached_count = self.workspace.cached_responses().len();
-                    if cached_count > 0 {
-                        let label = format!("Cached ({cached_count})");
-                        if ui
-                            .selectable_label(self.show_cached, label)
-                            .on_hover_text(
-                                "In-memory cached responses from # @name requests · cleared on env or workspace switch",
-                            )
-                            .clicked()
-                        {
-                            self.show_cached = !self.show_cached;
-                        }
-                    } else {
+                }
+                ToolbarAction::Save => self.save(),
+                ToolbarAction::ToggleFinder => self.toggle_finder(),
+                ToolbarAction::Import => self.import_dialog = Some(ImportDialog::new()),
+                ToolbarAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+                ToolbarAction::ToggleTheme => {
+                    self.dark = !self.dark;
+                    crate::theme::apply(&ctx, self.dark);
+                }
+                ToolbarAction::SetSplit(split) => {
+                    self.split = split;
+                    ctx.request_repaint();
+                }
+                ToolbarAction::SelectEnvironment(selected_environment) => {
+                    let had_cache = !self.workspace.cached_responses().is_empty();
+                    let result = self.workspace.set_environment(selected_environment);
+                    if result.is_ok() {
                         self.show_cached = false;
                     }
-                    let can_send = self.http_worker.is_none()
-                        && self.workspace.buffer().is_some_and(|buffer| {
-                            buffer
-                                .path
-                                .extension()
-                                .is_some_and(|extension| extension.eq_ignore_ascii_case("http"))
-                        });
-                    let send_tooltip = if self.cards.mode == EditorViewMode::Cards
-                        && self.workspace.buffer().is_some_and(|buffer| {
-                            buffer.syntax_kind() == SyntaxKind::Http
-                                && !self.cards.is_raw_fallback(&buffer.path)
-                        }) {
-                        "Send active request · Ctrl+Enter · saves first"
-                    } else {
-                        "Send request under cursor · Ctrl+Enter · saves first"
-                    };
-                    if ui
-                        .add_enabled(
-                            can_send,
-                            crate::theme::primary(&p, "Send"),
-                        )
-                        .on_hover_text(send_tooltip)
-                        .clicked()
-                    {
-                        send_requested = true;
-                    }
-                    // Right-aligned workspace chip: folder icon, name, dimmed parent path.
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let root = self.workspace.root().map(Path::to_path_buf);
-                            let chip = crate::theme::workspace_chip(ui, root.as_deref(), &p);
-                            let Some(root) = root else {
-                                if chip.clicked() {
-                                    self.pick_folder(&ctx);
-                                }
-                                return;
-                            };
-                            egui::Popup::menu(&chip).show(|ui| {
-                                if ui.button("Copy path").clicked() {
-                                    ui.ctx().copy_text(root.display().to_string());
-                                    self.error = None;
-                                    self.status = "Workspace path copied".into();
-                                    ui.close();
-                                }
-                                if ui.button("Open folder…").clicked() {
-                                    self.pick_folder(&ctx);
-                                    ui.close();
-                                }
-                            });
+                    self.report(
+                        result,
+                        if had_cache {
+                            "Environment selected · buffer saved · cached responses cleared"
+                        } else {
+                            "Environment selected · buffer saved"
                         },
                     );
-                });
-            });
+                }
+                ToolbarAction::ToggleCached => self.show_cached = !self.show_cached,
+                ToolbarAction::Send => send_requested = true,
+                ToolbarAction::CopyWorkspacePath(root) => {
+                    ctx.copy_text(root.display().to_string());
+                    self.error = None;
+                    self.status = "Workspace path copied".into();
+                }
+            }
+        }
 
         egui::Panel::bottom("status")
             .frame(crate::theme::status_frame(&p))

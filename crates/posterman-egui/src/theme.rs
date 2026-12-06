@@ -385,6 +385,21 @@ pub fn modal_frame(p: &Palette) -> egui::Frame {
         })
 }
 
+/// Floating popover menu frame used by toolbar dropdown menus.
+pub fn dropdown_frame(p: &Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.window)
+        .corner_radius(10)
+        .inner_margin(Margin::same(6))
+        .stroke(Stroke::new(1.0, p.border))
+        .shadow(Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(if p.dark { 150 } else { 70 }),
+        })
+}
+
 // Buttons ----------------------------------------------------------------
 
 /// Accent-filled primary action button.
@@ -450,12 +465,18 @@ fn pill_with_sense(
 
 /// Toolbar chip showing the open workspace.
 ///
-/// Paints `icon name …/parent/path`: the folder name is always visible while
+/// Paints `icon name …/parent/path ⌄`: the folder name is always visible while
 /// the dimmed parent path elides from the left, so the directories nearest to
 /// the workspace survive when the path is long. Hovering shows the full path;
 /// clicking is left to the caller (the app opens a small actions menu).
-pub fn workspace_chip(ui: &mut egui::Ui, root: Option<&Path>, p: &Palette) -> egui::Response {
+pub fn workspace_chip(
+    ui: &mut egui::Ui,
+    root: Option<&Path>,
+    open: bool,
+    p: &Palette,
+) -> egui::Response {
     let icon_font = crate::icons::font(ui.ctx(), 13.0);
+    let chevron_font = crate::icons::font(ui.ctx(), 11.0);
     let name_font = FontId::proportional(12.5);
     let parent_font = FontId::proportional(11.5);
 
@@ -489,14 +510,17 @@ pub fn workspace_chip(ui: &mut egui::Ui, root: Option<&Path>, p: &Palette) -> eg
     let icon_color = if has_workspace { p.accent } else { p.weak };
     let name_color = if has_workspace { p.text } else { p.weak };
 
-    let pad = Vec2::new(7.0, 4.0);
+    let pad_x = 8.0;
     let gap = 6.0;
     let icon_size = text_size(ui, icon, &icon_font);
+    let chevron_size =
+        has_workspace.then(|| text_size(ui, crate::icons::CHEVRON_DOWN, &chevron_font));
+    let trailing_w = chevron_size.map_or(0.0, |size| 4.0 + size.x);
     // Keep the chip compact on wide windows; the remainder is for the toolbar.
-    let available = ui.available_width().clamp(0.0, 430.0);
-    let content = (available - 2.0 * pad.x - icon_size.x - gap).max(0.0);
+    let available = ui.available_width().clamp(0.0, 360.0);
+    let content = (available - 2.0 * pad_x - icon_size.x - gap - trailing_w).max(0.0);
 
-    let name = truncate_end(ui, &name, content.min(190.0), &name_font);
+    let name = truncate_end(ui, &name, content.min(180.0), &name_font);
     let name_size = text_size(ui, &name, &name_font);
     let parent_budget = (content - name_size.x - gap).max(0.0);
     let parent = parent
@@ -507,24 +531,42 @@ pub fn workspace_chip(ui: &mut egui::Ui, root: Option<&Path>, p: &Palette) -> eg
         .map(|parent| text_size(ui, parent, &parent_font));
 
     let size = Vec2::new(
-        2.0 * pad.x
+        2.0 * pad_x
             + icon_size.x
             + gap
             + name_size.x
-            + parent_size.map_or(0.0, |size| gap + size.x),
-        icon_size.y.max(name_size.y) + 2.0 * pad.y,
+            + parent_size.map_or(0.0, |size| gap + size.x)
+            + trailing_w,
+        26.0,
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
-    let bg = if response.hovered() {
-        p.tint(p.accent, if p.dark { 36 } else { 24 })
+    let (bg, stroke) = if open {
+        (
+            p.tint(p.accent, if p.dark { 34 } else { 22 }),
+            Stroke::new(1.0, p.tint(p.accent, if p.dark { 120 } else { 100 })),
+        )
+    } else if response.hovered() {
+        (
+            p.tint(p.accent, if p.dark { 28 } else { 18 }),
+            Stroke::new(1.0, p.border),
+        )
     } else {
-        p.tint(p.weak, if p.dark { 16 } else { 12 })
+        (
+            p.tint(p.weak, if p.dark { 18 } else { 14 }),
+            Stroke::new(1.0, p.tint(p.border, if p.dark { 140 } else { 180 })),
+        )
     };
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(7), bg);
+    painter.rect(
+        rect,
+        CornerRadius::same(7),
+        bg,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
 
-    let mut x = rect.left() + pad.x;
+    let mut x = rect.left() + pad_x;
     let center_y = rect.center().y;
     let icon_galley = galley(ui, icon, &icon_font, icon_color);
     painter.galley(
@@ -550,6 +592,24 @@ pub fn workspace_chip(ui: &mut egui::Ui, root: Option<&Path>, p: &Palette) -> eg
             parent_galley,
             p.weak,
         );
+        x += parent_size.map_or(0.0, |s| s.x);
+    }
+
+    if chevron_size.is_some() {
+        x += 4.0;
+        let chevron_color = if open {
+            p.accent
+        } else if response.hovered() {
+            p.text
+        } else {
+            p.weak
+        };
+        let chevron_galley = galley(ui, crate::icons::CHEVRON_DOWN, &chevron_font, chevron_color);
+        painter.galley(
+            egui::pos2(x, center_y - chevron_galley.size().y / 2.0),
+            chevron_galley,
+            chevron_color,
+        );
     }
 
     let response = response.on_hover_ui(|ui| {
@@ -558,6 +618,611 @@ pub fn workspace_chip(ui: &mut egui::Ui, root: Option<&Path>, p: &Palette) -> eg
     });
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Label, ui.is_enabled(), &full));
+    response
+}
+
+/// Branded main-menu dropdown trigger (`[■ Posterman ⌄]`) aligned to the 26px toolbar grid.
+pub fn toolbar_brand_menu_button(ui: &mut egui::Ui, open: bool, p: &Palette) -> egui::Response {
+    let icon_font = crate::icons::font(ui.ctx(), 9.5);
+    let title_font = FontId::proportional(13.5);
+    let chevron_font = crate::icons::font(ui.ctx(), 11.5);
+
+    let title = "Posterman";
+    let mark_size = 16.0;
+    let title_size = text_size(ui, title, &title_font);
+    let chevron_size = text_size(ui, crate::icons::CHEVRON_DOWN, &chevron_font);
+    let pad_x = 7.0;
+    let gap_title = 7.0;
+    let gap_chevron = 4.0;
+
+    let size = Vec2::new(
+        pad_x * 2.0 + mark_size + gap_title + title_size.x + gap_chevron + chevron_size.x,
+        26.0,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    let (bg, stroke) = if open {
+        (
+            p.tint(p.accent, if p.dark { 36 } else { 24 }),
+            Stroke::new(1.0, p.tint(p.accent, if p.dark { 120 } else { 100 })),
+        )
+    } else if response.is_pointer_button_down_on() {
+        (p.widget_active, Stroke::NONE)
+    } else if response.hovered() {
+        (
+            p.tint(p.text, if p.dark { 18 } else { 12 }),
+            Stroke::new(1.0, p.tint(p.border, if p.dark { 180 } else { 200 })),
+        )
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE)
+    };
+    let painter = ui.painter();
+    if bg != Color32::TRANSPARENT || stroke != Stroke::NONE {
+        painter.rect(
+            rect,
+            CornerRadius::same(7),
+            bg,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let mut x = rect.left() + pad_x;
+    let cy = rect.center().y;
+
+    // Accent brand badge with crisp paper-plane icon inside.
+    let mark_rect =
+        egui::Rect::from_min_size(egui::pos2(x, cy - mark_size / 2.0), Vec2::splat(mark_size));
+    painter.rect_filled(mark_rect, CornerRadius::same(5), p.accent);
+    let mark_galley = galley(ui, crate::icons::SEND, &icon_font, p.on_accent);
+    painter.galley(
+        mark_rect.center() - mark_galley.size() / 2.0,
+        mark_galley,
+        p.on_accent,
+    );
+    x += mark_size + gap_title;
+
+    let title_galley = galley(ui, title, &title_font, p.text);
+    painter.galley(
+        egui::pos2(x, cy - title_galley.size().y / 2.0),
+        title_galley,
+        p.text,
+    );
+    x += title_size.x + gap_chevron;
+
+    let chevron_color = if open {
+        p.accent
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.weak
+    };
+    let chevron_galley = galley(ui, crate::icons::CHEVRON_DOWN, &chevron_font, chevron_color);
+    painter.galley(
+        egui::pos2(x, cy - chevron_galley.size().y / 2.0),
+        chevron_galley,
+        chevron_color,
+    );
+
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Main menu")
+    });
+    response
+}
+
+/// 26×26 borderless Lucide icon button for the top toolbar with an optional status dot badge.
+pub fn toolbar_icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    badge: Option<Color32>,
+    p: &Palette,
+) -> egui::Response {
+    let size = Vec2::splat(26.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+
+    let bg = if !enabled {
+        Color32::TRANSPARENT
+    } else if active {
+        p.tint(p.accent, if p.dark { 42 } else { 28 })
+    } else if response.is_pointer_button_down_on() {
+        p.widget_active
+    } else if response.hovered() {
+        p.tint(p.text, if p.dark { 20 } else { 14 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+    }
+
+    let fg = if !enabled {
+        p.tint(p.weak, 95)
+    } else if active {
+        p.accent
+    } else if response.hovered() || badge.is_some() {
+        p.text
+    } else {
+        p.weak
+    };
+    let icon_font = crate::icons::font(ui.ctx(), 14.0);
+    let icon_galley = galley(ui, icon, &icon_font, fg);
+    let pos = rect.center() - icon_galley.size() / 2.0;
+    ui.painter().galley(pos, icon_galley, fg);
+
+    if enabled && let Some(badge_color) = badge {
+        let dot_center = egui::pos2(rect.right() - 5.5, rect.top() + 5.5);
+        ui.painter().circle_filled(dot_center, 3.0, badge_color);
+    }
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
+}
+
+/// Sleek recessed quick-find trigger pill (`[🔍 Find…   Ctrl+P]`) for the top toolbar.
+pub fn toolbar_search_button(ui: &mut egui::Ui, enabled: bool, p: &Palette) -> egui::Response {
+    let icon_font = crate::icons::font(ui.ctx(), 12.5);
+    let label_font = FontId::proportional(12.0);
+    let key_font = FontId::monospace(10.0);
+
+    let size = Vec2::new(146.0, 26.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+
+    let (bg, border) = if !enabled {
+        (
+            p.tint(p.text_edit, if p.dark { 140 } else { 180 }),
+            p.tint(p.border, 120),
+        )
+    } else if response.is_pointer_button_down_on() {
+        (p.widget_active, p.accent)
+    } else if response.hovered() {
+        (p.widget_hover, p.tint(p.text, if p.dark { 70 } else { 60 }))
+    } else {
+        (p.text_edit, p.border)
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(7),
+        bg,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
+    );
+
+    let cy = rect.center().y;
+    let icon_color = if !enabled {
+        p.tint(p.weak, 95)
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.weak
+    };
+    let icon_galley = galley(ui, crate::icons::SEARCH, &icon_font, icon_color);
+    let icon_w = icon_galley.size().x;
+    painter.galley(
+        egui::pos2(rect.left() + 8.0, cy - icon_galley.size().y / 2.0),
+        icon_galley,
+        icon_color,
+    );
+
+    let text_color = if !enabled {
+        p.tint(p.weak, 95)
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.weak
+    };
+    let label_galley = galley(ui, "Find…", &label_font, text_color);
+    painter.galley(
+        egui::pos2(
+            rect.left() + 8.0 + icon_w + 6.0,
+            cy - label_galley.size().y / 2.0,
+        ),
+        label_galley,
+        text_color,
+    );
+
+    // Subtle right-aligned shortcut keycap.
+    let key_color = if enabled { p.weak } else { p.tint(p.weak, 90) };
+    let key_galley = galley(ui, "Ctrl+P", &key_font, key_color);
+    let key_pad = Vec2::new(5.0, 2.0);
+    let key_size = key_galley.size() + key_pad * 2.0;
+    let key_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 5.0 - key_size.x, cy - key_size.y / 2.0),
+        key_size,
+    );
+    painter.rect_filled(
+        key_rect,
+        CornerRadius::same(4),
+        p.tint(p.weak, if p.dark { 22 } else { 18 }),
+    );
+    painter.galley(key_rect.left_top() + key_pad, key_galley, key_color);
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Find…"));
+    response
+}
+
+/// Sleek environment dropdown trigger pill (`[🔑 env ⌄]`) with semantic `ComboBox` role.
+pub fn toolbar_env_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    has_env: bool,
+    open: bool,
+    p: &Palette,
+) -> egui::Response {
+    let icon_font = crate::icons::font(ui.ctx(), 12.5);
+    let text_font = FontId::proportional(12.0);
+    let chevron_font = crate::icons::font(ui.ctx(), 11.0);
+
+    let display = if has_env {
+        truncate_end(ui, label, 118.0, &text_font)
+    } else {
+        "No env".to_owned()
+    };
+    let icon_size = text_size(ui, crate::icons::FILE_KEY, &icon_font);
+    let text_size_val = text_size(ui, &display, &text_font);
+    let chevron_size = text_size(ui, crate::icons::CHEVRON_DOWN, &chevron_font);
+
+    let pad_x = 8.0;
+    let gap = 5.0;
+    let width =
+        (pad_x * 2.0 + icon_size.x + gap + text_size_val.x + gap + chevron_size.x).max(88.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+
+    let (bg, stroke) = if open {
+        (
+            p.tint(p.accent, if p.dark { 34 } else { 22 }),
+            Stroke::new(1.0, p.accent),
+        )
+    } else if response.hovered() {
+        (
+            p.widget_hover,
+            Stroke::new(1.0, p.tint(p.text, if p.dark { 70 } else { 60 })),
+        )
+    } else if has_env {
+        (
+            p.tint(p.success, if p.dark { 22 } else { 16 }),
+            Stroke::new(1.0, p.tint(p.success, if p.dark { 85 } else { 75 })),
+        )
+    } else {
+        (p.widget, Stroke::new(1.0, p.border))
+    };
+
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(7),
+        bg,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+
+    let cy = rect.center().y;
+    let icon_color = if has_env {
+        p.success
+    } else if open {
+        p.accent
+    } else {
+        p.weak
+    };
+    let icon_galley = galley(ui, crate::icons::FILE_KEY, &icon_font, icon_color);
+    painter.galley(
+        egui::pos2(rect.left() + pad_x, cy - icon_galley.size().y / 2.0),
+        icon_galley,
+        icon_color,
+    );
+
+    let text_color = if has_env || open || response.hovered() {
+        p.text
+    } else {
+        p.weak
+    };
+    let text_galley = galley(ui, &display, &text_font, text_color);
+    painter.galley(
+        egui::pos2(
+            rect.left() + pad_x + icon_size.x + gap,
+            cy - text_galley.size().y / 2.0,
+        ),
+        text_galley,
+        text_color,
+    );
+
+    let chevron_color = if open {
+        p.accent
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.weak
+    };
+    let chevron_galley = galley(ui, crate::icons::CHEVRON_DOWN, &chevron_font, chevron_color);
+    painter.galley(
+        egui::pos2(
+            rect.right() - pad_x - chevron_size.x,
+            cy - chevron_galley.size().y / 2.0,
+        ),
+        chevron_galley,
+        chevron_color,
+    );
+
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), "Environment")
+    });
+    response
+}
+
+/// Primary accent-filled Send button (`[➤ Send]`) aligned to the 26px toolbar grid.
+pub fn toolbar_send_button(ui: &mut egui::Ui, enabled: bool, p: &Palette) -> egui::Response {
+    let icon_font = crate::icons::font(ui.ctx(), 12.5);
+    let label_font = FontId::proportional(12.5);
+    let icon_size = text_size(ui, crate::icons::SEND, &icon_font);
+    let label_size = text_size(ui, "Send", &label_font);
+
+    let pad_x = 11.0;
+    let gap = 5.0;
+    let size = Vec2::new(pad_x * 2.0 + icon_size.x + gap + label_size.x, 26.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+
+    let bg = if !enabled {
+        p.tint(p.accent, if p.dark { 55 } else { 65 })
+    } else {
+        p.accent
+    };
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(7), bg);
+    if enabled {
+        if response.is_pointer_button_down_on() {
+            painter.rect_filled(rect, CornerRadius::same(7), Color32::from_black_alpha(32));
+        } else if response.hovered() {
+            let hover_tint = if p.dark {
+                Color32::from_white_alpha(26)
+            } else {
+                Color32::from_black_alpha(18)
+            };
+            painter.rect_filled(rect, CornerRadius::same(7), hover_tint);
+        }
+    }
+
+    let fg = if enabled {
+        p.on_accent
+    } else {
+        p.tint(p.on_accent, 140)
+    };
+    let content_w = icon_size.x + gap + label_size.x;
+    let start_x = rect.center().x - content_w / 2.0;
+    let cy = rect.center().y;
+    let icon_galley = galley(ui, crate::icons::SEND, &icon_font, fg);
+    painter.galley(
+        egui::pos2(start_x, cy - icon_galley.size().y / 2.0),
+        icon_galley,
+        fg,
+    );
+    let label_galley = galley(ui, "Send", &label_font, fg);
+    painter.galley(
+        egui::pos2(
+            start_x + icon_size.x + gap,
+            cy - label_galley.size().y / 2.0,
+        ),
+        label_galley,
+        fg,
+    );
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Send"));
+    response
+}
+
+/// Quiet uppercase section label inside a dropdown menu.
+pub fn dropdown_section(ui: &mut egui::Ui, title: &str, p: &Palette) {
+    let width = ui.available_width().max(160.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 20.0), Sense::hover());
+    let font = FontId::proportional(10.0);
+    let text = title.to_ascii_uppercase();
+    let label_galley = galley(ui, &text, &font, p.weak);
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + 8.0,
+            rect.center().y - label_galley.size().y / 2.0 + 1.0,
+        ),
+        label_galley,
+        p.weak,
+    );
+}
+
+/// Crisp horizontal divider inside a dropdown menu with subtle vertical breathing room.
+pub fn dropdown_divider(ui: &mut egui::Ui, p: &Palette) {
+    let width = ui.available_width().max(0.0);
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 9.0), Sense::hover());
+    ui.painter().hline(
+        (rect.left() + 4.0)..=(rect.right() - 4.0),
+        rect.center().y,
+        Stroke::new(1.0, p.border),
+    );
+}
+
+/// Full-width modern dropdown menu row with leading Lucide icon, label, optional
+/// status dot, and optional right-aligned keyboard shortcut hint.
+pub fn dropdown_item(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    shortcut: Option<&str>,
+    enabled: bool,
+    dot: Option<Color32>,
+    p: &Palette,
+) -> egui::Response {
+    let width = ui.available_width().max(180.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), sense);
+
+    let bg = if !enabled {
+        Color32::TRANSPARENT
+    } else if response.is_pointer_button_down_on() {
+        p.widget_active
+    } else if response.hovered() {
+        p.tint(p.text, if p.dark { 18 } else { 12 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(6), bg);
+    }
+
+    let cy = rect.center().y;
+    let icon_color = if !enabled {
+        p.tint(p.weak, 95)
+    } else if response.hovered() {
+        p.accent
+    } else {
+        p.weak
+    };
+    let icon_font = crate::icons::font(ui.ctx(), 13.5);
+    let icon_galley = galley(ui, icon, &icon_font, icon_color);
+    let icon_slot_center_x = rect.left() + 8.0 + 8.0;
+    painter.galley(
+        egui::pos2(
+            icon_slot_center_x - icon_galley.size().x / 2.0,
+            cy - icon_galley.size().y / 2.0,
+        ),
+        icon_galley,
+        icon_color,
+    );
+
+    let text_color = if enabled { p.text } else { p.tint(p.weak, 105) };
+    let label_font = FontId::proportional(12.5);
+    let label_galley = galley(ui, label, &label_font, text_color);
+    let label_x = rect.left() + 32.0;
+    let label_w = label_galley.size().x;
+    painter.galley(
+        egui::pos2(label_x, cy - label_galley.size().y / 2.0),
+        label_galley,
+        text_color,
+    );
+
+    if enabled && let Some(dot_color) = dot {
+        painter.circle_filled(egui::pos2(label_x + label_w + 8.0, cy), 3.0, dot_color);
+    }
+
+    if let Some(shortcut) = shortcut {
+        let key_font = FontId::monospace(10.5);
+        let key_color = if enabled { p.weak } else { p.tint(p.weak, 90) };
+        let key_galley = galley(ui, shortcut, &key_font, key_color);
+        let pad = Vec2::new(5.0, 2.0);
+        let key_size = key_galley.size() + pad * 2.0;
+        let key_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - 8.0 - key_size.x, cy - key_size.y / 2.0),
+            key_size,
+        );
+        painter.rect_filled(
+            key_rect,
+            CornerRadius::same(4),
+            p.tint(p.weak, if p.dark { 20 } else { 16 }),
+        );
+        painter.galley(key_rect.left_top() + pad, key_galley, key_color);
+    }
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response
+}
+
+/// Full-width selectable dropdown menu row with optional icon and trailing checkmark when selected.
+pub fn dropdown_check_item(
+    ui: &mut egui::Ui,
+    icon: Option<&str>,
+    icon_color: Option<Color32>,
+    label: &str,
+    selected: bool,
+    p: &Palette,
+) -> egui::Response {
+    let width = ui.available_width().max(170.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::click());
+
+    let bg = if selected {
+        p.tint(p.accent, if p.dark { 34 } else { 22 })
+    } else if response.is_pointer_button_down_on() {
+        p.widget_active
+    } else if response.hovered() {
+        p.tint(p.text, if p.dark { 18 } else { 12 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    let painter = ui.painter();
+    if bg != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(6), bg);
+    }
+
+    let cy = rect.center().y;
+    let label_x = if let Some(icon) = icon {
+        let fg = icon_color.unwrap_or(if selected { p.accent } else { p.weak });
+        let icon_font = crate::icons::font(ui.ctx(), 13.0);
+        let icon_galley = galley(ui, icon, &icon_font, fg);
+        let center_x = rect.left() + 16.0;
+        painter.galley(
+            egui::pos2(
+                center_x - icon_galley.size().x / 2.0,
+                cy - icon_galley.size().y / 2.0,
+            ),
+            icon_galley,
+            fg,
+        );
+        rect.left() + 32.0
+    } else {
+        rect.left() + 10.0
+    };
+
+    let check_space = 24.0;
+    let max_label_w = (rect.right() - check_space - label_x).max(20.0);
+    let label_font = FontId::proportional(12.5);
+    let display = truncate_end(ui, label, max_label_w, &label_font);
+    let text_color = if selected { p.accent } else { p.text };
+    let label_galley = galley(ui, &display, &label_font, text_color);
+    painter.galley(
+        egui::pos2(label_x, cy - label_galley.size().y / 2.0),
+        label_galley,
+        text_color,
+    );
+
+    if selected {
+        let check_font = crate::icons::font(ui.ctx(), 13.0);
+        let check_galley = galley(ui, crate::icons::CHECK, &check_font, p.accent);
+        painter.galley(
+            egui::pos2(
+                rect.right() - 8.0 - check_galley.size().x,
+                cy - check_galley.size().y / 2.0,
+            ),
+            check_galley,
+            p.accent,
+        );
+    }
+
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
     response
 }
 
