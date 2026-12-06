@@ -46,7 +46,7 @@ pub fn directory_paths(entries: &[Entry]) -> Vec<PathBuf> {
 
 /// Filter a workspace tree by a case-insensitive substring query against relative paths.
 pub fn filter_tree(entries: &[Entry], query: &str) -> Vec<Entry> {
-    let needle = query.trim().to_ascii_lowercase();
+    let needle = query.trim().replace('\\', "/").to_ascii_lowercase();
     if needle.is_empty() {
         return entries.to_vec();
     }
@@ -78,13 +78,17 @@ fn filter_entries(entries: &[Entry], needle: &str) -> Vec<Entry> {
 }
 
 fn entry_matches(entry: &Entry, needle: &str) -> bool {
-    let path = entry.path.to_string_lossy().to_ascii_lowercase();
+    let path = entry
+        .path
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
     let has_http_ext = !entry.is_directory
         && entry
             .path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("http"));
-    let keep_http_ext = needle.contains(".http") && needle != ".http";
+    let keep_http_ext = needle.contains(".http");
     let candidate = if has_http_ext && !keep_http_ext {
         path.strip_suffix(".http").unwrap_or(&path)
     } else {
@@ -278,6 +282,16 @@ mod tests {
         assert_eq!(
             file_paths(&filter_tree(&tree_with_http, "login.http")),
             vec![PathBuf::from("auth/login.http")]
+        );
+        // Searching `.http` explicitly matches `.http` files.
+        assert_eq!(
+            file_paths(&filter_tree(&tree_with_http, ".http")),
+            vec![
+                PathBuf::from("auth/httpbin.http"),
+                PathBuf::from("auth/login.http"),
+                PathBuf::from("auth/nested/refresh.http"),
+                PathBuf::from("users.http"),
+            ]
         );
     }
 }

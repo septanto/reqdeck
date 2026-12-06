@@ -788,34 +788,7 @@ impl ResponseView {
             let total_rows = self.visible_rows.len();
 
             if self.word_wrap {
-                let avail_w = (ui.available_width() - 20.0).max(80.0);
-                let width_px = avail_w.round() as u32;
                 let font_bits = mono_font.size.to_bits();
-                let needs_rebuild = self.wrapped_heights.as_ref().is_none_or(|cache| {
-                    cache.width_px != width_px
-                        || cache.font_bits != font_bits
-                        || cache.prefix_y.len() != total_rows + 1
-                });
-                if needs_rebuild {
-                    let prefix_y = compute_wrapped_prefix_y(
-                        ui,
-                        tree,
-                        &self.visible_rows,
-                        &colors,
-                        &mono_font,
-                        gutter_w,
-                        avail_w,
-                        char_w,
-                    );
-                    self.wrapped_heights = Some(WrappedHeightCache {
-                        width_px,
-                        font_bits,
-                        prefix_y,
-                    });
-                }
-                let prefix_y = &self.wrapped_heights.as_ref().unwrap().prefix_y;
-                let total_h = *prefix_y.last().unwrap_or(&0.0);
-
                 egui::ScrollArea::vertical()
                     .id_salt("response_content_wrapped")
                     .auto_shrink([false, false])
@@ -823,6 +796,31 @@ impl ResponseView {
                         theme::response_content_frame().show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let row_width = ui.available_width().max(80.0);
+                            let width_px = row_width.round() as u32;
+                            let needs_rebuild = self.wrapped_heights.as_ref().is_none_or(|cache| {
+                                cache.width_px != width_px
+                                    || cache.font_bits != font_bits
+                                    || cache.prefix_y.len() != total_rows + 1
+                            });
+                            if needs_rebuild {
+                                let prefix_y = compute_wrapped_prefix_y(
+                                    ui,
+                                    tree,
+                                    &self.visible_rows,
+                                    &colors,
+                                    &mono_font,
+                                    gutter_w,
+                                    row_width,
+                                    char_w,
+                                );
+                                self.wrapped_heights = Some(WrappedHeightCache {
+                                    width_px,
+                                    font_bits,
+                                    prefix_y,
+                                });
+                            }
+                            let prefix_y = &self.wrapped_heights.as_ref().unwrap().prefix_y;
+                            let total_h = *prefix_y.last().unwrap_or(&0.0);
 
                             let top_pad = 8.0_f32;
                             let view_top = (viewport.min.y - top_pad).max(0.0);

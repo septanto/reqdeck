@@ -303,19 +303,22 @@ fn render_http_file(
     }
 
     let mut out = String::new();
-    if spec.version.is_empty() {
-        out.push_str(&format!("# Generated from {} — Tag: {tag}\n", spec.title));
+    let title = collapse_whitespace(&spec.title);
+    let version = collapse_whitespace(&spec.version);
+    let tag_display = collapse_whitespace(tag);
+    if version.is_empty() {
+        out.push_str(&format!("# Generated from {title} — Tag: {tag_display}\n"));
     } else {
         out.push_str(&format!(
-            "# Generated from {} ({}) — Tag: {tag}\n",
-            spec.title, spec.version
+            "# Generated from {title} ({version}) — Tag: {tag_display}\n"
         ));
     }
 
     if !file_vars.is_empty() {
         out.push('\n');
         for (name, value) in &file_vars {
-            out.push_str(&format!("@{name} = {value}\n"));
+            let safe_value = collapse_whitespace(value);
+            out.push_str(&format!("@{name} = {safe_value}\n"));
         }
     }
 
@@ -441,6 +444,8 @@ where
     // Required query parameters (active continuation lines).
     for (idx, (name, value)) in required_query.iter().enumerate() {
         let prefix = if idx == 0 { '?' } else { '&' };
+        let name = collapse_whitespace(name);
+        let value = collapse_whitespace(value);
         out.push_str(&format!("  {prefix}{name}={value}\n"));
     }
 
@@ -451,6 +456,8 @@ where
         } else {
             '&'
         };
+        let name = collapse_whitespace(name);
+        let value = collapse_whitespace(value);
         out.push_str(&format!("  # {prefix}{name}={value}\n"));
     }
 
@@ -461,11 +468,13 @@ where
     let mut emitted_headers: HashSet<String> = HashSet::new();
 
     if let Some(accept) = extract_accept_header(op, resolver, &context) {
+        let accept = collapse_whitespace(&accept);
         out.push_str(&format!("Accept: {accept}\n"));
         emitted_headers.insert("accept".into());
     }
 
     if let Some(ct) = &content_type {
+        let ct = collapse_whitespace(ct);
         out.push_str(&format!("Content-Type: {ct}\n"));
         emitted_headers.insert("content-type".into());
     }
@@ -480,16 +489,19 @@ where
             emitted_headers.insert("authorization".into());
         }
         Some(AuthKind::ApiKeyHeader(name)) => {
+            let name = collapse_whitespace(name);
             out.push_str(&format!("{name}: {{{{apiKey}}}}\n"));
             emitted_headers.insert(name.to_ascii_lowercase());
         }
         Some(AuthKind::ApiKeyCookie(name)) => {
-            cookie_params.push((name.clone(), "{{apiKey}}".into()));
+            cookie_params.push((collapse_whitespace(name), "{{apiKey}}".into()));
         }
         Some(AuthKind::ApiKeyQuery(_)) | None => {}
     }
 
     for (name, value) in header_params {
+        let name = collapse_whitespace(&name);
+        let value = collapse_whitespace(&value);
         let lower = name.to_ascii_lowercase();
         if emitted_headers.contains(&lower) {
             continue;
@@ -501,7 +513,7 @@ where
     if !cookie_params.is_empty() {
         let cookie_val = cookie_params
             .iter()
-            .map(|(k, v)| format!("{k}={v}"))
+            .map(|(k, v)| format!("{}={}", collapse_whitespace(k), collapse_whitespace(v)))
             .collect::<Vec<_>>()
             .join("; ");
         out.push_str(&format!("Cookie: {cookie_val}\n"));
@@ -698,7 +710,7 @@ fn extract_request_body(
                         Value::String(s) => s.clone(),
                         other => other.to_string(),
                     };
-                    format!("{k}={s}")
+                    format!("{}={}", form_urlencode(k), form_urlencode(&s))
                 })
                 .collect::<Vec<_>>()
                 .join("&"),
@@ -765,13 +777,12 @@ fn is_json_media_type(mt: &str) -> bool {
 
 fn render_env_file(spec: &OpenApiSpec, env_path: &Path, resolver: &mut Resolver<'_>) -> String {
     let mut out = String::new();
-    if spec.version.is_empty() {
-        out.push_str(&format!("# Generated from {}\n", spec.title));
+    let title = collapse_whitespace(&spec.title);
+    let version = collapse_whitespace(&spec.version);
+    if version.is_empty() {
+        out.push_str(&format!("# Generated from {title}\n"));
     } else {
-        out.push_str(&format!(
-            "# Generated from {} ({})\n",
-            spec.title, spec.version
-        ));
+        out.push_str(&format!("# Generated from {title} ({version})\n"));
     }
 
     let servers = spec
@@ -824,16 +835,16 @@ fn resolve_server_url(
     let raw_url = server
         .get("url")
         .and_then(Value::as_str)
-        .map(str::trim)
+        .map(collapse_whitespace)
         .filter(|s| !s.is_empty())
-        .unwrap_or("/");
+        .unwrap_or_else(|| "/".into());
     let variables = server.get("variables").and_then(Value::as_object);
 
     let mut substituted = String::with_capacity(raw_url.len());
     let mut extra_vars: Vec<(String, String)> = Vec::new();
     let mut seen_extra: HashSet<String> = HashSet::new();
 
-    let mut rest = raw_url;
+    let mut rest = raw_url.as_str();
     while let Some(open) = rest.find('{') {
         substituted.push_str(&rest[..open]);
         let after = &rest[open + 1..];
@@ -843,10 +854,10 @@ fn resolve_server_url(
                 .and_then(|vars| vars.get(var_name))
                 .and_then(|v| v.get("default"))
                 .and_then(Value::as_str)
-                .map(str::trim)
+                .map(collapse_whitespace)
                 .filter(|s| !s.is_empty());
             if let Some(default_val) = default_val {
-                substituted.push_str(default_val);
+                substituted.push_str(&default_val);
             } else {
                 let sanitized = sanitize_var_name(var_name);
                 if seen_extra.insert(sanitized.clone()) {
@@ -888,6 +899,23 @@ fn resolve_server_url(
         }
         (normalized, extra_vars)
     }
+}
+
+fn form_urlencode(input: &str) -> String {
+    use std::fmt::Write;
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            other => {
+                let _ = write!(out, "%{other:02X}");
+            }
+        }
+    }
+    out
 }
 
 fn collapse_whitespace(input: &str) -> String {
@@ -1196,5 +1224,51 @@ paths:
             req.body.as_deref(),
             Some("username=alice&password=secret\n")
         );
+    }
+
+    #[test]
+    fn sanitizes_multiline_metadata_and_urlencodes_form_bodies() {
+        let yaml = r#"
+openapi: 3.0.3
+info:
+  title: "My\nInjected API"
+  version: "1.0\nbeta"
+servers:
+  - url: "https://api.example.com/{stage}"
+    variables:
+      stage:
+        default: "v1\nEXTRA=bad"
+paths:
+  /submit:
+    post:
+      tags: ["Auth\nHeader: evil"]
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              properties:
+                note:
+                  type: string
+                  example: "a&b=c d"
+      responses:
+        '200':
+          description: ok
+"#;
+        let spec = openapi::load_spec_str(yaml, None, false).unwrap();
+        let plan = openapi::plan_import(&spec, &openapi::default_options(&spec)).unwrap();
+        let http = plan.files.iter().find(|f| !f.is_env).unwrap();
+        let env_file = plan.files.iter().find(|f| f.is_env).unwrap();
+
+        // No injected extra header/env lines from multiline metadata.
+        assert!(!http.contents.contains("\nHeader: evil"));
+        assert!(!env_file.contents.contains("\nEXTRA=bad"));
+        let env_vars = env::parse_env(&env_file.contents).unwrap();
+        assert!(env_vars.contains_key("baseUrl"));
+
+        // Form body values are percent-encoded.
+        let blocks = parser::parse(&http.contents);
+        let req = blocks[0].request.as_ref().unwrap();
+        assert_eq!(req.body.as_deref(), Some("note=a%26b%3Dc+d\n"));
     }
 }

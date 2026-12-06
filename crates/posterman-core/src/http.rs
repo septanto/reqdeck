@@ -30,28 +30,59 @@ pub fn spawn(
     request: Request,
     on_done: impl FnOnce() + Send + 'static,
 ) -> Result<mpsc::Receiver<Result<HttpResponse>>> {
+    spawn_inner(request, true, on_done)
+}
+
+/// Run a request that has already been resolved by `env::Variables`, allowing literal `{{`
+/// sequences extracted from cached `# @name` responses.
+pub fn spawn_resolved(
+    request: Request,
+    on_done: impl FnOnce() + Send + 'static,
+) -> Result<mpsc::Receiver<Result<HttpResponse>>> {
+    spawn_inner(request, false, on_done)
+}
+
+fn spawn_inner(
+    request: Request,
+    reject_placeholders: bool,
+    on_done: impl FnOnce() + Send + 'static,
+) -> Result<mpsc::Receiver<Result<HttpResponse>>> {
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("posterman-http".into())
         .spawn(move || {
-            let _ = sender.send(execute(&request, REQUEST_TIMEOUT));
+            let _ = sender.send(execute_inner(
+                &request,
+                REQUEST_TIMEOUT,
+                reject_placeholders,
+            ));
             on_done();
         })
         .context("Could not start HTTP worker")?;
     Ok(receiver)
 }
 
+#[cfg(test)]
 fn execute(request: &Request, timeout: Duration) -> Result<HttpResponse> {
-    if request.method.contains("{{")
-        || request.url.contains("{{")
-        || request
-            .headers
-            .iter()
-            .any(|(name, value)| name.contains("{{") || value.contains("{{"))
-        || request
-            .body
-            .as_ref()
-            .is_some_and(|body| body.contains("{{"))
+    execute_inner(request, timeout, true)
+}
+
+fn execute_inner(
+    request: &Request,
+    timeout: Duration,
+    reject_placeholders: bool,
+) -> Result<HttpResponse> {
+    if reject_placeholders
+        && (request.method.contains("{{")
+            || request.url.contains("{{")
+            || request
+                .headers
+                .iter()
+                .any(|(name, value)| name.contains("{{") || value.contains("{{"))
+            || request
+                .body
+                .as_ref()
+                .is_some_and(|body| body.contains("{{")))
     {
         bail!("Request contains unresolved variable placeholders");
     }
@@ -368,5 +399,29 @@ mod tests {
             Some("{\n  \"z\": 1,\n  \"a\": 2\n}")
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn spawn_resolved_allows_literal_braces_in_body_and_headers() {
+        let (url, server) = serve(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
+            Duration::ZERO,
+        );
+        let mut req = request(url);
+        req.method = "POST".into();
+        req.headers.push(("X-Token".into(), "{{literal}}".into()));
+        req.body = Some("payload {{kept}}".into());
+        // Raw spawn still rejects unresolved-looking placeholders.
+        assert!(execute(&req, Duration::from_secs(5)).is_err());
+        // Resolved spawn delivers literal `{{` values (e.g. from cached `# @name` responses).
+        let response = spawn_resolved(req, || {})
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.status, 200);
+        let captured = server.join().unwrap();
+        assert!(captured.contains("x-token: {{literal}}\r\n"));
+        assert!(captured.ends_with("\r\n\r\npayload {{kept}}"));
     }
 }

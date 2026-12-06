@@ -140,10 +140,16 @@ impl StateStore {
         };
         if let Some(path) = store.storage_path.clone() {
             match load_disk_state(&path) {
-                Ok(Some(disk)) => {
+                Ok(LoadOutcome::Loaded(disk)) => {
                     store.last_workspace = disk.last_workspace;
                 }
-                Ok(None) => {}
+                Ok(LoadOutcome::Missing) => {}
+                Ok(LoadOutcome::Corrupt(reason)) => {
+                    store.load_warning = Some(format!(
+                        "Could not read saved state ({}): {reason}",
+                        path.display()
+                    ));
+                }
                 Err(error) => {
                     store.load_warning = Some(format!(
                         "Could not read saved state ({}): {error:#}",
@@ -188,7 +194,7 @@ impl StateStore {
         let key = workspace_key(&canonical);
         let mut loaded_pins = Vec::new();
         if let Some(storage) = &self.storage_path
-            && let Ok(Some(disk)) = load_disk_state(storage)
+            && let Ok(LoadOutcome::Loaded(disk)) = load_disk_state(storage)
             && let Some(pins) = disk.workspaces.get(&key)
         {
             loaded_pins = pins.clone();
@@ -413,7 +419,10 @@ impl StateStore {
             self.pins_dirty = false;
             return Ok(());
         };
-        let mut disk = load_disk_state(storage).ok().flatten().unwrap_or_default();
+        let mut disk = match load_disk_state(storage)? {
+            LoadOutcome::Loaded(disk) => disk,
+            LoadOutcome::Missing | LoadOutcome::Corrupt(_) => DiskState::default(),
+        };
         if self.last_workspace_dirty {
             disk.last_workspace = self.last_workspace.clone();
         }
@@ -522,24 +531,41 @@ fn decode_relative_path(raw: &str) -> Option<PathBuf> {
     }
 }
 
-fn load_disk_state(path: &Path) -> Result<Option<DiskState>> {
+enum LoadOutcome {
+    Missing,
+    Loaded(DiskState),
+    /// Unparseable JSON or malformed v1 structure; safe to replace on next save.
+    Corrupt(String),
+}
+
+fn load_disk_state(path: &Path) -> Result<LoadOutcome> {
     let metadata = match fs::metadata(path) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LoadOutcome::Missing);
+        }
         Err(error) => return Err(error).context("Could not inspect state file"),
     };
     if !metadata.is_file() || metadata.len() > MAX_STATE_BYTES {
         bail!("State file is not a regular file within size limits");
     }
     let bytes = fs::read(path).context("Could not read state file")?;
-    let value: Value = serde_json::from_slice(&bytes).context("State file is not valid JSON")?;
-    let Some(obj) = value.as_object() else {
-        bail!("State file root must be a JSON object");
+    let value: Value = match serde_json::from_slice(&bytes) {
+        Ok(value) => value,
+        Err(error) => {
+            return Ok(LoadOutcome::Corrupt(format!(
+                "State file is not valid JSON: {error}"
+            )));
+        }
     };
-    let version = obj
-        .get("version")
-        .and_then(Value::as_u64)
-        .context("State file is missing version")?;
+    let Some(obj) = value.as_object() else {
+        return Ok(LoadOutcome::Corrupt(
+            "State file root must be a JSON object".into(),
+        ));
+    };
+    let Some(version) = obj.get("version").and_then(Value::as_u64) else {
+        return Ok(LoadOutcome::Corrupt("State file is missing version".into()));
+    };
     if version != STATE_VERSION {
         bail!("Unsupported state file version: {version}");
     }
@@ -576,7 +602,7 @@ fn load_disk_state(path: &Path) -> Result<Option<DiskState>> {
         }
     }
 
-    Ok(Some(DiskState {
+    Ok(LoadOutcome::Loaded(DiskState {
         last_workspace,
         workspaces,
     }))
@@ -921,5 +947,19 @@ mod tests {
         assert_eq!(store.pins()[0].name, "All users");
         assert_eq!(store.pins()[0].block_index, 1);
         assert_eq!(store.resolve_for_jump(0, &after), Some(1));
+    }
+
+    #[test]
+    fn flush_refuses_to_overwrite_unsupported_state_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("state.json");
+        let future_json = r#"{"version":99,"workspaces":{"/other":{"pins":[]}}}"#;
+        fs::write(&storage, future_json).unwrap();
+
+        let mut store = StateStore::with_storage_path(Some(storage.clone()));
+        assert!(store.take_load_warning().is_some());
+        let ws = Path::new("/tmp/ws-v1");
+        assert!(store.open_workspace(ws).is_err());
+        assert_eq!(fs::read_to_string(&storage).unwrap(), future_json);
     }
 }

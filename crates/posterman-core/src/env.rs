@@ -23,10 +23,13 @@ pub fn discover(root: &Path) -> Result<Vec<PathBuf>> {
         Err(error) => return Err(error).context("Could not inspect env folder"),
         Ok(_) => {}
     }
+    let canonical_root = root
+        .canonicalize()
+        .context("Workspace folder is no longer available")?;
     let canonical = directory
         .canonicalize()
         .context("Could not open env folder")?;
-    if !canonical.starts_with(root) || !canonical.is_dir() {
+    if !canonical.starts_with(&canonical_root) || !canonical.is_dir() {
         bail!("env must be a folder inside the workspace");
     }
     let mut paths = Vec::new();
@@ -62,10 +65,13 @@ fn read_values(root: &Path, relative: &Path, optional: bool) -> Result<Values> {
             relative.display()
         );
     }
+    let canonical_root = root
+        .canonicalize()
+        .context("Workspace folder is no longer available")?;
     let canonical = path
         .canonicalize()
         .with_context(|| format!("Could not open {}", relative.display()))?;
-    if !canonical.starts_with(root) || !canonical.is_file() {
+    if !canonical.starts_with(&canonical_root) || !canonical.is_file() {
         bail!("{} must be a file inside the workspace", relative.display());
     }
     let file = fs::File::open(canonical)?;

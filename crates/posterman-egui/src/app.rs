@@ -567,6 +567,7 @@ impl PostermanApp {
         if self.http_worker.is_some() {
             return;
         }
+        self.reconcile_active_buffer();
         let origin = match (self.workspace.root(), self.workspace.buffer()) {
             (Some(root), Some(buffer)) => format!("{} · {}", root.display(), buffer.path.display()),
             _ => "No selected request".into(),
@@ -585,7 +586,8 @@ impl PostermanApp {
                 self.workspace.environment_label()
             );
             let repaint_ctx = ctx.clone();
-            let receiver = http::spawn(prepared.request, move || repaint_ctx.request_repaint())?;
+            let receiver =
+                http::spawn_resolved(prepared.request, move || repaint_ctx.request_repaint())?;
             Ok(InFlightRequest {
                 receiver,
                 workspace_root: prepared.workspace_root,
@@ -656,20 +658,18 @@ impl PostermanApp {
         let p = crate::theme::Palette::of(&ctx);
         self.poll_folder_picker();
         self.poll_http_worker();
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P))
-            && self.file_dialog.is_none()
-            && self.import_dialog.is_none()
-            && self.open_path.is_none()
-            && !self.close_failed
+        let other_modal = self.file_dialog.is_some()
+            || self.import_dialog.is_some()
+            || self.open_path.is_some()
+            || self.close_failed;
+        if !other_modal
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P))
         {
             self.toggle_finder();
         }
-        let navigation_modal =
-            self.finder.is_some() || self.file_dialog.is_some() || self.import_dialog.is_some();
-        let modal_open = navigation_modal || self.open_path.is_some() || self.close_failed;
-        let mut send_requested = ctx
-            .input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter))
-            && !modal_open;
+        let modal_open = self.finder.is_some() || other_modal;
+        let mut send_requested = !modal_open
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
         if ctx.input(|input| input.viewport().close_requested()) && !self.discard_on_exit {
             self.reconcile_active_buffer();
             if let Err(error) = self.workspace.save() {
@@ -682,18 +682,18 @@ impl PostermanApp {
             }
         }
 
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::S))
-            && !modal_open
+        if !modal_open
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::S))
         {
             self.save();
         }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::O))
-            && !modal_open
+        if !modal_open
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::O))
         {
             self.pick_folder(&ctx);
         }
-        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::B))
-            && !modal_open
+        if !modal_open
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::B))
         {
             self.sidebar_open = !self.sidebar_open;
         }
@@ -723,7 +723,7 @@ impl PostermanApp {
         egui::Panel::top("toolbar")
             .frame(crate::theme::toolbar_frame(&p))
             .show(ui, |ui| {
-                if navigation_modal {
+                if modal_open {
                     ui.disable();
                 }
                 let toolbar_ctx = ToolbarContext {
@@ -846,7 +846,7 @@ impl PostermanApp {
                 .max_size(480.0)
                 .frame(crate::theme::panel_frame(&p))
                 .show(ui, |ui| {
-                    if navigation_modal {
+                    if modal_open {
                         ui.disable();
                     }
                     if let Some(action) = pins::show(
@@ -897,7 +897,7 @@ impl PostermanApp {
                     .max_size(max_height)
                     .frame(crate::theme::panel_frame(&p))
                     .show(ui, |ui| {
-                        if navigation_modal {
+                        if modal_open {
                             ui.disable();
                         }
                         ui.set_min_height(ui.available_height());
@@ -913,7 +913,7 @@ impl PostermanApp {
                     .max_size(max_width)
                     .frame(crate::theme::panel_frame(&p))
                     .show(ui, |ui| {
-                        if navigation_modal {
+                        if modal_open {
                             ui.disable();
                         }
                         ui.set_min_size(ui.available_size());
@@ -936,7 +936,7 @@ impl PostermanApp {
         egui::CentralPanel::default()
             .frame(crate::theme::editor_frame(&p))
             .show(ui, |ui| {
-                if navigation_modal {
+                if modal_open {
                     ui.disable();
                 }
                 if let Some(buffer) = self.workspace.buffer_mut() {
@@ -1243,7 +1243,8 @@ impl PostermanApp {
 
         if let Some(path) = &mut self.open_path {
             let mut open = false;
-            let mut cancel = false;
+            let mut cancel =
+                ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             egui::Window::new("Open workspace path")
                 .collapsible(false)
                 .resizable(false)
@@ -1264,7 +1265,7 @@ impl PostermanApp {
                     ui.add_space(6.0);
                     ui.horizontal(|ui| {
                         open |= ui.add(crate::theme::primary(&p, "Open")).clicked();
-                        cancel = ui.button("Cancel").clicked();
+                        cancel |= ui.button("Cancel").clicked();
                     });
                 });
             if open {

@@ -151,10 +151,20 @@ impl Workspace {
     }
 
     pub fn save(&mut self) -> Result<bool> {
-        match (&self.root, &mut self.buffer) {
-            (Some(root), Some(buffer)) => buffer.save(root),
-            _ => Ok(false),
+        let saved = match (&self.root, &mut self.buffer) {
+            (Some(root), Some(buffer)) => buffer.save(root)?,
+            _ => false,
+        };
+        if saved
+            && self.buffer.as_ref().is_some_and(|buffer| {
+                buffer.path == Path::new(".env.local")
+                    || self.selected_environment.as_deref() == Some(buffer.path.as_path())
+            })
+        {
+            // Keep syntax-highlight env names in sync when saving active env files.
+            let _ = self.reload_env_names();
         }
+        Ok(saved)
     }
 
     pub fn refresh(&mut self) -> Result<()> {
@@ -1137,5 +1147,23 @@ paths:
             "getToken".into(),
             &fake_response,
         ));
+    }
+
+    #[test]
+    fn saving_active_env_file_refreshes_env_names() {
+        let (dir, mut workspace) = workspace();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(dir.path().join("env/dev.env"), "baseUrl=http://dev\n").unwrap();
+        workspace.refresh().unwrap();
+        workspace
+            .set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
+        assert!(workspace.env_names().unwrap().contains("baseUrl"));
+        assert!(!workspace.env_names().unwrap().contains("newKey"));
+
+        workspace.select(Path::new("env/dev.env")).unwrap();
+        workspace.buffer_mut().unwrap().text = "baseUrl=http://dev\nnewKey=hello\n".into();
+        assert!(workspace.save().unwrap());
+        assert!(workspace.env_names().unwrap().contains("newKey"));
     }
 }
