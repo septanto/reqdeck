@@ -73,13 +73,15 @@ Residual risks, accepted explicitly:
   BigInt literals does not close this, because `JSON.parse` shows the same gap and
   BigInt is reachable without literals. Upstream tracks the BigInt case as
   bellard/quickjs#546. Accepted as a known limitation: the trust prompt is the real
-  boundary, the UI lets the user stop waiting on a stuck worker, and a killable child
-  process remains a later hardening step.
+  boundary, the UI offers an immediate **Cancel** button for any in-flight worker, and
+  a killable child process remains a later hardening step.
 - **A stuck script blocks sending.** `start_request` refuses while a worker is in
-  flight, so a runaway script blocks every send until the app restarts. The UI must
-  offer **Stop waiting**.
+  flight, so a runaway script blocks sending until cancelled. The UI offers **Cancel**
+  immediately while a request is in flight: it sets the shared `AtomicBool` cancel flag
+  and drops the receiver so the user can send again right away.
 - **C engine.** A memory-safety bug can crash the process. Process isolation is the later
-  defense-in-depth if scripts ever become untrusted-by-default.
+  defense-in-depth if scripts ever become untrusted-by-default. The JSON-only host
+  boundary creates a clean seam for moving execution into a child process later.
 - **`eval`/`Function` are always present.** Do not pretend they are removed. The
   boundary is a fresh realm with a narrow, JSON-only host API — not a capability whitelist.
 
@@ -87,7 +89,7 @@ Residual risks, accepted explicitly:
 
 A **sidecar file per `.http` file**, named `<file>.http.js`:
 
-```
+```text
 api/users.http          # untouched, valid REST Client format
 api/users.http.js       # Posterman scripts (plain JavaScript, diffable)
 ```
@@ -97,7 +99,8 @@ api/users.http.js       # Posterman scripts (plain JavaScript, diffable)
 - The sidecar is ordinary JavaScript; editors format/lint/highlight it normally.
 - Pairing is by filename. No registry, no hidden workspace state.
 - The sidecar must be a regular file inside the workspace, not a symlink, at most 1 MiB
-  and UTF-8. A sidecar that exists but fails a check blocks the send with an error.
+  and UTF-8. A sidecar that exists but fails a check blocks the send with an error
+  (unless the toolbar **Scripts** toggle is off).
 - `// @timeout <ms>` and `// @memory <MiB>` may appear in leading comment lines. The
   value is the single token after the name. They can only lower the defaults: 50–2000 ms
   and 8–64 MiB.
@@ -105,8 +108,10 @@ api/users.http.js       # Posterman scripts (plain JavaScript, diffable)
   block index or `###` title. Keys under `requests` are those ids; quote names that are
   not valid identifiers (`"create-user"`). Unnamed requests can only use the file-level
   `before`/`after`.
-- A `requests` key that matches no `# @name` in the file produces a warning in the
-  report, to catch typos.
+- Diagnostics in the report catch common mistakes:
+  - A `requests` key that matches no `# @name` in the file produces a warning.
+  - A sidecar that evaluates cleanly without calling `posterman.script(...)` produces a
+    warning. Calling `posterman.script(...)` more than once is an error.
 
 ```js
 // users.http.js — scripts for users.http
@@ -141,7 +146,10 @@ posterman.script({
         req.setJson({ name: "Ada", role: "admin" });
       },
       after(req, res, ctx) {
-        expect(res.status).toBeOneOf([200, 201]);
+        test("returns created user", () => {
+          expect(res.status).toBeOneOf([200, 201]);
+          expect(res.json().id).toBeTruthy();
+        });
         vars.set("last_user_id", res.json().id);
         ctx.run.created = true;            // shared scratch between before/after
       },
@@ -154,18 +162,24 @@ posterman.script({
 
 For one Send, on a dedicated worker thread:
 
-1. Resolve variables (existing `env::Variables` pipeline). Scripts see **concrete,
-   already-resolved** method/URL/headers/body.
-2. Create a fresh `Runtime` + `Context`, apply limits, install the host API, and evaluate
-   the sidecar once. `posterman.script({...})` registers the hook object.
-3. Run file `before`, then request `before`.
-4. If a hook called `req.abort(msg)` → stop, show the error, no network.
-5. Send HTTP (existing `http::execute`, unchanged).
-6. Run request `after`, then file `after`. On HTTP error, `res` is `null` and
-   `ctx.error` holds the message.
-7. Drop the runtime. The worker sends `ScriptOutcome { response, report, overlay }` to
-   the UI thread, which applies the overlay writes, attaches the report and updates the
-   status line.
+1. Resolve variables (existing `env::Variables` pipeline, including the session
+   overlay). Scripts see **concrete, already-resolved** method/URL/headers/body.
+2. If no sidecar plan is attached (no sidecar file or **Scripts** toggle is off), run
+   `http::execute` directly without creating a QuickJS runtime.
+3. Otherwise, create a fresh `Runtime` + `Context`, apply limits, install the host API,
+   and evaluate the sidecar once. `posterman.script({...})` registers the hook object.
+4. Run file `before`, then request `before`.
+5. If a hook failed, called `req.abort(msg)`, or the cancel flag is set → stop, return
+   the report and error, no network call.
+6. Send HTTP (existing `http::execute`, unchanged). Note: `http::execute` keeps its
+   defense-in-depth guard against unresolved `{{` placeholders in final request fields.
+7. If the cancel flag is set, skip `after` hooks and exit. Otherwise run request
+   `after`, then file `after`. On HTTP error, `res` is `null` and `ctx.error` holds the
+   message.
+8. Drop the runtime. The worker sends `ScriptOutcome { response, report, overlay, effective_method, effective_url }`
+   to the UI thread, which verifies the workspace and selected environment still match
+   the send snapshot, applies the overlay writes, updates `env_names`, attaches the
+   report, and updates the status line.
 
 The whole sequence lives inside one `Context::with(...)` on a thread named
 `posterman-script` with an explicit 8 MiB stack, so `ctx.run` and top-level script state
@@ -175,33 +189,55 @@ function is rejected with a clear error and promise jobs are not run.
 
 Semantics that matter:
 
-- Variables are resolved **before** scripts. `vars.set` in `before` is visible to
-  subsequent sends (only one request runs at a time, so the UI has applied the result
-  before the next Send), not to the current request's `{{...}}` placeholders. To change
-  the current request, mutate it directly.
-- The overlay ranks above `env/*.env` and `.env.local` and below file `@var`s, so a token
-  captured at runtime beats a stale value in an env file. It is cleared when the
-  workspace or selected environment changes, like the named-response cache, and is capped
-  at 64 entries and 1 MiB.
-- `before` may mutate method, URL, headers (including duplicates), and body.
-- `res` is read-only. The displayed response, the raw bytes and the `ResponseCache` entry
-  are one thing; scripts cannot create a second version of it.
-- Assertion failure throws an `AssertionError`, which is recorded in the hook report; the
-  response is still displayed. (A `soft` mode that collects all failures is V2.)
-- A hook's `vars` writes are applied only if that hook finished without an error.
-- A `before` error aborts the send. An `after` error never hides the response.
+- **Variables are resolved before scripts.** `vars.set` in `before` is visible to later
+  hooks in the same send (once that hook finishes without error) and to subsequent sends,
+  not to the current request's already-expanded `{{...}}` placeholders. To change the
+  current request, mutate `req` directly.
+- **Per-hook transactional staging for `vars`:** each hook writes into a hook-local
+  staging buffer (so `vars.get` inside the same hook sees its own writes). If the hook
+  finishes without throwing, its writes commit to the worker's working variable map and
+  to the outgoing `Vec<OverlayOp>`. If the hook throws, its staged writes are discarded.
+- **Overlay precedence & literal insertion:** script-set variables rank above
+  `env/*.env`, `.env.local`, and process env, and below file `@var`s:
+  `file @var → script overlay → env/*.env → .env.local → process`.
+  Overlay values are inserted **literally** and never re-expanded for `{{...}}`
+  placeholders (preventing template injection when storing API response strings). If a
+  script sets a variable whose name is shadowed by a file `@var` in the active `.http`
+  file, the report / **Vars (N)** popover surfaces a hint so the shadowing is never
+  silent.
+- **Overlay lifetime:** cleared in every place `cached_responses` is cleared (workspace
+  open, environment switch, or file/folder rename/delete that invalidates the selected
+  environment), and capped at 64 entries and 1 MiB. Applying or clearing overlay entries
+  refreshes `Workspace::env_names` so editor placeholder highlighting stays accurate.
+- **`before` mutations:** may mutate method, URL, headers (including duplicates), and
+  body. `req.headers` is a frozen lowercase snapshot so accidental `req.headers["X"] = "Y"`
+  fails loudly instead of silently doing nothing; mutations go through `setHeader`,
+  `addHeader`, and `removeHeader`.
+- **`res` is read-only.** The displayed response, the raw bytes, and the `ResponseCache`
+  entry are one thing; scripts cannot create a second version of it.
+- **Assertions and `test(name, fn)`:**
+  - Bare `expect(...)` throws an `AssertionError` on failure, aborting the rest of that
+    hook and recording the failure in the hook report.
+  - `test(name, fn)` runs a named check, catches any `AssertionError` (or runtime error)
+    for that check, records its pass/fail status under `name` in the hook report, and
+    allows subsequent `test(...)` blocks in the same hook to keep running.
+- **Error visibility:** a `before` error aborts the send with no network call, while
+  keeping the **Scripts** tab accessible (showing any logs before the error and the
+  jumpable `file:line`). An `after` error never hides the HTTP response; it appears in
+  the **Scripts** tab with a failure indicator.
 
-Later hooks (the format already allows them): file-level `setup`/`teardown`, `onError` with a
-bounded `{ retry: true, delayMs: 200 }` return, and `resolve(name)` for dynamic variables.
+Later hooks (the format already allows them): file-level `setup`/`teardown`, `onError`
+with a bounded `{ retry: true, delayMs: 200 }` return, and `resolve(name)` for dynamic
+variables.
 
 ## Host API
 
 | Namespace | Surface |
 |---|---|
-| `req` | `method`, `url`, `headers` (lowercased), `body`, `json()`, `header(name)`, `allHeaders(name)`, `setHeader`, `addHeader`, `removeHeader`, `setBody`, `setJson`, `abort(msg)` |
-| `res` | `status`, `reason`, `url`, `elapsedMs`, `headers` (lowercased), `header(name)`, `text()`, `json()`, `truncated` |
+| `req` | `method`, `url`, `headers` (frozen, lowercased), `body`, `json()`, `header(name)`, `allHeaders(name)`, `setHeader`, `addHeader`, `removeHeader`, `setBody`, `setJson`, `abort(msg)` |
+| `res` | `status`, `reason`, `url`, `elapsedMs`, `headers` (frozen, lowercased), `header(name)`, `text()`, `json()`, `truncated` |
 | `vars` | `get`, `require` (throws if missing), `set` (session overlay), `unset` |
-| `expect` | `toBe`, `toEqual`, `toContain`, `toMatch`, `toBeTruthy`, `toHaveKey`, `toBeOneOf`, `toBeType` |
+| `test` / `expect` | `test(name, fn)`, `expect`: `toBe`, `toEqual`, `toContain`, `toMatch`, `toBeTruthy`, `toHaveKey`, `toBeOneOf`, `toBeType` |
 | helpers | `log`, `console` (`log`/`warn`/`error`), `fail`, `crypto.uuid`, `crypto.sha256`, `crypto.hmacSha256`, `base64.encode/decode`, `url.encode/decode`, `now` |
 | `ctx` | `run` (per-send scratch object), `file`, `requestId`, `requestName`, `env`, `error` |
 | `posterman` | `script(...)`, `version` |
@@ -223,7 +259,7 @@ bounded `{ retry: true, delayMs: 200 }` return, and `resolve(name)` for dynamic 
 Scripts are code execution, so treat them like it:
 
 - **Fresh runtime per send.** New `Runtime` + `Context`; no state leaks between requests
-  except explicit `vars`.
+  except explicit `vars`. Requests without a sidecar do not instantiate a runtime at all.
 - **Limits:** `set_memory_limit(64 MiB)`, `set_max_stack_size(256 KiB)`, 2 s deadline via
   `set_interrupt_handler` plus an `AtomicBool` cancellation flag. The handler returns
   `true`, raising an uncatchable exception — `try/catch` cannot swallow it. The deadline
@@ -247,48 +283,69 @@ Scripts are code execution, so treat them like it:
   workspace?" prompt with three choices: **Trust scripts**, **Send without scripts**,
   **Cancel**. Store the decision in the existing user-local `StateStore` (`state.json`),
   as an optional field so existing files load unchanged, and never inside the workspace,
-  preserving the "zero hidden `.posterman` state" guarantee.
-- **Never on open:** scripts run only on Send, with a visible per-card badge, a toolbar
-  **Scripts** checkbox, and **Stop waiting** for a stuck worker.
-- **Secret masking is best-effort.** Log lines replace exact occurrences of values from
-  `.env.local` and the process environment (four characters or longer) on the Rust side.
-  A script can still transform a value before logging it or send it out in a request.
-- **Errors** carry `file:line` via `EvalOptions.filename`, never abort the app, and do
-  not mutate the response cache. `after` errors still show the response.
+  preserving the "zero hidden `.posterman` state" guarantee. Offer **Revoke script
+  trust** in the workspace menu so trust is reversible without editing `state.json`.
+- **Never on open:** scripts run only on Send. Never evaluate or parse JS when opening a
+  file; indicate sidecar presence via a cheap file-existence check in the editor header,
+  with a toolbar **Scripts** checkbox and an immediate **Cancel** button for in-flight
+  workers.
+- **Secret masking is best-effort.** Log lines replace exact occurrences (longest-first,
+  four characters or longer) on the Rust side for:
+  1. All values loaded from `.env.local`, and
+  2. Process environment values that were actually accessed during variable resolution or
+     `vars.get`/`vars.require`, or whose variable name matches secret patterns
+     (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`).
+  Avoiding blind masking of unrelated shell variables (`USER`, `TERM`, `LANG`, `true`,
+  etc.) keeps ordinary log output readable. A script can still transform a value before
+  logging it or send it out in a request.
+- **Errors** carry `file:line` via `EvalOptions.filename` (workspace-relative POSIX
+  path), never abort the app, and do not mutate the response cache. `after` errors still
+  show the response.
 
 ## Integration points
 
 New module in core, feature-gated so core still builds without a C toolchain:
 
-```
+```text
 crates/posterman-core/src/script/
-  mod.rs       # ScriptSet, ScriptPlan, HookReport, execution pipeline
+  mod.rs       # ScriptPlan, HookReport, ScriptOutcome, execution pipeline
   discover.rs  # sidecar resolution, limit directives
   js.rs        # Runtime setup, limits, interrupt handler, error mapping
   api.rs       # JSON boundary and host functions
-  prelude.js   # console/expect/lazy accessors, embedded via include_str!
+  prelude.js   # console/test/expect/lazy accessors, embedded via include_str!
 ```
 
-- `posterman-core/Cargo.toml`:
-  `rquickjs = { version = "0.15", optional = true, default-features = false, features = ["std"] }`,
-  feature `scripting = ["dep:rquickjs"]`. `posterman-egui` enables it by default.
-- Make `http::execute` `pub(crate)` (or expose `http::send_blocking`) so the script
-  pipeline can call it between hooks.
+- `posterman-core/Cargo.toml`: gate `rquickjs` (`version = "0.15"`, `default-features = false`,
+  `features = ["std"]`) **and** all script-only helper crates (`sha2`, `hmac`, `base64`,
+  `percent-encoding`, `uuid`) as optional dependencies behind `scripting = [...]`.
+  `posterman-egui` enables `scripting`.
+- Keep `http::spawn` intact and make `http::execute` `pub(crate)` so the script pipeline
+  can call it between hooks (and bypass QuickJS completely when no sidecar is attached).
 - `workspace::prepare_request_with` stays the single place that resolves variables; it
-  also loads the sidecar and attaches a `ScriptPlan { source, path, limits }` to
-  `PreparedRequest`. **The plan carries source text, not a live `Runtime`** — the
-  runtime is `!Send` by default and must be created inside the worker. Sidecar path
+  accepts whether to load scripts and attaches `ScriptPlan { source, path, limits }` to
+  `PreparedRequest` when enabled. **The plan carries source text, not a live `Runtime`**
+  — the runtime is `!Send` by default and must be created inside the worker. Sidecar path
   checks reuse a read-only variant of `file_ops::checked_path`.
-- Replace `http::spawn(prepared.request, …)` in `app.rs` with `script::spawn(prepared, …)`.
-  It sends `ScriptOutcome { response: Result<HttpResponse>, report: HookReport, overlay: Vec<OverlayOp> }`
-  over the channel; `InFlightRequest` stores that receiver.
-- `Workspace` owns the overlay and clears it in `open` and `set_environment`, next to
-  `cached_responses`. `env::Variables::from_layers` gains the overlay between file
-  variables and the selected environment file; `known_names` is updated to match.
+- In `app.rs`, use `script::spawn(prepared, cancel, …)`. It sends
+  `ScriptOutcome { response, report, overlay, effective_method, effective_url }` over the
+  channel; `InFlightRequest` stores the receiver and `cancel: Arc<AtomicBool>`.
+- `Workspace` owns the script overlay and clears it alongside `cached_responses` via a
+  shared `clear_session_state()` helper (called in `open`, `set_environment`, and env
+  invalidation during file/dir rename/delete). `env::Variables` accepts the overlay as a
+  literal (non-expanded) layer between file `@var`s and the selected environment file;
+  `known_names` and `Workspace::reload_env_names` include overlay keys.
 - Reuse `ResponseCache` for `@name` results, unchanged.
-- UI: a **Scripts** tab in the response pane (logs, assertions, duration, hook errors
-  with jump-to-line), a script badge on cards that have hooks, a **Vars (N)** popover
-  next to **Cached (N)**, and **Stop waiting** for a stuck worker.
+- UI:
+  - A **Scripts** tab in the response pane (logs, named `test()` checks, assertions,
+    duration, warnings, hook errors with click-to-jump via `pending_raw_jump`), remaining
+    accessible even when `response` is `None`.
+  - A 1-click `.http` ↔ `.http.js` switch pill in the editor header bar (shows sidecar
+    attachment on `.http` files without parsing or running JS, and jumps back from
+    `.http.js`).
+  - A **Vars (N)** popover next to **Cached (N)** (masked values, shadowing hint if a
+    file `@var` overrides a key, and a clear button).
+  - A toolbar **Scripts** checkbox, a **Revoke script trust** item in the workspace menu,
+    and an immediate **Cancel** button while a request is in flight.
 
 ## Compatibility checklist
 
@@ -303,8 +360,9 @@ crates/posterman-core/src/script/
 - `req.mock({ status, headers, body })` for running scripts without a network call.
 - An explicit `# @script ./scripts/users.js` override, as a plain comment other clients
   ignore.
+- Workspace-level shared hooks or workspace-confined helper includes (or a restricted
+  loader resolver).
 - Network calls from scripts.
-- Workspace-confined helper includes (or a restricted loader resolver).
 - `vars.persist` into `.env.local`, only with a per-workspace opt-in and a check that the
   file is gitignored.
 - `vars.all()`, response mutation and `res.commit()`.
@@ -315,11 +373,13 @@ crates/posterman-core/src/script/
 
 `plan.md` has the step-by-step tasks, tests and exit criteria for each milestone:
 
-1. Build gate: the engine builds on Linux, Windows and the MinGW cross-build.
-2. Bounded runtime: limits, interrupt handler and error locations.
+1. Build gate: the engine builds on Linux, Windows (MinGW cross-build, plus MSVC if
+   enabled), and Nix.
+2. Bounded runtime: limits, interrupt handler, cancellation flag, and error locations.
 3. Sidecar discovery and limit directives.
-4. Hook pipeline, host API and the variable overlay.
-5. App integration: trust prompt, Scripts tab, badge, variables popover, Stop waiting.
+4. Hook pipeline, host API, `test()`/`expect()`, and literal variable overlay.
+5. App integration: trust prompt + revocation, Scripts tab (including error states),
+   `.http` ↔ `.http.js` header pill, Vars popover, and Cancel.
 6. Docs, example and polish.
 
 Test matrix (must pass before shipping):
@@ -328,9 +388,12 @@ Test matrix (must pass before shipping):
 - `new Array(1e9).fill(1)` fails with OOM, process stays alive.
 - Deep recursion hits the stack limit without crashing.
 - A pathological regex is interrupted.
+- Setting the cancel flag interrupts a running hook.
 - `typeof process`, `typeof require`, `typeof fetch`, `typeof os` are all `"undefined"`.
-- `vars` writes are applied only after a successful hook; secrets are masked in logs when
-  a value is logged unchanged.
+- `vars` writes are applied only after a successful hook, never re-expanded for `{{...}}`,
+  and ignored if workspace or environment changed while the request was in flight.
+- `.env.local` secrets and referenced/secret-named process env vars are masked in logs
+  without mangling ordinary shell values.
 - Cross-build `x86_64-pc-windows-gnu` succeeds (C toolchain, bundled bindings).
 - A loop with a slow native call is recorded as a known limitation with a test that
   documents it.
@@ -343,7 +406,9 @@ Test matrix (must pass before shipping):
   workspace policy file?
 - Should the script-visible response body cap be configurable per file? (Fixed at 8 MiB
   in this version.)
-- Should a sidecar be able to split hooks across helper files?
+- Should a sidecar be able to split hooks across helper files or share a workspace-root
+  hook file?
 
 Closed: hooks are synchronous only; `res` is read-only; `// @timeout` and `// @memory`
-can only lower the defaults; `vars.persist` and `vars.all()` are out.
+can only lower the defaults; `vars.persist` and `vars.all()` are out; overlay values are
+inserted literally without template re-expansion.
