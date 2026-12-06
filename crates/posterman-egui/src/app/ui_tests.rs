@@ -1143,16 +1143,7 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
         click(&mut h, "Body");
         let header_rect = h.get_by_label("RESPONSE").rect();
         let body_tab_rect = h.get_by_label("Body").rect();
-        let pretty = h
-            .state()
-            .response
-            .response
-            .as_ref()
-            .unwrap()
-            .pretty_json
-            .clone()
-            .unwrap();
-        let body_rect = h.get_by_label(&pretty).rect();
+        let body_rect = h.get_by_label("\"hello\": \"world\"").rect();
         assert!(
             body_rect.min.x >= header_rect.min.x + 12.0,
             "body should have horizontal card padding ({split_label:?}): header={header_rect:?}, body={body_rect:?}"
@@ -1706,4 +1697,162 @@ fn sidebar_toggles_via_ctrl_b_and_toolbar_button() {
     click(&mut h, "Toggle sidebar");
     assert!(h.state().sidebar_open);
     assert!(h.query_by_label("users.http").is_some());
+}
+
+#[test]
+fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
+    let payload = r#"{"user":{"name":"Ada","role":"admin"},"tags":["rust","egui"]}"#;
+    let server = TestServer::start(200, "application/json", payload).unwrap();
+    let dir = workspace(&[(
+        "profile.http",
+        &format!("### Profile\nGET {}/profile\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "profile.http");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    // Header and sub-toolbar icon buttons match Explorer's compact 22x22 geometry.
+    for label in [
+        "Horizontal",
+        "Vertical",
+        "Filter response",
+        "Expand JSON",
+        "Collapse JSON",
+        "Word wrap",
+        "Raw body",
+        "Copy",
+    ] {
+        let rect = h.get_by_label(label).rect();
+        assert!(
+            (rect.width() - 22.0).abs() <= 1.0 && (rect.height() - 22.0).abs() <= 1.0,
+            "{label} should be a 22x22 Explorer-style icon button: {rect:?}"
+        );
+    }
+
+    // All JSON nodes start expanded.
+    assert!(h.query_by_label("\"user\": {").is_some());
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
+    assert!(h.query_by_label("\"tags\": [").is_some());
+    assert!(h.query_by_label("\"rust\",").is_some());
+
+    // Clicking a single JSON object row folds it and displays its summary pill.
+    click(&mut h, "\"user\": {");
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_none());
+    assert!(h.query_by_label("\"user\": { … 2 keys },").is_some());
+    // Sibling array stays expanded.
+    assert!(h.query_by_label("\"rust\",").is_some());
+
+    // Clicking the folded row unfolds it again.
+    click(&mut h, "\"user\": { … 2 keys },");
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
+
+    // Collapse JSON folds nested containers while keeping root keys visible.
+    click(&mut h, "Collapse JSON");
+    assert!(h.query_by_label("\"user\": { … 2 keys },").is_some());
+    assert!(h.query_by_label("\"tags\": [ … 2 items ]").is_some());
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_none());
+    assert!(h.query_by_label("\"rust\",").is_none());
+
+    // Explorer-style filter bar auto-expands matching branches even while collapsed.
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("egui".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("\"egui\"").is_some());
+    assert!(h.query_by_label("\"user\": { … 2 keys },").is_none());
+    assert!(h.query_by_label("1 match").is_some());
+
+    // Escape clears and closes the response filter bar.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(!h.state().response.filter_open);
+    assert!(h.state().response.filter_query.is_empty());
+
+    // Expand JSON unfolds everything back.
+    click(&mut h, "Expand JSON");
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
+    assert!(h.query_by_label("\"rust\",").is_some());
+
+    // Toggling Raw body switches to the exact received text and hides fold controls.
+    click(&mut h, "Raw body");
+    assert!(h.state().response.raw);
+    assert!(h.query_by_label(payload).is_some());
+    assert!(h.query_by_label("Collapse JSON").is_none());
+
+    // Switching back restores foldable JSON.
+    click(&mut h, "Raw body");
+    assert!(!h.state().response.raw);
+    assert!(h.query_by_label("\"user\": {").is_some());
+
+    // Headers tab renders the polished table and supports Explorer-style filtering.
+    click(&mut h, "Headers");
+    assert!(h.query_by_label("HEADER").is_some());
+    assert!(h.query_by_label("VALUE").is_some());
+    assert!(h.query_by_label("content-type").is_some());
+
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("x-test".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("x-test").is_some());
+    assert!(h.query_by_label("content-type").is_none());
+}
+
+#[test]
+fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
+    let long_token = "tok_".to_owned() + &"a".repeat(220);
+    let payload = format!(r#"{{"token":"{long_token}"}}"#);
+    let server = TestServer::start(200, "application/json", &payload).unwrap();
+    let dir = workspace(&[(
+        "token.http",
+        &format!("### Token\nGET {}/token\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "token.http");
+    // Use Vertical split so the response panel is narrower and long lines clearly wrap.
+    click(&mut h, "Vertical");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    let row_label = format!("\"token\": \"{long_token}\"");
+    assert!(!h.state().response.word_wrap);
+    let unwrapped_rect = h.get_by_label(&row_label).rect();
+    assert!(
+        unwrapped_rect.height() <= 22.0,
+        "unwrapped JSON row should stay single-line: {unwrapped_rect:?}"
+    );
+
+    // Enable Word wrap: long JSON string wraps onto multiple lines inside the panel width.
+    click(&mut h, "Word wrap");
+    assert!(h.state().response.word_wrap);
+    let wrapped_rect = h.get_by_label(&row_label).rect();
+    assert!(
+        wrapped_rect.height() > unwrapped_rect.height() * 2.0,
+        "wrapped JSON row should expand vertically across multiple lines: before={unwrapped_rect:?}, after={wrapped_rect:?}"
+    );
+    assert!(
+        wrapped_rect.max.x <= 1000.0,
+        "wrapped JSON row should fit inside the window width: {wrapped_rect:?}"
+    );
+
+    // Raw body mode also respects Word wrap and fits within the panel width.
+    click(&mut h, "Raw body");
+    let raw_wrapped = h.get_by_label(&payload).rect();
+    assert!(
+        raw_wrapped.height() > 40.0 && raw_wrapped.max.x <= 1000.0,
+        "wrapped raw body should wrap vertically inside the panel: {raw_wrapped:?}"
+    );
+
+    // Disabling Word wrap restores single-line JSON rows.
+    click(&mut h, "Raw body");
+    click(&mut h, "Word wrap");
+    assert!(!h.state().response.word_wrap);
+    let restored_rect = h.get_by_label(&row_label).rect();
+    assert!(
+        restored_rect.height() <= 22.0,
+        "disabling word wrap should restore single-line height: {restored_rect:?}"
+    );
 }

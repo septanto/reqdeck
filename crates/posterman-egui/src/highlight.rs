@@ -1,7 +1,7 @@
 use eframe::egui::{Color32, FontId, Stroke, TextFormat, text::LayoutJob};
 use posterman_core::highlight::{
     ResponseHighlightContext, Span, TokenKind, body_spans_with_responses, env_spans,
-    http_spans_with_responses, json_spans, variable_spans_with_responses,
+    http_spans_with_responses, variable_spans_with_responses,
 };
 use std::collections::BTreeSet;
 
@@ -123,8 +123,29 @@ pub fn env_layout(
     spans_to_layout(text, &spans, &font, dark, false)
 }
 
+#[derive(Clone, Copy)]
+pub struct JsonColors {
+    pub key: Color32,
+    pub string: Color32,
+    pub number: Color32,
+    pub keyword: Color32,
+    pub plain: Color32,
+}
+
+pub fn json_colors(dark: bool) -> JsonColors {
+    let palette = Palette::new(dark);
+    JsonColors {
+        key: palette.header,
+        string: palette.string,
+        number: palette.number,
+        keyword: palette.method,
+        plain: palette.plain,
+    }
+}
+
+#[cfg(test)]
 pub fn json_layout(text: &str, font: FontId, dark: bool) -> LayoutJob {
-    let spans = json_spans(text);
+    let spans = posterman_core::highlight::json_spans(text);
     spans_to_layout(text, &spans, &font, dark, false)
 }
 
