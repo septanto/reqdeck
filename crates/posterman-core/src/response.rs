@@ -1,4 +1,5 @@
-use crate::http::HttpResponse;
+use crate::{http::HttpResponse, json_tree::JsonTree};
+use std::sync::Arc;
 
 #[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
 pub enum ResponseTab {
@@ -79,10 +80,16 @@ impl ResponseState {
 /// Preserve member ordering and arbitrary-precision numbers. A bounded writer
 /// avoids huge allocations from indentation; invalid/deep/oversized JSON stays raw.
 pub fn pretty_json(body: &[u8]) -> Option<String> {
-    pretty_json_limited(body, 32 * 1024 * 1024)
+    prepare_json_limited(body, 32 * 1024 * 1024).0
 }
 
-fn pretty_json_limited(body: &[u8], max_bytes: usize) -> Option<String> {
+/// Parse JSON once on the HTTP worker to produce both pretty-printed text (for copy)
+/// and the foldable [`JsonTree`] (moving the owned `serde_json::Value` directly).
+pub fn prepare_json(body: &[u8]) -> (Option<String>, Option<Arc<JsonTree>>) {
+    prepare_json_limited(body, 32 * 1024 * 1024)
+}
+
+fn prepare_json_limited(body: &[u8], max_bytes: usize) -> (Option<String>, Option<Arc<JsonTree>>) {
     struct LimitedBuffer(Vec<u8>, usize);
     impl std::io::Write for LimitedBuffer {
         fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -96,10 +103,23 @@ fn pretty_json_limited(body: &[u8], max_bytes: usize) -> Option<String> {
             Ok(())
         }
     }
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return (None, None);
+    };
     let mut buffer = LimitedBuffer(Vec::new(), max_bytes);
-    serde_json::to_writer_pretty(&mut buffer, &value).ok()?;
-    String::from_utf8(buffer.0).ok()
+    if serde_json::to_writer_pretty(&mut buffer, &value).is_err() {
+        return (None, None);
+    }
+    let Ok(pretty) = String::from_utf8(buffer.0) else {
+        return (None, None);
+    };
+    let tree = Arc::new(JsonTree::from_value(value));
+    (Some(pretty), Some(tree))
+}
+
+#[cfg(test)]
+fn pretty_json_limited(body: &[u8], max_bytes: usize) -> Option<String> {
+    prepare_json_limited(body, max_bytes).0
 }
 
 pub fn hex_preview(bytes: &[u8]) -> String {
@@ -132,6 +152,7 @@ mod tests {
                 headers: Vec::new(),
                 body: body.clone(),
                 pretty_json: None,
+                json_tree: None,
             }));
             assert!(!state.pending);
             assert_eq!(state.response.as_ref().unwrap().body, body);
@@ -182,6 +203,7 @@ mod tests {
             elapsed: std::time::Duration::ZERO,
             headers: Vec::new(),
             pretty_json: pretty_json(&body),
+            json_tree: None,
             body: body.clone(),
         }));
         assert_eq!(state.body_text.as_bytes(), body);

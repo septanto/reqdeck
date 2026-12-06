@@ -8,28 +8,28 @@
 ## Phase 2 — Performance & Per-Frame Efficiency
 
 ### Core Runtime & Data Structures
-- [ ] **Reuse `reqwest::blocking::Client` instead of rebuilding per request**
+- [x] **Reuse `reqwest::blocking::Client` instead of rebuilding per request**
   - **Where:** `crates/posterman-core/src/http.rs` (`execute_inner`)
   - **Problem:** Constructs a brand-new `Client` (spawning an internal Tokio runtime, loading TLS root certificates, and dropping connection pools) on every single HTTP request.
   - **Fix:** Reuse a shared `OnceLock<Client>` (or an `HttpClient` struct with configurable options for `ROADMAP.md`). `reqwest` disables cookie storage by default, so connection reuse preserves Posterman's no-cookie guarantee while enabling keep-alive and HTTP/2.
-- [ ] **Eliminate double JSON parsing & per-frame `serde_json::to_string` in `JsonTree`**
+- [x] **Eliminate double JSON parsing & per-frame `serde_json::to_string` in `JsonTree`**
   - **Where:** `crates/posterman-core/src/response.rs` (`pretty_json_limited`), `crates/posterman-core/src/json_tree.rs` (`JsonTree::parse`, `JsonNode::scalar_display`, `quoted_key`, `mark_matches`), `crates/posterman-egui/src/response.rs`
   - **Problem:** Response JSON is parsed once on the HTTP worker to pretty-print and parsed a second time on the UI thread into `JsonTree` (borrowing `&Value` and cloning every key/string). Visible rows re-run `serde_json::to_string` every frame, and `mark_matches` allocates lowercased `String`s for every node on every filter keystroke.
   - **Fix:** Move owned `serde_json::Value` into `build_node` (or parse once into `JsonTree` / share via `Arc`), precompute or lazily cache display strings, and use a zero-allocation ASCII case-insensitive substring check in `mark_matches`.
-- [ ] **Share one expansion cache across fields in `Variables::resolve_request_inner`**
+- [x] **Share one expansion cache across fields in `Variables::resolve_request_inner`**
   - **Where:** `crates/posterman-core/src/env.rs` (`resolve_request_inner`), `crates/posterman-core/src/response_ref.rs` (`extract`)
   - **Problem:** Allocates a fresh `Values::new()` per header/URL/body field, repeatedly re-expanding `@var` values and re-parsing the same cached JSON response body.
   - **Fix:** Reuse one `Values` cache (and optionally a per-request parsed JSON cache) across the entire `resolve_request_inner` call.
-- [ ] **Avoid reading `state.json` 3 times during startup**
+- [x] **Avoid reading `state.json` 3 times during startup**
   - **Where:** `crates/posterman-core/src/state.rs` (`with_storage_path`, `open_workspace`, `flush`)
   - **Problem:** `with_storage_path` loads and discards `workspaces`, then `open_workspace` reads `state.json` again, then `flush()` reads it a third time before writing.
   - **Fix:** Retain or pass the loaded `DiskState` across startup/workspace-open or merge cleanly without redundant reads.
-- [ ] **Fix `O(N²)` tree building & redundant sorting in Explorer/Finder/OpenAPI**
+- [x] **Fix `O(N²)` tree building & redundant sorting in Explorer/Finder/OpenAPI**
   - **Where:** `crates/posterman-core/src/explorer.rs` (`scan`, `insert`, `file_paths`, `directory_paths`), `crates/posterman-core/src/finder.rs` (`rebuild`, `set_query`), `crates/posterman-core/src/openapi/resolve.rs` (`warn`)
   - **Fix:** Build the explorer tree with a `HashMap<PathBuf, Vec<Entry>>` in `O(N)`, accumulate `file_paths`/`directory_paths` into `&mut Vec<PathBuf>` and sort once at the end, reuse `SkimMatcherV2` across keystrokes (skipping rebuild when `query.trim()` is unchanged), and deduplicate resolver warnings with a `HashSet`.
 
 ### egui Immediate-Mode Hot Path
-- [ ] **Add monotonic revision counters to stop per-frame reparsing & `BTreeSet` cloning**
+- [x] **Add monotonic revision counters to stop per-frame reparsing & `BTreeSet` cloning**
   - **Where:** `crates/posterman-core/src/editor.rs` (`EditorBuffer`), `crates/posterman-core/src/workspace.rs`, `crates/posterman-core/src/response_ref.rs` (`ResponseCache`), `crates/posterman-egui/src/app.rs`, `crates/posterman-egui/src/editor.rs`
   - **Problem:** Every frame:
     - `app.rs` clones `env_names: BTreeSet<String>` (50–150+ strings) and allocates a fresh `cached_keys: BTreeSet<(PathBuf, String)>`.
@@ -37,19 +37,19 @@
     - `editor::known_variables` clones `layers` *again* and re-scans `env::file_variables` over the entire file every frame.
     - `EditorBuffer::is_dirty()` compares `text != saved_text` 4 times per frame.
   - **Fix:** Add `u64` revision counters on `EditorBuffer`, `Workspace` (`env_names`), and `ResponseCache`, cache the parsed `Document` and merged `known_variables` per revision, and cache `is_dirty` (or evaluate once per frame).
-- [ ] **Cache `Arc<egui::Galley>` in `HighlightCache` and add caching to `show_variable_singleline`**
+- [x] **Cache `Arc<egui::Galley>` in `HighlightCache` and add caching to `show_variable_singleline`**
   - **Where:** `crates/posterman-egui/src/editor.rs` (`show_slice`, `show_variable_singleline`)
   - **Problem:** `show_slice` calls `fonts.layout_job(cache.job.clone())` on every frame even on a cache hit, cloning and reshaping the full file. `show_variable_singleline` has no cache at all and re-lexes/shapes every URL and header value every frame.
   - **Fix:** Cache `Arc<egui::Galley>` keyed on `(revision, dark, font, pixels_per_point, env_rev, cache_rev)`, binary-search `output.galley.rows` against `clip_rect.y_range()` for line numbers, and cache single-line layouts per field.
-- [ ] **Virtualize / cache heavy scroll & tree panels**
+- [x] **Virtualize / cache heavy scroll & tree panels**
   - **Where:**
     - `crates/posterman-egui/src/cards.rs` (`CardViewState::show`, `block_matches_filter`, `block_char_offset`, `show_headers_table`): avoid per-frame `String` cloning of bodies/URLs/headers and O(file_len) `chars().count()` scans while typing; cull off-screen cards in large OpenAPI-imported files; evict stale block caches.
     - `crates/posterman-egui/src/explorer.rs` (`show_panel`, `show_entries`): cache `directory_paths` and `filter_tree` results instead of deep-cloning the workspace tree at 60fps; virtualize rows.
     - `crates/posterman-egui/src/response.rs` (`show_raw_body_card`, `show_headers_card`, `show_json_row`, `compute_wrapped_prefix_y`): virtualize multi-MB raw response bodies by line instead of passing the entire string to one `egui::Label`; stop cloning `response.headers` every frame; compute `row_display_text` lazily inside `widget_info(|| ...)` instead of eagerly per row; debounce or incrementally compute wrapped JSON heights during split-pane drag resize.
-- [ ] **Reduce hot-path text shaping & font-lookup allocations**
+- [x] **Reduce hot-path text shaping & font-lookup allocations**
   - **Where:** `crates/posterman-egui/src/icons.rs` (`family`, `rich`, `font`), `crates/posterman-egui/src/theme.rs` (`truncate_end`, custom toolbar/chip/segmented widgets)
   - **Fix:** Cache the `FontFamily::Name(Arc<str>)` once via `OnceLock` instead of allocating on every icon; binary-search or use egui's built-in ellipsis truncation instead of char-by-char `truncate_end`; lay out text once per custom widget instead of calling `text_size()` and `galley()` back-to-back.
-- [ ] **Debounce / offload OpenAPI import parsing & plan regeneration**
+- [x] **Debounce / offload OpenAPI import parsing & plan regeneration**
   - **Where:** `crates/posterman-egui/src/import_dialog.rs` (`load_from_path`, `recompute_plan`, `show`)
   - **Problem:** Parses specs synchronously on the UI thread and regenerates all `.http` files + filesystem collision checks on every keystroke in `target_folder` / `env_path`; clones `ImportPlan` instead of `.take()`.
   - **Fix:** Separate lightweight path/collision revalidation from full `.http` rendering (or debounce), move `.take()` on import submit, and clean up orphaned `rfd` picker threads on cancel.

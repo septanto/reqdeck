@@ -3,7 +3,13 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
 };
+
+fn next_buffer_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
 pub enum SyntaxKind {
@@ -41,6 +47,8 @@ pub struct EditorBuffer {
     endings: Vec<&'static str>,
     preferred_ending: &'static str,
     bom: bool,
+    revision: u64,
+    dirty_cached: bool,
 }
 
 impl EditorBuffer {
@@ -83,7 +91,24 @@ impl EditorBuffer {
             endings,
             preferred_ending,
             bom,
+            revision: next_buffer_revision(),
+            dirty_cached: false,
         })
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Record that `self.text` was modified, advancing the monotonic revision counter
+    /// and refreshing the cached dirty flag.
+    pub fn mark_modified(&mut self) {
+        self.revision = next_buffer_revision();
+        self.dirty_cached = self.text != self.saved_text;
+    }
+
+    pub fn is_dirty_cached(&self) -> bool {
+        self.dirty_cached
     }
 
     pub fn syntax_kind(&self) -> SyntaxKind {
@@ -130,6 +155,7 @@ impl EditorBuffer {
             .context("Could not replace the file")?;
         self.original_bytes = bytes;
         self.saved_text.clone_from(&self.text);
+        self.dirty_cached = false;
         Ok(true)
     }
 

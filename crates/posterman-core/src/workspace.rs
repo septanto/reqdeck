@@ -12,6 +12,7 @@ use anyhow::{Context, Result, bail};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 #[derive(Clone, Debug)]
@@ -28,15 +29,17 @@ pub struct PreparedRequest {
 pub struct Workspace {
     root: Option<PathBuf>,
     tree: Vec<Entry>,
+    tree_revision: u64,
     buffer: Option<EditorBuffer>,
     cursor_index: usize,
     environments: Vec<PathBuf>,
     selected_environment: Option<PathBuf>,
     /// Process and env-file names. Refreshed on open, environment change, and Refresh.
     /// Not rebuilt on each keystroke. File-level names are added by the editor.
-    env_names: BTreeSet<String>,
+    env_names: Arc<BTreeSet<String>>,
     env_names_ok: bool,
     env_names_error: Option<String>,
+    env_names_revision: u64,
     /// In-memory cache of the latest HTTP response per `(file, @name)` request.
     /// Cleared on workspace/environment switch and never persisted to disk.
     cached_responses: ResponseCache,
@@ -49,6 +52,10 @@ impl Workspace {
 
     pub fn tree(&self) -> &[Entry] {
         &self.tree
+    }
+
+    pub fn tree_revision(&self) -> u64 {
+        self.tree_revision
     }
 
     pub fn buffer(&self) -> Option<&EditorBuffer> {
@@ -76,7 +83,15 @@ impl Workspace {
     }
 
     pub fn env_names(&self) -> Option<&BTreeSet<String>> {
-        self.env_names_ok.then_some(&self.env_names)
+        self.env_names_ok.then_some(self.env_names.as_ref())
+    }
+
+    pub fn env_names_arc(&self) -> Option<Arc<BTreeSet<String>>> {
+        self.env_names_ok.then(|| Arc::clone(&self.env_names))
+    }
+
+    pub fn env_names_revision(&self) -> u64 {
+        self.env_names_revision
     }
 
     pub fn env_names_error(&self) -> Option<&str> {
@@ -126,6 +141,7 @@ impl Workspace {
         self.save()?;
         self.root = Some(root);
         self.tree = tree;
+        self.tree_revision = self.tree_revision.wrapping_add(1);
         self.buffer = None;
         self.cursor_index = 0;
         self.environments = environments;
@@ -172,6 +188,7 @@ impl Workspace {
             let tree = explorer::scan(root)?;
             let environments = env::discover(root)?;
             self.tree = tree;
+            self.tree_revision = self.tree_revision.wrapping_add(1);
             self.environments = environments;
             // A missing selected env must not fail the rescan. Sending still errors,
             // and the editor shows the load error instead of painting every placeholder red.
@@ -198,15 +215,16 @@ impl Workspace {
     /// Disk and process names only. A failed load keeps the previous snapshot
     /// marked unusable so the editor does not paint every placeholder red.
     fn reload_env_names(&mut self) -> Result<()> {
+        self.env_names_revision = self.env_names_revision.wrapping_add(1);
         let Some(root) = &self.root else {
-            self.env_names.clear();
+            self.env_names = Arc::new(BTreeSet::new());
             self.env_names_ok = true;
             self.env_names_error = None;
             return Ok(());
         };
         match env::known_names(root, self.selected_environment.as_deref(), "") {
             Ok(names) => {
-                self.env_names = names;
+                self.env_names = Arc::new(names);
                 self.env_names_ok = true;
                 self.env_names_error = None;
                 Ok(())
@@ -1084,6 +1102,7 @@ paths:
             headers: vec![],
             body: br#"{"access_token":"dev-jwt-123"}"#.to_vec(),
             pretty_json: None,
+            json_tree: None,
         };
         assert!(workspace.record_named_response(
             &login.workspace_root,

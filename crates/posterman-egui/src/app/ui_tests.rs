@@ -70,6 +70,22 @@ fn type_into_focused_editor(h: &mut Harness<'_, PostermanApp>, text: &str) {
     h.run_steps(2);
 }
 
+fn wait_for_import_load(h: &mut Harness<'_, PostermanApp>) {
+    for _ in 0..600 {
+        if h.state()
+            .import_dialog
+            .as_ref()
+            .is_none_or(|dialog| !dialog.is_loading())
+        {
+            h.run_steps(2);
+            return;
+        }
+        h.step();
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    panic!("OpenAPI import loader never finished");
+}
+
 fn wait_for_response(h: &mut Harness<'_, PostermanApp>) {
     for _ in 0..600 {
         if h.state().http_worker.is_none() {
@@ -342,6 +358,7 @@ paths:
     h.event(egui::Event::Text(spec_path.display().to_string()));
     h.run_steps(2);
     click(&mut h, "Load");
+    wait_for_import_load(&mut h);
 
     {
         let dialog = h.state().import_dialog.as_ref().unwrap();
@@ -386,6 +403,7 @@ fn import_modal_collision_disables_import_and_escape_cancels() {
     h.event(egui::Event::Text(spec_path.display().to_string()));
     h.run_steps(2);
     click(&mut h, "Load");
+    wait_for_import_load(&mut h);
 
     {
         let dialog = h.state().import_dialog.as_ref().unwrap();

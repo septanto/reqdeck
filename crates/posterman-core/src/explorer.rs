@@ -1,6 +1,9 @@
 use anyhow::{Context, Result};
 use ignore::WalkBuilder;
-use std::path::{Path, PathBuf};
+use std::{
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
@@ -22,26 +25,34 @@ pub enum Action {
 
 pub fn file_paths(entries: &[Entry]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
-    for entry in entries {
-        if entry.is_directory {
-            paths.extend(file_paths(&entry.children));
-        } else {
-            paths.push(entry.path.clone());
-        }
-    }
+    collect_file_paths(entries, &mut paths);
     paths.sort();
     paths
 }
 
-pub fn directory_paths(entries: &[Entry]) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
+fn collect_file_paths(entries: &[Entry], out: &mut Vec<PathBuf>) {
     for entry in entries {
         if entry.is_directory {
-            paths.push(entry.path.clone());
-            paths.extend(directory_paths(&entry.children));
+            collect_file_paths(&entry.children, out);
+        } else {
+            out.push(entry.path.clone());
         }
     }
+}
+
+pub fn directory_paths(entries: &[Entry]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    collect_directory_paths(entries, &mut paths);
     paths
+}
+
+fn collect_directory_paths(entries: &[Entry], out: &mut Vec<PathBuf>) {
+    for entry in entries {
+        if entry.is_directory {
+            out.push(entry.path.clone());
+            collect_directory_paths(&entry.children, out);
+        }
+    }
 }
 
 /// Filter a workspace tree by a case-insensitive substring query against relative paths.
@@ -98,7 +109,8 @@ fn entry_matches(entry: &Entry, needle: &str) -> bool {
 }
 
 pub fn scan(root: &Path) -> Result<Vec<Entry>> {
-    let mut entries = Vec::new();
+    let mut raw_entries = Vec::new();
+    let mut known_dirs = HashSet::new();
     let walker = WalkBuilder::new(root)
         .hidden(false)
         .require_git(false)
@@ -117,57 +129,57 @@ pub fn scan(root: &Path) -> Result<Vec<Entry>> {
         };
         // Do not follow symlinks into other workspaces or special files.
         if kind.is_file() || kind.is_dir() {
-            entries.push((
-                entry.path().strip_prefix(root)?.to_path_buf(),
-                kind.is_dir(),
-            ));
+            let rel = entry.path().strip_prefix(root)?.to_path_buf();
+            let is_dir = kind.is_dir();
+            if is_dir {
+                known_dirs.insert(rel.clone());
+            }
+            raw_entries.push((rel, is_dir));
         }
     }
-    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
-    let mut tree = Vec::new();
-    for (path, is_directory) in entries {
-        insert(&mut tree, path, is_directory);
+    let mut children_by_parent: HashMap<PathBuf, Vec<(PathBuf, bool)>> = HashMap::new();
+    for (path, is_directory) in raw_entries {
+        let mut parent = path.parent().unwrap_or(Path::new(""));
+        while !parent.as_os_str().is_empty() && !known_dirs.contains(parent) {
+            parent = parent.parent().unwrap_or(Path::new(""));
+        }
+        children_by_parent
+            .entry(parent.to_path_buf())
+            .or_default()
+            .push((path, is_directory));
     }
-    sort_tree(&mut tree);
+    let tree = build_subtree(Path::new(""), &mut children_by_parent);
     Ok(tree)
 }
 
-fn insert(tree: &mut Vec<Entry>, path: PathBuf, is_directory: bool) {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        if let Some(directory) = tree.iter_mut().find(|entry| entry.path == parent) {
-            directory.children.push(Entry {
+fn build_subtree(
+    parent: &Path,
+    children_by_parent: &mut HashMap<PathBuf, Vec<(PathBuf, bool)>>,
+) -> Vec<Entry> {
+    let Some(items) = children_by_parent.remove(parent) else {
+        return Vec::new();
+    };
+    let mut entries: Vec<Entry> = items
+        .into_iter()
+        .map(|(path, is_directory)| {
+            let children = if is_directory {
+                build_subtree(&path, children_by_parent)
+            } else {
+                Vec::new()
+            };
+            Entry {
                 path,
                 is_directory,
-                children: Vec::new(),
-            });
-            return;
-        }
-        for entry in tree.iter_mut().filter(|entry| entry.is_directory) {
-            if parent.starts_with(&entry.path) {
-                insert(&mut entry.children, path, is_directory);
-                return;
+                children,
             }
-        }
-    }
-    tree.push(Entry {
-        path,
-        is_directory,
-        children: Vec::new(),
-    });
-}
-
-fn sort_tree(tree: &mut [Entry]) {
-    tree.sort_by(|a, b| {
+        })
+        .collect();
+    entries.sort_by(|a, b| {
         b.is_directory
             .cmp(&a.is_directory)
             .then_with(|| a.path.cmp(&b.path))
     });
-    for entry in tree {
-        sort_tree(&mut entry.children);
-    }
+    entries
 }
 
 #[cfg(test)]

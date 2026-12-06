@@ -124,6 +124,9 @@ pub struct StateStore {
     last_workspace_dirty: bool,
     pins_dirty: bool,
     load_warning: Option<String>,
+    /// Retained from `with_storage_path` so the immediate startup `open_workspace`
+    /// does not re-read `state.json` a second (or third) time.
+    initial_disk: Option<DiskState>,
 }
 
 impl StateStore {
@@ -141,14 +144,18 @@ impl StateStore {
         if let Some(path) = store.storage_path.clone() {
             match load_disk_state(&path) {
                 Ok(LoadOutcome::Loaded(disk)) => {
-                    store.last_workspace = disk.last_workspace;
+                    store.last_workspace = disk.last_workspace.clone();
+                    store.initial_disk = Some(disk);
                 }
-                Ok(LoadOutcome::Missing) => {}
+                Ok(LoadOutcome::Missing) => {
+                    store.initial_disk = Some(DiskState::default());
+                }
                 Ok(LoadOutcome::Corrupt(reason)) => {
                     store.load_warning = Some(format!(
                         "Could not read saved state ({}): {reason}",
                         path.display()
                     ));
+                    store.initial_disk = Some(DiskState::default());
                 }
                 Err(error) => {
                     store.load_warning = Some(format!(
@@ -192,13 +199,22 @@ impl StateStore {
         let _ = self.flush();
         let canonical = root.to_path_buf();
         let key = workspace_key(&canonical);
-        let mut loaded_pins = Vec::new();
-        if let Some(storage) = &self.storage_path
-            && let Ok(LoadOutcome::Loaded(disk)) = load_disk_state(storage)
-            && let Some(pins) = disk.workspaces.get(&key)
-        {
-            loaded_pins = pins.clone();
-        }
+        let preloaded = if let Some(disk) = self.initial_disk.take() {
+            Some(disk)
+        } else if let Some(storage) = &self.storage_path {
+            match load_disk_state(storage) {
+                Ok(LoadOutcome::Loaded(disk)) => Some(disk),
+                Ok(LoadOutcome::Missing | LoadOutcome::Corrupt(_)) => Some(DiskState::default()),
+                Err(_) => None,
+            }
+        } else {
+            None
+        };
+        let loaded_pins = preloaded
+            .as_ref()
+            .and_then(|disk| disk.workspaces.get(&key))
+            .cloned()
+            .unwrap_or_default();
         self.workspace_root = Some(canonical.clone());
         self.pins = loaded_pins;
         self.pins_dirty = false;
@@ -206,7 +222,7 @@ impl StateStore {
             self.last_workspace = Some(canonical);
             self.last_workspace_dirty = true;
         }
-        self.flush()
+        self.flush_with_disk(preloaded)
     }
 
     pub fn clear_workspace(&mut self) {
@@ -411,6 +427,10 @@ impl StateStore {
 
     /// Persist pending changes atomically, preserving other workspaces in `state.json`.
     pub fn flush(&mut self) -> Result<()> {
+        self.flush_with_disk(None)
+    }
+
+    fn flush_with_disk(&mut self, preloaded: Option<DiskState>) -> Result<()> {
         if !self.last_workspace_dirty && !self.pins_dirty {
             return Ok(());
         }
@@ -419,9 +439,12 @@ impl StateStore {
             self.pins_dirty = false;
             return Ok(());
         };
-        let mut disk = match load_disk_state(storage)? {
-            LoadOutcome::Loaded(disk) => disk,
-            LoadOutcome::Missing | LoadOutcome::Corrupt(_) => DiskState::default(),
+        let mut disk = match preloaded {
+            Some(disk) => disk,
+            None => match load_disk_state(storage)? {
+                LoadOutcome::Loaded(disk) => disk,
+                LoadOutcome::Missing | LoadOutcome::Corrupt(_) => DiskState::default(),
+            },
         };
         if self.last_workspace_dirty {
             disk.last_workspace = self.last_workspace.clone();

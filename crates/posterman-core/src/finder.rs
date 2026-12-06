@@ -11,7 +11,10 @@ pub enum FinderAction {
 
 pub struct FileFinder {
     query: String,
+    last_normalized_query: String,
+    matcher: SkimMatcherV2,
     paths: Vec<PathBuf>,
+    normalized_paths: Vec<String>,
     matches: Vec<(i64, usize)>,
     selected: usize,
     pub error: Option<String>,
@@ -21,39 +24,41 @@ impl FileFinder {
     pub fn new(mut paths: Vec<PathBuf>) -> Self {
         paths.sort();
         paths.dedup();
+        let normalized_paths = paths
+            .iter()
+            .map(|path| path.to_string_lossy().replace('\\', "/"))
+            .collect();
         let mut finder = Self {
             query: String::new(),
+            last_normalized_query: String::new(),
+            matcher: SkimMatcherV2::default().ignore_case(),
             paths,
+            normalized_paths,
             matches: Vec::new(),
             selected: 0,
             error: None,
         };
-        finder.rebuild();
+        finder.rebuild("");
         finder
     }
 
-    fn rebuild(&mut self) {
-        let matcher = SkimMatcherV2::default().ignore_case();
-        let query = self.query.trim().replace('\\', "/");
-        self.matches = self
-            .paths
-            .iter()
-            .enumerate()
-            .filter_map(|(index, path)| {
-                let score = if query.is_empty() {
-                    Some(0)
-                } else {
-                    let normalized = path.to_string_lossy().replace('\\', "/");
-                    matcher.fuzzy_match(&normalized, &query)
-                }?;
-                Some((score, index))
-            })
-            .collect();
-        self.matches.sort_by(|a, b| {
-            b.0.cmp(&a.0)
-                .then_with(|| self.paths[a.1].cmp(&self.paths[b.1]))
-        });
-        self.matches.truncate(MAX_RESULTS);
+    fn rebuild(&mut self, query: &str) {
+        self.matches.clear();
+        if query.is_empty() {
+            self.matches
+                .extend((0..self.paths.len().min(MAX_RESULTS)).map(|index| (0, index)));
+        } else {
+            for (index, normalized) in self.normalized_paths.iter().enumerate() {
+                if let Some(score) = self.matcher.fuzzy_match(normalized, query) {
+                    self.matches.push((score, index));
+                }
+            }
+            self.matches.sort_by(|a, b| {
+                b.0.cmp(&a.0)
+                    .then_with(|| self.paths[a.1].cmp(&self.paths[b.1]))
+            });
+            self.matches.truncate(MAX_RESULTS);
+        }
         self.selected = 0;
         self.error = None;
     }
@@ -64,8 +69,13 @@ impl FileFinder {
 
     pub fn set_query(&mut self, query: String) {
         if self.query != query {
+            let normalized = query.trim().replace('\\', "/");
             self.query = query;
-            self.rebuild();
+            if self.last_normalized_query != normalized {
+                self.last_normalized_query = normalized;
+                let query = self.last_normalized_query.clone();
+                self.rebuild(&query);
+            }
         }
     }
 
@@ -169,5 +179,15 @@ mod tests {
         assert_eq!(finder.matches.len(), MAX_RESULTS);
         finder.set_query("file-299".into());
         assert_eq!(finder.selected_path(), Some(Path::new("file-299.http")));
+    }
+
+    #[test]
+    fn whitespace_only_query_changes_preserve_selection_without_rebuilding() {
+        let mut finder = finder();
+        finder.set_query("http".into());
+        finder.move_selection(1);
+        let picked = finder.selected_path().unwrap().to_path_buf();
+        finder.set_query("  http  ".into());
+        assert_eq!(finder.selected_path(), Some(picked.as_path()));
     }
 }
