@@ -1,11 +1,13 @@
 use crate::{
     cards::{CardAction, CardShowContext, CardViewState, EditorViewMode},
     editor::{self, HighlightCache},
+    explorer::{ExplorerContext, ExplorerState, ExplorerUiAction},
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FileFinder, FinderAction},
     import_dialog::{ImportAction, ImportDialog},
     pins::{self, PinSidebarAction},
     response::{ResponseView, SplitDirection},
+    toolbar::{self, ToolbarAction, ToolbarContext},
 };
 use anyhow::{Context, Result};
 use eframe::egui;
@@ -41,6 +43,8 @@ pub struct PostermanApp {
     state: StateStore,
     highlight: HighlightCache,
     cards: CardViewState,
+    explorer_ui: ExplorerState,
+    sidebar_open: bool,
     error: Option<String>,
     status: String,
     folder_picker: Option<mpsc::Receiver<Option<PathBuf>>>,
@@ -81,6 +85,8 @@ impl PostermanApp {
             state,
             highlight: HighlightCache::default(),
             cards: CardViewState::default(),
+            explorer_ui: ExplorerState::default(),
+            sidebar_open: true,
             error: None,
             status: "Open a workspace to get started".into(),
             folder_picker: None,
@@ -187,6 +193,7 @@ impl PostermanApp {
         self.reconcile_active_buffer();
         self.workspace.open(path)?;
         self.cards.clear();
+        self.explorer_ui.reset();
         self.pending_raw_jump = None;
         self.show_cached = false;
         self.finder = None;
@@ -421,6 +428,7 @@ impl PostermanApp {
                                 FileOperation::RenameDir(ticket) => {
                                     self.cards.on_dir_renamed(&ticket.path, &path);
                                     self.state.on_dir_renamed(&ticket.path, &path);
+                                    self.explorer_ui.on_dir_renamed(&ticket.path, &path);
                                     if let Some((sending_path, _)) = &mut self.sending_block
                                         && let Ok(rest) = sending_path.strip_prefix(&ticket.path)
                                     {
@@ -434,6 +442,7 @@ impl PostermanApp {
                                 FileOperation::DeleteDir(ticket) => {
                                     self.cards.on_dir_deleted(&ticket.path);
                                     self.state.on_dir_deleted(&ticket.path);
+                                    self.explorer_ui.on_dir_deleted(&ticket.path);
                                 }
                             }
                             self.flush_state();
@@ -683,200 +692,105 @@ impl PostermanApp {
         {
             self.pick_folder(&ctx);
         }
+        if ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::B))
+            && !modal_open
+        {
+            self.sidebar_open = !self.sidebar_open;
+        }
 
+        let cached_count = self.workspace.cached_responses().len();
+        if cached_count == 0 {
+            self.show_cached = false;
+        }
+        let can_send = self.http_worker.is_none()
+            && self.workspace.buffer().is_some_and(|buffer| {
+                buffer
+                    .path
+                    .extension()
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("http"))
+            });
+        let send_tooltip = if self.cards.mode == EditorViewMode::Cards
+            && self.workspace.buffer().is_some_and(|buffer| {
+                buffer.syntax_kind() == SyntaxKind::Http
+                    && !self.cards.is_raw_fallback(&buffer.path)
+            }) {
+            "Send active request · Ctrl+Enter · saves first"
+        } else {
+            "Send request under cursor · Ctrl+Enter · saves first"
+        };
+        let env_label = self.workspace.environment_label();
+        let mut toolbar_action = None;
         egui::Panel::top("toolbar")
             .frame(crate::theme::toolbar_frame(&p))
             .show(ui, |ui| {
                 if navigation_modal {
                     ui.disable();
                 }
-                ui.horizontal(|ui| {
-                    // Title mark and wordmark.
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(11.0, 11.0), egui::Sense::hover());
-                    ui.painter()
-                        .rect_filled(rect, egui::CornerRadius::same(3), p.accent);
-                    ui.label(
-                        egui::RichText::new("Posterman")
-                            .strong()
-                            .size(15.0)
-                            .color(p.text),
+                let toolbar_ctx = ToolbarContext {
+                    workspace_root: self.workspace.root(),
+                    environments: self.workspace.environments(),
+                    selected_environment: self.workspace.selected_environment(),
+                    environment_label: &env_label,
+                    has_buffer: self.workspace.buffer().is_some(),
+                    buffer_dirty: self.workspace.buffer().is_some_and(EditorBuffer::is_dirty),
+                    folder_picker_busy: self.folder_picker.is_some(),
+                    can_send,
+                    send_tooltip,
+                    cached_count,
+                    show_cached: self.show_cached,
+                    sidebar_open: self.sidebar_open,
+                    dark: self.dark,
+                    split: self.split,
+                };
+                toolbar_action = toolbar::show(ui, &toolbar_ctx);
+            });
+        if let Some(action) = toolbar_action {
+            match action {
+                ToolbarAction::OpenFolder => self.pick_folder(&ctx),
+                ToolbarAction::OpenPath => {
+                    self.open_path = Some(
+                        self.workspace
+                            .root()
+                            .map(|path| path.display().to_string())
+                            .unwrap_or_default(),
                     );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "v{}",
-                            env!("CARGO_PKG_VERSION")
-                        ))
-                        .small()
-                        .color(p.weak),
-                    );
-                    ui.add_space(8.0);
-                    if ui
-                        .add_enabled(
-                            self.folder_picker.is_none(),
-                            egui::Button::new("Open folder…"),
-                        )
-                        .on_hover_text("Ctrl+O")
-                        .clicked()
-                    {
-                        self.pick_folder(&ctx);
-                    }
-                    if ui
-                        .button("Open path…")
-                        .on_hover_text("Open a folder without a desktop portal")
-                        .clicked()
-                    {
-                        self.open_path = Some(
-                            self.workspace
-                                .root()
-                                .map(|path| path.display().to_string())
-                                .unwrap_or_default(),
-                        );
-                    }
-                    if ui
-                        .add_enabled(self.workspace.buffer().is_some(), egui::Button::new("Save"))
-                        .on_hover_text("Ctrl+S")
-                        .clicked()
-                    {
-                        self.save();
-                    }
-                    if ui
-                        .add_enabled(self.workspace.root().is_some(), egui::Button::new("Find…"))
-                        .on_hover_text("Ctrl+P · fuzzy file finder")
-                        .clicked()
-                    {
-                        self.toggle_finder();
-                    }
-                    if ui
-                        .add_enabled(
-                            self.workspace.root().is_some(),
-                            egui::Button::new("Import…"),
-                        )
-                        .on_hover_text("Import OpenAPI 3.0 / 3.1 (YAML or JSON)")
-                        .clicked()
-                    {
-                        self.import_dialog = Some(ImportDialog::new());
-                    }
-                    let mode = if self.dark { "Light" } else { "Dark" };
-                    if ui
-                        .button(mode)
-                        .on_hover_text("Toggle light/dark theme")
-                        .clicked()
-                    {
-                        self.dark = !self.dark;
-                        crate::theme::apply(&ctx, self.dark);
-                    }
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new("Env:").color(p.weak),
-                    );
-                    let current_env = self.workspace.selected_environment().map(Path::to_path_buf);
-                    let mut selected_environment = current_env.clone();
-                    egui::ComboBox::from_id_salt(("environment", self.workspace.root()))
-                        .width(110.0)
-                        .selected_text(
-                            egui::RichText::new(self.workspace.environment_label())
-                                .color(p.accent),
-                        )
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut selected_environment, None, "None");
-                            for path in self.workspace.environments() {
-                                let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                                ui.selectable_value(
-                                    &mut selected_environment,
-                                    Some(path.clone()),
-                                    name.as_ref(),
-                                );
-                            }
-                        })
-                        .response
-                        .on_hover_text(
-                            "File variables → selected environment → .env.local → process environment",
-                        );
-                    if selected_environment != current_env {
-                        let had_cache = !self.workspace.cached_responses().is_empty();
-                        let result = self.workspace.set_environment(selected_environment);
-                        if result.is_ok() {
-                            self.show_cached = false;
-                        }
-                        self.report(
-                            result,
-                            if had_cache {
-                                "Environment selected · buffer saved · cached responses cleared"
-                            } else {
-                                "Environment selected · buffer saved"
-                            },
-                        );
-                    }
-                    let cached_count = self.workspace.cached_responses().len();
-                    if cached_count > 0 {
-                        let label = format!("Cached ({cached_count})");
-                        if ui
-                            .selectable_label(self.show_cached, label)
-                            .on_hover_text(
-                                "In-memory cached responses from # @name requests · cleared on env or workspace switch",
-                            )
-                            .clicked()
-                        {
-                            self.show_cached = !self.show_cached;
-                        }
-                    } else {
+                }
+                ToolbarAction::Save => self.save(),
+                ToolbarAction::ToggleFinder => self.toggle_finder(),
+                ToolbarAction::Import => self.import_dialog = Some(ImportDialog::new()),
+                ToolbarAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+                ToolbarAction::ToggleTheme => {
+                    self.dark = !self.dark;
+                    crate::theme::apply(&ctx, self.dark);
+                }
+                ToolbarAction::SetSplit(split) => {
+                    self.split = split;
+                    ctx.request_repaint();
+                }
+                ToolbarAction::SelectEnvironment(selected_environment) => {
+                    let had_cache = !self.workspace.cached_responses().is_empty();
+                    let result = self.workspace.set_environment(selected_environment);
+                    if result.is_ok() {
                         self.show_cached = false;
                     }
-                    let can_send = self.http_worker.is_none()
-                        && self.workspace.buffer().is_some_and(|buffer| {
-                            buffer
-                                .path
-                                .extension()
-                                .is_some_and(|extension| extension.eq_ignore_ascii_case("http"))
-                        });
-                    let send_tooltip = if self.cards.mode == EditorViewMode::Cards
-                        && self.workspace.buffer().is_some_and(|buffer| {
-                            buffer.syntax_kind() == SyntaxKind::Http
-                                && !self.cards.is_raw_fallback(&buffer.path)
-                        }) {
-                        "Send active request · Ctrl+Enter · saves first"
-                    } else {
-                        "Send request under cursor · Ctrl+Enter · saves first"
-                    };
-                    if ui
-                        .add_enabled(
-                            can_send,
-                            crate::theme::primary(&p, "Send"),
-                        )
-                        .on_hover_text(send_tooltip)
-                        .clicked()
-                    {
-                        send_requested = true;
-                    }
-                    // Right-aligned workspace chip: folder icon, name, dimmed parent path.
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            let root = self.workspace.root().map(Path::to_path_buf);
-                            let chip = crate::theme::workspace_chip(ui, root.as_deref(), &p);
-                            let Some(root) = root else {
-                                if chip.clicked() {
-                                    self.pick_folder(&ctx);
-                                }
-                                return;
-                            };
-                            egui::Popup::menu(&chip).show(|ui| {
-                                if ui.button("Copy path").clicked() {
-                                    ui.ctx().copy_text(root.display().to_string());
-                                    self.error = None;
-                                    self.status = "Workspace path copied".into();
-                                    ui.close();
-                                }
-                                if ui.button("Open folder…").clicked() {
-                                    self.pick_folder(&ctx);
-                                    ui.close();
-                                }
-                            });
+                    self.report(
+                        result,
+                        if had_cache {
+                            "Environment selected · buffer saved · cached responses cleared"
+                        } else {
+                            "Environment selected · buffer saved"
                         },
                     );
-                });
-            });
+                }
+                ToolbarAction::ToggleCached => self.show_cached = !self.show_cached,
+                ToolbarAction::Send => send_requested = true,
+                ToolbarAction::CopyWorkspacePath(root) => {
+                    ctx.copy_text(root.display().to_string());
+                    self.error = None;
+                    self.status = "Workspace path copied".into();
+                }
+            }
+        }
 
         egui::Panel::bottom("status")
             .frame(crate::theme::status_frame(&p))
@@ -924,105 +838,53 @@ impl PostermanApp {
 
         let active_pin = self.active_pinned_target();
         let mut pin_action = None;
-        let mut explorer_action = None;
-        egui::Panel::left("explorer")
-            .default_size(240.0)
-            .min_size(160.0)
-            .max_size(480.0)
-            .frame(crate::theme::panel_frame(&p))
-            .show(ui, |ui| {
-                if navigation_modal {
-                    ui.disable();
-                }
-                if let Some(action) = pins::show(
-                    ui,
-                    self.state.pins(),
-                    active_pin
-                        .as_ref()
-                        .map(|(path, idx)| (path.as_path(), *idx)),
-                ) {
-                    pin_action = Some(action);
-                }
-                ui.horizontal(|ui| {
-                    crate::theme::section(ui, "Explorer");
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .add_enabled(
-                                self.workspace.root().is_some(),
-                                egui::Button::new("Refresh").small(),
-                            )
-                            .on_hover_text("Reload the workspace tree from disk")
-                            .clicked()
-                        {
-                            let result = self.workspace.refresh();
-                            self.report(result, "Explorer refreshed");
-                        }
-                    });
-                });
-                ui.horizontal(|ui| {
-                    if ui
-                        .add_enabled(
-                            self.workspace.root().is_some(),
-                            egui::Button::new("New…").small(),
-                        )
-                        .clicked()
-                    {
-                        explorer_action = Some(explorer::Action::Create(PathBuf::new()));
+        let mut explorer_ui_action = None;
+        if self.sidebar_open {
+            egui::Panel::left("explorer")
+                .default_size(248.0)
+                .min_size(170.0)
+                .max_size(480.0)
+                .frame(crate::theme::panel_frame(&p))
+                .show(ui, |ui| {
+                    if navigation_modal {
+                        ui.disable();
                     }
-                    let active = self.workspace.buffer().map(|buffer| buffer.path.clone());
-                    if ui
-                        .add_enabled(active.is_some(), egui::Button::new("Rename…").small())
-                        .clicked()
-                    {
-                        explorer_action = active.clone().map(explorer::Action::Rename);
+                    if let Some(action) = pins::show(
+                        ui,
+                        self.state.pins(),
+                        active_pin
+                            .as_ref()
+                            .map(|(path, idx)| (path.as_path(), *idx)),
+                    ) {
+                        pin_action = Some(action);
                     }
-                    if ui
-                        .add_enabled(active.is_some(), egui::Button::new("Delete…").small())
-                        .clicked()
+                    let explorer_ctx = ExplorerContext {
+                        has_workspace: self.workspace.root().is_some(),
+                        entries: self.workspace.tree(),
+                        selected: self.workspace.buffer().map(|buffer| buffer.path.as_path()),
+                        selected_dirty: self.workspace.buffer().is_some_and(EditorBuffer::is_dirty),
+                        selected_env: self.workspace.selected_environment(),
+                    };
+                    if let Some(action) =
+                        crate::explorer::show_panel(ui, &mut self.explorer_ui, &explorer_ctx)
                     {
-                        explorer_action = active.map(explorer::Action::Delete);
+                        explorer_ui_action = Some(action);
                     }
                 });
-                ui.add_space(2.0);
-                egui::ScrollArea::both()
-                    .id_salt("explorer_tree")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.workspace.root().is_none() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(16.0);
-                                ui.label(
-                                    egui::RichText::new("No workspace open")
-                                        .color(p.weak)
-                                        .strong(),
-                                );
-                                ui.label(
-                                    egui::RichText::new("Open a folder with Ctrl+O.").color(p.weak),
-                                );
-                            });
-                        } else if self.workspace.tree().is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(16.0);
-                                ui.label(
-                                    egui::RichText::new("This workspace has no visible files.")
-                                        .color(p.weak),
-                                );
-                            });
-                        } else if let Some(action) = crate::explorer::show(
-                            ui,
-                            self.workspace.tree(),
-                            self.workspace.buffer().map(|buffer| buffer.path.as_path()),
-                        ) {
-                            explorer_action = Some(action);
-                        }
-                    });
-            });
+        }
         if let Some(action) = pin_action {
             self.handle_pin_sidebar_action(action);
             ctx.request_repaint();
         }
-        if let Some(action) = explorer_action {
-            self.explorer_action(action);
+        if let Some(action) = explorer_ui_action {
+            match action {
+                ExplorerUiAction::Core(core_action) => self.explorer_action(core_action),
+                ExplorerUiAction::Refresh => {
+                    let result = self.workspace.refresh();
+                    self.report(result, "Explorer refreshed");
+                }
+                ExplorerUiAction::OpenWorkspace => self.pick_folder(&ctx),
+            }
         }
 
         match self.split {
@@ -1061,6 +923,7 @@ impl PostermanApp {
         }
 
         let root = self.workspace.root().map(Path::to_path_buf);
+        let selected_env = self.workspace.selected_environment().map(Path::to_path_buf);
         let layers = self.workspace.env_names().cloned();
         let cached_keys = self.workspace.cached_responses().keys();
         let env_names_error = self.workspace.env_names_error().map(str::to_owned);
@@ -1078,62 +941,40 @@ impl PostermanApp {
                 }
                 if let Some(buffer) = self.workspace.buffer_mut() {
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
+                    let is_active_env = selected_env.as_deref() == Some(buffer.path.as_path());
                     let doc = (is_http && self.cards.mode == EditorViewMode::Cards)
                         .then(|| parser::parse_document(&buffer.text));
                     ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new(buffer.path.display().to_string())
-                                .strong()
-                                .color(p.text),
-                        );
-                        if buffer.is_dirty() {
-                            crate::theme::pill(
-                                ui,
-                                "Modified",
-                                p.warning,
-                                p.tint(p.warning, if p.dark { 40 } else { 28 }),
-                            )
-                            .on_hover_text("Saves when switching files or closing the window");
-                        }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if is_http {
-                                let summary = doc.as_ref().and_then(|doc| {
-                                    self.cards.header_summary(&buffer.path, doc)
-                                });
-                                if let Some(summary) = summary {
-                                    ui.label(egui::RichText::new(summary).small().color(p.weak));
-                                } else {
-                                    ui.label(
-                                        egui::RichText::new(format!(
-                                            "line {}",
-                                            parser::cursor_line(&buffer.text, cursor_index) + 1
-                                        ))
-                                        .small()
-                                        .color(p.weak),
-                                    );
-                                }
-                                ui.add_space(6.0);
                                 let prev_mode = self.cards.mode;
-                                let raw_resp = ui
-                                    .selectable_value(
-                                        &mut self.cards.mode,
-                                        EditorViewMode::Raw,
-                                        egui::RichText::new("Raw").small(),
-                                    )
-                                    .on_hover_text("Edit full .http file as plain text");
-                                let cards_resp = ui
-                                    .selectable_value(
-                                        &mut self.cards.mode,
-                                        EditorViewMode::Cards,
-                                        egui::RichText::new("Cards").small(),
-                                    )
-                                    .on_hover_text("Show collapsible per-request cards");
-                                if cards_resp.clicked() {
+                                let (cards_resp, raw_resp) = crate::theme::segmented_toggle(
+                                    ui,
+                                    (
+                                        crate::icons::LAYOUT_LIST,
+                                        "Cards",
+                                        self.cards.mode == EditorViewMode::Cards,
+                                    ),
+                                    (
+                                        crate::icons::CODE,
+                                        "Raw",
+                                        self.cards.mode == EditorViewMode::Raw,
+                                    ),
+                                    &p,
+                                );
+                                let cards_clicked = cards_resp
+                                    .on_hover_text("Show collapsible per-request cards")
+                                    .clicked();
+                                let raw_clicked = raw_resp
+                                    .on_hover_text("Edit full .http file as plain text")
+                                    .clicked();
+                                if cards_clicked {
+                                    self.cards.mode = EditorViewMode::Cards;
                                     self.cards.exit_raw_fallback(&buffer.path);
+                                } else if raw_clicked {
+                                    self.cards.mode = EditorViewMode::Raw;
                                 }
-                                if (raw_resp.clicked() || cards_resp.clicked())
-                                    && self.cards.mode != prev_mode
-                                {
+                                if (raw_clicked || cards_clicked) && self.cards.mode != prev_mode {
                                     if self.cards.mode == EditorViewMode::Raw
                                         && let Some(index) = self
                                             .cards
@@ -1152,6 +993,22 @@ impl PostermanApp {
                                     }
                                     ui.ctx().request_repaint();
                                 }
+                                ui.add_space(4.0);
+                                let summary = doc.as_ref().and_then(|doc| {
+                                    self.cards.header_summary(&buffer.path, doc)
+                                });
+                                if let Some(summary) = summary {
+                                    ui.label(egui::RichText::new(summary).small().color(p.weak));
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "line {}",
+                                            parser::cursor_line(&buffer.text, cursor_index) + 1
+                                        ))
+                                        .small()
+                                        .color(p.weak),
+                                    );
+                                }
                             } else {
                                 ui.label(
                                     egui::RichText::new(format!(
@@ -1162,12 +1019,63 @@ impl PostermanApp {
                                     .color(p.weak),
                                 );
                             }
+
+                            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                                let (file_glyph, file_color) =
+                                    crate::theme::file_icon(&buffer.path, is_active_env, &p);
+                                ui.label(
+                                    crate::icons::rich(ui.ctx(), file_glyph)
+                                        .size(14.0)
+                                        .color(file_color),
+                                );
+                                let full_display = buffer.path.display().to_string();
+                                let mut path_job = egui::text::LayoutJob::default();
+                                let body_font = egui::TextStyle::Body.resolve(ui.style());
+                                if let Some(parent) = buffer
+                                    .path
+                                    .parent()
+                                    .filter(|parent| !parent.as_os_str().is_empty())
+                                    && let Some(file_name) = buffer.path.file_name()
+                                {
+                                    path_job.append(
+                                        &format!("{}/", parent.display()),
+                                        0.0,
+                                        egui::TextFormat::simple(body_font.clone(), p.weak),
+                                    );
+                                    path_job.append(
+                                        &file_name.to_string_lossy(),
+                                        0.0,
+                                        egui::TextFormat::simple(body_font, p.text),
+                                    );
+                                } else {
+                                    path_job.append(
+                                        &full_display,
+                                        0.0,
+                                        egui::TextFormat::simple(body_font, p.text),
+                                    );
+                                }
+                                ui.add(egui::Label::new(path_job).truncate())
+                                    .on_hover_text(&full_display);
+                                if buffer.is_dirty() {
+                                    crate::theme::pill(
+                                        ui,
+                                        "Modified",
+                                        p.warning,
+                                        p.tint(p.warning, if p.dark { 40 } else { 28 }),
+                                    )
+                                    .on_hover_text(
+                                        "Saves when switching files or closing the window",
+                                    );
+                                }
+                            });
                         });
                     });
                     if let Some(error) = &env_names_error {
                         ui.colored_label(p.danger, error);
                     }
                     ui.add_space(2.0);
+                    crate::theme::hairline(ui, &p);
+                    ui.add_space(4.0);
                     if is_http && self.cards.mode == EditorViewMode::Cards {
                         let doc = doc.unwrap_or_else(|| parser::parse_document(&buffer.text));
                         self.state.reconcile_file(&buffer.path, &doc);
@@ -1269,6 +1177,12 @@ impl PostermanApp {
                 } else {
                     ui.vertical_centered(|ui| {
                         ui.add_space(ui.available_height() * 0.2);
+                        ui.label(
+                            crate::icons::rich(ui.ctx(), crate::icons::GLOBE)
+                                .size(28.0)
+                                .color(p.tint(p.accent, 160)),
+                        );
+                        ui.add_space(8.0);
                         ui.label(
                             egui::RichText::new("One workspace. One buffer.")
                                 .size(21.0)

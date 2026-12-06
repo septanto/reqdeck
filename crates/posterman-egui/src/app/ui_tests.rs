@@ -207,7 +207,12 @@ fn folders_are_created_renamed_and_deleted_through_context_menus() {
 }
 
 fn context_menu(h: &mut Harness<'_, PostermanApp>, target: &str, item: &str) {
-    h.get_by_label(target).click_secondary();
+    let matches: Vec<_> = h.get_all_by_label(target).collect();
+    let node = *matches
+        .iter()
+        .min_by_key(|node| node.rect().min.x.to_bits())
+        .expect("context menu target should exist");
+    node.click_secondary();
     h.run_steps(4);
     popup_item(h, item);
 }
@@ -330,6 +335,7 @@ paths:
     .unwrap();
 
     let mut h = harness(dir.path());
+    click(&mut h, "Main menu");
     click(&mut h, "Import…");
     assert!(h.state().import_dialog.is_some());
 
@@ -375,6 +381,7 @@ fn import_modal_collision_disables_import_and_escape_cancels() {
     .unwrap();
 
     let mut h = harness(dir.path());
+    click(&mut h, "Main menu");
     click(&mut h, "Import…");
     h.event(egui::Event::Text(spec_path.display().to_string()));
     h.run_steps(2);
@@ -678,7 +685,7 @@ fn invalid_card_shows_err_badge_and_rename_preserves_card_state() {
     assert!(h.query_by_label("ERR").is_some());
     assert!(h.query_by_label("GET").is_some());
 
-    // Expand the second card, then rename the active file via the explorer button.
+    // Expand the second card, then rename the active file via its explorer context menu.
     click(&mut h, "Healthy");
     assert!(
         h.state()
@@ -689,7 +696,7 @@ fn invalid_card_shows_err_badge_and_rename_preserves_card_state() {
             .contains(&1)
     );
 
-    click(&mut h, "Rename…");
+    context_menu(&mut h, "api.http", "Rename…");
     h.event(egui::Event::Text("renamed.http".into()));
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
@@ -954,7 +961,7 @@ fn file_and_folder_mutations_update_and_remove_pins() {
     );
 
     // Rename users.http -> people.http.
-    click(&mut h, "Rename…");
+    context_menu(&mut h, "users.http", "Rename…");
     h.event(egui::Event::Text("people.http".into()));
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
@@ -962,7 +969,7 @@ fn file_and_folder_mutations_update_and_remove_pins() {
     assert_eq!(h.state().state.pins()[1].path, Path::new("people.http"));
 
     // Delete people.http -> its pin is removed.
-    click(&mut h, "Delete…");
+    context_menu(&mut h, "people.http", "Delete…");
     click(&mut h, "Delete permanently");
     assert_eq!(h.state().state.pins().len(), 1);
     assert_eq!(
@@ -1138,16 +1145,7 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
         click(&mut h, "Body");
         let header_rect = h.get_by_label("RESPONSE").rect();
         let body_tab_rect = h.get_by_label("Body").rect();
-        let pretty = h
-            .state()
-            .response
-            .response
-            .as_ref()
-            .unwrap()
-            .pretty_json
-            .clone()
-            .unwrap();
-        let body_rect = h.get_by_label(&pretty).rect();
+        let body_rect = h.get_by_label("\"hello\": \"world\"").rect();
         assert!(
             body_rect.min.x >= header_rect.min.x + 12.0,
             "body should have horizontal card padding ({split_label:?}): header={header_rect:?}, body={body_rect:?}"
@@ -1513,5 +1511,477 @@ fn workspace_chip_keeps_name_and_offers_path_actions() {
     assert!(
         h.query_by_label("Copy path").is_some(),
         "clicking the workspace chip should open its actions menu"
+    );
+}
+
+#[test]
+fn request_panel_and_cards_follow_explorer_icon_layout_and_filter_escape() {
+    let dir = workspace(&[
+        ("empty.http", ""),
+        (
+            "api/endpoints.http",
+            "### List items\nGET https://api.test/items\n\n### Create item\nPOST https://api.test/items\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Empty .http file uses the compact icon `+ Request` button and upgrades to Cards on click.
+    click(&mut h, "empty.http");
+    let raw_add_rect = h.get_by_label("+ Request").rect();
+    assert!(
+        (raw_add_rect.width() - 22.0).abs() <= 1.0 && (raw_add_rect.height() - 22.0).abs() <= 1.0,
+        "empty-file + Request should be a 22x22 icon button: {raw_add_rect:?}"
+    );
+    click(&mut h, "+ Request");
+    assert!(!h.state().cards.is_raw_fallback(Path::new("empty.http")));
+    assert!(h.query_by_label("New request").is_some());
+
+    // Open nested multi-request file and verify panel header + action bar + card icon geometry.
+    click(&mut h, "endpoints.http");
+    let path_rect = h.get_by_label("api/endpoints.http").rect();
+    let summary_rect = h.get_by_label("2 requests").rect();
+    let cards_rect = h.get_by_label("Cards").rect();
+    let raw_rect = h.get_by_label("Raw").rect();
+    assert!(
+        path_rect.max.x < summary_rect.min.x
+            && summary_rect.max.x < cards_rect.min.x
+            && cards_rect.max.x <= raw_rect.min.x
+            && raw_rect.max.x <= 1000.0,
+        "panel header items should align left-to-right cleanly: path={path_rect:?}, summary={summary_rect:?}, cards={cards_rect:?}, raw={raw_rect:?}"
+    );
+
+    let filter_rect = h.get_by_role(Role::TextInput).rect();
+    let expand_rect = h.get_by_label("Expand all").rect();
+    let collapse_rect = h.get_by_label("Collapse all").rect();
+    let add_rect = h.get_by_label("+ Request").rect();
+    for (name, rect) in [
+        ("Expand all", expand_rect),
+        ("Collapse all", collapse_rect),
+        ("+ Request", add_rect),
+    ] {
+        assert!(
+            (rect.width() - 22.0).abs() <= 1.0 && (rect.height() - 22.0).abs() <= 1.0,
+            "{name} should be a compact 22x22 Explorer-style icon button: {rect:?}"
+        );
+    }
+    assert!(
+        filter_rect.max.x < expand_rect.min.x
+            && expand_rect.max.x < collapse_rect.min.x
+            && collapse_rect.max.x < add_rect.min.x
+            && add_rect.max.x <= 1000.0,
+        "action bar should place filter on left and icon buttons on right: filter={filter_rect:?}, expand={expand_rect:?}, collapse={collapse_rect:?}, add={add_rect:?}"
+    );
+
+    // Per-card Pin and Send buttons use labeled pills with generous click targets.
+    let mut card_pins: Vec<_> = h.get_all_by_label("Pin").collect();
+    card_pins.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    let mut sends: Vec<_> = h.get_all_by_label("Send").collect();
+    sends.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    let first_title_rect = h.get_by_label("List items").rect();
+    let first_pin_rect = card_pins[0].rect();
+    let first_send_rect = sends[1].rect();
+    assert!(
+        first_pin_rect.width() >= 50.0
+            && first_send_rect.width() >= 60.0
+            && (first_pin_rect.height() - 26.0).abs() <= 1.0
+            && (first_send_rect.height() - 26.0).abs() <= 1.0,
+        "card Pin and Send should be labeled 26px-high pills: pin={first_pin_rect:?}, send={first_send_rect:?}"
+    );
+    assert!(
+        first_title_rect.max.x < first_pin_rect.min.x
+            && first_pin_rect.max.x < first_send_rect.min.x,
+        "card Pin and Send icons should sit to the right of title: title={first_title_rect:?}, pin={first_pin_rect:?}, send={first_send_rect:?}"
+    );
+
+    // Escape clears a focused card filter, and empty query state offers Clear filter.
+    h.get_by_role(Role::TextInput).click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("zzzz".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("No matching requests").is_some());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("List items").is_some());
+    assert!(h.query_by_label("Create item").is_some());
+
+    // Vertical split keeps panel header and card action bar cleanly separated.
+    click(&mut h, "Vertical");
+    let v_filter = h.get_by_role(Role::TextInput).rect();
+    let v_expand = h.get_by_label("Expand all").rect();
+    let v_add = h.get_by_label("+ Request").rect();
+    let v_resp = h.get_by_label("RESPONSE").rect();
+    assert!(
+        v_filter.max.x < v_expand.min.x && v_add.max.x < v_resp.min.x,
+        "vertical split action bar should stay inside request pane: filter={v_filter:?}, expand={v_expand:?}, add={v_add:?}, resp={v_resp:?}"
+    );
+}
+
+#[test]
+fn explorer_collapse_expand_header_actions_and_filter_bar() {
+    let dir = workspace(&[
+        ("auth/login.http", "POST https://api.test/login\n"),
+        ("env/dev.env", "baseUrl=https://api.test\n"),
+        ("users.http", "GET https://api.test/users\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Folders start expanded, so nested files are visible.
+    assert!(h.query_by_label("login.http").is_some());
+    assert!(h.query_by_label("dev.env").is_some());
+
+    // Clicking a single folder row collapses and re-expands it.
+    click(&mut h, "auth");
+    assert!(h.query_by_label("login.http").is_none());
+    assert!(h.query_by_label("dev.env").is_some());
+    click(&mut h, "auth");
+    assert!(h.query_by_label("login.http").is_some());
+
+    // Collapse all folders hides all nested files and switches button to Expand all folders.
+    click(&mut h, "Collapse all folders");
+    assert!(h.query_by_label("login.http").is_none());
+    assert!(h.query_by_label("dev.env").is_none());
+    assert!(h.query_by_label("users.http").is_some());
+    assert!(h.query_by_label("Expand all folders").is_some());
+
+    // Filtering auto-expands matching branches even while folders are collapsed.
+    click(&mut h, "Filter files");
+    h.event(egui::Event::Text("login".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("login.http").is_some());
+    assert!(h.query_by_label("users.http").is_none());
+
+    // Non-matching query (including "http", which must ignore `.http` extensions) shows empty filter state;
+    // Clear filter clears query, Close filter closes bar.
+    click(&mut h, "Close filter");
+    click(&mut h, "Filter files");
+    h.event(egui::Event::Text("http".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("No matching files").is_some());
+    assert!(h.query_by_label("users.http").is_none());
+    assert!(h.query_by_label("login.http").is_none());
+    click(&mut h, "Clear filter");
+    assert!(h.state().explorer_ui.filter_open);
+    assert!(h.state().explorer_ui.filter_query.is_empty());
+    assert!(h.query_by_label("users.http").is_some());
+    click(&mut h, "Close filter");
+    assert!(!h.state().explorer_ui.filter_open);
+
+    // Expand all folders restores nested files.
+    click(&mut h, "Expand all folders");
+    assert!(h.query_by_label("login.http").is_some());
+    assert!(h.query_by_label("dev.env").is_some());
+
+    // Header New folder… icon button creates a folder at workspace root.
+    click(&mut h, "New folder…");
+    h.event(egui::Event::Text("billing".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert!(dir.path().join("billing").is_dir());
+    assert!(h.query_by_label("billing").is_some());
+}
+
+#[test]
+fn sidebar_toggles_via_ctrl_b_and_toolbar_button() {
+    let dir = workspace(&[("users.http", "GET https://api.test/users\n")]);
+    let mut h = harness(dir.path());
+
+    assert!(h.state().sidebar_open);
+    assert!(h.query_by_label("users.http").is_some());
+
+    // Ctrl+B collapses the sidebar.
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::B);
+    h.run_steps(3);
+    assert!(!h.state().sidebar_open);
+    assert!(h.query_by_label("users.http").is_none());
+
+    // Toolbar icon button reopens it.
+    click(&mut h, "Toggle sidebar");
+    assert!(h.state().sidebar_open);
+    assert!(h.query_by_label("users.http").is_some());
+}
+
+#[test]
+fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
+    let payload = r#"{"user":{"name":"Ada","role":"admin"},"tags":["rust","egui"]}"#;
+    let server = TestServer::start(200, "application/json", payload).unwrap();
+    let dir = workspace(&[(
+        "profile.http",
+        &format!("### Profile\nGET {}/profile\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "profile.http");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    // Header and sub-toolbar icon buttons match Explorer's compact 22x22 geometry.
+    for label in [
+        "Horizontal",
+        "Vertical",
+        "Filter response",
+        "Expand JSON",
+        "Collapse JSON",
+        "Word wrap",
+        "Raw body",
+        "Copy",
+    ] {
+        let rect = h.get_by_label(label).rect();
+        assert!(
+            (rect.width() - 22.0).abs() <= 1.0 && (rect.height() - 22.0).abs() <= 1.0,
+            "{label} should be a 22x22 Explorer-style icon button: {rect:?}"
+        );
+    }
+
+    // All JSON nodes start expanded.
+    assert!(h.query_by_label("\"user\": {").is_some());
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
+    assert!(h.query_by_label("\"tags\": [").is_some());
+    assert!(h.query_by_label("\"rust\",").is_some());
+
+    // Clicking a single JSON object row folds it and displays its summary pill.
+    click(&mut h, "\"user\": {");
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_none());
+    assert!(h.query_by_label("\"user\": { … 2 keys },").is_some());
+    // Sibling array stays expanded.
+    assert!(h.query_by_label("\"rust\",").is_some());
+
+    // Clicking the folded row unfolds it again.
+    click(&mut h, "\"user\": { … 2 keys },");
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
+
+    // Collapse JSON folds nested containers while keeping root keys visible.
+    click(&mut h, "Collapse JSON");
+    assert!(h.query_by_label("\"user\": { … 2 keys },").is_some());
+    assert!(h.query_by_label("\"tags\": [ … 2 items ]").is_some());
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_none());
+    assert!(h.query_by_label("\"rust\",").is_none());
+
+    // Explorer-style filter bar auto-expands matching branches even while collapsed.
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("egui".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("\"egui\"").is_some());
+    assert!(h.query_by_label("\"user\": { … 2 keys },").is_none());
+    assert!(h.query_by_label("1 match").is_some());
+
+    // Escape clears and closes the response filter bar.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(!h.state().response.filter_open);
+    assert!(h.state().response.filter_query.is_empty());
+
+    // Expand JSON unfolds everything back.
+    click(&mut h, "Expand JSON");
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
+    assert!(h.query_by_label("\"rust\",").is_some());
+
+    // Toggling Raw body switches to the exact received text and hides fold controls.
+    click(&mut h, "Raw body");
+    assert!(h.state().response.raw);
+    assert!(h.query_by_label(payload).is_some());
+    assert!(h.query_by_label("Collapse JSON").is_none());
+
+    // Switching back restores foldable JSON.
+    click(&mut h, "Raw body");
+    assert!(!h.state().response.raw);
+    assert!(h.query_by_label("\"user\": {").is_some());
+
+    // Headers tab renders the polished table and supports Explorer-style filtering.
+    click(&mut h, "Headers");
+    assert!(h.query_by_label("HEADER").is_some());
+    assert!(h.query_by_label("VALUE").is_some());
+    assert!(h.query_by_label("content-type").is_some());
+
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("x-test".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("x-test").is_some());
+    assert!(h.query_by_label("content-type").is_none());
+}
+
+#[test]
+fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
+    let long_token = "tok_".to_owned() + &"a".repeat(220);
+    let payload = format!(r#"{{"token":"{long_token}"}}"#);
+    let server = TestServer::start(200, "application/json", &payload).unwrap();
+    let dir = workspace(&[(
+        "token.http",
+        &format!("### Token\nGET {}/token\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "token.http");
+    // Use Vertical split so the response panel is narrower and long lines clearly wrap.
+    click(&mut h, "Vertical");
+    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    let row_label = format!("\"token\": \"{long_token}\"");
+    assert!(!h.state().response.word_wrap);
+    let unwrapped_rect = h.get_by_label(&row_label).rect();
+    assert!(
+        unwrapped_rect.height() <= 22.0,
+        "unwrapped JSON row should stay single-line: {unwrapped_rect:?}"
+    );
+
+    // Enable Word wrap: long JSON string wraps onto multiple lines inside the panel width.
+    click(&mut h, "Word wrap");
+    assert!(h.state().response.word_wrap);
+    let wrapped_rect = h.get_by_label(&row_label).rect();
+    assert!(
+        wrapped_rect.height() > unwrapped_rect.height() * 2.0,
+        "wrapped JSON row should expand vertically across multiple lines: before={unwrapped_rect:?}, after={wrapped_rect:?}"
+    );
+    assert!(
+        wrapped_rect.max.x <= 1000.0,
+        "wrapped JSON row should fit inside the window width: {wrapped_rect:?}"
+    );
+
+    // Raw body mode also respects Word wrap and fits within the panel width.
+    click(&mut h, "Raw body");
+    let raw_wrapped = h.get_by_label(&payload).rect();
+    assert!(
+        raw_wrapped.height() > 40.0 && raw_wrapped.max.x <= 1000.0,
+        "wrapped raw body should wrap vertically inside the panel: {raw_wrapped:?}"
+    );
+
+    // Disabling Word wrap restores single-line JSON rows.
+    click(&mut h, "Raw body");
+    click(&mut h, "Word wrap");
+    assert!(!h.state().response.word_wrap);
+    let restored_rect = h.get_by_label(&row_label).rect();
+    assert!(
+        restored_rect.height() <= 22.0,
+        "disabling word wrap should restore single-line height: {restored_rect:?}"
+    );
+}
+
+#[test]
+fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
+    let dir = workspace(&[
+        ("api.http", "### Ping\nGET https://example.test/ping\n"),
+        ("env/dev.env", "baseUrl=https://dev.test\n"),
+        ("env/prod.env", "baseUrl=https://prod.test\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // All primary toolbar items share a crisp 26px height and sit left-to-right without overlap.
+    let menu_rect = h.get_by_label("Main menu").rect();
+    let sidebar_rect = h.get_by_label("Toggle sidebar").rect();
+    let find_rect = h.get_by_label("Find…").rect();
+    let save_rect = h.get_by_label("Save").rect();
+    let env_rect = h.get_by_label("Environment").rect();
+    let send_rect = h.get_by_label("Send").rect();
+    let root = h.state().workspace.root().unwrap().display().to_string();
+    let chip_rect = h.get_by_label(&root).rect();
+    let theme_rect = h.get_by_label("Light").rect();
+    for (name, rect) in [
+        ("Main menu", menu_rect),
+        ("Toggle sidebar", sidebar_rect),
+        ("Find…", find_rect),
+        ("Save", save_rect),
+        ("Environment", env_rect),
+        ("Send", send_rect),
+        ("workspace chip", chip_rect),
+        ("Light", theme_rect),
+    ] {
+        assert!(
+            (rect.height() - 26.0).abs() <= 1.0,
+            "{name} should match the 26px toolbar grid: {rect:?}"
+        );
+    }
+    assert!(
+        menu_rect.max.x < sidebar_rect.min.x
+            && sidebar_rect.max.x < find_rect.min.x
+            && find_rect.max.x < save_rect.min.x
+            && save_rect.max.x < env_rect.min.x
+            && env_rect.max.x < send_rect.min.x
+            && send_rect.max.x < chip_rect.min.x
+            && chip_rect.max.x < theme_rect.min.x
+            && theme_rect.max.x <= 1000.0,
+        "toolbar items should lay out left-to-right inside 1000px: menu={menu_rect:?}, find={find_rect:?}, env={env_rect:?}, send={send_rect:?}, chip={chip_rect:?}, theme={theme_rect:?}"
+    );
+
+    // Main menu dropdown opens on click, shows grouped items + version footer, and toggles View actions.
+    click(&mut h, "Main menu");
+    assert!(h.query_by_label("Open folder…").is_some());
+    assert!(h.query_by_label("Open path…").is_some());
+    assert!(h.query_by_label("Import…").is_some());
+    assert!(h.query_by_label("Hide sidebar").is_some());
+    assert!(h.query_by_label("Vertical split").is_some());
+    assert!(h.query_by_label("Light theme").is_some());
+    assert!(
+        h.query_by_label(&format!("v{}", env!("CARGO_PKG_VERSION")))
+            .is_some()
+    );
+
+    // Clicking a menu item performs the action and closes the dropdown.
+    click(&mut h, "Hide sidebar");
+    assert!(!h.state().sidebar_open);
+    assert!(h.query_by_label("Open folder…").is_none());
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Show sidebar");
+    assert!(h.state().sidebar_open);
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Vertical split");
+    assert_eq!(h.state().split, SplitDirection::Vertical);
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Light theme");
+    assert!(!h.state().dark);
+    // Toolbar theme button updates to Dark and toggles back cleanly.
+    click(&mut h, "Dark");
+    assert!(h.state().dark);
+
+    // Open path… modal launches from the Main menu dropdown.
+    click(&mut h, "Main menu");
+    click(&mut h, "Open path…");
+    assert!(h.state().open_path.is_some());
+    click(&mut h, "Cancel");
+    assert!(h.state().open_path.is_none());
+
+    // Quick-find pill in the toolbar opens the fuzzy file finder.
+    click(&mut h, "Find…");
+    assert!(h.state().finder.is_some());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().finder.is_none());
+
+    // Custom Environment dropdown switches between environments and None.
+    assert_eq!(h.state().workspace.selected_environment(), None);
+    click(&mut h, "Environment");
+    assert!(h.query_by_label("None").is_some());
+    assert!(h.query_by_label("dev").is_some());
+    assert!(h.query_by_label("prod").is_some());
+    click(&mut h, "dev");
+    assert_eq!(
+        h.state().workspace.selected_environment(),
+        Some(Path::new("env/dev.env"))
+    );
+    assert!(
+        h.query_by_label("prod").is_none(),
+        "env dropdown should close after selection"
+    );
+
+    click(&mut h, "Environment");
+    click(&mut h, "None");
+    assert_eq!(h.state().workspace.selected_environment(), None);
+
+    // Quick-save toolbar button saves dirty changes cleanly.
+    click(&mut h, "api.http");
+    h.event(egui::Event::Text("/v2".into()));
+    h.run_steps(3);
+    assert!(h.state().workspace.buffer().unwrap().is_dirty());
+    click(&mut h, "Save");
+    assert!(!h.state().workspace.buffer().unwrap().is_dirty());
+    assert!(
+        fs::read_to_string(dir.path().join("api.http"))
+            .unwrap()
+            .contains("/ping/v2")
     );
 }
