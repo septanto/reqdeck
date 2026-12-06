@@ -12,6 +12,7 @@ mod import_dialog;
 mod pins;
 mod response;
 mod theme;
+mod toolbar;
 
 fn main() -> eframe::Result {
     let workspace = std::env::args_os().nth(1).map(std::path::PathBuf::from);

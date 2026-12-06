@@ -335,6 +335,7 @@ paths:
     .unwrap();
 
     let mut h = harness(dir.path());
+    click(&mut h, "Main menu");
     click(&mut h, "Import…");
     assert!(h.state().import_dialog.is_some());
 
@@ -380,6 +381,7 @@ fn import_modal_collision_disables_import_and_escape_cancels() {
     .unwrap();
 
     let mut h = harness(dir.path());
+    click(&mut h, "Main menu");
     click(&mut h, "Import…");
     h.event(egui::Event::Text(spec_path.display().to_string()));
     h.run_steps(2);
@@ -1854,5 +1856,132 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     assert!(
         restored_rect.height() <= 22.0,
         "disabling word wrap should restore single-line height: {restored_rect:?}"
+    );
+}
+
+#[test]
+fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
+    let dir = workspace(&[
+        ("api.http", "### Ping\nGET https://example.test/ping\n"),
+        ("env/dev.env", "baseUrl=https://dev.test\n"),
+        ("env/prod.env", "baseUrl=https://prod.test\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // All primary toolbar items share a crisp 26px height and sit left-to-right without overlap.
+    let menu_rect = h.get_by_label("Main menu").rect();
+    let sidebar_rect = h.get_by_label("Toggle sidebar").rect();
+    let find_rect = h.get_by_label("Find…").rect();
+    let save_rect = h.get_by_label("Save").rect();
+    let env_rect = h.get_by_label("Environment").rect();
+    let send_rect = h.get_by_label("Send").rect();
+    let root = h.state().workspace.root().unwrap().display().to_string();
+    let chip_rect = h.get_by_label(&root).rect();
+    let theme_rect = h.get_by_label("Light").rect();
+    for (name, rect) in [
+        ("Main menu", menu_rect),
+        ("Toggle sidebar", sidebar_rect),
+        ("Find…", find_rect),
+        ("Save", save_rect),
+        ("Environment", env_rect),
+        ("Send", send_rect),
+        ("workspace chip", chip_rect),
+        ("Light", theme_rect),
+    ] {
+        assert!(
+            (rect.height() - 26.0).abs() <= 1.0,
+            "{name} should match the 26px toolbar grid: {rect:?}"
+        );
+    }
+    assert!(
+        menu_rect.max.x < sidebar_rect.min.x
+            && sidebar_rect.max.x < find_rect.min.x
+            && find_rect.max.x < save_rect.min.x
+            && save_rect.max.x < env_rect.min.x
+            && env_rect.max.x < send_rect.min.x
+            && send_rect.max.x < chip_rect.min.x
+            && chip_rect.max.x < theme_rect.min.x
+            && theme_rect.max.x <= 1000.0,
+        "toolbar items should lay out left-to-right inside 1000px: menu={menu_rect:?}, find={find_rect:?}, env={env_rect:?}, send={send_rect:?}, chip={chip_rect:?}, theme={theme_rect:?}"
+    );
+
+    // Main menu dropdown opens on click, shows grouped items + version footer, and toggles View actions.
+    click(&mut h, "Main menu");
+    assert!(h.query_by_label("Open folder…").is_some());
+    assert!(h.query_by_label("Open path…").is_some());
+    assert!(h.query_by_label("Import…").is_some());
+    assert!(h.query_by_label("Hide sidebar").is_some());
+    assert!(h.query_by_label("Vertical split").is_some());
+    assert!(h.query_by_label("Light theme").is_some());
+    assert!(
+        h.query_by_label(&format!("v{}", env!("CARGO_PKG_VERSION")))
+            .is_some()
+    );
+
+    // Clicking a menu item performs the action and closes the dropdown.
+    click(&mut h, "Hide sidebar");
+    assert!(!h.state().sidebar_open);
+    assert!(h.query_by_label("Open folder…").is_none());
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Show sidebar");
+    assert!(h.state().sidebar_open);
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Vertical split");
+    assert_eq!(h.state().split, SplitDirection::Vertical);
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Light theme");
+    assert!(!h.state().dark);
+    // Toolbar theme button updates to Dark and toggles back cleanly.
+    click(&mut h, "Dark");
+    assert!(h.state().dark);
+
+    // Open path… modal launches from the Main menu dropdown.
+    click(&mut h, "Main menu");
+    click(&mut h, "Open path…");
+    assert!(h.state().open_path.is_some());
+    click(&mut h, "Cancel");
+    assert!(h.state().open_path.is_none());
+
+    // Quick-find pill in the toolbar opens the fuzzy file finder.
+    click(&mut h, "Find…");
+    assert!(h.state().finder.is_some());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().finder.is_none());
+
+    // Custom Environment dropdown switches between environments and None.
+    assert_eq!(h.state().workspace.selected_environment(), None);
+    click(&mut h, "Environment");
+    assert!(h.query_by_label("None").is_some());
+    assert!(h.query_by_label("dev").is_some());
+    assert!(h.query_by_label("prod").is_some());
+    click(&mut h, "dev");
+    assert_eq!(
+        h.state().workspace.selected_environment(),
+        Some(Path::new("env/dev.env"))
+    );
+    assert!(
+        h.query_by_label("prod").is_none(),
+        "env dropdown should close after selection"
+    );
+
+    click(&mut h, "Environment");
+    click(&mut h, "None");
+    assert_eq!(h.state().workspace.selected_environment(), None);
+
+    // Quick-save toolbar button saves dirty changes cleanly.
+    click(&mut h, "api.http");
+    h.event(egui::Event::Text("/v2".into()));
+    h.run_steps(3);
+    assert!(h.state().workspace.buffer().unwrap().is_dirty());
+    click(&mut h, "Save");
+    assert!(!h.state().workspace.buffer().unwrap().is_dirty());
+    assert!(
+        fs::read_to_string(dir.path().join("api.http"))
+            .unwrap()
+            .contains("/ping/v2")
     );
 }
