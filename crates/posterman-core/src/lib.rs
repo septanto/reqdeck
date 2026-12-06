@@ -6,6 +6,7 @@ pub mod file_ops;
 pub mod finder;
 pub mod highlight;
 pub mod http;
+pub mod json_tree;
 pub mod openapi;
 pub mod parser;
 pub mod response;
