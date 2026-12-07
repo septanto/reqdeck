@@ -89,13 +89,7 @@ impl FileDialog {
             .show(ctx, |ui| {
                 ui.set_width(480.0_f32.min((ctx.content_rect().width() - 40.0).max(200.0)));
                 let p = crate::theme::Palette::of(ui.ctx());
-                ui.label(
-                    egui::RichText::new(title)
-                        .size(15.0)
-                        .strong()
-                        .color(if deleting { p.danger } else { p.text }),
-                );
-                ui.add_space(4.0);
+                crate::theme::modal_header(ui, title, deleting, &p);
                 if deleting {
                     ui.label(
                         egui::RichText::new(&self.inner.path)

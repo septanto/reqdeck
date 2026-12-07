@@ -11,6 +11,40 @@ use std::{
 const STATE_VERSION: u64 = 1;
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SplitPreference {
+    #[default]
+    Horizontal,
+    Vertical,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EditorModePreference {
+    #[default]
+    Cards,
+    Raw,
+}
+
+/// Basic user-level UI preferences persisted in `state.json`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UiPreferences {
+    pub dark: bool,
+    pub split: SplitPreference,
+    pub sidebar_open: bool,
+    pub editor_mode: EditorModePreference,
+}
+
+impl Default for UiPreferences {
+    fn default() -> Self {
+        Self {
+            dark: true,
+            split: SplitPreference::Horizontal,
+            sidebar_open: true,
+            editor_mode: EditorModePreference::Cards,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PinnedRequest {
     pub path: PathBuf,
@@ -111,17 +145,20 @@ pub fn default_storage_path() -> Option<PathBuf> {
 #[derive(Default)]
 struct DiskState {
     last_workspace: Option<PathBuf>,
+    ui: UiPreferences,
     workspaces: BTreeMap<String, Vec<PinnedRequest>>,
 }
 
-/// User-local persistent state: last opened workspace and per-workspace pinned requests.
+/// User-local persistent state: last opened workspace, UI preferences, and per-workspace pins.
 #[derive(Default)]
 pub struct StateStore {
     storage_path: Option<PathBuf>,
     last_workspace: Option<PathBuf>,
+    ui: UiPreferences,
     workspace_root: Option<PathBuf>,
     pins: Vec<PinnedRequest>,
     last_workspace_dirty: bool,
+    ui_dirty: bool,
     pins_dirty: bool,
     load_warning: Option<String>,
     /// Retained from `with_storage_path` so the immediate startup `open_workspace`
@@ -145,6 +182,7 @@ impl StateStore {
             match load_disk_state(&path) {
                 Ok(LoadOutcome::Loaded(disk)) => {
                     store.last_workspace = disk.last_workspace.clone();
+                    store.ui = disk.ui;
                     store.initial_disk = Some(disk);
                 }
                 Ok(LoadOutcome::Missing) => {
@@ -174,6 +212,20 @@ impl StateStore {
 
     pub fn last_workspace(&self) -> Option<&Path> {
         self.last_workspace.as_deref()
+    }
+
+    pub fn ui_preferences(&self) -> UiPreferences {
+        self.ui
+    }
+
+    pub fn set_ui_preferences(&mut self, prefs: UiPreferences) -> bool {
+        if self.ui != prefs {
+            self.ui = prefs;
+            self.ui_dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn pins(&self) -> &[PinnedRequest] {
@@ -431,11 +483,12 @@ impl StateStore {
     }
 
     fn flush_with_disk(&mut self, preloaded: Option<DiskState>) -> Result<()> {
-        if !self.last_workspace_dirty && !self.pins_dirty {
+        if !self.last_workspace_dirty && !self.ui_dirty && !self.pins_dirty {
             return Ok(());
         }
         let Some(storage) = &self.storage_path else {
             self.last_workspace_dirty = false;
+            self.ui_dirty = false;
             self.pins_dirty = false;
             return Ok(());
         };
@@ -449,6 +502,9 @@ impl StateStore {
         if self.last_workspace_dirty {
             disk.last_workspace = self.last_workspace.clone();
         }
+        if self.ui_dirty {
+            disk.ui = self.ui;
+        }
         if self.pins_dirty
             && let Some(root) = &self.workspace_root
         {
@@ -461,6 +517,7 @@ impl StateStore {
         }
         save_disk_state(storage, &disk)?;
         self.last_workspace_dirty = false;
+        self.ui_dirty = false;
         self.pins_dirty = false;
         Ok(())
     }
@@ -599,6 +656,30 @@ fn load_disk_state(path: &Path) -> Result<LoadOutcome> {
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
+    let mut ui = UiPreferences::default();
+    if let Some(ui_obj) = obj.get("ui").and_then(Value::as_object) {
+        if let Some(dark) = ui_obj.get("dark").and_then(Value::as_bool) {
+            ui.dark = dark;
+        }
+        if let Some(split) = ui_obj.get("split").and_then(Value::as_str) {
+            match split {
+                "horizontal" => ui.split = SplitPreference::Horizontal,
+                "vertical" => ui.split = SplitPreference::Vertical,
+                _ => {}
+            }
+        }
+        if let Some(sidebar_open) = ui_obj.get("sidebar_open").and_then(Value::as_bool) {
+            ui.sidebar_open = sidebar_open;
+        }
+        if let Some(mode) = ui_obj.get("editor_mode").and_then(Value::as_str) {
+            match mode {
+                "cards" => ui.editor_mode = EditorModePreference::Cards,
+                "raw" => ui.editor_mode = EditorModePreference::Raw,
+                _ => {}
+            }
+        }
+    }
+
     let mut workspaces = BTreeMap::new();
     if let Some(ws_map) = obj.get("workspaces").and_then(Value::as_object) {
         for (ws_key, ws_val) in ws_map {
@@ -627,6 +708,7 @@ fn load_disk_state(path: &Path) -> Result<LoadOutcome> {
 
     Ok(LoadOutcome::Loaded(DiskState {
         last_workspace,
+        ui,
         workspaces,
     }))
 }
@@ -701,6 +783,21 @@ fn save_disk_state(path: &Path, state: &DiskState) -> Result<()> {
             Value::String(last.to_string_lossy().into_owned()),
         );
     }
+    root.insert(
+        "ui".into(),
+        json!({
+            "dark": state.ui.dark,
+            "split": match state.ui.split {
+                SplitPreference::Horizontal => "horizontal",
+                SplitPreference::Vertical => "vertical",
+            },
+            "sidebar_open": state.ui.sidebar_open,
+            "editor_mode": match state.ui.editor_mode {
+                EditorModePreference::Cards => "cards",
+                EditorModePreference::Raw => "raw",
+            },
+        }),
+    );
     root.insert("workspaces".into(), Value::Object(workspaces));
 
     let bytes = serde_json::to_vec_pretty(&Value::Object(root))
@@ -984,5 +1081,29 @@ mod tests {
         let ws = Path::new("/tmp/ws-v1");
         assert!(store.open_workspace(ws).is_err());
         assert_eq!(fs::read_to_string(&storage).unwrap(), future_json);
+    }
+
+    #[test]
+    fn round_trips_ui_preferences_and_defaults_when_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("state.json");
+
+        // Legacy v1 state file without "ui" loads defaults cleanly.
+        fs::write(&storage, r#"{"version":1,"workspaces":{}}"#).unwrap();
+        let mut store = StateStore::with_storage_path(Some(storage.clone()));
+        assert_eq!(store.ui_preferences(), UiPreferences::default());
+
+        let custom = UiPreferences {
+            dark: false,
+            split: SplitPreference::Vertical,
+            sidebar_open: false,
+            editor_mode: EditorModePreference::Raw,
+        };
+        assert!(store.set_ui_preferences(custom));
+        assert!(!store.set_ui_preferences(custom));
+        store.flush().unwrap();
+
+        let reloaded = StateStore::with_storage_path(Some(storage));
+        assert_eq!(reloaded.ui_preferences(), custom);
     }
 }

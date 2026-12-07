@@ -318,12 +318,13 @@ pub fn show_panel(
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = ROW_GAP;
                 if !ctx.has_workspace {
+                    let open_hint = format!("Open a folder with {}.", theme::shortcut_label("O"));
                     show_empty_state(
                         ui,
                         &p,
                         icons::FOLDER_PLUS,
                         "No workspace open",
-                        "Open a folder with Ctrl+O.",
+                        &open_hint,
                         "Open workspace",
                         || action = Some(ExplorerUiAction::OpenWorkspace),
                     );
@@ -484,13 +485,19 @@ fn show_folder_row(
         egui::pos2(rect.right() - 12.0, rect.center().y),
         Vec2::splat(18.0),
     );
-    let hovered = response.hovered();
-    let pointer_on_plus = response
-        .hover_pos()
-        .is_some_and(|pos| plus_rect.contains(pos));
+    let plus_id = ui.make_persistent_id(("folder_plus", &row.path));
+    let plus_resp = ui.interact(plus_rect, plus_id, Sense::click());
+    let plus_label = format!("New file in {name}…");
+    plus_resp.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &plus_label)
+    });
+
+    let plus_hovered = plus_resp.hovered();
+    let row_hovered = response.hovered() || plus_hovered || plus_resp.has_focus();
 
     let painter = ui.painter();
-    theme::paint_sidebar_row_bg(painter, rect, false, hovered, p);
+    theme::paint_sidebar_row_bg(painter, rect, false, row_hovered, p);
+    theme::paint_focus_ring(painter, rect, CornerRadius::same(6), &response, p);
     paint_indent_guides(painter, rect, depth, p);
 
     let mut x = rect.left() + 6.0 + (depth as f32) * INDENT;
@@ -535,8 +542,8 @@ fn show_folder_row(
     );
     x += ICON_SLOT + 5.0;
 
-    // Truncated folder name (reserving space for hover `+` button when hovered)
-    let right_reserve = if hovered { 24.0 } else { 6.0 };
+    // Truncated folder name (constant right reserve so text never jumps on hover).
+    let right_reserve = 24.0;
     let max_text_w = (rect.right() - right_reserve - x).max(0.0);
     let name_font = FontId::proportional(13.0);
     let name_galley = theme::galley_truncated(ui, name, max_text_w, &name_font, p.text);
@@ -546,17 +553,22 @@ fn show_folder_row(
         p.text,
     );
 
-    // Subtle hover-revealed quick `+` new file icon on the right edge of the folder row
-    if hovered {
-        if pointer_on_plus {
+    // Subtle hover/focus-revealed quick `+` new file icon on the right edge of the folder row.
+    if row_hovered {
+        if plus_hovered {
             painter.rect_filled(
                 plus_rect,
                 CornerRadius::same(4),
                 p.tint(p.text, if p.dark { 26 } else { 18 }),
             );
         }
+        theme::paint_focus_ring(painter, plus_rect, CornerRadius::same(4), &plus_resp, p);
         let plus_font = icons::font(ui.ctx(), 12.0);
-        let plus_color = if pointer_on_plus { p.text } else { p.weak };
+        let plus_color = if plus_hovered || plus_resp.has_focus() {
+            p.text
+        } else {
+            p.weak
+        };
         paint_centered_glyph(
             ui,
             painter,
@@ -570,22 +582,14 @@ fn show_folder_row(
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
 
-    if response.clicked() {
-        let clicked_plus = response
-            .interact_pointer_pos()
-            .is_some_and(|pos| plus_rect.contains(pos));
-        if clicked_plus {
-            action = Some(Action::Create(row.path.clone()));
-        } else if !force_expanded {
-            toggled = true;
-        }
+    if plus_resp.clicked() {
+        action = Some(Action::Create(row.path.clone()));
+    } else if response.clicked() && !force_expanded {
+        toggled = true;
     }
 
-    let response = if pointer_on_plus {
-        response.on_hover_text(format!("New file in {name}…"))
-    } else {
-        response.on_hover_text(row.path.display().to_string())
-    };
+    let _ = plus_resp.on_hover_text(&plus_label);
+    let response = response.on_hover_text(row.path.display().to_string());
 
     response.context_menu(|ui| {
         if ui.button("New file here…").clicked() {
@@ -632,6 +636,7 @@ fn show_file_row(
 
     let painter = ui.painter();
     theme::paint_sidebar_row_bg(painter, rect, is_selected, hovered, p);
+    theme::paint_focus_ring(painter, rect, CornerRadius::same(6), &response, p);
     paint_indent_guides(painter, rect, depth, p);
 
     let mut x = rect.left() + 6.0 + (depth as f32) * INDENT + CHEVRON_SLOT + 2.0;

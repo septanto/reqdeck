@@ -23,11 +23,27 @@ pub struct ResponseState {
 
 impl ResponseState {
     pub fn begin(&mut self, origin: String) {
-        *self = Self {
-            origin,
-            pending: true,
-            ..Default::default()
-        };
+        self.origin = origin;
+        self.pending = true;
+        self.response = None;
+        self.cached_as = None;
+        self.error = None;
+        self.body_text.clear();
+        self.binary = false;
+    }
+
+    /// Record a local pre-send validation/preparation error without wiping a previous response
+    /// or resetting the user's selected tab / raw-view preference.
+    pub fn set_pre_send_error(&mut self, origin: String, error: String) {
+        self.pending = false;
+        if self.response.is_none() {
+            self.origin = origin;
+        }
+        self.error = Some(error);
+    }
+
+    pub fn dismiss_error(&mut self) {
+        self.error = None;
     }
 
     pub fn finish(&mut self, result: anyhow::Result<HttpResponse>) {
@@ -226,5 +242,46 @@ mod tests {
         assert!(pretty_json_limited(br#"{"a":[1,2,3]}"#, 10).is_none());
         let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
         assert!(pretty_json(deep.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn begin_preserves_tab_and_raw_and_pre_send_error_keeps_previous_response() {
+        let mut state = ResponseState::default();
+        state.begin("first".into());
+        state.finish(Ok(HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            url: "http://localhost/ok".into(),
+            elapsed: std::time::Duration::ZERO,
+            headers: vec![("x-ok".into(), "1".into())],
+            body: br#"{"ok":true}"#.to_vec(),
+            pretty_json: pretty_json(br#"{"ok":true}"#),
+            json_tree: None,
+        }));
+        state.tab = ResponseTab::Headers;
+        state.raw = true;
+
+        // Pre-send error preserves previous response, origin, tab, and raw.
+        state.set_pre_send_error("second".into(), "Missing variable: foo".into());
+        assert!(!state.pending);
+        assert_eq!(state.error.as_deref(), Some("Missing variable: foo"));
+        assert_eq!(state.origin, "first");
+        assert!(state.response.is_some());
+        assert_eq!(state.tab, ResponseTab::Headers);
+        assert!(state.raw);
+
+        // Dismiss clears only the error.
+        state.dismiss_error();
+        assert!(state.error.is_none());
+        assert!(state.response.is_some());
+
+        // Real send clears old response & error, but preserves tab and raw.
+        state.begin("second".into());
+        assert!(state.pending);
+        assert!(state.response.is_none());
+        assert!(state.error.is_none());
+        assert_eq!(state.origin, "second");
+        assert_eq!(state.tab, ResponseTab::Headers);
+        assert!(state.raw);
     }
 }

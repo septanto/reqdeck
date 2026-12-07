@@ -16,7 +16,7 @@ use posterman_core::{
     explorer,
     http::{self, HttpResponse},
     parser,
-    state::StateStore,
+    state::{EditorModePreference, SplitPreference, StateStore, UiPreferences},
     workspace::Workspace,
 };
 use std::{
@@ -72,7 +72,6 @@ pub struct PostermanApp {
     http_worker: Option<InFlightRequest>,
     sending_block: Option<(PathBuf, usize)>,
     response: ResponseView,
-    show_cached: bool,
     finder: Option<FileFinder>,
     file_dialog: Option<FileDialog>,
     import_dialog: Option<ImportDialog>,
@@ -99,13 +98,23 @@ impl PostermanApp {
     ) -> Self {
         let mut state = StateStore::with_storage_path(storage_path);
         let load_warning = state.take_load_warning();
+        let prefs = state.ui_preferences();
+        let mut cards = CardViewState::default();
+        cards.mode = match prefs.editor_mode {
+            EditorModePreference::Cards => EditorViewMode::Cards,
+            EditorModePreference::Raw => EditorViewMode::Raw,
+        };
+        let split = match prefs.split {
+            SplitPreference::Horizontal => SplitDirection::Horizontal,
+            SplitPreference::Vertical => SplitDirection::Vertical,
+        };
         let mut app = Self {
             workspace: Workspace::default(),
             state,
             highlight: HighlightCache::default(),
-            cards: CardViewState::default(),
+            cards,
             explorer_ui: ExplorerState::default(),
-            sidebar_open: true,
+            sidebar_open: prefs.sidebar_open,
             error: None,
             status: "Open a workspace to get started".into(),
             folder_picker: None,
@@ -117,13 +126,12 @@ impl PostermanApp {
             http_worker: None,
             sending_block: None,
             response: ResponseView::default(),
-            show_cached: false,
             finder: None,
             file_dialog: None,
             import_dialog: None,
-            dark: true,
+            dark: prefs.dark,
             styled: false,
-            split: SplitDirection::default(),
+            split,
             doc_cache: None,
             known_vars_cache: None,
             known_vars_seq: 0,
@@ -159,6 +167,24 @@ impl PostermanApp {
             && self.error.is_none()
         {
             self.error = Some(format!("Could not save state: {error:#}"));
+        }
+    }
+
+    fn persist_ui_preferences(&mut self) {
+        let prefs = UiPreferences {
+            dark: self.dark,
+            split: match self.split {
+                SplitDirection::Horizontal => SplitPreference::Horizontal,
+                SplitDirection::Vertical => SplitPreference::Vertical,
+            },
+            sidebar_open: self.sidebar_open,
+            editor_mode: match self.cards.mode {
+                EditorViewMode::Cards => EditorModePreference::Cards,
+                EditorViewMode::Raw => EditorModePreference::Raw,
+            },
+        };
+        if self.state.set_ui_preferences(prefs) {
+            self.flush_state();
         }
     }
 
@@ -295,7 +321,6 @@ impl PostermanApp {
         self.doc_cache = None;
         self.known_vars_cache = None;
         self.pending_raw_jump = None;
-        self.show_cached = false;
         self.finder = None;
         self.file_dialog = None;
         self.import_dialog = None;
@@ -673,13 +698,12 @@ impl PostermanApp {
             _ => "No selected request".into(),
         };
         let buffer_path = self.workspace.buffer().map(|buffer| buffer.path.clone());
-        self.response.begin(origin.clone());
         let prepared = match block_index {
             Some(index) => self.workspace.prepare_request_by_index(index),
             None => self.workspace.prepare_request(),
         };
         match prepared.and_then(|prepared| {
-            self.response.origin = format!(
+            let full_origin = format!(
                 "{origin} · {} · {} · env: {}",
                 prepared.name,
                 prepared.request.method,
@@ -688,23 +712,28 @@ impl PostermanApp {
             let repaint_ctx = ctx.clone();
             let receiver =
                 http::spawn_resolved(prepared.request, move || repaint_ctx.request_repaint())?;
-            Ok(InFlightRequest {
-                receiver,
-                workspace_root: prepared.workspace_root,
-                selected_environment: prepared.selected_environment,
-                file_path: prepared.file_path,
-                request_id: prepared.request_id,
-            })
+            Ok((
+                full_origin,
+                InFlightRequest {
+                    receiver,
+                    workspace_root: prepared.workspace_root,
+                    selected_environment: prepared.selected_environment,
+                    file_path: prepared.file_path,
+                    request_id: prepared.request_id,
+                },
+            ))
         }) {
-            Ok(in_flight) => {
+            Ok((full_origin, in_flight)) => {
+                self.response.begin(full_origin);
                 self.http_worker = Some(in_flight);
                 self.sending_block = block_index.zip(buffer_path).map(|(idx, path)| (path, idx));
                 self.error = None;
                 self.status = "Sending request…".into();
             }
             Err(error) => {
-                self.error = Some(format!("{error:#}"));
-                self.response.finish(Err(error));
+                let message = format!("{error:#}");
+                self.error = Some(message.clone());
+                self.response.set_pre_send_error(origin, message);
                 self.status = "Request not sent".into();
             }
         }
@@ -763,13 +792,13 @@ impl PostermanApp {
             || self.open_path.is_some()
             || self.close_failed;
         if !other_modal
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::P))
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::P))
         {
             self.toggle_finder();
         }
         let modal_open = self.finder.is_some() || other_modal;
         let mut send_requested = !modal_open
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::Enter));
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         if ctx.input(|input| input.viewport().close_requested()) && !self.discard_on_exit {
             self.reconcile_active_buffer();
             if let Err(error) = self.workspace.save() {
@@ -783,25 +812,28 @@ impl PostermanApp {
         }
 
         if !modal_open
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::S))
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
         {
             self.save();
         }
         if !modal_open
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::O))
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::O))
         {
             self.pick_folder(&ctx);
         }
         if !modal_open
-            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::B))
+            && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::B))
         {
             self.sidebar_open = !self.sidebar_open;
+            self.persist_ui_preferences();
         }
 
-        let cached_count = self.workspace.cached_responses().len();
-        if cached_count == 0 {
-            self.show_cached = false;
-        }
+        let cached_entries: Vec<(PathBuf, String, u16)> = self
+            .workspace
+            .cached_responses()
+            .iter()
+            .map(|(path, id, response)| (path.to_path_buf(), id.to_owned(), response.status))
+            .collect();
         let can_send = self.http_worker.is_none()
             && self.workspace.buffer().is_some_and(|buffer| {
                 buffer
@@ -809,14 +841,15 @@ impl PostermanApp {
                     .extension()
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("http"))
             });
+        let send_shortcut = crate::theme::shortcut_label("Enter");
         let send_tooltip = if self.cards.mode == EditorViewMode::Cards
             && self.workspace.buffer().is_some_and(|buffer| {
                 buffer.syntax_kind() == SyntaxKind::Http
                     && !self.cards.is_raw_fallback(&buffer.path)
             }) {
-            "Send active request · Ctrl+Enter · saves first"
+            format!("Send active request · {send_shortcut} · saves first")
         } else {
-            "Send request under cursor · Ctrl+Enter · saves first"
+            format!("Send request under cursor · {send_shortcut} · saves first")
         };
         let buffer_dirty = self
             .workspace
@@ -839,9 +872,8 @@ impl PostermanApp {
                     buffer_dirty,
                     folder_picker_busy: self.folder_picker.is_some(),
                     can_send,
-                    send_tooltip,
-                    cached_count,
-                    show_cached: self.show_cached,
+                    send_tooltip: &send_tooltip,
+                    cached_entries: &cached_entries,
                     sidebar_open: self.sidebar_open,
                     dark: self.dark,
                     split: self.split,
@@ -862,21 +894,23 @@ impl PostermanApp {
                 ToolbarAction::Save => self.save(),
                 ToolbarAction::ToggleFinder => self.toggle_finder(),
                 ToolbarAction::Import => self.import_dialog = Some(ImportDialog::new()),
-                ToolbarAction::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+                ToolbarAction::ToggleSidebar => {
+                    self.sidebar_open = !self.sidebar_open;
+                    self.persist_ui_preferences();
+                }
                 ToolbarAction::ToggleTheme => {
                     self.dark = !self.dark;
                     crate::theme::apply(&ctx, self.dark);
+                    self.persist_ui_preferences();
                 }
                 ToolbarAction::SetSplit(split) => {
                     self.split = split;
+                    self.persist_ui_preferences();
                     ctx.request_repaint();
                 }
                 ToolbarAction::SelectEnvironment(selected_environment) => {
                     let had_cache = !self.workspace.cached_responses().is_empty();
                     let result = self.workspace.set_environment(selected_environment);
-                    if result.is_ok() {
-                        self.show_cached = false;
-                    }
                     self.report(
                         result,
                         if had_cache {
@@ -886,7 +920,16 @@ impl PostermanApp {
                         },
                     );
                 }
-                ToolbarAction::ToggleCached => self.show_cached = !self.show_cached,
+                ToolbarAction::RemoveCached(path, id) => {
+                    self.workspace.remove_cached_response(&path, &id);
+                    self.status = format!("Removed cached @{id}");
+                    ctx.request_repaint();
+                }
+                ToolbarAction::ClearAllCached => {
+                    self.workspace.clear_cached_responses();
+                    self.status = "Cached responses cleared".into();
+                    ctx.request_repaint();
+                }
                 ToolbarAction::Send => send_requested = true,
                 ToolbarAction::CopyWorkspacePath(root) => {
                     ctx.copy_text(root.display().to_string());
@@ -992,6 +1035,7 @@ impl PostermanApp {
             }
         }
 
+        let split_before = self.split;
         match self.split {
             SplitDirection::Horizontal => {
                 let max_height = (ui.available_height() - 120.0).max(100.0);
@@ -1026,6 +1070,9 @@ impl PostermanApp {
                     });
             }
         }
+        if self.split != split_before {
+            self.persist_ui_preferences();
+        }
 
         let root = self.workspace.root().map(Path::to_path_buf);
         let selected_env = self.workspace.selected_environment().map(Path::to_path_buf);
@@ -1039,6 +1086,7 @@ impl PostermanApp {
         let mut card_send_index: Option<usize> = None;
         let mut pin_toggled: Option<bool> = None;
         let mut pin_renamed = false;
+        let mut mode_changed = false;
         let cached_doc = if self.cards.mode == EditorViewMode::Cards {
             self.ensure_reconciled_document()
         } else {
@@ -1088,6 +1136,7 @@ impl PostermanApp {
                                     self.cards.mode = EditorViewMode::Raw;
                                 }
                                 if (raw_clicked || cards_clicked) && self.cards.mode != prev_mode {
+                                    mode_changed = true;
                                     if self.cards.mode == EditorViewMode::Raw
                                         && let Some(index) = self
                                             .cards
@@ -1314,9 +1363,15 @@ impl PostermanApp {
                         );
                         ui.add_space(14.0);
                         ui.label(
-                            egui::RichText::new("Ctrl+O: open folder    Ctrl+P: find file    Ctrl+S: save    Ctrl+Enter: send request")
-                                .small()
-                                .color(p.weak),
+                            egui::RichText::new(format!(
+                                "{}: open folder    {}: find file    {}: save    {}: send request",
+                                crate::theme::shortcut_label("O"),
+                                crate::theme::shortcut_label("P"),
+                                crate::theme::shortcut_label("S"),
+                                crate::theme::shortcut_label("Enter"),
+                            ))
+                            .small()
+                            .color(p.weak),
                         );
                         ui.label(
                             egui::RichText::new("Changes are saved when switching files, switching workspaces, or closing the window.")
@@ -1327,6 +1382,9 @@ impl PostermanApp {
                 }
             });
         self.workspace.set_cursor_index(cursor_index);
+        if mode_changed {
+            self.persist_ui_preferences();
+        }
         if let Some(pinned) = pin_toggled {
             self.status = if pinned {
                 "Request pinned"
@@ -1363,18 +1421,22 @@ impl PostermanApp {
             let mut open = false;
             let mut cancel =
                 ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-            egui::Window::new("Open workspace path")
-                .collapsible(false)
-                .resizable(false)
+            let modal = egui::Modal::new(egui::Id::new("open_workspace_path"))
                 .frame(crate::theme::modal_frame(&p))
                 .show(&ctx, |ui| {
+                    ui.set_width(480.0_f32.min((ctx.content_rect().width() - 40.0).max(200.0)));
+                    crate::theme::modal_header(ui, "Open workspace path", false, &p);
                     ui.label(
                         egui::RichText::new(
                             "Enter a folder path (absolute, or relative to the launch directory).",
                         )
                         .color(p.weak),
                     );
-                    let response = ui.add(egui::TextEdit::singleline(path).desired_width(480.0));
+                    let response = ui.add(
+                        egui::TextEdit::singleline(path)
+                            .id_salt("open_workspace_path_input")
+                            .desired_width(f32::INFINITY),
+                    );
                     if !response.has_focus() && ctx.memory(|memory| memory.focused().is_none()) {
                         response.request_focus();
                     }
@@ -1386,6 +1448,9 @@ impl PostermanApp {
                         cancel |= ui.button("Cancel").clicked();
                     });
                 });
+            if modal.should_close() {
+                cancel = true;
+            }
             if open {
                 let path = PathBuf::from(path.as_str());
                 let result = if path.as_os_str().is_empty() {
@@ -1403,11 +1468,11 @@ impl PostermanApp {
         }
 
         if self.close_failed {
-            egui::Window::new("Could not save before closing")
-                .collapsible(false)
-                .resizable(false)
+            let modal = egui::Modal::new(egui::Id::new("close_save_failed"))
                 .frame(crate::theme::modal_frame(&p))
                 .show(&ctx, |ui| {
+                    ui.set_width(440.0_f32.min((ctx.content_rect().width() - 40.0).max(200.0)));
+                    crate::theme::modal_header(ui, "Could not save before closing", true, &p);
                     ui.label(
                         egui::RichText::new(
                             "Your edits are still in the buffer. Keep editing to recover them,",
@@ -1438,82 +1503,8 @@ impl PostermanApp {
                         }
                     });
                 });
-        }
-        if self.show_cached && !self.workspace.cached_responses().is_empty() && !modal_open {
-            let mut close = ui.input(|input| input.key_pressed(egui::Key::Escape));
-            let mut clear_all = false;
-            let mut remove_entry: Option<(PathBuf, String)> = None;
-            let entries: Vec<(PathBuf, String, u16)> = self
-                .workspace
-                .cached_responses()
-                .iter()
-                .map(|(path, id, response)| (path.to_path_buf(), id.to_owned(), response.status))
-                .collect();
-            egui::Window::new("Cached responses")
-                .collapsible(false)
-                .resizable(false)
-                .frame(crate::theme::modal_frame(&p))
-                .show(&ctx, |ui| {
-                    ui.label(
-                        egui::RichText::new(
-                            "In-memory responses from # @name requests (never saved to disk).",
-                        )
-                        .small()
-                        .color(p.weak),
-                    );
-                    ui.add_space(4.0);
-                    for (path, id, status) in &entries {
-                        ui.horizontal(|ui| {
-                            let color = crate::theme::status_color(*status, &p);
-                            crate::theme::pill(
-                                ui,
-                                status.to_string(),
-                                color,
-                                p.tint(color, if p.dark { 44 } else { 30 }),
-                            );
-                            let label = format!(
-                                "{}#{id}",
-                                posterman_core::response_ref::display_posix_path(path)
-                            );
-                            ui.label(egui::RichText::new(&label).monospace().color(p.text));
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .small_button("×")
-                                        .on_hover_text(format!("Remove cached @{id}"))
-                                        .clicked()
-                                    {
-                                        remove_entry = Some((path.clone(), id.clone()));
-                                    }
-                                },
-                            );
-                        });
-                    }
-                    ui.add_space(6.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(crate::theme::danger(&p, "Clear all")).clicked() {
-                            clear_all = true;
-                        }
-                        if ui.button("Close").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            if clear_all {
-                self.workspace.clear_cached_responses();
-                self.show_cached = false;
-                self.status = "Cached responses cleared".into();
-                ctx.request_repaint();
-            } else if let Some((path, id)) = remove_entry {
-                self.workspace.remove_cached_response(&path, &id);
-                if self.workspace.cached_responses().is_empty() {
-                    self.show_cached = false;
-                }
-                self.status = format!("Removed cached @{id}");
-                ctx.request_repaint();
-            } else if close {
-                self.show_cached = false;
+            if modal.should_close() {
+                self.close_failed = false;
             }
         }
         self.show_navigation_dialogs(&ctx);
@@ -1801,7 +1792,7 @@ mod tests {
                 physical_key: None,
                 pressed: true,
                 repeat: false,
-                modifiers: egui::Modifiers::CTRL,
+                modifiers: egui::Modifiers::COMMAND,
             }],
             ..Default::default()
         };

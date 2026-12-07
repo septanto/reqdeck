@@ -348,7 +348,7 @@ impl ImportDialog {
             .show(ctx, |ui| {
                 let width = 560.0_f32.min(ctx.content_rect().width() - 40.0).max(300.0);
                 ui.set_width(width);
-                crate::theme::section(ui, "Import OpenAPI specification");
+                crate::theme::modal_header(ui, "Import OpenAPI specification", false, &p);
                 ui.label(
                     egui::RichText::new(
                         "OpenAPI 3.0 / 3.1 (.yaml, .yml, or .json). Existing files are never overwritten.",

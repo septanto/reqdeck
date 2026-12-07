@@ -49,7 +49,7 @@ impl FileFinder {
             .frame(crate::theme::modal_frame(&p))
             .show(ctx, |ui| {
                 ui.set_width(520.0_f32.min((ctx.content_rect().width() - 40.0).max(200.0)));
-                crate::theme::section(ui, "Find file");
+                crate::theme::modal_header(ui, "Find file", false, &p);
                 let mut query = self.inner.query().to_owned();
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut query)
@@ -73,9 +73,10 @@ impl FileFinder {
                     ui.colored_label(p.danger, error);
                 }
                 ui.label(
-                    egui::RichText::new(
-                        "Up / Down select · Enter opens · Esc cancels · Ctrl+P toggles",
-                    )
+                    egui::RichText::new(format!(
+                        "Up / Down select · Enter opens · Esc cancels · {} toggles",
+                        crate::theme::shortcut_label("P")
+                    ))
                     .small()
                     .color(p.weak),
                 );

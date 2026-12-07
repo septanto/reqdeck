@@ -52,8 +52,10 @@ pub struct ResponseView {
     max_raw_line_chars: usize,
     raw_wrapped_heights: Option<WrappedHeightCache>,
     pub word_wrap: bool,
-    pub filter_open: bool,
-    pub filter_query: String,
+    pub body_filter_open: bool,
+    pub body_filter_query: String,
+    pub headers_filter_open: bool,
+    pub headers_filter_query: String,
     focus_filter: bool,
     copied_until: Option<f64>,
 }
@@ -93,10 +95,16 @@ impl ResponseView {
         self.raw_lines.clear();
         self.max_raw_line_chars = 0;
         self.raw_wrapped_heights = None;
-        self.filter_open = false;
-        self.filter_query.clear();
+        self.body_filter_open = false;
+        self.body_filter_query.clear();
+        self.headers_filter_open = false;
+        self.headers_filter_query.clear();
         self.focus_filter = false;
         self.copied_until = None;
+    }
+
+    pub fn set_pre_send_error(&mut self, origin: String, error: String) {
+        self.state.set_pre_send_error(origin, error);
     }
 
     pub fn finish(&mut self, result: anyhow::Result<HttpResponse>) {
@@ -122,16 +130,30 @@ impl ResponseView {
     }
 
     fn toggle_filter(&mut self) {
-        if self.filter_open {
-            self.filter_open = false;
-            if !self.filter_query.is_empty() {
-                self.filter_query.clear();
-                self.rows_dirty = true;
+        match self.state.tab {
+            ResponseTab::Body => {
+                if self.body_filter_open {
+                    self.body_filter_open = false;
+                    if !self.body_filter_query.is_empty() {
+                        self.body_filter_query.clear();
+                        self.rows_dirty = true;
+                    }
+                    self.focus_filter = false;
+                } else {
+                    self.body_filter_open = true;
+                    self.focus_filter = true;
+                }
             }
-            self.focus_filter = false;
-        } else {
-            self.filter_open = true;
-            self.focus_filter = true;
+            ResponseTab::Headers => {
+                if self.headers_filter_open {
+                    self.headers_filter_open = false;
+                    self.headers_filter_query.clear();
+                    self.focus_filter = false;
+                } else {
+                    self.headers_filter_open = true;
+                    self.focus_filter = true;
+                }
+            }
         }
     }
 
@@ -145,7 +167,7 @@ impl ResponseView {
             return;
         }
         if let Some(tree) = &self.json_tree {
-            self.visible_rows = tree.visible_rows(&self.collapsed, &self.filter_query);
+            self.visible_rows = tree.visible_rows(&self.collapsed, &self.body_filter_query);
             self.max_row_chars = self
                 .visible_rows
                 .iter()
@@ -201,8 +223,10 @@ impl ResponseView {
             });
         }
 
-        // 3. Error state.
-        if let Some(error) = self.state.error.clone() {
+        // 3. Full error card when there is no previous response to preserve.
+        if self.state.response.is_none()
+            && let Some(error) = self.state.error.clone()
+        {
             ui.add_space(4.0);
             let mut copy_err = false;
             theme::response_card_frame(&p).show(ui, |ui| {
@@ -305,9 +329,10 @@ impl ResponseView {
                                             .color(p.text),
                                     );
                                     ui.label(
-                                        egui::RichText::new(
-                                            "Place the cursor in a request and press Ctrl+Enter, or click Send.",
-                                        )
+                                        egui::RichText::new(format!(
+                                            "Place the cursor in a request and press {}, or click Send.",
+                                            theme::shortcut_label("Enter")
+                                        ))
                                         .small()
                                         .color(p.weak),
                                     );
@@ -317,6 +342,90 @@ impl ResponseView {
                     });
             });
             return;
+        }
+
+        // 4b. Non-destructive pre-send error banner above the preserved previous response.
+        if let Some(error) = self.state.error.clone() {
+            ui.add_space(4.0);
+            let mut dismiss = false;
+            let mut copy_err = false;
+            egui::Frame::new()
+                .fill(p.tint(p.danger, if p.dark { 26 } else { 18 }))
+                .corner_radius(6)
+                .stroke(Stroke::new(
+                    1.0,
+                    p.tint(p.danger, if p.dark { 110 } else { 90 }),
+                ))
+                .inner_margin(Margin::symmetric(8, 5))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            if theme::danger_icon_button(
+                                ui,
+                                icons::X,
+                                "Dismiss error",
+                                Vec2::splat(20.0),
+                                &p,
+                            )
+                            .on_hover_text("Dismiss error banner")
+                            .clicked()
+                            {
+                                dismiss = true;
+                            }
+                            let copy_icon = if copied_recently {
+                                icons::CHECK
+                            } else {
+                                icons::COPY
+                            };
+                            if theme::icon_button(
+                                ui,
+                                copy_icon,
+                                "Copy error",
+                                copied_recently,
+                                true,
+                                &p,
+                            )
+                            .on_hover_text(if copied_recently {
+                                "Copied!"
+                            } else {
+                                "Copy error message"
+                            })
+                            .clicked()
+                            {
+                                copy_err = true;
+                            }
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.label(
+                                        icons::rich(ui.ctx(), icons::ALERT_CIRCLE)
+                                            .size(13.0)
+                                            .color(p.danger),
+                                    );
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(error.as_str())
+                                                .small()
+                                                .color(p.danger),
+                                        )
+                                        .selectable(true)
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&error);
+                                },
+                            );
+                        });
+                    });
+                });
+            if copy_err {
+                self.copy_to_clipboard(ui.ctx(), error, now);
+            }
+            if dismiss {
+                self.state.dismiss_error();
+            }
         }
 
         // 5. Sub-toolbar: segmented Body | Headers toggle + Explorer-style icon actions.
@@ -337,8 +446,12 @@ impl ResponseView {
             self.copy_to_clipboard(ui.ctx(), text, now);
         }
 
-        // 6. Optional Explorer-style inline filter bar.
-        if self.filter_open && can_filter {
+        // 6. Optional Explorer-style inline filter bar (independent per tab).
+        let active_filter_open = match self.state.tab {
+            ResponseTab::Body => self.body_filter_open,
+            ResponseTab::Headers => self.headers_filter_open,
+        };
+        if active_filter_open && can_filter {
             ui.add_space(4.0);
             self.show_filter_bar(ui, &p, showing_foldable_json);
         }
@@ -593,7 +706,7 @@ impl ResponseView {
                         }
 
                         let filter_active =
-                            self.filter_open || !self.filter_query.trim().is_empty();
+                            self.body_filter_open || !self.body_filter_query.trim().is_empty();
                         if theme::icon_button(
                             ui,
                             icons::SEARCH,
@@ -610,7 +723,8 @@ impl ResponseView {
                     }
                 } else if self.state.tab == ResponseTab::Headers && header_count > 0 {
                     theme::vertical_hairline(ui, 14.0, p);
-                    let filter_active = self.filter_open || !self.filter_query.trim().is_empty();
+                    let filter_active =
+                        self.headers_filter_open || !self.headers_filter_query.trim().is_empty();
                     if theme::icon_button(
                         ui,
                         icons::SEARCH,
@@ -632,30 +746,43 @@ impl ResponseView {
     }
 
     fn show_filter_bar(&mut self, ui: &mut egui::Ui, p: &Palette, filtering_json: bool) {
-        let input_id = ui.make_persistent_id("response_filter_input");
+        let input_id = ui.make_persistent_id(("response_filter_input", filtering_json));
         let focused = ui.ctx().memory(|mem| mem.has_focus(input_id));
         let stroke_color = if focused { p.accent } else { p.border };
 
         // Compute match count for the subtle badge when query is non-empty.
-        let trimmed_query = self.filter_query.trim();
-        let match_count = if !trimmed_query.is_empty() {
-            if filtering_json {
+        let match_count = if filtering_json {
+            let trimmed = self.body_filter_query.trim();
+            if !trimmed.is_empty() {
                 self.ensure_visible_rows();
                 Some(self.visible_rows.iter().filter(|r| r.matched).count())
             } else {
+                None
+            }
+        } else {
+            let trimmed = self.headers_filter_query.trim();
+            if !trimmed.is_empty() {
                 self.state.response.as_ref().map(|r| {
                     r.headers
                         .iter()
                         .filter(|(k, v)| {
-                            contains_ascii_case_insensitive(k, trimmed_query)
-                                || contains_ascii_case_insensitive(v, trimmed_query)
+                            contains_ascii_case_insensitive(k, trimmed)
+                                || contains_ascii_case_insensitive(v, trimmed)
                         })
                         .count()
                 })
+            } else {
+                None
             }
-        } else {
-            None
         };
+
+        let badge_label = match_count.map(|count| {
+            if count == 1 {
+                "1 match".to_owned()
+            } else {
+                format!("{count} matches")
+            }
+        });
 
         let hint = if filtering_json {
             "Filter JSON keys or values…"
@@ -677,19 +804,27 @@ impl ResponseView {
                             .color(if focused { p.accent } else { p.weak }),
                     );
 
-                    let badge_reserve = if match_count.is_some() { 64.0 } else { 0.0 };
+                    let badge_reserve = badge_label
+                        .as_deref()
+                        .map_or(0.0, |label| theme::pill_size(ui, label).x + 6.0);
                     let clear_btn_width = 18.0;
                     let edit_width =
                         (ui.available_width() - badge_reserve - clear_btn_width - 8.0).max(40.0);
-                    let prev_query = self.filter_query.clone();
-                    let output = egui::TextEdit::singleline(&mut self.filter_query)
+                    let query = if filtering_json {
+                        &mut self.body_filter_query
+                    } else {
+                        &mut self.headers_filter_query
+                    };
+                    let prev_query = query.clone();
+                    let output = egui::TextEdit::singleline(query)
                         .id(input_id)
                         .frame(egui::Frame::NONE)
                         .hint_text(egui::RichText::new(hint).color(p.weak))
                         .desired_width(edit_width)
                         .show(ui);
 
-                    if self.filter_query != prev_query {
+                    let changed = *query != prev_query;
+                    if changed && filtering_json {
                         self.rows_dirty = true;
                     }
 
@@ -698,15 +833,11 @@ impl ResponseView {
                         self.focus_filter = false;
                     }
 
-                    if (output.response.has_focus() || output.response.lost_focus())
+                    let mut close_and_clear = (output.response.has_focus()
+                        || output.response.lost_focus())
                         && ui
                             .ctx()
-                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                    {
-                        self.filter_query.clear();
-                        self.filter_open = false;
-                        self.rows_dirty = true;
-                    }
+                            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -725,17 +856,10 @@ impl ResponseView {
                             )
                         });
                         if clear_resp.on_hover_text("Clear and close filter").clicked() {
-                            self.filter_query.clear();
-                            self.filter_open = false;
-                            self.rows_dirty = true;
+                            close_and_clear = true;
                         }
 
-                        if let Some(count) = match_count {
-                            let label = if count == 1 {
-                                "1 match".to_owned()
-                            } else {
-                                format!("{count} matches")
-                            };
+                        if let (Some(count), Some(label)) = (match_count, badge_label) {
                             let (fg, bg) = if count > 0 {
                                 (p.accent, p.tint(p.accent, if p.dark { 36 } else { 22 }))
                             } else {
@@ -744,6 +868,17 @@ impl ResponseView {
                             theme::pill(ui, label, fg, bg);
                         }
                     });
+
+                    if close_and_clear {
+                        if filtering_json {
+                            self.body_filter_query.clear();
+                            self.body_filter_open = false;
+                            self.rows_dirty = true;
+                        } else {
+                            self.headers_filter_query.clear();
+                            self.headers_filter_open = false;
+                        }
+                    }
                 });
             });
     }
@@ -971,7 +1106,7 @@ impl ResponseView {
         });
 
         if clear_filter_clicked {
-            self.filter_query.clear();
+            self.body_filter_query.clear();
             self.focus_filter = true;
             self.rows_dirty = true;
         }
@@ -1257,7 +1392,7 @@ impl ResponseView {
         if let Some(response) = &self.state.response {
             let url = response.url.as_str();
             let headers = response.headers.as_slice();
-            let query = self.filter_query.trim();
+            let query = self.headers_filter_query.trim();
             let filtered: Vec<&(String, String)> = if query.is_empty() {
                 headers.iter().collect()
             } else {
@@ -1415,78 +1550,94 @@ impl ResponseView {
                                     });
                                 });
 
-                                for (name, value) in filtered {
+                                for (row_idx, (name, value)) in filtered.into_iter().enumerate() {
                                     theme::hairline(ui, p);
                                     let row_bg_idx = ui.painter().add(egui::Shape::Noop);
                                     let row_h = ui.spacing().interact_size.y;
-                                    let row_resp = theme::table_row_frame().show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.allocate_ui_with_layout(
-                                                Vec2::new(name_w, row_h),
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    ui.set_width(name_w);
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(name)
-                                                                .monospace()
-                                                                .color(key_color),
-                                                        )
-                                                        .selectable(true)
-                                                        .truncate(),
-                                                    )
-                                                    .on_hover_text(name);
-                                                },
-                                            );
-
-                                            let (sep_rect, _) = ui.allocate_exact_size(
-                                                Vec2::new(sep_w, row_h),
-                                                Sense::hover(),
-                                            );
-                                            ui.painter().vline(
-                                                sep_rect.center().x,
-                                                sep_rect.y_range(),
-                                                Stroke::new(1.0, p.border),
-                                            );
-
-                                            ui.allocate_ui_with_layout(
-                                                Vec2::new(val_w, row_h),
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    ui.set_width(val_w);
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(value)
-                                                                .monospace()
-                                                                .color(p.text),
-                                                        )
-                                                        .selectable(true)
-                                                        .wrap(),
+                                    let mut sep_x = 0.0_f32;
+                                    let row_scope = ui.scope_builder(
+                                        egui::UiBuilder::new()
+                                            .id_salt(("resp_hdr_row", row_idx))
+                                            .sense(Sense::hover()),
+                                        |ui| {
+                                            theme::table_row_frame().show(ui, |ui| {
+                                                ui.horizontal(|ui| {
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(name_w, row_h),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.set_width(name_w);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(name)
+                                                                        .monospace()
+                                                                        .color(key_color),
+                                                                )
+                                                                .selectable(true)
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(name);
+                                                        },
                                                     );
-                                                },
-                                            );
 
-                                            if theme::icon_button(
-                                                ui,
-                                                icons::COPY,
-                                                &format!("Copy {name}"),
-                                                false,
-                                                true,
-                                                p,
-                                            )
-                                            .on_hover_text(format!("Copy {name} value"))
-                                            .clicked()
-                                            {
-                                                copy_text = Some(value.clone());
-                                            }
-                                        });
-                                    });
+                                                    let (sep_rect, _) = ui.allocate_exact_size(
+                                                        Vec2::new(sep_w, row_h),
+                                                        Sense::hover(),
+                                                    );
+                                                    sep_x = sep_rect.center().x;
 
-                                    if ui.rect_contains_pointer(row_resp.response.rect) {
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(val_w, row_h),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.set_width(val_w);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(value)
+                                                                        .monospace()
+                                                                        .color(p.text),
+                                                                )
+                                                                .selectable(true)
+                                                                .wrap(),
+                                                            );
+                                                        },
+                                                    );
+
+                                                    if theme::icon_button(
+                                                        ui,
+                                                        icons::COPY,
+                                                        &format!("Copy {name}"),
+                                                        false,
+                                                        true,
+                                                        p,
+                                                    )
+                                                    .on_hover_text(format!("Copy {name} value"))
+                                                    .clicked()
+                                                    {
+                                                        copy_text = Some(value.clone());
+                                                    }
+                                                });
+                                            });
+                                        },
+                                    );
+
+                                    let row_rect = row_scope.response.rect;
+                                    // Span the column divider across the full wrapped row height.
+                                    ui.painter().vline(
+                                        sep_x,
+                                        row_rect.y_range(),
+                                        Stroke::new(1.0, p.border),
+                                    );
+
+                                    if row_scope.response.hovered() {
                                         ui.painter().set(
                                             row_bg_idx,
                                             egui::Shape::rect_filled(
-                                                row_resp.response.rect,
+                                                row_rect,
                                                 CornerRadius::ZERO,
                                                 p.tint(p.text, if p.dark { 10 } else { 7 }),
                                             ),
@@ -1500,7 +1651,7 @@ impl ResponseView {
         }
 
         if clear_filter_clicked {
-            self.filter_query.clear();
+            self.headers_filter_query.clear();
             self.focus_filter = true;
         }
         if let Some(text) = copy_text {
@@ -1851,6 +2002,9 @@ fn show_json_row(
             CornerRadius::same(4),
             p.tint(p.text, if p.dark { 14 } else { 10 }),
         );
+    }
+    if is_container_open {
+        theme::paint_focus_ring(painter, rect, CornerRadius::same(4), &response, p);
     }
 
     // Align line number and chevron with the first visual line of the row.
