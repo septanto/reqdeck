@@ -134,8 +134,9 @@ impl ResponseView {
         }
     }
 
-    pub fn begin(&mut self, origin: String) {
-        self.state.begin(origin);
+    /// Drop every cache derived from the current [`ResponseState`]: fold/collapse state,
+    /// measured heights, raw line index, JSON tree, and both inline filters.
+    fn reset_derived_view(&mut self) {
         self.json_tree = None;
         self.collapsed.clear();
         self.visible_rows.clear();
@@ -154,19 +155,9 @@ impl ResponseView {
         self.copied_until = None;
     }
 
-    pub fn set_pre_send_error(&mut self, origin: String, error: String) {
-        self.state.set_pre_send_error(origin, error);
-    }
-
-    pub fn finish(&mut self, result: anyhow::Result<HttpResponse>) {
-        self.state.finish(result);
-        self.collapsed.clear();
-        self.visible_rows.clear();
-        self.max_row_chars = 0;
-        self.json_selection.clear();
-        self.wrapped_heights = None;
-        self.raw_wrapped_heights = None;
-        self.copied_until = None;
+    /// Rebuild the derived caches (raw line index, JSON tree, row dirty flag) from
+    /// [`ResponseState`].
+    fn derive_from_state(&mut self) {
         let (raw_lines, max_raw_line_chars) = raw::index_raw_lines(&self.state.body_text);
         self.raw_lines = raw_lines;
         self.max_raw_line_chars = max_raw_line_chars;
@@ -179,6 +170,39 @@ impl ResponseView {
             })
         });
         self.rows_dirty = self.json_tree.is_some();
+    }
+
+    pub fn begin(&mut self, origin: String) {
+        self.state.begin(origin);
+        self.reset_derived_view();
+    }
+
+    pub fn set_pre_send_error(&mut self, origin: String, error: String) {
+        self.state.set_pre_send_error(origin, error);
+    }
+
+    pub fn finish(&mut self, result: anyhow::Result<HttpResponse>) {
+        self.state.finish(result);
+        self.reset_derived_view();
+        self.derive_from_state();
+    }
+
+    /// Move the panel state out so it can be cached for the request it belongs to.
+    /// The panel is left empty; call [`ResponseView::load_state`] right after.
+    pub fn take_state(&mut self) -> ResponseState {
+        std::mem::take(&mut self.state)
+    }
+
+    /// Show a state captured earlier for another request. Only the response itself is
+    /// restored: the Body/Headers tab, raw toggle, filters, folding, and selection all
+    /// return to their defaults.
+    pub fn load_state(&mut self, state: ResponseState) {
+        self.state = state;
+        self.state.pending = false;
+        self.state.tab = ResponseTab::default();
+        self.state.raw = false;
+        self.reset_derived_view();
+        self.derive_from_state();
     }
 
     fn toggle_filter(&mut self) {

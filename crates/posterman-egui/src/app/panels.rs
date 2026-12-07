@@ -108,7 +108,13 @@ impl PostermanApp {
                 }
                 ToolbarAction::SelectEnvironment(selected_environment) => {
                     let had_cache = !self.workspace.cached_responses().is_empty();
+                    let previous = self.workspace.selected_environment().map(Path::to_path_buf);
                     let result = self.workspace.set_environment(selected_environment);
+                    if result.is_ok()
+                        && previous != self.workspace.selected_environment().map(Path::to_path_buf)
+                    {
+                        self.reset_response_panel();
+                    }
                     self.report(
                         result,
                         if had_cache {
