@@ -111,18 +111,58 @@ pub fn check_new_file_with_parents(root: &Path, relative: &Path) -> Result<()> {
 }
 
 /// Pre-flight check a batch of new files. Returns `(path, error_message)` for each invalid
-/// or colliding destination (including case-insensitive duplicates within the batch).
+/// or colliding destination (including case-insensitive duplicates and file-vs-folder
+/// prefix conflicts within the batch).
 pub fn validate_new_batch(root: &Path, paths: &[&Path]) -> Vec<(PathBuf, String)> {
     let mut errors = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
     for &relative in paths {
         let normalized = fs_safe::format_posix_path(relative).to_ascii_lowercase();
-        if !normalized.is_empty() && !seen.insert(normalized) {
-            errors.push((
-                relative.to_path_buf(),
-                format!("Duplicate destination path: {}", relative.display()),
-            ));
-            continue;
+        if !normalized.is_empty() {
+            if seen_files.contains(&normalized) {
+                errors.push((
+                    relative.to_path_buf(),
+                    format!("Duplicate destination path: {}", relative.display()),
+                ));
+                continue;
+            }
+            if seen_dirs.contains(&normalized) {
+                errors.push((
+                    relative.to_path_buf(),
+                    format!(
+                        "Destination path {} conflicts with a folder needed by another file in this batch",
+                        relative.display()
+                    ),
+                ));
+                continue;
+            }
+            let mut prefix_conflict = false;
+            let mut idx = 0;
+            while let Some(slash) = normalized[idx..].find('/') {
+                let prefix = &normalized[..idx + slash];
+                if seen_files.contains(prefix) {
+                    prefix_conflict = true;
+                    break;
+                }
+                idx += slash + 1;
+            }
+            if prefix_conflict {
+                errors.push((
+                    relative.to_path_buf(),
+                    format!(
+                        "Destination path {} conflicts with another file in this batch",
+                        relative.display()
+                    ),
+                ));
+                continue;
+            }
+            seen_files.insert(normalized.clone());
+            let mut idx = 0;
+            while let Some(slash) = normalized[idx..].find('/') {
+                seen_dirs.insert(normalized[..idx + slash].to_owned());
+                idx += slash + 1;
+            }
         }
         if let Err(err) = check_new_file_with_parents(root, relative) {
             errors.push((relative.to_path_buf(), format!("{err:#}")));
@@ -262,20 +302,12 @@ pub fn rename(root: &Path, ticket: &FileTicket, destination: &Path) -> Result<()
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn rename_noclobber(source: &Path, destination: &Path) -> Result<()> {
-    // Atomic and race-safe: std::fs::rename would overwrite an existing target.
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        source,
-        rustix::fs::CWD,
-        destination,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )?;
-    Ok(())
+    rename_noclobber_atomic(source, destination)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn rename_noclobber(source: &Path, destination: &Path) -> Result<()> {
     // Portable no-clobber fallback on filesystems supporting hard links.
     fs::hard_link(source, destination)?;
@@ -460,8 +492,19 @@ pub fn delete_dir(root: &Path, ticket: &DirTicket) -> Result<()> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn rename_dir_noclobber(source: &Path, destination: &Path) -> Result<()> {
+    rename_noclobber_atomic(source, destination)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_dir_noclobber(_source: &Path, _destination: &Path) -> Result<()> {
+    bail!("Folder rename is only supported on Linux, macOS, and Windows");
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noclobber_atomic(source: &Path, destination: &Path) -> Result<()> {
+    // Atomic and race-safe: std::fs::rename would overwrite an existing target.
     rustix::fs::renameat_with(
         rustix::fs::CWD,
         source,
@@ -472,8 +515,36 @@ fn rename_dir_noclobber(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn rename_noclobber_atomic(source: &Path, destination: &Path) -> Result<()> {
+    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+    // Constants from macOS <sys/fcntl.h> and <stdio.h>.
+    const AT_FDCWD: c_int = -2;
+    const RENAME_EXCL: c_uint = 0x0000_0004;
+    unsafe extern "C" {
+        fn renameatx_np(
+            fromfd: c_int,
+            from: *const c_char,
+            tofd: c_int,
+            to: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+    let src = CString::new(source.as_os_str().as_bytes())
+        .context("Source path contains an interior NUL byte")?;
+    let dst = CString::new(destination.as_os_str().as_bytes())
+        .context("Destination path contains an interior NUL byte")?;
+    let rc = unsafe { renameatx_np(AT_FDCWD, src.as_ptr(), AT_FDCWD, dst.as_ptr(), RENAME_EXCL) };
+    if rc != 0 {
+        Err(std::io::Error::last_os_error()).context("Could not rename path")
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
-fn rename_dir_noclobber(source: &Path, destination: &Path) -> Result<()> {
+fn rename_noclobber_atomic(source: &Path, destination: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     unsafe extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
@@ -487,18 +558,13 @@ fn rename_dir_noclobber(source: &Path, destination: &Path) -> Result<()> {
     let existing = wide(source);
     let new = wide(destination);
     // Flags 0: fail if the destination exists. Do not pass MOVEFILE_REPLACE_EXISTING.
-    // A cross-volume move is not atomic; on failure the source is left in place.
+    // Works for both files and folders across NTFS, FAT32, exFAT, and network shares.
     let ok = unsafe { MoveFileExW(existing.as_ptr(), new.as_ptr(), 0) };
     if ok == 0 {
-        Err(std::io::Error::last_os_error()).context("Could not rename folder")
+        Err(std::io::Error::last_os_error()).context("Could not rename path")
     } else {
         Ok(())
     }
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn rename_dir_noclobber(_source: &Path, _destination: &Path) -> Result<()> {
-    bail!("Folder rename is only supported on Linux and Windows");
 }
 
 #[cfg(test)]
@@ -819,5 +885,38 @@ mod tests {
         let batch = [(Path::new("escape/sub/pets.http"), "GET /pets\n")];
         assert!(write_new_batch(dir.path(), &batch).is_err());
         assert!(!outside.path().join("sub").exists());
+    }
+
+    #[test]
+    fn validate_new_batch_rejects_file_vs_parent_dir_conflicts_without_partial_writes() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // File before nested child under same prefix.
+        let forward = [
+            (Path::new("a/b"), "file"),
+            (Path::new("a/b/c.http"), "GET /\n"),
+        ];
+        assert!(write_new_batch(dir.path(), &forward).is_err());
+        assert!(!dir.path().join("a").exists());
+
+        // Nested child before file at ancestor prefix (case-insensitive).
+        let reverse = [
+            (Path::new("a/B/c.http"), "GET /\n"),
+            (Path::new("a/b"), "file"),
+        ];
+        assert!(write_new_batch(dir.path(), &reverse).is_err());
+        assert!(!dir.path().join("a").exists());
+
+        // Error messages use workspace-relative paths and do not leak absolute root paths.
+        fs::write(dir.path().join("existing.http"), "keep").unwrap();
+        let err = format!(
+            "{:#}",
+            check_new_file_with_parents(dir.path(), Path::new("existing.http")).unwrap_err()
+        );
+        assert!(err.contains("existing.http"), "{err}");
+        assert!(
+            !err.contains(&dir.path().display().to_string()),
+            "error leaked absolute workspace path: {err}"
+        );
     }
 }

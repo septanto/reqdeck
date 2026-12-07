@@ -374,12 +374,33 @@ impl StateStore {
         }
 
         // Pass 2: relocate shifted pins against unclaimed blocks.
+        let mut still_unmatched = Vec::new();
         for pos in unmatched_positions {
             let pin = &self.pins[pos];
             let found = find_matching_block(pin, &doc.blocks, &claimed);
             if let Some(new_idx) = found {
                 claimed.insert(new_idx);
                 if self.pins[pos].update_from_block(new_idx, &doc.blocks[new_idx]) {
+                    changed = true;
+                }
+            } else {
+                still_unmatched.push(pos);
+            }
+        }
+
+        // Pass 3: ensure no unmatched/deleted pin keeps a block_index that another pin
+        // claimed (or shares an index with another unmatched pin in the same file).
+        if !still_unmatched.is_empty() {
+            let mut used = claimed;
+            let mut next_free = doc.blocks.len();
+            for pos in still_unmatched {
+                let idx = self.pins[pos].block_index;
+                if !used.insert(idx) {
+                    while !used.insert(next_free) {
+                        next_free += 1;
+                    }
+                    self.pins[pos].block_index = next_free;
+                    next_free += 1;
                     changed = true;
                 }
             }
@@ -445,6 +466,9 @@ impl StateStore {
     }
 
     pub fn on_file_renamed(&mut self, old: &Path, new: &Path) {
+        if old == new {
+            return;
+        }
         let mut changed = false;
         for pin in &mut self.pins {
             if pin.path == old {
@@ -458,6 +482,9 @@ impl StateStore {
     }
 
     pub fn on_dir_renamed(&mut self, old: &Path, new: &Path) {
+        if old == new {
+            return;
+        }
         let mut changed = false;
         for pin in &mut self.pins {
             if let Ok(rest) = pin.path.strip_prefix(old) {
@@ -1039,5 +1066,49 @@ mod tests {
 
         let reloaded = StateStore::with_storage_path(Some(storage));
         assert_eq!(reloaded.ui_preferences(), custom);
+    }
+
+    #[test]
+    fn reconcile_prevents_unmatched_pin_colliding_with_relocated_pin_and_ignores_noop_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("state.json");
+        let ws = Path::new("/tmp/ws-reconcile");
+        let path = Path::new("api.http");
+
+        let mut store = StateStore::with_storage_path(Some(storage.clone()));
+        store.open_workspace(ws).unwrap();
+        let original =
+            sample_doc("### Alpha\nGET https://api.test/a\n\n### Beta\nGET https://api.test/b\n");
+        store.toggle(path, 0, &original.blocks[0]);
+        store.toggle(path, 1, &original.blocks[1]);
+        store.flush().unwrap();
+
+        // No-op file/dir renames do not mark pins dirty.
+        store.on_file_renamed(path, path);
+        assert!(!store.pins_dirty);
+        store.on_dir_renamed(Path::new("api"), Path::new("api"));
+        assert!(!store.pins_dirty);
+
+        // Deleting Alpha shifts Beta onto index 0. Alpha must NOT stay on index 0 and collide.
+        let after_delete = sample_doc("### Beta\nGET https://api.test/b\n");
+        assert!(store.reconcile_file(path, &after_delete));
+        assert_eq!(store.pins().len(), 2);
+        assert_eq!(store.pins()[1].name, "Beta");
+        assert_eq!(store.pins()[1].block_index, 0);
+        assert_ne!(store.pins()[0].block_index, 0);
+        assert_eq!(store.resolve_for_jump(0, &after_delete), None);
+        assert_eq!(store.resolve_for_jump(1, &after_delete), Some(0));
+
+        // Both pins survive save & reload because their (path, block_index) pairs are distinct.
+        store.flush().unwrap();
+        let mut reloaded = StateStore::with_storage_path(Some(storage));
+        reloaded.open_workspace(ws).unwrap();
+        assert_eq!(reloaded.pins().len(), 2);
+        assert_eq!(reloaded.resolve_for_jump(1, &after_delete), Some(0));
+
+        // Restoring Alpha snaps both pins cleanly back to indices 0 and 1.
+        assert!(reloaded.reconcile_file(path, &original));
+        assert_eq!(reloaded.pins()[0].block_index, 0);
+        assert_eq!(reloaded.pins()[1].block_index, 1);
     }
 }
