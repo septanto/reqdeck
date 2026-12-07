@@ -420,35 +420,36 @@ impl PostermanApp {
     /// request being left and restore whatever was cached for the request being entered.
     fn sync_response_panel(&mut self) {
         let active = self.active_request_identity();
+        if self.is_displaying(active.as_ref()) {
+            return;
+        }
         let active_key = active.as_ref().map(|identity| &identity.key);
-
-        if let Some(worker) = &self.http_worker
-            && worker.identity.as_ref().map(|identity| &identity.key) == active_key
-        {
-            // The active request is still in flight: keep (or re-show) its pending state.
-            if self
-                .response_identity
-                .as_ref()
-                .map(|identity| &identity.key)
-                != active_key
-            {
-                self.response.begin(worker.origin.clone());
-                self.response_identity = active;
-            }
+        let pending_origin = self.http_worker.as_ref().and_then(|worker| {
+            (worker.generation == self.panel_generation
+                && worker.identity.as_ref().map(|identity| &identity.key) == active_key)
+                .then(|| worker.origin.clone())
+        });
+        if let Some(origin) = pending_origin {
+            self.stash_displayed_response();
+            self.response.begin(origin);
+            self.response_identity = active;
             return;
         }
 
-        if self
-            .response_identity
-            .as_ref()
-            .map(|identity| &identity.key)
-            == active_key
-        {
-            return;
-        }
+        self.switch_response_panel(active);
+    }
 
+    /// Whether the panel is already showing `identity`.
+    fn is_displaying(&self, identity: Option<&RequestIdentity>) -> bool {
+        self.response_identity.as_ref().map(|shown| &shown.key)
+            == identity.map(|identity| &identity.key)
+    }
+
+    /// Show `identity` in the panel, stashing the displayed request's response and
+    /// restoring whatever was cached for the request being entered.
+    fn switch_response_panel(&mut self, identity: Option<RequestIdentity>) {
         self.stash_displayed_response();
-        match active {
+        match identity {
             Some(identity) => {
                 let cached = self.panel_cache.take(&identity);
                 self.response_identity = Some(identity);
@@ -775,6 +776,9 @@ impl PostermanApp {
             ))
         }) {
             Ok((full_origin, in_flight)) => {
+                if !self.is_displaying(identity.as_ref()) {
+                    self.switch_response_panel(identity.clone());
+                }
                 let in_flight = InFlightRequest {
                     origin: full_origin.clone(),
                     ..in_flight
@@ -789,6 +793,11 @@ impl PostermanApp {
             Err(error) => {
                 let message = format!("{error:#}");
                 self.error = Some(message.clone());
+                // Show the failure on the request it belongs to, not on whichever request
+                // happens to be displayed.
+                if !self.is_displaying(identity.as_ref()) {
+                    self.switch_response_panel(identity);
+                }
                 self.response.set_pre_send_error(origin, message);
                 self.status = "Request not sent".into();
             }

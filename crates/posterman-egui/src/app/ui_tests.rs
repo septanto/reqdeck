@@ -97,6 +97,39 @@ fn wait_for_response(h: &mut Harness<'_, PostermanApp>) {
     panic!("request never finished");
 }
 
+/// Loopback server that replies once after `delay`, so a request is still in flight
+/// while the test navigates or switches context. Join the handle after the request
+/// resolves.
+fn slow_server(
+    delay: Duration,
+    content_type: &'static str,
+    body: &'static str,
+) -> (String, std::thread::JoinHandle<()>) {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        std::thread::sleep(delay);
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let mut stream = stream;
+        stream.write_all(reply.as_bytes()).unwrap();
+    });
+    (url, handle)
+}
+
 #[test]
 fn opening_a_file_focuses_the_editor_and_autosaves_on_switch() {
     let dir = workspace(&[("a.http", "GET /a\n"), ("b.http", "GET /b\n")]);
@@ -2343,31 +2376,13 @@ fn response_panel_restores_each_request_response_and_starts_empty_after_restart(
 
 #[test]
 fn response_of_a_request_left_mid_flight_is_kept_for_when_you_come_back() {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpListener;
-
     // A deliberately slow loopback server so the request is still pending when the
     // user navigates to another request.
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let slow_url = format!("http://{}", listener.local_addr().unwrap());
-    let server = std::thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
-        loop {
-            let mut line = String::new();
-            if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
-                break;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(400));
-        let body = r#"{"slow":true}"#;
-        let reply = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-            body.len()
-        );
-        let mut stream = stream;
-        stream.write_all(reply.as_bytes()).unwrap();
-    });
+    let (slow_url, server) = slow_server(
+        Duration::from_millis(400),
+        "application/json",
+        r#"{"slow":true}"#,
+    );
 
     let dir = workspace(&[(
         "api.http",
@@ -2405,6 +2420,161 @@ fn response_of_a_request_left_mid_flight_is_kept_for_when_you_come_back() {
         .expect("cached response for the slow request");
     assert!(response.url.ends_with("/slow"));
     assert_eq!(response.body, br#"{"slow":true}"#);
+}
+
+#[test]
+fn revisiting_an_in_flight_request_keeps_other_cached_responses() {
+    let (slow_url, server) = slow_server(Duration::from_millis(500), "text/plain", "slow-ok");
+    let fast = TestServer::start(200, "text/plain", "fast-ok").unwrap();
+    let dir = workspace(&[(
+        "api.http",
+        &format!(
+            "### A\nGET {slow_url}/slow\n\n### B\nGET {}/fast\n",
+            fast.url
+        ),
+    )]);
+    let mut h = harness(dir.path());
+
+    // B completes first; its response is displayed (and owned by the panel).
+    click(&mut h, "api.http");
+    click(&mut h, "B");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = fast.received();
+    assert!(h.state().response.response.is_some());
+
+    // Moving to A caches B's response; then start the slow request.
+    click(&mut h, "A");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    assert!(
+        h.state().http_worker.is_some(),
+        "request should be in flight"
+    );
+
+    // Visit B (which lifts its cached response into the panel) while A is pending,
+    // then come back to A: B's response must still be cached afterwards.
+    click(&mut h, "B");
+    assert!(h.state().response.response.is_some());
+    click(&mut h, "A");
+    assert!(h.state().response.pending);
+    click(&mut h, "B");
+    let response = h
+        .state()
+        .response
+        .response
+        .as_ref()
+        .expect("B keeps its cached response after visiting the in-flight request");
+    assert!(response.url.ends_with("/fast"));
+
+    wait_for_response(&mut h);
+    server.join().unwrap();
+}
+
+#[test]
+fn environment_switch_during_an_in_flight_request_leaves_the_panel_idle() {
+    let (slow_url, server) = slow_server(Duration::from_millis(400), "text/plain", "slow-ok");
+    let dir = workspace(&[
+        ("api.http", &format!("### Slow\nGET {slow_url}/slow\n")),
+        ("env/dev.env", "baseUrl=https://dev.test\n"),
+        ("env/prod.env", "baseUrl=https://prod.test\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    click(&mut h, "api.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    assert!(
+        h.state().http_worker.is_some(),
+        "request should be in flight"
+    );
+
+    // Switching environment discards the in-flight response. The panel must not keep
+    // showing a pending request that will never receive its response.
+    click(&mut h, "Environment");
+    click(&mut h, "dev");
+    wait_for_response(&mut h);
+    server.join().unwrap();
+    h.run_steps(3);
+    assert!(!h.state().response.pending, "panel must not stay pending");
+    assert!(h.state().response.response.is_none());
+    assert!(h.state().response.error.is_none());
+}
+
+#[test]
+fn sending_a_card_keeps_the_previous_cards_response() {
+    let server_a = TestServer::start(200, "text/plain", "a-ok").unwrap();
+    let server_b = TestServer::start(200, "text/plain", "b-ok").unwrap();
+    let dir = workspace(&[(
+        "api.http",
+        &format!(
+            "### A\nGET {}/a\n\n### B\nGET {}/b\n",
+            server_a.url, server_b.url
+        ),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    click(&mut h, "A");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server_a.received();
+    assert!(h.state().response.response.is_some());
+
+    // Send B from its own card button while A's response is displayed. The card buttons
+    // follow the toolbar Send, so the last one belongs to B.
+    let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
+    send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    assert_eq!(send_buttons.len(), 3, "toolbar Send + 2 card Send buttons");
+    send_buttons[2].click();
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    assert_eq!(server_b.received().path, "/b");
+
+    // A's response was cached before the panel switched to B and is still there.
+    click(&mut h, "A");
+    let response = h
+        .state()
+        .response
+        .response
+        .as_ref()
+        .expect("card A keeps its response");
+    assert!(response.url.ends_with("/a"));
+}
+
+#[test]
+fn pre_send_error_is_shown_on_the_request_it_belongs_to() {
+    let server = TestServer::start(200, "text/plain", "a-ok").unwrap();
+    let dir = workspace(&[(
+        "api.http",
+        &format!(
+            "### A\nGET {}/a\n\n### Broken\nGET {{{{missing}}}}/b\n",
+            server.url
+        ),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    click(&mut h, "A");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+    assert!(h.state().response.response.is_some());
+
+    // Sending the still-collapsed broken card from its inline button must report the
+    // error for that card, not attach it to A's displayed response.
+    let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
+    send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    send_buttons[2].click();
+    h.run_steps(4);
+    assert!(h.state().response.response.is_none());
+    assert!(h.state().response.error.is_some());
+
+    // A's response is cached and error-free when returning to it.
+    click(&mut h, "A");
+    assert!(h.state().response.error.is_none());
+    assert!(h.state().response.response.is_some());
 }
 
 #[test]
