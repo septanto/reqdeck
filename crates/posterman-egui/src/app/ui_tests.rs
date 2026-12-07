@@ -2414,3 +2414,77 @@ fn compact_toolbar_fits_at_720px_and_cached_popover_closes_on_outside_click() {
         "clicking outside should dismiss the anchored Cached popover"
     );
 }
+
+#[test]
+fn response_pretty_mode_allows_selecting_and_copying_text() {
+    let payload = r#"{"user":{"name":"Ada","role":"admin"}}"#;
+    let server = TestServer::start(200, "application/json", payload).unwrap();
+    let dir = workspace(&[(
+        "profile.http",
+        &format!("### Profile\nGET {}/profile\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "profile.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    // Drag across `"user": {` down to `"role": "admin"` to select multiple lines.
+    let user_rect = h.get_by_label("\"user\": {").rect();
+    let role_rect = h.get_by_label("\"role\": \"admin\"").rect();
+    let start_pos = egui::pos2(user_rect.left() + 60.0, user_rect.center().y);
+    let end_pos = egui::pos2(role_rect.right(), role_rect.center().y);
+
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(start_pos));
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: start_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(1);
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(end_pos));
+    h.run_steps(1);
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: end_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+
+    // Dragging across `"user": {` must select text without collapsing the object.
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
+    assert!(h.state().response.json_selection.has_selection());
+
+    // Pressing Copy copies the selected text.
+    h.input_mut().events.push(egui::Event::Copy);
+    h.run_steps(1);
+    let copied_text = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        });
+    assert!(
+        copied_text.as_deref().is_some_and(|t| {
+            t.contains("\"user\": {")
+                && t.contains("\"name\": \"Ada\",")
+                && t.contains("\"role\": \"admin\"")
+        }),
+        "expected multi-line JSON selection to be copied, got: {copied_text:?}"
+    );
+
+    // Escape clears the selection.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    assert!(!h.state().response.json_selection.has_selection());
+}

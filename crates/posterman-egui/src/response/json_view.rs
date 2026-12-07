@@ -21,6 +21,45 @@ enum JsonRowAction {
     CollapseAll,
     ExpandAll,
     CopyText(String),
+    CopySelection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct JsonCursor {
+    pub row_idx: usize,
+    pub ccursor: usize,
+}
+
+#[derive(Default)]
+pub(crate) struct JsonSelection {
+    pub anchor: Option<JsonCursor>,
+    pub head: Option<JsonCursor>,
+    pub is_dragging: bool,
+}
+
+impl JsonSelection {
+    pub fn clear(&mut self) {
+        self.anchor = None;
+        self.head = None;
+        self.is_dragging = false;
+    }
+
+    pub fn has_selection(&self) -> bool {
+        matches!((self.anchor, self.head), (Some(a), Some(b)) if a != b)
+    }
+
+    pub fn range(&self) -> Option<(JsonCursor, JsonCursor)> {
+        let (Some(a), Some(b)) = (self.anchor, self.head) else {
+            return None;
+        };
+        if a == b {
+            None
+        } else if a <= b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
 }
 
 struct JsonRowRenderCtx<'a> {
@@ -54,6 +93,8 @@ impl ResponseView {
 
         let mut action: Option<JsonRowAction> = None;
         let mut clear_filter_clicked = false;
+        let mut any_row_pressed = false;
+        let mut json_selection = std::mem::take(&mut self.json_selection);
         let cached_as = self.state.cached_as.clone();
         let colors = highlight::json_colors(p.dark);
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
@@ -186,8 +227,20 @@ impl ResponseView {
                                 cached_as: cached_as.as_deref(),
                             };
 
-                            for row in &self.visible_rows[first_row..last_row] {
-                                if let Some(row_action) = show_json_row(ui, row, &render_ctx) {
+                            for (offset, row) in
+                                self.visible_rows[first_row..last_row].iter().enumerate()
+                            {
+                                let row_idx = first_row + offset;
+                                if let Some(row_action) = show_json_row(
+                                    ui,
+                                    row_idx,
+                                    row_idx == first_row,
+                                    row_idx + 1 == last_row,
+                                    row,
+                                    &render_ctx,
+                                    &mut json_selection,
+                                    &mut any_row_pressed,
+                                ) {
                                     action = Some(row_action);
                                 }
                             }
@@ -241,8 +294,20 @@ impl ResponseView {
                                 cached_as: cached_as.as_deref(),
                             };
 
-                            for row in &self.visible_rows[first_row..last_row] {
-                                if let Some(row_action) = show_json_row(ui, row, &render_ctx) {
+                            for (offset, row) in
+                                self.visible_rows[first_row..last_row].iter().enumerate()
+                            {
+                                let row_idx = first_row + offset;
+                                if let Some(row_action) = show_json_row(
+                                    ui,
+                                    row_idx,
+                                    row_idx == first_row,
+                                    row_idx + 1 == last_row,
+                                    row,
+                                    &render_ctx,
+                                    &mut json_selection,
+                                    &mut any_row_pressed,
+                                ) {
                                     action = Some(row_action);
                                 }
                             }
@@ -260,6 +325,36 @@ impl ResponseView {
                     });
             }
         });
+
+        if any_row_pressed {
+            ui.ctx().memory_mut(|m| {
+                if let Some(focused) = m.focused() {
+                    m.surrender_focus(focused);
+                }
+            });
+        }
+        if ui.input(|i| i.pointer.any_released()) {
+            json_selection.is_dragging = false;
+        }
+        if ui.input(|i| i.pointer.primary_pressed() && !i.modifiers.shift) && !any_row_pressed {
+            json_selection.clear();
+        }
+        if !ui.ctx().egui_wants_keyboard_input() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            json_selection.clear();
+        }
+
+        let copy_shortcut = !ui.ctx().egui_wants_keyboard_input()
+            && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+        if (copy_shortcut || matches!(action, Some(JsonRowAction::CopySelection)))
+            && let Some((start, end)) = json_selection.range()
+            && let Some(tree) = &self.json_tree
+        {
+            let text = extract_selected_text(tree, &self.visible_rows, start, end);
+            if !text.is_empty() {
+                self.copy_to_clipboard(ui.ctx(), text, now);
+            }
+        }
+        self.json_selection = json_selection;
 
         if clear_filter_clicked {
             self.body_filter_query.clear();
@@ -308,6 +403,7 @@ impl ResponseView {
                 JsonRowAction::CopyText(text) => {
                     self.copy_to_clipboard(ui.ctx(), text, now);
                 }
+                JsonRowAction::CopySelection => {}
             }
         }
     }
@@ -454,10 +550,16 @@ fn compute_wrapped_prefix_y(
     prefix
 }
 
+#[allow(clippy::too_many_arguments)]
 fn show_json_row(
     ui: &mut egui::Ui,
+    row_idx: usize,
+    is_first_visible: bool,
+    is_last_visible: bool,
     row: &JsonRow,
     ctx: &JsonRowRenderCtx<'_>,
+    selection: &mut JsonSelection,
+    any_row_pressed: &mut bool,
 ) -> Option<JsonRowAction> {
     let node = ctx.tree.node(row.node_id)?;
     let p = ctx.p;
@@ -519,13 +621,166 @@ fn show_json_row(
         }
     };
 
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(ctx.row_width, row_h), Sense::click());
-    let hovered = response.hovered();
-    let response = if is_container_open {
-        response
+    let allow_drag = ui.input(|i| !i.has_touch_screen());
+    let sense = if allow_drag {
+        Sense::click_and_drag()
     } else {
-        response.on_hover_cursor(CursorIcon::Default)
+        Sense::click()
     };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(ctx.row_width, row_h), sense);
+    let hovered = response.hovered();
+
+    let first_cy = rect.top() + JSON_ROW_HEIGHT / 2.0;
+    let line_right = rect.left() + 4.0 + ctx.line_num_w;
+    let chevron_left = line_right + 6.0;
+    let content_x = chevron_left + CHEVRON_SLOT + 4.0;
+    let text_x = content_x + (row.depth as f32) * JSON_INDENT;
+
+    let pointer_pos = ui.ctx().pointer_interact_pos();
+    let over_text = pointer_pos.is_some_and(|pos| pos.x >= text_x);
+    if selection.is_dragging || (hovered && over_text) {
+        ui.set_cursor_icon(CursorIcon::Text);
+    } else if !is_container_open && hovered {
+        ui.set_cursor_icon(CursorIcon::Default);
+    }
+
+    // Compute exact text positions so pointer hit-testing and selection painting share one geometry.
+    let (prefix_pos, close_pos, simple_pos, row_char_len) = match &pre_laid {
+        PreLaidRow::Simple { galley } => {
+            let text_y = if galley.rows.len() <= 1 {
+                first_cy - galley.size().y / 2.0
+            } else {
+                rect.top() + 2.0
+            };
+            (
+                egui::Pos2::ZERO,
+                egui::Pos2::ZERO,
+                egui::pos2(text_x, text_y),
+                galley.text().chars().count(),
+            )
+        }
+        PreLaidRow::Collapsed {
+            prefix_galley,
+            badge_size,
+            close_galley,
+            stacked,
+            ..
+        } => {
+            let (p_pos, c_pos) = if *stacked {
+                let prefix_y = rect.top() + 2.0;
+                let second_y = prefix_y + prefix_galley.size().y + 2.0;
+                (
+                    egui::pos2(text_x, prefix_y),
+                    egui::pos2(
+                        text_x + badge_size.x + 5.0,
+                        second_y + badge_size.y / 2.0 - close_galley.size().y / 2.0,
+                    ),
+                )
+            } else {
+                let badge_x = text_x + prefix_galley.size().x + 5.0;
+                (
+                    egui::pos2(text_x, first_cy - prefix_galley.size().y / 2.0),
+                    egui::pos2(
+                        badge_x + badge_size.x + 5.0,
+                        first_cy - close_galley.size().y / 2.0,
+                    ),
+                )
+            };
+            let len =
+                prefix_galley.text().chars().count() + 1 + close_galley.text().chars().count();
+            (p_pos, c_pos, egui::Pos2::ZERO, len)
+        }
+    };
+
+    let ccursor_at = |pos: egui::Pos2| -> usize {
+        match &pre_laid {
+            PreLaidRow::Simple { galley } => {
+                usize::from(galley.cursor_from_pos(pos - simple_pos).index)
+            }
+            PreLaidRow::Collapsed {
+                prefix_galley,
+                close_galley,
+                ..
+            } => {
+                let prefix_len = prefix_galley.text().chars().count();
+                if pos.x < close_pos.x && pos.y <= prefix_pos.y + prefix_galley.size().y + 2.0 {
+                    usize::from(prefix_galley.cursor_from_pos(pos - prefix_pos).index)
+                } else {
+                    prefix_len
+                        + 1
+                        + usize::from(close_galley.cursor_from_pos(pos - close_pos).index)
+                }
+            }
+        }
+    };
+
+    let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+    let primary_down = ui.input(|i| i.pointer.primary_down());
+    let shift_down = ui.input(|i| i.modifiers.shift);
+
+    if response.triple_clicked() {
+        *any_row_pressed = true;
+        selection.anchor = Some(JsonCursor {
+            row_idx,
+            ccursor: 0,
+        });
+        selection.head = Some(JsonCursor {
+            row_idx,
+            ccursor: row_char_len,
+        });
+        selection.is_dragging = false;
+    } else if response.double_clicked() {
+        *any_row_pressed = true;
+        if let Some(pos) = pointer_pos {
+            let ccursor = ccursor_at(pos);
+            let row_text = row_copy_text(&pre_laid);
+            let (ws, we) = word_range_at(&row_text, ccursor);
+            selection.anchor = Some(JsonCursor {
+                row_idx,
+                ccursor: ws,
+            });
+            selection.head = Some(JsonCursor {
+                row_idx,
+                ccursor: we,
+            });
+            selection.is_dragging = false;
+        }
+    } else if response.contains_pointer() && primary_pressed {
+        *any_row_pressed = true;
+        if let Some(pos) = pointer_pos {
+            let cursor = JsonCursor {
+                row_idx,
+                ccursor: ccursor_at(pos),
+            };
+            if shift_down && selection.anchor.is_some() {
+                selection.head = Some(cursor);
+            } else {
+                selection.anchor = Some(cursor);
+                selection.head = Some(cursor);
+            }
+            selection.is_dragging = true;
+        }
+    } else if selection.is_dragging
+        && primary_down
+        && let Some(pos) = pointer_pos
+    {
+        if pos.y >= rect.top() && pos.y <= rect.bottom() {
+            selection.head = Some(JsonCursor {
+                row_idx,
+                ccursor: ccursor_at(pos),
+            });
+        } else if is_first_visible && pos.y < rect.top() {
+            selection.head = Some(JsonCursor {
+                row_idx,
+                ccursor: 0,
+            });
+        } else if is_last_visible && pos.y > rect.bottom() {
+            selection.head = Some(JsonCursor {
+                row_idx,
+                ccursor: row_char_len,
+            });
+        }
+    }
 
     let painter = ui.painter();
 
@@ -551,14 +806,11 @@ fn show_json_row(
         theme::paint_focus_ring(painter, rect, CornerRadius::same(4), &response, p);
     }
 
-    let first_cy = rect.top() + JSON_ROW_HEIGHT / 2.0;
-
     let line_str = row.line_number.to_string();
     let line_color = p.tint(p.weak, if p.dark { 140 } else { 165 });
     let line_galley = ui
         .ctx()
         .fonts_mut(|f| f.layout_no_wrap(line_str, ctx.line_num_font.clone(), line_color));
-    let line_right = rect.left() + 4.0 + ctx.line_num_w;
     painter.galley(
         egui::pos2(
             line_right - line_galley.size().x,
@@ -568,7 +820,6 @@ fn show_json_row(
         line_color,
     );
 
-    let chevron_left = line_right + 6.0;
     if let JsonRowKind::ContainerOpen { collapsed } = row.kind {
         let chevron_rect = egui::Rect::from_center_size(
             egui::pos2(chevron_left + CHEVRON_SLOT / 2.0, first_cy),
@@ -604,7 +855,6 @@ fn show_json_row(
         );
     }
 
-    let content_x = chevron_left + CHEVRON_SLOT + 4.0;
     if row.depth > 0 {
         let guide_color = p.tint(p.border, if p.dark { 140 } else { 165 });
         let y_range = rect.top()..=rect.bottom();
@@ -614,13 +864,30 @@ fn show_json_row(
         }
     }
 
-    let text_x = content_x + (row.depth as f32) * JSON_INDENT;
+    let row_sel = selection.range().and_then(|(start, end)| {
+        if row_idx < start.row_idx || row_idx > end.row_idx {
+            None
+        } else {
+            let min_c = if row_idx == start.row_idx {
+                start.ccursor.min(row_char_len)
+            } else {
+                0
+            };
+            let max_c = if row_idx == end.row_idx {
+                end.ccursor.min(row_char_len)
+            } else {
+                row_char_len
+            };
+            (min_c < max_c).then_some((min_c, max_c))
+        }
+    });
+
     match pre_laid {
         PreLaidRow::Collapsed {
-            prefix_galley,
+            mut prefix_galley,
             badge_galley,
             badge_size,
-            close_galley,
+            mut close_galley,
             stacked,
         } => {
             let badge_fg = if hovered { p.accent } else { p.weak };
@@ -630,15 +897,32 @@ fn show_json_row(
                 p.tint(p.text, if p.dark { 22 } else { 14 })
             };
 
+            if let Some((min_c, max_c)) = row_sel {
+                let prefix_len = prefix_galley.text().chars().count();
+                let close_offset = prefix_len + 1;
+                if min_c < prefix_len {
+                    paint_galley_selection(
+                        &mut prefix_galley,
+                        ui.visuals(),
+                        min_c,
+                        max_c.min(prefix_len),
+                    );
+                }
+                if max_c > close_offset {
+                    let close_len = close_galley.text().chars().count();
+                    paint_galley_selection(
+                        &mut close_galley,
+                        ui.visuals(),
+                        min_c.saturating_sub(close_offset).min(close_len),
+                        (max_c - close_offset).min(close_len),
+                    );
+                }
+            }
+
             if stacked {
-                let prefix_y = rect.top() + 2.0;
                 let prefix_h = prefix_galley.size().y;
-                painter.galley(
-                    egui::pos2(text_x, prefix_y),
-                    prefix_galley,
-                    ctx.colors.plain,
-                );
-                let second_y = prefix_y + prefix_h + 2.0;
+                painter.galley(prefix_pos, prefix_galley, ctx.colors.plain);
+                let second_y = prefix_pos.y + prefix_h + 2.0;
                 let badge_rect =
                     egui::Rect::from_min_size(egui::pos2(text_x, second_y), badge_size);
                 painter.rect_filled(badge_rect, CornerRadius::same(4), badge_bg);
@@ -648,25 +932,12 @@ fn show_json_row(
                     badge_galley,
                     badge_fg,
                 );
-                painter.galley(
-                    egui::pos2(
-                        badge_rect.right() + 5.0,
-                        badge_rect.center().y - close_galley.size().y / 2.0,
-                    ),
-                    close_galley,
-                    ctx.colors.plain,
-                );
+                painter.galley(close_pos, close_galley, ctx.colors.plain);
             } else {
-                let mut x = text_x;
                 let prefix_w = prefix_galley.size().x;
-                painter.galley(
-                    egui::pos2(x, first_cy - prefix_galley.size().y / 2.0),
-                    prefix_galley,
-                    ctx.colors.plain,
-                );
-                x += prefix_w + 5.0;
+                painter.galley(prefix_pos, prefix_galley, ctx.colors.plain);
                 let badge_rect = egui::Rect::from_min_size(
-                    egui::pos2(x, first_cy - badge_size.y / 2.0),
+                    egui::pos2(text_x + prefix_w + 5.0, first_cy - badge_size.y / 2.0),
                     badge_size,
                 );
                 painter.rect_filled(badge_rect, CornerRadius::same(4), badge_bg);
@@ -676,21 +947,14 @@ fn show_json_row(
                     badge_galley,
                     badge_fg,
                 );
-                x += badge_size.x + 5.0;
-                painter.galley(
-                    egui::pos2(x, first_cy - close_galley.size().y / 2.0),
-                    close_galley,
-                    ctx.colors.plain,
-                );
+                painter.galley(close_pos, close_galley, ctx.colors.plain);
             }
         }
-        PreLaidRow::Simple { galley } => {
-            let text_y = if galley.rows.len() <= 1 {
-                first_cy - galley.size().y / 2.0
-            } else {
-                rect.top() + 2.0
-            };
-            painter.galley(egui::pos2(text_x, text_y), galley, ctx.colors.plain);
+        PreLaidRow::Simple { mut galley } => {
+            if let Some((min_c, max_c)) = row_sel {
+                paint_galley_selection(&mut galley, ui.visuals(), min_c, max_c);
+            }
+            painter.galley(simple_pos, galley, ctx.colors.plain);
         }
     }
 
@@ -712,7 +976,15 @@ fn show_json_row(
         action = Some(JsonRowAction::Toggle(row.node_id));
     }
 
+    let has_selection = selection.has_selection();
     response.context_menu(|ui| {
+        if has_selection {
+            if ui.button("Copy selection").clicked() {
+                action = Some(JsonRowAction::CopySelection);
+                ui.close();
+            }
+            ui.separator();
+        }
         if ui.button("Copy value").clicked() {
             action = Some(JsonRowAction::CopyText(ctx.tree.copy_value(row.node_id)));
             ui.close();
@@ -784,5 +1056,198 @@ fn append_key_prefix(
     if let Some(quoted) = node.quoted_key() {
         job.append(quoted, 0.0, TextFormat::simple(font.clone(), colors.key));
         job.append(": ", 0.0, TextFormat::simple(font.clone(), colors.plain));
+    }
+}
+
+fn paint_galley_selection(
+    galley: &mut std::sync::Arc<egui::Galley>,
+    visuals: &egui::Visuals,
+    min_c: usize,
+    max_c: usize,
+) {
+    if min_c >= max_c {
+        return;
+    }
+    let range = egui::text_selection::CCursorRange::two(
+        egui::text::CCursor::new(min_c),
+        egui::text::CCursor::new(max_c),
+    );
+    egui::text_selection::visuals::paint_text_selection(galley, visuals, &range, None);
+}
+
+fn row_copy_text(pre_laid: &PreLaidRow) -> String {
+    match pre_laid {
+        PreLaidRow::Simple { galley } => galley.text().to_owned(),
+        PreLaidRow::Collapsed {
+            prefix_galley,
+            close_galley,
+            ..
+        } => format!("{} {}", prefix_galley.text(), close_galley.text()),
+    }
+}
+
+fn row_text_for_copy(tree: &JsonTree, row: &JsonRow) -> String {
+    if matches!(row.kind, JsonRowKind::ContainerOpen { collapsed: true })
+        && let Some(node) = tree.node(row.node_id)
+    {
+        let mut out = String::new();
+        if let Some(key) = node.quoted_key() {
+            out.push_str(key);
+            out.push_str(": ");
+        }
+        out.push(if node.is_object() { '{' } else { '[' });
+        out.push(' ');
+        out.push_str(close_token(node.is_object(), node.has_trailing_comma));
+        return out;
+    }
+    tree.row_display_text(row)
+}
+
+fn extract_selected_text(
+    tree: &JsonTree,
+    rows: &[JsonRow],
+    start: JsonCursor,
+    end: JsonCursor,
+) -> String {
+    if start.row_idx >= rows.len() || start > end {
+        return String::new();
+    }
+    let end_row = end.row_idx.min(rows.len() - 1);
+    if start.row_idx == end_row {
+        let text = row_text_for_copy(tree, &rows[start.row_idx]);
+        return slice_chars(&text, start.ccursor, end.ccursor).to_owned();
+    }
+
+    let mut out = String::new();
+    for (i, row) in rows[start.row_idx..=end_row].iter().enumerate() {
+        let row_idx = start.row_idx + i;
+        let text = row_text_for_copy(tree, row);
+        let char_len = text.chars().count();
+        if i > 0 {
+            out.push('\n');
+        }
+        if row_idx == start.row_idx {
+            if start.ccursor == 0 {
+                for _ in 0..row.depth {
+                    out.push_str("  ");
+                }
+            }
+            out.push_str(slice_chars(&text, start.ccursor, char_len));
+        } else if row_idx == end_row {
+            let slice = slice_chars(&text, 0, end.ccursor);
+            if !slice.is_empty() {
+                for _ in 0..row.depth {
+                    out.push_str("  ");
+                }
+                out.push_str(slice);
+            }
+        } else {
+            for _ in 0..row.depth {
+                out.push_str("  ");
+            }
+            out.push_str(&text);
+        }
+    }
+    out
+}
+
+fn word_range_at(text: &str, ccursor: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = ccursor.min(chars.len().saturating_sub(1));
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    if is_word(chars[idx]) {
+        let mut start = idx;
+        while start > 0 && is_word(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && is_word(chars[end]) {
+            end += 1;
+        }
+        (start, end)
+    } else {
+        (idx, (idx + 1).min(chars.len()))
+    }
+}
+
+fn slice_chars(s: &str, start_char: usize, end_char: usize) -> &str {
+    if start_char >= end_char {
+        return "";
+    }
+    let mut start_byte = s.len();
+    let mut end_byte = s.len();
+    for (ci, (bi, _)) in s.char_indices().enumerate() {
+        if ci == start_char {
+            start_byte = bi;
+        }
+        if ci == end_char {
+            end_byte = bi;
+            break;
+        }
+    }
+    if start_byte >= end_byte {
+        ""
+    } else {
+        &s[start_byte..end_byte]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_selected_text_handles_single_and_multi_line_with_indentation() {
+        let tree = JsonTree::parse(
+            "{\n  \"user\": {\n    \"name\": \"Ada\",\n    \"role\": \"admin\"\n  }\n}",
+        )
+        .unwrap();
+        let rows = tree.visible_rows(&Default::default(), "");
+
+        // Single-line substring: no indentation prefix added.
+        let single = extract_selected_text(
+            &tree,
+            &rows,
+            JsonCursor {
+                row_idx: 2,
+                ccursor: 9,
+            },
+            JsonCursor {
+                row_idx: 2,
+                ccursor: 12,
+            },
+        );
+        assert_eq!(single, "Ada");
+
+        // Multi-line selection across container open and indented leaves.
+        let multi = extract_selected_text(
+            &tree,
+            &rows,
+            JsonCursor {
+                row_idx: 1,
+                ccursor: 0,
+            },
+            JsonCursor {
+                row_idx: 3,
+                ccursor: 15,
+            },
+        );
+        assert_eq!(
+            multi,
+            "  \"user\": {\n    \"name\": \"Ada\",\n    \"role\": \"admin\""
+        );
+    }
+
+    #[test]
+    fn word_range_at_selects_identifiers_and_punctuation() {
+        let line = "\"name\": \"Ada_Lovelace\",";
+        assert_eq!(slice_chars(line, 1, 5), "name");
+        let (s, e) = word_range_at(line, 2);
+        assert_eq!(slice_chars(line, s, e), "name");
+        let (s, e) = word_range_at(line, 11);
+        assert_eq!(slice_chars(line, s, e), "Ada_Lovelace");
     }
 }

@@ -65,6 +65,7 @@ pub struct ResponseView {
     pub(super) visible_rows: Vec<JsonRow>,
     pub(super) max_row_chars: usize,
     pub(super) rows_dirty: bool,
+    pub(super) json_selection: json_view::JsonSelection,
     pub(super) wrapped_heights: Option<WrappedHeightCache>,
     pub(super) raw_lines: Vec<Range<usize>>,
     pub(super) max_raw_line_chars: usize,
@@ -88,6 +89,7 @@ impl Default for ResponseView {
             visible_rows: Vec::new(),
             max_row_chars: 0,
             rows_dirty: false,
+            json_selection: json_view::JsonSelection::default(),
             wrapped_heights: None,
             raw_lines: Vec::new(),
             max_raw_line_chars: 0,
@@ -139,6 +141,7 @@ impl ResponseView {
         self.visible_rows.clear();
         self.max_row_chars = 0;
         self.rows_dirty = false;
+        self.json_selection.clear();
         self.wrapped_heights = None;
         self.raw_lines.clear();
         self.max_raw_line_chars = 0;
@@ -160,6 +163,7 @@ impl ResponseView {
         self.collapsed.clear();
         self.visible_rows.clear();
         self.max_row_chars = 0;
+        self.json_selection.clear();
         self.wrapped_heights = None;
         self.raw_wrapped_heights = None;
         self.copied_until = None;
@@ -232,6 +236,7 @@ impl ResponseView {
             self.max_row_chars = 0;
         }
         self.wrapped_heights = None;
+        self.json_selection.clear();
         self.rows_dirty = false;
     }
 
