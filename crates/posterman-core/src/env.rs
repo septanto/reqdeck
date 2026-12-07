@@ -67,7 +67,7 @@ pub fn discover(root: &Path) -> Result<Vec<PathBuf>> {
             && entry
                 .path()
                 .extension()
-                .is_some_and(|extension| extension == "env")
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("env"))
         {
             paths.push(Path::new("env").join(entry.file_name()));
         }
@@ -196,7 +196,7 @@ pub fn is_valid_name(name: &str) -> bool {
         && chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-'))
 }
 
-fn scan_file_variables<F>(source: &str, mut on_entry: F) -> Result<()>
+fn scan_file_variables<F>(source: &str, strict: bool, mut on_entry: F) -> Result<()>
 where
     F: FnMut(&str, &str),
 {
@@ -206,6 +206,7 @@ where
         Body,
     }
     let mut state = State::Preamble;
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     for (i, line) in source.lines().enumerate() {
         let line = line.trim();
         if line.starts_with("###") {
@@ -215,9 +216,13 @@ where
         match state {
             State::Preamble => {
                 if let Some(declaration) = line.strip_prefix('@') {
-                    let (name, value) = assignment_slices(declaration, i + 1, false)
-                        .context("Invalid file variable declaration")?;
-                    on_entry(name, value);
+                    match assignment_slices(declaration, i + 1, false) {
+                        Ok((name, value)) => on_entry(name, value),
+                        Err(err) if strict => {
+                            return Err(err).context("Invalid file variable declaration");
+                        }
+                        Err(_) => {}
+                    }
                 } else if !line.is_empty() && !line.starts_with('#') && !line.starts_with("//") {
                     state = State::Headers;
                 }
@@ -233,10 +238,23 @@ where
 /// or body. All declarations share one scope; later duplicates win.
 pub fn file_variables(source: &str) -> Result<Values> {
     let mut values = Values::new();
-    scan_file_variables(source, |name, value| {
+    scan_file_variables(source, true, |name, value| {
         values.insert(name.into(), value.into());
     })?;
     Ok(values)
+}
+
+/// Best-effort collection of valid file-level `@var = value` variable names for
+/// editor syntax highlighting. Incomplete or malformed `@...` lines are skipped
+/// instead of dropping all valid declarations in the file while typing.
+pub fn file_variable_names_lossy(source: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let _ = scan_file_variables(source, false, |name, _value| {
+        if !names.contains(name) {
+            names.insert(name.to_owned());
+        }
+    });
+    names
 }
 
 fn process_values() -> Values {
@@ -255,10 +273,16 @@ fn extend_process_names(out: &mut BTreeSet<String>) {
     }
 }
 
+pub(crate) fn is_env_file_path(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case("env"))
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("env"))
+}
+
 fn check_selected_path(selected: &Path) -> Result<()> {
-    if selected.parent() != Some(Path::new("env"))
-        || selected.extension() != Some(std::ffi::OsStr::new("env"))
-    {
+    if !is_env_file_path(selected) {
         bail!("Invalid environment path");
     }
     Ok(())
@@ -283,7 +307,7 @@ pub fn known_names(root: &Path, selected: Option<&Path>, source: &str) -> Result
         check_selected_path(selected)?;
         read_names(root, selected, false, &mut names)?;
     }
-    scan_file_variables(source, |name, _value| {
+    scan_file_variables(source, true, |name, _value| {
         if !names.contains(name) {
             names.insert(name.to_owned());
         }
@@ -816,5 +840,36 @@ mod tests {
                 .unwrap(),
             "Bearer {{secret}}"
         );
+    }
+
+    #[test]
+    fn bom_in_http_source_lossy_file_variables_and_case_insensitive_env_ext() {
+        // Leading UTF-8 BOM does not break line-0 file variable parsing.
+        let bom_source = "\u{feff}@base = https://api.test\n@token = abc\nGET {{base}}\n";
+        let vars = file_variables(bom_source).unwrap();
+        assert_eq!(
+            vars.get("base").map(String::as_str),
+            Some("https://api.test")
+        );
+        assert_eq!(vars.get("token").map(String::as_str), Some("abc"));
+
+        // An incomplete `@foo` declaration fails strict `file_variables` (for sending)
+        // while `file_variable_names_lossy` preserves all other valid names for highlighting.
+        let typing = "\u{feff}@base = https://api.test\n@foo\n@token = abc\nGET {{base}}\n\n@in_body = nope\n";
+        assert!(file_variables(typing).is_err());
+        let lossy = file_variable_names_lossy(typing);
+        assert!(lossy.contains("base"));
+        assert!(lossy.contains("token"));
+        assert!(!lossy.contains("foo"));
+        assert!(!lossy.contains("in_body"));
+
+        // Case-insensitive `.ENV` files are discovered and accepted as selected environments.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(dir.path().join("env/STAGING.ENV"), "base=https://staging\n").unwrap();
+        let discovered = discover(dir.path()).unwrap();
+        assert_eq!(discovered, [PathBuf::from("env/STAGING.ENV")]);
+        let loaded = Variables::load(dir.path(), Some(Path::new("env/STAGING.ENV")), "").unwrap();
+        assert_eq!(loaded.interpolate("{{base}}").unwrap(), "https://staging");
     }
 }

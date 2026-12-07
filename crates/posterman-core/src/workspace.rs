@@ -209,7 +209,7 @@ impl Workspace {
         };
         if saved
             && self.buffer.as_ref().is_some_and(|buffer| {
-                buffer.path == Path::new(".env.local")
+                buffer.path.as_os_str().eq_ignore_ascii_case(".env.local")
                     || self.selected_environment.as_deref() == Some(buffer.path.as_path())
             })
         {
@@ -385,11 +385,8 @@ impl Workspace {
         }
         self.cached_responses.rename_file(&ticket.path, destination);
         if self.selected_environment.as_deref() == Some(ticket.path.as_path()) {
-            self.selected_environment = (destination.parent() == Some(Path::new("env"))
-                && destination
-                    .extension()
-                    .is_some_and(|extension| extension == "env"))
-            .then(|| destination.to_path_buf());
+            self.selected_environment =
+                env::is_env_file_path(destination).then(|| destination.to_path_buf());
             if self.selected_environment.is_none() {
                 self.cached_responses.clear();
             }
@@ -468,11 +465,7 @@ impl Workspace {
             && let Ok(rest) = selected.strip_prefix(&ticket.path)
         {
             let new_path = destination.join(rest);
-            self.selected_environment = (new_path.parent() == Some(Path::new("env"))
-                && new_path
-                    .extension()
-                    .is_some_and(|extension| extension == "env"))
-            .then_some(new_path);
+            self.selected_environment = env::is_env_file_path(&new_path).then_some(new_path);
             if self.selected_environment.is_none() {
                 self.cached_responses.clear();
             }

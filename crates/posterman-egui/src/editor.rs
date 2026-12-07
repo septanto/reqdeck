@@ -259,9 +259,7 @@ pub fn known_variables(
 ) -> Option<BTreeSet<String>> {
     let layers = layers?;
     let mut known = layers.clone();
-    if let Ok(file) = posterman_core::env::file_variables(full_text) {
-        known.extend(file.into_keys());
-    }
+    known.extend(posterman_core::env::file_variable_names_lossy(full_text));
     Some(known)
 }
 
