@@ -362,6 +362,10 @@ where
         comments.push(truncate_chars(&desc, MAX_DESCRIPTION_CHARS));
     }
 
+    // Security scheme resolution (before partitioning parameters so security schemes
+    // take ownership of matching query/cookie/header names without duplicates).
+    let auth = resolve_auth(spec, entry.operation.as_object(), resolver, &context);
+
     // Partition parameters by location.
     let mut path_param_examples: BTreeMap<String, String> = BTreeMap::new();
     let mut required_query: Vec<(String, String)> = Vec::new();
@@ -376,6 +380,24 @@ where
         let Some(loc) = param.get("in").and_then(Value::as_str) else {
             continue;
         };
+        let owned_by_auth = match (&auth, loc) {
+            (Some(AuthKind::ApiKeyQuery(auth_name)), "query") => {
+                collapse_whitespace(name) == collapse_whitespace(auth_name)
+            }
+            (Some(AuthKind::ApiKeyCookie(auth_name)), "cookie") => {
+                collapse_whitespace(name) == collapse_whitespace(auth_name)
+            }
+            (Some(AuthKind::ApiKeyHeader(auth_name)), "header") => {
+                collapse_whitespace(name).eq_ignore_ascii_case(&collapse_whitespace(auth_name))
+            }
+            (Some(AuthKind::Bearer | AuthKind::Basic), "header") => {
+                collapse_whitespace(name).eq_ignore_ascii_case("authorization")
+            }
+            _ => false,
+        };
+        if owned_by_auth {
+            continue;
+        }
         let required = param
             .get("required")
             .and_then(Value::as_bool)
@@ -409,8 +431,6 @@ where
         }
     }
 
-    // Security scheme resolution.
-    let auth = resolve_auth(spec, entry.operation.as_object(), resolver, &context);
     if let Some(AuthKind::ApiKeyQuery(ref key_name)) = auth {
         required_query.push((key_name.clone(), "{{apiKey}}".into()));
     }
@@ -582,49 +602,54 @@ fn resolve_auth(
         .or_else(|| spec.root.get("security"))
         .and_then(Value::as_array)?;
 
-    // Explicit `security: []` disables auth.
-    let first_req = security.first()?.as_object()?;
+    // Explicit `security: []` disables auth. Otherwise inspect alternatives in order
+    // so fallback schemes are used when an earlier alternative is unsupported or empty.
     let schemes = spec
         .root
         .get("components")
         .and_then(|c| c.get("securitySchemes"))
         .and_then(Value::as_object)?;
 
-    for scheme_name in first_req.keys() {
-        let Some(raw_scheme) = schemes.get(scheme_name) else {
+    for requirement in security {
+        let Some(req_obj) = requirement.as_object() else {
             continue;
         };
-        let scheme = resolver.resolve(raw_scheme, context);
-        let Some(obj) = scheme.as_object() else {
-            continue;
-        };
-        let scheme_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
-        match scheme_type {
-            "http" => {
-                let http_scheme = obj
-                    .get("scheme")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if http_scheme == "bearer" {
-                    return Some(AuthKind::Bearer);
-                } else if http_scheme == "basic" {
-                    return Some(AuthKind::Basic);
+        for scheme_name in req_obj.keys() {
+            let Some(raw_scheme) = schemes.get(scheme_name) else {
+                continue;
+            };
+            let scheme = resolver.resolve(raw_scheme, context);
+            let Some(obj) = scheme.as_object() else {
+                continue;
+            };
+            let scheme_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+            match scheme_type {
+                "http" => {
+                    let http_scheme = obj
+                        .get("scheme")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if http_scheme == "bearer" {
+                        return Some(AuthKind::Bearer);
+                    } else if http_scheme == "basic" {
+                        return Some(AuthKind::Basic);
+                    }
                 }
-            }
-            "apiKey" => {
-                let Some(name) = obj.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                match obj.get("in").and_then(Value::as_str) {
-                    Some("header") => return Some(AuthKind::ApiKeyHeader(name.to_owned())),
-                    Some("query") => return Some(AuthKind::ApiKeyQuery(name.to_owned())),
-                    Some("cookie") => return Some(AuthKind::ApiKeyCookie(name.to_owned())),
-                    _ => {}
+                "apiKey" => {
+                    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    match obj.get("in").and_then(Value::as_str) {
+                        Some("header") => return Some(AuthKind::ApiKeyHeader(name.to_owned())),
+                        Some("query") => return Some(AuthKind::ApiKeyQuery(name.to_owned())),
+                        Some("cookie") => return Some(AuthKind::ApiKeyCookie(name.to_owned())),
+                        _ => {}
+                    }
                 }
+                "oauth2" | "openIdConnect" => return Some(AuthKind::Bearer),
+                _ => {}
             }
-            "oauth2" | "openIdConnect" => return Some(AuthKind::Bearer),
-            _ => {}
         }
     }
     None
@@ -1267,5 +1292,115 @@ paths:
         let blocks = parser::parse(&http.contents);
         let req = blocks[0].request.as_ref().unwrap();
         assert_eq!(req.body.as_deref(), Some("note=a%26b%3Dc+d\n"));
+    }
+
+    #[test]
+    fn deduplicates_security_query_cookie_params_and_falls_back_to_later_security_alternatives() {
+        let yaml = r#"
+openapi: 3.1.0
+info:
+  title: Auth Edge Cases
+  version: 1.0.0
+components:
+  securitySchemes:
+    mtls:
+      type: mutualTLS
+    apiKeyQuery:
+      type: apiKey
+      in: query
+      name: api_key
+    apiKeyCookie:
+      type: apiKey
+      in: cookie
+      name: sid
+    bearerAuth:
+      type: http
+      scheme: bearer
+paths:
+  /query-auth:
+    get:
+      summary: Query auth fallback
+      security:
+        - mtls: []
+        - apiKeyQuery: []
+      parameters:
+        - name: api_key
+          in: query
+          required: true
+          schema:
+            type: string
+            example: manual-key
+        - name: page
+          in: query
+          required: true
+          schema:
+            type: integer
+            example: 1
+      responses:
+        '200':
+          description: ok
+  /cookie-auth:
+    get:
+      summary: Cookie auth dedup
+      security:
+        - apiKeyCookie: []
+      parameters:
+        - name: sid
+          in: cookie
+          schema:
+            type: string
+            example: manual-sid
+        - name: theme
+          in: cookie
+          schema:
+            type: string
+            example: dark
+      responses:
+        '200':
+          description: ok
+  /optional-bearer:
+    get:
+      summary: Optional bearer fallback
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        '200':
+          description: ok
+"#;
+        let spec = openapi::load_spec_str(yaml, None, false).unwrap();
+        let plan = openapi::plan_import(&spec, &openapi::default_options(&spec)).unwrap();
+        let http = plan.files.iter().find(|f| !f.is_env).unwrap();
+        let blocks = parser::parse(&http.contents);
+        assert_eq!(blocks.len(), 3);
+
+        // Fallback past unsupported `mutualTLS` to `apiKeyQuery`, without duplicating `api_key`.
+        let q_req = blocks[0].request.as_ref().unwrap();
+        assert_eq!(
+            q_req.url,
+            "{{baseUrl}}/query-auth?page={{page}}&api_key={{apiKey}}"
+        );
+        assert_eq!(q_req.url.matches("api_key=").count(), 1);
+        let file_vars = env::file_variables(&http.contents).unwrap();
+        assert!(!file_vars.contains_key("api_key"));
+        assert!(!file_vars.contains_key("sid"));
+
+        // Cookie param matching `apiKeyCookie` is not duplicated.
+        let c_req = blocks[1].request.as_ref().unwrap();
+        let cookie_header = c_req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert_eq!(cookie_header, "theme={{theme}}; sid={{apiKey}}");
+
+        // Fallback past empty `{}` security alternative picks `bearerAuth`.
+        let b_req = blocks[2].request.as_ref().unwrap();
+        assert!(
+            b_req
+                .headers
+                .contains(&("Authorization".into(), "Bearer {{token}}".into()))
+        );
     }
 }

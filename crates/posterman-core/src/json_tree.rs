@@ -816,9 +816,9 @@ fn build_node(
 
 fn is_bare_json_path_key(key: &str) -> bool {
     !key.is_empty()
-        && !key
-            .bytes()
-            .any(|b| matches!(b, b'.' | b'[' | b']' | b'"' | b'\'') || b.is_ascii_whitespace())
+        && !key.bytes().any(|b| {
+            matches!(b, b'.' | b'[' | b']' | b'"' | b'\'' | b'{' | b'}') || b.is_ascii_whitespace()
+        })
 }
 
 #[cfg(test)]
@@ -988,5 +988,30 @@ mod tests {
         assert_eq!(tree.row_fast_ascii_len(&rows[1]), Some(15));
         // Escaped strings fall back to None on fast ASCII length check.
         assert_eq!(tree.row_fast_ascii_len(&rows[2]), None);
+    }
+
+    #[test]
+    fn json_path_quotes_keys_containing_braces() {
+        let json = r#"{ "a{b}": 1, "{id}": "ok", "end}": true }"#;
+        let tree = JsonTree::parse(json).unwrap();
+        let rows = tree.visible_rows(&HashSet::new(), "");
+
+        for (key, expected_path) in [
+            ("a{b}", r#"$["a{b}"]"#),
+            ("{id}", r#"$["{id}"]"#),
+            ("end}", r#"$["end}"]"#),
+        ] {
+            let row = rows
+                .iter()
+                .find(|r| tree.row_display_text(r).contains(key))
+                .unwrap();
+            let path = tree.json_path(row.node_id);
+            assert_eq!(path, expected_path);
+            assert!(
+                ResponseRef::parse(&format!("req.response.body.{path}"))
+                    .unwrap()
+                    .is_some()
+            );
+        }
     }
 }

@@ -215,12 +215,18 @@ pub fn parse(source: &str) -> Vec<RequestBlock> {
 /// Parse a `.http` document into an optional leading preamble and independent request blocks,
 /// recording exact byte and line ranges for lossless slice editing.
 pub fn parse_document(source: &str) -> Document {
-    let mut lines: Vec<&str> = source.split_inclusive('\n').collect();
-    if source.is_empty() || source.ends_with('\n') {
+    let bom_len = if source.starts_with('\u{feff}') {
+        '\u{feff}'.len_utf8()
+    } else {
+        0
+    };
+    let content = &source[bom_len..];
+    let mut lines: Vec<&str> = content.split_inclusive('\n').collect();
+    if content.is_empty() || content.ends_with('\n') {
         lines.push("");
     }
     let mut offsets = Vec::with_capacity(lines.len() + 1);
-    offsets.push(0);
+    offsets.push(bom_len);
     for line in &lines {
         offsets.push(offsets.last().unwrap() + line.len());
     }
@@ -259,16 +265,16 @@ pub fn parse_document(source: &str) -> Document {
         let body_bytes = offsets[body_start_line]..offsets[range.end];
         let (request_id, request, layout) =
             match parse_block_request_id(&lines, body_start_line..range.end) {
-                Ok(request_id) => {
-                    match parse_request(source, &lines, &offsets, body_start_line..range.end) {
-                        Ok((req, layout)) => (request_id, Ok(req), Some(layout)),
-                        Err(error) => (
-                            request_id,
-                            Err(format!("Line {}: {error:#}", range.start + 1)),
-                            None,
-                        ),
-                    }
-                }
+                Ok(request_id) => match parse_request(
+                    source,
+                    &lines,
+                    &offsets,
+                    range.start,
+                    body_start_line..range.end,
+                ) {
+                    Ok((req, layout)) => (request_id, Ok(req), Some(layout)),
+                    Err(error) => (request_id, Err(error), None),
+                },
                 Err(error) => (None, Err(error), None),
             };
         blocks.push(RequestBlock {
@@ -367,15 +373,18 @@ pub fn replace_block_body_edit(source: &str, block: &RequestBlock, new_body: &st
     if !needs_leading_newline && !needs_trailing_newline {
         return TextEdit::new(block.body_bytes.clone(), new_body);
     }
+    let eol = detect_eol(source);
     let mut replacement = String::with_capacity(
-        new_body.len() + usize::from(needs_leading_newline) + usize::from(needs_trailing_newline),
+        new_body.len()
+            + if needs_leading_newline { eol.len() } else { 0 }
+            + if needs_trailing_newline { eol.len() } else { 0 },
     );
     if needs_leading_newline {
-        replacement.push('\n');
+        replacement.push_str(eol);
     }
     replacement.push_str(new_body);
     if needs_trailing_newline {
-        replacement.push('\n');
+        replacement.push_str(eol);
     }
     TextEdit::new(block.body_bytes.clone(), replacement)
 }
@@ -739,9 +748,10 @@ pub fn replace_preamble_edit(source: &str, preamble: &Preamble, new_preamble: &s
     if !needs_trailing_newline {
         return TextEdit::new(preamble.bytes.clone(), new_preamble);
     }
-    let mut replacement = String::with_capacity(new_preamble.len() + 1);
+    let eol = detect_eol(source);
+    let mut replacement = String::with_capacity(new_preamble.len() + eol.len());
     replacement.push_str(new_preamble);
-    replacement.push('\n');
+    replacement.push_str(eol);
     TextEdit::new(preamble.bytes.clone(), replacement)
 }
 
@@ -759,13 +769,14 @@ pub fn append_request_edit(source: &str, name: &str) -> TextEdit {
     } else {
         heading
     };
+    let eol = detect_eol(source);
     let mut prefix = String::new();
     if !source.is_empty() {
         if !source.ends_with('\n') {
-            prefix.push('\n');
+            prefix.push_str(eol);
         }
-        if !source.ends_with("\n\n") {
-            prefix.push('\n');
+        if !(source.ends_with("\n\n") || source.ends_with("\r\n\r\n")) {
+            prefix.push_str(eol);
         }
     }
     let starter_url = if source.contains("{{baseUrl}}") || source.contains("@baseUrl") {
@@ -782,7 +793,7 @@ pub fn append_request_edit(source: &str, name: &str) -> TextEdit {
     };
     let block = request.format_http_block(&HttpBlockFormat {
         title: Some(heading),
-        eol: "\n",
+        eol,
         ..HttpBlockFormat::default()
     });
     prefix.push_str(&block);
@@ -929,10 +940,14 @@ fn parse_request(
     source: &str,
     lines: &[&str],
     offsets: &[usize],
+    block_start_line: usize,
     range: Range<usize>,
-) -> Result<(Request, BlockLayout)> {
+) -> std::result::Result<(Request, BlockLayout), String> {
     let Some(first) = range.clone().find(|&i| !is_preamble(lines[i])) else {
-        bail!("No request line in this block");
+        return Err(format!(
+            "Line {}: No request line in this block",
+            block_start_line + 1
+        ));
     };
     let mut variable_declarations = Vec::new();
     for i in range.start..first {
@@ -943,7 +958,8 @@ fn parse_request(
     let first_line_no_nl = lines[first].trim_end_matches(['\r', '\n']);
     let tokens = token_ranges(first_line_no_nl, offsets[first]);
     let parts: Vec<&str> = tokens.iter().map(|(_, text)| *text).collect();
-    let (method, mut url, version) = parse_request_line(&parts)?;
+    let (method, mut url, version) =
+        parse_request_line(&parts).map_err(|error| format!("Line {}: {error:#}", first + 1))?;
     let (method_range, url_range) =
         if tokens[0].1.starts_with("http://") || tokens[0].1.starts_with("https://") {
             (None, tokens[0].0.clone())
@@ -990,10 +1006,13 @@ fn parse_request(
             continue;
         }
         let Some((name, value)) = line.split_once(':') else {
-            bail!("Invalid header on line {}: expected Name: value", i + 1);
+            return Err(format!(
+                "Line {}: Invalid header: expected Name: value",
+                i + 1
+            ));
         };
         if name.trim().is_empty() {
-            bail!("Empty header name on line {}", i + 1);
+            return Err(format!("Line {}: Empty header name", i + 1));
         }
         headers.push((name.trim().to_owned(), value.trim().to_owned()));
         header_spans.push(HeaderSpan {
@@ -1138,8 +1157,8 @@ mod tests {
         let blocks = parse(text);
         let get = blocks[0].request.as_ref().unwrap_err();
         assert!(
-            get.contains("line 6"),
-            "header error should cite the source line, got {get}"
+            get.contains("Line 6") && !get.contains("Line 1"),
+            "header error should cite only the offending source line, got {get}"
         );
         assert_eq!(block_at_cursor(&blocks, 2).unwrap().name, "Get");
         assert!(blocks[1].request.is_err());
@@ -1750,5 +1769,60 @@ mod tests {
         assert_eq!(parsed.version.as_deref(), Some("HTTP/1.1"));
         assert_eq!(parsed.headers, req.headers);
         assert_eq!(parsed.body.as_deref(), Some("{\"name\":\"Ada\"}\n"));
+    }
+
+    #[test]
+    fn handles_leading_bom_and_preserves_crlf_in_mutators() {
+        // Leading UTF-8 BOM is stripped logically while keeping exact byte spans into `source`.
+        let bom_src = "\u{feff}@id = 1\n### First\nGET https://example.test/{{id}}\n";
+        let doc = parse_document(bom_src);
+        let preamble = doc.preamble.as_ref().expect("preamble with BOM");
+        assert_eq!(preamble.variable_names, vec!["id"]);
+        assert_eq!(&bom_src[preamble.bytes.clone()], "@id = 1\n");
+        assert_eq!(doc.blocks.len(), 1);
+        assert_eq!(doc.blocks[0].name, "First");
+        let layout = doc.blocks[0].layout.as_ref().unwrap();
+        assert_eq!(&bom_src[layout.method_range.clone().unwrap()], "GET");
+
+        let mut bom_bare = "\u{feff}GET https://example.test/ping\n".to_owned();
+        let doc = parse_document(&bom_bare);
+        assert!(doc.blocks[0].request.is_ok());
+        assert!(rename_block(&mut bom_bare, &doc.blocks[0], "Ping"));
+        assert_eq!(
+            bom_bare,
+            "\u{feff}### Ping\nGET https://example.test/ping\n"
+        );
+
+        // CRLF preservation in replace_block_body, replace_preamble, and append_request.
+        let mut crlf =
+            "@id = 1\r\n\r\n### First\r\nGET https://a.test\r\n\r\n### Second\r\nPOST https://b.test\r\n"
+                .to_owned();
+        let doc = parse_document(&crlf);
+        replace_preamble(&mut crlf, doc.preamble.as_ref().unwrap(), "@id = 2");
+        assert_eq!(
+            crlf,
+            "@id = 2\r\n### First\r\nGET https://a.test\r\n\r\n### Second\r\nPOST https://b.test\r\n"
+        );
+
+        let doc = parse_document(&crlf);
+        replace_block_body(&mut crlf, &doc.blocks[0], "GET https://a.test/v2");
+        assert_eq!(
+            crlf,
+            "@id = 2\r\n### First\r\nGET https://a.test/v2\r\n### Second\r\nPOST https://b.test\r\n"
+        );
+
+        append_request(&mut crlf, "Third");
+        assert_eq!(
+            crlf,
+            "@id = 2\r\n### First\r\nGET https://a.test/v2\r\n### Second\r\nPOST https://b.test\r\n\r\n### Third\r\nGET https://example.com\r\n"
+        );
+        // Appending after an existing blank CRLF line does not add a duplicate blank line.
+        crlf.push_str("\r\n");
+        append_request(&mut crlf, "Fourth");
+        assert!(
+            crlf.ends_with(
+                "GET https://example.com\r\n\r\n### Fourth\r\nGET https://example.com\r\n"
+            )
+        );
     }
 }

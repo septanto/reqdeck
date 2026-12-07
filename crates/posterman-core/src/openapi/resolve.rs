@@ -140,6 +140,41 @@ impl<'a> Resolver<'a> {
         self.resolve_inner(value, &mut visited, context)
     }
 
+    /// Resolve a single `$ref` hop, preserving OpenAPI 3.1 sibling keywords (`default`,
+    /// `example`, `examples`, `const`, `summary`, `description`, `readOnly`, etc.).
+    /// Callers manage `visited` across chained `$ref`s and nested sub-schemas.
+    pub(crate) fn resolve_one<'b>(
+        &mut self,
+        value: &'b Value,
+        visited: &[String],
+        context: &str,
+    ) -> Option<Cow<'b, Value>>
+    where
+        'a: 'b,
+    {
+        let obj = value.as_object()?;
+        let ref_str = obj.get("$ref").and_then(Value::as_str)?;
+
+        if !ref_str.starts_with('#') {
+            self.warn(format!("Skipped external $ref '{ref_str}' in {context}"));
+            return None;
+        }
+        if visited.len() >= MAX_REF_DEPTH {
+            self.warn(format!(
+                "Skipped $ref '{ref_str}' in {context} (exceeded max depth {MAX_REF_DEPTH})"
+            ));
+            return None;
+        }
+        let Some(target) = resolve_pointer(self.root, ref_str) else {
+            self.warn(format!(
+                "Could not resolve local $ref '{ref_str}' in {context}"
+            ));
+            return None;
+        };
+
+        Some(merge_ref_siblings(obj, Cow::Borrowed(target)))
+    }
+
     fn resolve_inner<'b>(
         &mut self,
         value: &'b Value,
@@ -184,24 +219,29 @@ impl<'a> Resolver<'a> {
         let resolved = self.resolve_inner(target, visited, context);
         visited.pop();
 
-        // Preserve OpenAPI 3.1 sibling `summary` and `description` overrides.
-        let sibling_summary = obj.get("summary");
-        let sibling_description = obj.get("description");
-        if (sibling_summary.is_some() || sibling_description.is_some())
-            && let Some(target_obj) = resolved.as_object()
-        {
-            let mut merged = target_obj.clone();
-            if let Some(summary) = sibling_summary {
-                merged.insert("summary".into(), summary.clone());
-            }
-            if let Some(description) = sibling_description {
-                merged.insert("description".into(), description.clone());
-            }
-            return Cow::Owned(Value::Object(merged));
-        }
-
-        resolved
+        merge_ref_siblings(obj, resolved)
     }
+}
+
+/// Preserve OpenAPI 3.1 sibling keywords (`summary`, `description`, `default`, `example`,
+/// `examples`, `const`, `readOnly`, etc.) placed alongside `$ref`.
+fn merge_ref_siblings<'b>(
+    ref_obj: &serde_json::Map<String, Value>,
+    resolved: Cow<'b, Value>,
+) -> Cow<'b, Value> {
+    if ref_obj.len() <= 1 {
+        return resolved;
+    }
+    let Some(target_obj) = resolved.as_object() else {
+        return resolved;
+    };
+    let mut merged = target_obj.clone();
+    for (key, val) in ref_obj {
+        if key != "$ref" {
+            merged.insert(key.clone(), val.clone());
+        }
+    }
+    Cow::Owned(Value::Object(merged))
 }
 
 /// Look up an RFC 6901 JSON Pointer (`#` or `#/a/b/c`) inside `root`.

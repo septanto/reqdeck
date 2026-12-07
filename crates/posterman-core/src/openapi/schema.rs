@@ -73,51 +73,205 @@ fn parameter_schema_example(
     visited: &mut Vec<String>,
     context: &str,
 ) -> String {
+    parameter_schema_example_opt(resolver, schema, depth, visited, context)
+        .unwrap_or_else(|| "example".into())
+}
+
+fn parameter_schema_example_opt(
+    resolver: &mut Resolver<'_>,
+    schema: &Value,
+    depth: usize,
+    visited: &mut Vec<String>,
+    context: &str,
+) -> Option<String> {
     if depth >= MAX_SCHEMA_DEPTH {
-        return "example".into();
+        return None;
+    }
+    if let Some(val) = explicit_schema_value(schema) {
+        return Some(scalar_to_string(&val));
     }
     if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
         if visited.iter().any(|s| s == ref_str) {
-            return "example".into();
+            return None;
         }
-        let resolved = resolver.resolve(schema, context);
+        let resolved = resolver.resolve_one(schema, visited, context)?;
         visited.push(ref_str.to_owned());
-        let out = parameter_schema_example(resolver, &resolved, depth + 1, visited, context);
+        let out = parameter_schema_example_opt(resolver, &resolved, depth, visited, context);
         visited.pop();
         return out;
     }
 
-    if let Some(val) = explicit_schema_value(schema) {
-        return scalar_to_string(&val);
+    let obj = schema.as_object()?;
+
+    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array)
+        && let Some(val) = parameter_all_of_example(resolver, all_of, obj, depth, visited, context)
+    {
+        return Some(val);
     }
 
-    if let Some(obj) = schema.as_object() {
-        for key in ["oneOf", "anyOf", "allOf"] {
-            if let Some(branches) = obj.get(key).and_then(Value::as_array)
-                && let Some(branch) = pick_non_null_branch(resolver, branches, context)
+    for key in ["oneOf", "anyOf"] {
+        if let Some(branches) = obj.get(key).and_then(Value::as_array)
+            && let Some(branch) = pick_non_null_branch(resolver, branches, context)
+        {
+            return parameter_schema_example_opt(resolver, branch, depth + 1, visited, context);
+        }
+    }
+
+    let ty = primary_type(obj);
+    let format = obj.get("format").and_then(Value::as_str);
+    scalar_example_for_type(resolver, obj, ty, format, depth, visited, context)
+}
+
+fn scalar_example_for_type(
+    resolver: &mut Resolver<'_>,
+    obj: &Map<String, Value>,
+    ty: Option<&str>,
+    format: Option<&str>,
+    depth: usize,
+    visited: &mut Vec<String>,
+    context: &str,
+) -> Option<String> {
+    match ty {
+        Some("integer") => Some("1".into()),
+        Some("number") => Some("1.0".into()),
+        Some("boolean") => Some("true".into()),
+        Some("string") => Some(string_for_format(format, "example").into()),
+        Some("array") => obj
+            .get("items")
+            .and_then(|items| {
+                parameter_schema_example_opt(resolver, items, depth + 1, visited, context)
+            })
+            .or_else(|| Some("example".into())),
+        _ => format.map(|f| string_for_format(Some(f), "example").into()),
+    }
+}
+
+fn parameter_all_of_example(
+    resolver: &mut Resolver<'_>,
+    branches: &[Value],
+    parent_obj: &Map<String, Value>,
+    depth: usize,
+    visited: &mut Vec<String>,
+    context: &str,
+) -> Option<String> {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return None;
+    }
+    let mut ty: Option<String> = primary_type(parent_obj).map(str::to_owned);
+    let mut format: Option<String> = parent_obj
+        .get("format")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut items_example: Option<String> = None;
+    let mut fallback_example: Option<String> = None;
+
+    for branch in branches {
+        let mut hints = ParamHints::default();
+        if let Some(explicit) =
+            collect_param_hints(resolver, branch, depth + 1, visited, context, &mut hints)
+        {
+            return Some(explicit);
+        }
+        if ty.is_none() {
+            ty = hints.ty;
+        }
+        if format.is_none() {
+            format = hints.format;
+        }
+        if items_example.is_none() {
+            items_example = hints.items_example;
+        }
+        if fallback_example.is_none() {
+            fallback_example = hints.fallback_example;
+        }
+    }
+
+    match ty.as_deref() {
+        Some("integer") => Some("1".into()),
+        Some("number") => Some("1.0".into()),
+        Some("boolean") => Some("true".into()),
+        Some("string") => Some(string_for_format(format.as_deref(), "example").into()),
+        Some("array") => items_example
+            .or_else(|| {
+                parent_obj.get("items").and_then(|items| {
+                    parameter_schema_example_opt(resolver, items, depth + 1, visited, context)
+                })
+            })
+            .or_else(|| Some("example".into())),
+        _ => format
+            .as_deref()
+            .map(|f| string_for_format(Some(f), "example").into())
+            .or(fallback_example),
+    }
+}
+
+#[derive(Default)]
+struct ParamHints {
+    ty: Option<String>,
+    format: Option<String>,
+    items_example: Option<String>,
+    fallback_example: Option<String>,
+}
+
+/// Inspect a single `allOf` branch for parameter synthesis. Returns `Some(val)` immediately
+/// if an explicit value (`example`/`examples`/`const`/`default`/`enum`) is found; otherwise
+/// populates merged type/format/items hints on `hints`.
+fn collect_param_hints(
+    resolver: &mut Resolver<'_>,
+    schema: &Value,
+    depth: usize,
+    visited: &mut Vec<String>,
+    context: &str,
+    hints: &mut ParamHints,
+) -> Option<String> {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return None;
+    }
+    if let Some(val) = explicit_schema_value(schema) {
+        return Some(scalar_to_string(&val));
+    }
+    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
+        if visited.iter().any(|s| s == ref_str) {
+            return None;
+        }
+        let resolved = resolver.resolve_one(schema, visited, context)?;
+        visited.push(ref_str.to_owned());
+        let out = collect_param_hints(resolver, &resolved, depth, visited, context, hints);
+        visited.pop();
+        return out;
+    }
+    let obj = schema.as_object()?;
+    if hints.ty.is_none() {
+        hints.ty = primary_type(obj).map(str::to_owned);
+    }
+    if hints.format.is_none() {
+        hints.format = obj.get("format").and_then(Value::as_str).map(str::to_owned);
+    }
+    if hints.items_example.is_none()
+        && let Some(items) = obj.get("items")
+    {
+        hints.items_example =
+            parameter_schema_example_opt(resolver, items, depth + 1, visited, context);
+    }
+    if let Some(nested_all_of) = obj.get("allOf").and_then(Value::as_array) {
+        for sub in nested_all_of {
+            if let Some(explicit) =
+                collect_param_hints(resolver, sub, depth + 1, visited, context, hints)
             {
-                return parameter_schema_example(resolver, branch, depth + 1, visited, context);
+                return Some(explicit);
             }
         }
-        let ty = primary_type(obj);
-        let format = obj.get("format").and_then(Value::as_str);
-        return match ty {
-            Some("integer") => "1".into(),
-            Some("number") => "1.0".into(),
-            Some("boolean") => "true".into(),
-            Some("string") => string_for_format(format, "example").into(),
-            Some("array") => {
-                if let Some(items) = obj.get("items") {
-                    parameter_schema_example(resolver, items, depth + 1, visited, context)
-                } else {
-                    "example".into()
-                }
-            }
-            _ => "example".into(),
-        };
     }
-
-    "example".into()
+    for key in ["oneOf", "anyOf"] {
+        if hints.fallback_example.is_none()
+            && let Some(branches) = obj.get(key).and_then(Value::as_array)
+            && let Some(branch) = pick_non_null_branch(resolver, branches, context)
+        {
+            hints.fallback_example =
+                parameter_schema_example_opt(resolver, branch, depth + 1, visited, context);
+        }
+    }
+    None
 }
 
 fn synthesize_schema_inner(
@@ -132,27 +286,23 @@ fn synthesize_schema_inner(
         return Value::Object(Map::new());
     }
 
+    if let Some(val) = explicit_schema_value(schema) {
+        return val;
+    }
+
     if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
         if visited.iter().any(|s| s == ref_str) {
             // Recursive schema cycle: return empty object instead of infinite recursion.
             return Value::Object(Map::new());
         }
-        let resolved = resolver.resolve(schema, context);
+        let Some(resolved) = resolver.resolve_one(schema, visited, context) else {
+            return Value::Object(Map::new());
+        };
         visited.push(ref_str.to_owned());
-        let out = synthesize_schema_inner(
-            resolver,
-            &resolved,
-            depth + 1,
-            visited,
-            skip_read_only,
-            context,
-        );
+        let out =
+            synthesize_schema_inner(resolver, &resolved, depth, visited, skip_read_only, context);
         visited.pop();
         return out;
-    }
-
-    if let Some(val) = explicit_schema_value(schema) {
-        return val;
     }
 
     let Some(obj) = schema.as_object() else {
@@ -546,5 +696,126 @@ mod tests {
         assert_eq!(val["label"], "string");
         assert_eq!(val["child"], json!({}));
         assert_eq!(val["children"], json!([{}]));
+    }
+
+    #[test]
+    fn tracks_chained_ref_cycles_preserves_31_siblings_and_inspects_all_all_of_param_branches() {
+        let doc = json!({
+            "openapi": "3.1.0",
+            "info": { "title": "T", "version": "1" },
+            "components": {
+                "schemas": {
+                    "Alias1": { "$ref": "#/components/schemas/Alias2" },
+                    "Alias2": { "$ref": "#/components/schemas/Node" },
+                    "Node": {
+                        "type": "object",
+                        "properties": {
+                            "label": { "type": "string" },
+                            "backToNode": { "$ref": "#/components/schemas/Node" },
+                            "backToAlias": { "$ref": "#/components/schemas/Alias2" }
+                        }
+                    },
+                    "Status": {
+                        "type": "string",
+                        "enum": ["open", "closed"],
+                        "example": "open"
+                    },
+                    "BodyWithSiblings": {
+                        "type": "object",
+                        "properties": {
+                            "statusDefault": {
+                                "$ref": "#/components/schemas/Status",
+                                "default": "pending"
+                            },
+                            "statusExample": {
+                                "$ref": "#/components/schemas/Status",
+                                "example": "archived"
+                            }
+                        }
+                    }
+                }
+            }
+        });
+        let mut resolver = Resolver::new(&doc);
+
+        // Chained `$ref` records intermediate targets on `visited` so cycles terminate on first revisit.
+        let chained = synthesize_schema(
+            &mut resolver,
+            &json!({ "$ref": "#/components/schemas/Alias1" }),
+            true,
+            "POST /chain",
+        );
+        assert_eq!(chained["label"], "string");
+        assert_eq!(chained["backToNode"], json!({}));
+        assert_eq!(chained["backToAlias"], json!({}));
+
+        // OpenAPI 3.1 `default` / `example` siblings alongside `$ref` win over target defaults/enums.
+        let siblings = synthesize_schema(
+            &mut resolver,
+            &json!({ "$ref": "#/components/schemas/BodyWithSiblings" }),
+            true,
+            "POST /siblings",
+        );
+        assert_eq!(siblings["statusDefault"], "pending");
+        assert_eq!(siblings["statusExample"], "archived");
+
+        // Parameter `allOf` inspects all branches (explicit values + merged type/format hints).
+        let param_ref_in_second_branch = json!({
+            "name": "status",
+            "in": "query",
+            "schema": {
+                "allOf": [
+                    { "description": "Filter status" },
+                    { "$ref": "#/components/schemas/Status" }
+                ]
+            }
+        });
+        assert_eq!(
+            parameter_example(&mut resolver, &param_ref_in_second_branch, "GET /items"),
+            "open"
+        );
+
+        let param_split_type_format = json!({
+            "name": "id",
+            "in": "path",
+            "schema": {
+                "allOf": [
+                    { "type": "string" },
+                    { "format": "uuid" }
+                ]
+            }
+        });
+        assert_eq!(
+            parameter_example(&mut resolver, &param_split_type_format, "GET /items/{id}"),
+            "00000000-0000-0000-0000-000000000000"
+        );
+
+        let param_default_in_second_branch = json!({
+            "name": "limit",
+            "in": "query",
+            "schema": {
+                "allOf": [
+                    { "type": "integer" },
+                    { "default": 25 }
+                ]
+            }
+        });
+        assert_eq!(
+            parameter_example(&mut resolver, &param_default_in_second_branch, "GET /items"),
+            "25"
+        );
+
+        let param_sibling_default = json!({
+            "name": "status",
+            "in": "query",
+            "schema": {
+                "$ref": "#/components/schemas/Status",
+                "default": "draft"
+            }
+        });
+        assert_eq!(
+            parameter_example(&mut resolver, &param_sibling_default, "GET /items"),
+            "draft"
+        );
     }
 }

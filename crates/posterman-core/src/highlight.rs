@@ -54,17 +54,12 @@ fn push_placeholder(
     responses: Option<ResponseHighlightContext<'_>>,
 ) -> usize {
     debug_assert!(text.starts_with("{{"));
-    let after = &text[2..];
+    let line_end = text.find('\n').unwrap_or(text.len());
+    let after = &text[2..line_end];
     let Some(close) = after.find("}}") else {
-        // Unclosed placeholders are marked missing through the end of this slice.
-        // Callers pass one line (or string token) at a time.
-        push_span(
-            spans,
-            offset,
-            offset + text.len(),
-            TokenKind::MissingVariable,
-        );
-        return text.len();
+        // Unclosed placeholders are marked missing through the end of this line.
+        push_span(spans, offset, offset + line_end, TokenKind::MissingVariable);
+        return line_end;
     };
     let length = 2 + close + 2;
     let kind = placeholder_kind(known, responses, after[..close].trim());
@@ -153,19 +148,21 @@ fn push_name_directive(spans: &mut Vec<Span>, offset: usize, line: &str) -> bool
         return false;
     };
     let tag_end = tag_start + "@name".len();
-    push_span(spans, offset, offset + tag_start, TokenKind::Comment);
-    push_span(
-        spans,
-        offset + tag_start,
-        offset + tag_end,
-        TokenKind::Header,
-    );
     let rest = &line_without_nl[tag_end..];
     let trimmed_rest = rest.trim_start();
     let ws_len = rest.len() - trimmed_rest.len();
     let val_start = tag_end + ws_len;
     let val_trimmed = trimmed_rest.trim_end();
     let val_end = val_start + val_trimmed.len();
+
+    push_span(spans, offset, offset + tag_start, TokenKind::Comment);
+    let tag_kind = if val_start < val_end {
+        TokenKind::Header
+    } else {
+        // Empty `# @name` directive: mark `@name` itself as an error span.
+        TokenKind::MissingVariable
+    };
+    push_span(spans, offset + tag_start, offset + tag_end, tag_kind);
     push_span(
         spans,
         offset + tag_end,
@@ -187,6 +184,40 @@ fn push_name_directive(spans: &mut Vec<Span>, offset: usize, line: &str) -> bool
         TokenKind::Plain,
     );
     true
+}
+
+/// Emit a leading `Plain` span for a UTF-8 BOM (if present) and return `(bom_len, rest)`.
+fn split_leading_bom<'a>(spans: &mut Vec<Span>, text: &'a str) -> (usize, &'a str) {
+    if let Some(rest) = text.strip_prefix('\u{feff}') {
+        let bom_len = '\u{feff}'.len_utf8();
+        push_span(spans, 0, bom_len, TokenKind::Plain);
+        (bom_len, rest)
+    } else {
+        (0, text)
+    }
+}
+
+/// Find the byte length of the leading token on a request line, skipping whitespace
+/// inside `{{ ... }}` placeholders on the same line.
+fn request_first_token_len(trimmed: &str) -> usize {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' && bytes.get(i + 1) == Some(&b'{') {
+            let line_end = trimmed[i..].find('\n').map_or(trimmed.len(), |n| i + n);
+            if let Some(close) = trimmed[i + 2..line_end].find("}}") {
+                i = i + 2 + close + 2;
+                continue;
+            }
+            return line_end;
+        }
+        let ch = trimmed[i..].chars().next().unwrap();
+        if ch.is_whitespace() {
+            return i;
+        }
+        i += ch.len_utf8();
+    }
+    trimmed.len()
 }
 
 pub fn is_json_content_type(value: &str) -> Option<bool> {
@@ -226,18 +257,20 @@ pub fn body_spans_with_responses(
     responses: Option<ResponseHighlightContext<'_>>,
 ) -> Vec<Span> {
     let mut spans = Vec::new();
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if is_json.is_none() && !trimmed.is_empty() {
-            is_json = Some(!trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']));
+    let (offset, body) = split_leading_bom(&mut spans, text);
+    if is_json.is_none() {
+        for line in body.split_inclusive('\n') {
+            let trimmed = line.trim_start();
+            if !trimmed.is_empty() {
+                is_json = Some(!trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']));
+                break;
+            }
         }
-        if is_json == Some(true) {
-            push_json(&mut spans, offset, line, known, responses, true);
-        } else {
-            push_variables(&mut spans, offset, line, TokenKind::Plain, known, responses);
-        }
-        offset += line.len();
+    }
+    if is_json == Some(true) {
+        push_json(&mut spans, offset, body, known, responses, true);
+    } else {
+        push_variables(&mut spans, offset, body, TokenKind::Plain, known, responses);
     }
     spans
 }
@@ -267,14 +300,30 @@ pub fn http_spans_with_responses(
     enum State {
         Preamble,
         Headers { json_content_type: Option<bool> },
-        Body { is_json: Option<bool> },
+        Body { start: usize, is_json: Option<bool> },
     }
     let mut spans = Vec::new();
     let mut state = State::Preamble;
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
+    let (mut offset, content) = split_leading_bom(&mut spans, text);
+
+    let flush_body = |spans: &mut Vec<Span>, start: usize, end: usize, is_json: Option<bool>| {
+        if start >= end {
+            return;
+        }
+        let slice = &text[start..end];
+        if is_json == Some(true) {
+            push_json(spans, start, slice, known, responses, true);
+        } else {
+            push_variables(spans, start, slice, TokenKind::Plain, known, responses);
+        }
+    };
+
+    for line in content.split_inclusive('\n') {
         let trimmed = line.trim_start();
         if trimmed.starts_with("###") {
+            if let State::Body { start, is_json } = state {
+                flush_body(&mut spans, start, offset, is_json);
+            }
             state = State::Preamble;
             push_span(
                 &mut spans,
@@ -297,24 +346,46 @@ pub fn http_spans_with_responses(
                 }
                 State::Preamble if !trimmed.is_empty() => {
                     let leading = line.len() - trimmed.len();
-                    let end = leading + trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+                    let end = leading + request_first_token_len(trimmed);
+                    let first_token = &line[leading..end];
+                    let is_bare_url =
+                        first_token.starts_with("http://") || first_token.starts_with("https://");
                     push_span(&mut spans, offset, offset + leading, TokenKind::Plain);
-                    push_variables(
-                        &mut spans,
-                        offset + leading,
-                        &line[leading..end],
-                        TokenKind::Method,
-                        known,
-                        responses,
-                    );
-                    push_variables(
-                        &mut spans,
-                        offset + end,
-                        &line[end..],
-                        TokenKind::Url,
-                        known,
-                        responses,
-                    );
+                    if is_bare_url {
+                        push_variables(
+                            &mut spans,
+                            offset + leading,
+                            first_token,
+                            TokenKind::Url,
+                            known,
+                            responses,
+                        );
+                        push_variables(
+                            &mut spans,
+                            offset + end,
+                            &line[end..],
+                            TokenKind::Plain,
+                            known,
+                            responses,
+                        );
+                    } else {
+                        push_variables(
+                            &mut spans,
+                            offset + leading,
+                            first_token,
+                            TokenKind::Method,
+                            known,
+                            responses,
+                        );
+                        push_variables(
+                            &mut spans,
+                            offset + end,
+                            &line[end..],
+                            TokenKind::Url,
+                            known,
+                            responses,
+                        );
+                    }
                     state = State::Headers {
                         json_content_type: None,
                     };
@@ -322,7 +393,10 @@ pub fn http_spans_with_responses(
                 State::Headers { json_content_type } if trimmed.is_empty() => {
                     let is_json = *json_content_type;
                     push_span(&mut spans, offset, offset + line.len(), TokenKind::Plain);
-                    state = State::Body { is_json };
+                    state = State::Body {
+                        start: offset + line.len(),
+                        is_json,
+                    };
                 }
                 State::Headers { .. } if trimmed.starts_with(['?', '&']) => {
                     push_variables(&mut spans, offset, line, TokenKind::Url, known, responses);
@@ -359,22 +433,10 @@ pub fn http_spans_with_responses(
                         );
                     }
                 }
-                State::Body { is_json } => {
+                State::Body { is_json, .. } => {
                     if is_json.is_none() && !trimmed.is_empty() {
                         *is_json =
                             Some(!trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']));
-                    }
-                    if *is_json == Some(true) {
-                        push_json(&mut spans, offset, line, known, responses, true);
-                    } else {
-                        push_variables(
-                            &mut spans,
-                            offset,
-                            line,
-                            TokenKind::Plain,
-                            known,
-                            responses,
-                        );
                     }
                 }
                 State::Preamble => {
@@ -383,6 +445,9 @@ pub fn http_spans_with_responses(
             }
         }
         offset += line.len();
+    }
+    if let State::Body { start, is_json } = state {
+        flush_body(&mut spans, start, offset, is_json);
     }
     spans
 }
@@ -400,8 +465,8 @@ pub fn plain_spans(text: &str) -> Vec<Span> {
 
 pub fn env_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
     let mut spans = Vec::new();
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
+    let (mut offset, content) = split_leading_bom(&mut spans, text);
+    for line in content.split_inclusive('\n') {
         if line.trim_start().starts_with('#') || line.trim_start().starts_with("//") {
             push_span(&mut spans, offset, offset + line.len(), TokenKind::Comment);
         } else {
@@ -416,12 +481,13 @@ pub fn env_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
 /// handled by serde_json. Byte ranges always follow UTF-8 boundaries, including escapes.
 pub fn json_spans(text: &str) -> Vec<Span> {
     let mut spans = Vec::new();
-    push_json(&mut spans, 0, text, None, None, false);
+    let (offset, content) = split_leading_bom(&mut spans, text);
+    push_json(&mut spans, offset, content, None, None, false);
     spans
 }
 
 fn is_plain_word_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-')
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-') || !b.is_ascii()
 }
 
 fn json_number_len(bytes: &[u8]) -> Option<usize> {
@@ -494,8 +560,12 @@ fn push_json(
             let mut end = pos + 1;
             let mut escaped = false;
             let mut has_placeholder = false;
+            let mut closed = false;
             while end < bytes.len() {
                 let c = bytes[end];
+                if c == b'\n' {
+                    break;
+                }
                 end += 1;
                 if allow_variables && c == b'{' && bytes.get(end) == Some(&b'{') {
                     has_placeholder = true;
@@ -505,14 +575,16 @@ fn push_json(
                 } else if c == b'\\' {
                     escaped = true;
                 } else if c == b'"' {
+                    closed = true;
                     break;
                 }
             }
-            let kind = if bytes[end..]
-                .iter()
-                .copied()
-                .find(|c| !c.is_ascii_whitespace())
-                == Some(b':')
+            let kind = if closed
+                && bytes[end..]
+                    .iter()
+                    .copied()
+                    .find(|c| !c.is_ascii_whitespace())
+                    == Some(b':')
             {
                 TokenKind::Header
             } else {
@@ -778,7 +850,7 @@ mod tests {
 
     #[test]
     fn json_keywords_and_numbers_respect_word_boundaries() {
-        let text = "untrue true_false my_null true_flag foo123 foo-1 123abc 2026-11-30 1.2.3 世界";
+        let text = "untrue true_false my_null true_flag foo123 foo-1 123abc 2026-11-30 1.2.3 世界 cafétrue true世界 世界123 123é";
         let spans = json_spans(text);
         assert_full_coverage(text, &spans);
         assert_eq!(
@@ -956,6 +1028,92 @@ mod tests {
         assert_eq!(
             kind_at(&plain_body, plain.find("{{name}}").unwrap()),
             TokenKind::Variable
+        );
+    }
+
+    #[test]
+    fn highlights_bare_url_empty_name_directive_multiline_json_key_and_bom() {
+        let known = BTreeSet::from(["id".into()]);
+
+        // Bare URL with HTTP version highlights URL as Url and version as Plain (not Method/Url).
+        let bare = "https://example.test/{{ id }} HTTP/1.1\n";
+        let spans = http_spans(bare, Some(&known));
+        assert_full_coverage(bare, &spans);
+        assert_eq!(kind_at(&spans, 0), TokenKind::Url);
+        assert_eq!(
+            kind_at(&spans, bare.find("{{ id }}").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(&spans, bare.find("HTTP/1.1").unwrap()),
+            TokenKind::Plain
+        );
+
+        // Empty `# @name` directive emits a MissingVariable error span on `@name`.
+        let empty_name = "### Empty name\n# @name   \nGET https://example.test\n";
+        let spans = http_spans(empty_name, None);
+        assert_full_coverage(empty_name, &spans);
+        assert_eq!(
+            kind_at(&spans, empty_name.find("@name").unwrap()),
+            TokenKind::MissingVariable
+        );
+
+        // Multiline JSON key (`"key"\n  : value`) is highlighted as Header in both HTTP and body spans.
+        let multiline_http = "POST https://example.test\nContent-Type: application/json\n\n{\n  \"key\"\n  : \"val\"\n}\n### Next\nGET https://example.test\n";
+        let spans = http_spans(multiline_http, None);
+        assert_full_coverage(multiline_http, &spans);
+        assert_eq!(
+            kind_at(&spans, multiline_http.find("\"key\"").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&spans, multiline_http.find("\"val\"").unwrap()),
+            TokenKind::String
+        );
+        assert_eq!(
+            kind_at(&spans, multiline_http.find("### Next").unwrap()),
+            TokenKind::Separator
+        );
+
+        let multiline_body = "{\n  \"key\"\n  : 42\n}";
+        let body_spans = body_spans_with_responses(multiline_body, None, None, None);
+        assert_full_coverage(multiline_body, &body_spans);
+        assert_eq!(
+            kind_at(&body_spans, multiline_body.find("\"key\"").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&body_spans, multiline_body.find("42").unwrap()),
+            TokenKind::Number
+        );
+
+        // Leading UTF-8 BOM preserves full byte coverage and does not break line-0 tokens.
+        let bom_http = "\u{feff}### First\nGET https://example.test\n";
+        let bom_spans = http_spans(bom_http, None);
+        assert_full_coverage(bom_http, &bom_spans);
+        assert_eq!(
+            kind_at(&bom_spans, bom_http.find("### First").unwrap()),
+            TokenKind::Separator
+        );
+
+        let bom_env = "\u{feff}# comment\nKEY=value\n";
+        let env_sp = env_spans(bom_env, None);
+        assert_full_coverage(bom_env, &env_sp);
+        assert_eq!(
+            kind_at(&env_sp, bom_env.find("# comment").unwrap()),
+            TokenKind::Comment
+        );
+        assert_eq!(
+            kind_at(&env_sp, bom_env.find("KEY=").unwrap()),
+            TokenKind::Header
+        );
+
+        let bom_json = "\u{feff}{\"a\":1}";
+        let json_sp = json_spans(bom_json);
+        assert_full_coverage(bom_json, &json_sp);
+        assert_eq!(
+            kind_at(&json_sp, bom_json.find("\"a\"").unwrap()),
+            TokenKind::Header
         );
     }
 }
