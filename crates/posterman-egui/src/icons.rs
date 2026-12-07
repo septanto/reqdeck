@@ -7,6 +7,7 @@ use eframe::egui::{
     self, FontData, FontFamily, RichText,
     epaint::text::{FontInsert, FontPriority, InsertFontFamily},
 };
+use std::sync::OnceLock;
 
 const FONT_NAME: &str = "lucide";
 const LUCIDE_TTF: &[u8] = include_bytes!("../assets/lucide.ttf");
@@ -52,7 +53,10 @@ pub const VARIABLE: &str = "\u{e473}";
 pub const X: &str = "\u{e1b2}";
 
 pub fn family() -> FontFamily {
-    FontFamily::Name(FONT_NAME.into())
+    static LUCIDE_FAMILY: OnceLock<FontFamily> = OnceLock::new();
+    LUCIDE_FAMILY
+        .get_or_init(|| FontFamily::Name(FONT_NAME.into()))
+        .clone()
 }
 
 /// Register the embedded Lucide icon font on `ctx` once.

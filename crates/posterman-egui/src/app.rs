@@ -20,9 +20,25 @@ use posterman_core::{
     workspace::Workspace,
 };
 use std::{
+    collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::mpsc,
+    sync::{Arc, mpsc},
 };
+
+struct CachedDocument {
+    path: PathBuf,
+    buffer_revision: u64,
+    doc: Arc<parser::Document>,
+    reconciled: bool,
+}
+
+struct CachedKnownVars {
+    path: PathBuf,
+    buffer_revision: u64,
+    env_revision: u64,
+    known: Option<Arc<BTreeSet<String>>>,
+    revision: u64,
+}
 
 struct RawJump {
     path: PathBuf,
@@ -63,6 +79,9 @@ pub struct PostermanApp {
     dark: bool,
     styled: bool,
     split: SplitDirection,
+    doc_cache: Option<CachedDocument>,
+    known_vars_cache: Option<CachedKnownVars>,
+    known_vars_seq: u64,
 }
 
 impl PostermanApp {
@@ -105,6 +124,9 @@ impl PostermanApp {
             dark: true,
             styled: false,
             split: SplitDirection::default(),
+            doc_cache: None,
+            known_vars_cache: None,
+            known_vars_seq: 0,
         };
         if let Some(path) = initial_workspace {
             let result = app.open_workspace(&path);
@@ -140,46 +162,122 @@ impl PostermanApp {
         }
     }
 
-    fn reconcile_active_buffer(&mut self) {
-        if let Some(buffer) = self.workspace.buffer_mut()
-            && buffer.syntax_kind() == SyntaxKind::Http
-        {
-            let renamed = self
-                .cards
-                .commit_active_rename(&buffer.path, &mut buffer.text);
-            let doc = parser::parse_document(&buffer.text);
-            if let Some(index) = renamed
-                && let Some(block) = doc.blocks.get(index)
-            {
-                self.state.on_block_renamed(&buffer.path, index, block);
-            }
-            self.state.reconcile_file(&buffer.path, &doc);
-        }
-    }
-
-    fn active_pinned_target(&self) -> Option<(PathBuf, usize)> {
-        if self.state.pins().is_empty() {
-            return None;
-        }
+    fn cached_document(&mut self) -> Option<Arc<parser::Document>> {
         let buffer = self.workspace.buffer()?;
         if buffer.syntax_kind() != SyntaxKind::Http {
             return None;
         }
-        if !self.state.pins().iter().any(|pin| pin.path == buffer.path) {
+        let rev = buffer.revision();
+        if let Some(cached) = &self.doc_cache
+            && cached.buffer_revision == rev
+            && cached.path == buffer.path
+        {
+            return Some(Arc::clone(&cached.doc));
+        }
+        let doc = Arc::new(parser::parse_document(&buffer.text));
+        self.doc_cache = Some(CachedDocument {
+            path: buffer.path.clone(),
+            buffer_revision: rev,
+            doc: Arc::clone(&doc),
+            reconciled: false,
+        });
+        Some(doc)
+    }
+
+    fn ensure_reconciled_document(&mut self) -> Option<Arc<parser::Document>> {
+        let doc = self.cached_document()?;
+        if let Some(cached) = &mut self.doc_cache
+            && !cached.reconciled
+        {
+            self.state.reconcile_file(&cached.path, &doc);
+            cached.reconciled = true;
+        }
+        Some(doc)
+    }
+
+    fn cached_known_variables(&mut self) -> (Option<Arc<BTreeSet<String>>>, u64) {
+        let Some(buffer) = self.workspace.buffer() else {
+            return (None, 0);
+        };
+        let buffer_rev = buffer.revision();
+        let env_rev = self.workspace.env_names_revision();
+        if let Some(cached) = &self.known_vars_cache
+            && cached.buffer_revision == buffer_rev
+            && cached.env_revision == env_rev
+            && cached.path == buffer.path
+        {
+            return (cached.known.clone(), cached.revision);
+        }
+        let known = editor::known_variables(&buffer.text, self.workspace.env_names()).map(Arc::new);
+        self.known_vars_seq = self.known_vars_seq.wrapping_add(1);
+        let rev = self.known_vars_seq;
+        self.known_vars_cache = Some(CachedKnownVars {
+            path: buffer.path.clone(),
+            buffer_revision: buffer_rev,
+            env_revision: env_rev,
+            known: known.clone(),
+            revision: rev,
+        });
+        (known, rev)
+    }
+
+    fn reconcile_active_buffer(&mut self) {
+        let renamed = if let Some(buffer) = self.workspace.buffer_mut()
+            && buffer.syntax_kind() == SyntaxKind::Http
+        {
+            let idx = self
+                .cards
+                .commit_active_rename(&buffer.path, &mut buffer.text);
+            if idx.is_some() {
+                buffer.mark_modified();
+            }
+            idx
+        } else {
+            None
+        };
+        if let Some(doc) = self.cached_document() {
+            if let Some(index) = renamed
+                && let Some(block) = doc.blocks.get(index)
+                && let Some(path) = self.workspace.buffer().map(|b| b.path.clone())
+            {
+                self.state.on_block_renamed(&path, index, block);
+            }
+            if let Some(cached) = &mut self.doc_cache
+                && !cached.reconciled
+            {
+                self.state.reconcile_file(&cached.path, &doc);
+                cached.reconciled = true;
+            }
+        }
+    }
+
+    fn active_pinned_target(&mut self) -> Option<(PathBuf, usize)> {
+        if self.state.pins().is_empty() {
             return None;
         }
-        let block_index = if self.cards.mode == EditorViewMode::Cards
-            && !self.cards.is_raw_fallback(&buffer.path)
-        {
-            self.cards.active_block(&buffer.path)?
-        } else {
-            let line = parser::cursor_line(&buffer.text, self.workspace.cursor_index());
-            let doc = parser::parse_document(&buffer.text);
-            doc.blocks
-                .iter()
-                .position(|block| block.lines.contains(&line))?
+        let (path, is_http, cursor) = {
+            let buffer = self.workspace.buffer()?;
+            (
+                buffer.path.clone(),
+                buffer.syntax_kind() == SyntaxKind::Http,
+                self.workspace.cursor_index(),
+            )
         };
-        Some((buffer.path.clone(), block_index))
+        if !is_http || !self.state.pins().iter().any(|pin| pin.path == path) {
+            return None;
+        }
+        let block_index =
+            if self.cards.mode == EditorViewMode::Cards && !self.cards.is_raw_fallback(&path) {
+                self.cards.active_block(&path)?
+            } else {
+                let doc = self.cached_document()?;
+                let buffer = self.workspace.buffer()?;
+                let line = parser::cursor_line(&buffer.text, cursor);
+                doc.blocks
+                    .iter()
+                    .position(|block| block.lines.contains(&line))?
+            };
+        Some((path, block_index))
     }
 
     fn save(&mut self) {
@@ -194,6 +292,8 @@ impl PostermanApp {
         self.workspace.open(path)?;
         self.cards.clear();
         self.explorer_ui.reset();
+        self.doc_cache = None;
+        self.known_vars_cache = None;
         self.pending_raw_jump = None;
         self.show_cached = false;
         self.finder = None;
@@ -718,6 +818,10 @@ impl PostermanApp {
         } else {
             "Send request under cursor · Ctrl+Enter · saves first"
         };
+        let buffer_dirty = self
+            .workspace
+            .buffer()
+            .is_some_and(EditorBuffer::is_dirty_cached);
         let env_label = self.workspace.environment_label();
         let mut toolbar_action = None;
         egui::Panel::top("toolbar")
@@ -732,7 +836,7 @@ impl PostermanApp {
                     selected_environment: self.workspace.selected_environment(),
                     environment_label: &env_label,
                     has_buffer: self.workspace.buffer().is_some(),
-                    buffer_dirty: self.workspace.buffer().is_some_and(EditorBuffer::is_dirty),
+                    buffer_dirty,
                     folder_picker_busy: self.folder_picker.is_some(),
                     can_send,
                     send_tooltip,
@@ -819,7 +923,7 @@ impl PostermanApp {
                             },
                         );
                         ui.label(&self.status);
-                        if self.workspace.buffer().is_some_and(EditorBuffer::is_dirty) {
+                        if buffer_dirty {
                             crate::theme::pill(
                                 ui,
                                 "Modified · saves on switch or close",
@@ -861,8 +965,9 @@ impl PostermanApp {
                     let explorer_ctx = ExplorerContext {
                         has_workspace: self.workspace.root().is_some(),
                         entries: self.workspace.tree(),
+                        tree_revision: self.workspace.tree_revision(),
                         selected: self.workspace.buffer().map(|buffer| buffer.path.as_path()),
-                        selected_dirty: self.workspace.buffer().is_some_and(EditorBuffer::is_dirty),
+                        selected_dirty: buffer_dirty,
                         selected_env: self.workspace.selected_environment(),
                     };
                     if let Some(action) =
@@ -924,8 +1029,9 @@ impl PostermanApp {
 
         let root = self.workspace.root().map(Path::to_path_buf);
         let selected_env = self.workspace.selected_environment().map(Path::to_path_buf);
-        let layers = self.workspace.env_names().cloned();
-        let cached_keys = self.workspace.cached_responses().keys();
+        let (known_vars, known_rev) = self.cached_known_variables();
+        let cached_keys = self.workspace.cached_responses().keys_arc();
+        let responses_rev = self.workspace.cached_responses().revision();
         let env_names_error = self.workspace.env_names_error().map(str::to_owned);
         let mut cursor_index = self.workspace.cursor_index();
         let any_sending = self.http_worker.is_some();
@@ -933,6 +1039,15 @@ impl PostermanApp {
         let mut card_send_index: Option<usize> = None;
         let mut pin_toggled: Option<bool> = None;
         let mut pin_renamed = false;
+        let cached_doc = if self.cards.mode == EditorViewMode::Cards {
+            self.ensure_reconciled_document()
+        } else {
+            None
+        };
+        let buffer_dirty = self
+            .workspace
+            .buffer()
+            .is_some_and(EditorBuffer::is_dirty_cached);
         egui::CentralPanel::default()
             .frame(crate::theme::editor_frame(&p))
             .show(ui, |ui| {
@@ -942,8 +1057,6 @@ impl PostermanApp {
                 if let Some(buffer) = self.workspace.buffer_mut() {
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
                     let is_active_env = selected_env.as_deref() == Some(buffer.path.as_path());
-                    let doc = (is_http && self.cards.mode == EditorViewMode::Cards)
-                        .then(|| parser::parse_document(&buffer.text));
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if is_http {
@@ -980,6 +1093,7 @@ impl PostermanApp {
                                             .cards
                                             .commit_active_rename(&buffer.path, &mut buffer.text)
                                     {
+                                        buffer.mark_modified();
                                         let updated_doc = parser::parse_document(&buffer.text);
                                         if let Some(block) = updated_doc.blocks.get(index)
                                             && self.state.on_block_renamed(
@@ -994,7 +1108,7 @@ impl PostermanApp {
                                     ui.ctx().request_repaint();
                                 }
                                 ui.add_space(4.0);
-                                let summary = doc.as_ref().and_then(|doc| {
+                                let summary = cached_doc.as_deref().and_then(|doc| {
                                     self.cards.header_summary(&buffer.path, doc)
                                 });
                                 if let Some(summary) = summary {
@@ -1056,7 +1170,7 @@ impl PostermanApp {
                                 }
                                 ui.add(egui::Label::new(path_job).truncate())
                                     .on_hover_text(&full_display);
-                                if buffer.is_dirty() {
+                                if buffer_dirty {
                                     crate::theme::pill(
                                         ui,
                                         "Modified",
@@ -1077,8 +1191,8 @@ impl PostermanApp {
                     crate::theme::hairline(ui, &p);
                     ui.add_space(4.0);
                     if is_http && self.cards.mode == EditorViewMode::Cards {
-                        let doc = doc.unwrap_or_else(|| parser::parse_document(&buffer.text));
-                        self.state.reconcile_file(&buffer.path, &doc);
+                        let doc = cached_doc
+                            .unwrap_or_else(|| Arc::new(parser::parse_document(&buffer.text)));
                         let pinned_blocks = self.state.pinned_indices_for_file(&buffer.path);
                         let sending_block = sending_block_ref
                             .as_ref()
@@ -1091,8 +1205,10 @@ impl PostermanApp {
                                 buffer,
                                 doc: &doc,
                                 raw_cache: &mut self.highlight,
-                                layers: layers.as_ref(),
+                                known: known_vars.as_deref(),
+                                known_rev,
                                 cached_responses: &cached_keys,
+                                responses_rev,
                                 cursor_index: &mut cursor_index,
                                 focus_editor: &mut self.focus_editor,
                                 any_sending,
@@ -1150,8 +1266,10 @@ impl PostermanApp {
                                     buffer,
                                     &mut self.highlight,
                                     id,
-                                    layers.as_ref(),
+                                    known_vars.as_deref(),
+                                    Some(known_rev),
                                     Some(&cached_keys),
+                                    Some(responses_rev),
                                 );
                                 if let Some((jump_char, jump_line)) = raw_jump {
                                     output.response.request_focus();

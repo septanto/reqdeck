@@ -8,12 +8,15 @@ use eframe::egui::{
 };
 use posterman_core::{
     http::HttpResponse,
-    json_tree::{JsonNodeKind, JsonRow, JsonRowKind, JsonTree, format_bytes},
+    json_tree::{
+        JsonNodeKind, JsonRow, JsonRowKind, JsonTree, contains_ascii_case_insensitive, format_bytes,
+    },
     response::{ResponseState, ResponseTab},
 };
 use std::{
     collections::HashSet,
-    ops::{Deref, DerefMut},
+    ops::{Deref, DerefMut, Range},
+    sync::Arc,
     time::Duration,
 };
 
@@ -32,18 +35,22 @@ pub enum SplitDirection {
 struct WrappedHeightCache {
     width_px: u32,
     font_bits: u32,
+    exact: bool,
     prefix_y: Vec<f32>,
 }
 
 #[derive(Default)]
 pub struct ResponseView {
     state: ResponseState,
-    json_tree: Option<JsonTree>,
+    json_tree: Option<Arc<JsonTree>>,
     collapsed: HashSet<usize>,
     visible_rows: Vec<JsonRow>,
     max_row_chars: usize,
     rows_dirty: bool,
     wrapped_heights: Option<WrappedHeightCache>,
+    raw_lines: Vec<Range<usize>>,
+    max_raw_line_chars: usize,
+    raw_wrapped_heights: Option<WrappedHeightCache>,
     pub word_wrap: bool,
     pub filter_open: bool,
     pub filter_query: String,
@@ -83,6 +90,9 @@ impl ResponseView {
         self.max_row_chars = 0;
         self.rows_dirty = false;
         self.wrapped_heights = None;
+        self.raw_lines.clear();
+        self.max_raw_line_chars = 0;
+        self.raw_wrapped_heights = None;
         self.filter_open = false;
         self.filter_query.clear();
         self.focus_filter = false;
@@ -95,13 +105,19 @@ impl ResponseView {
         self.visible_rows.clear();
         self.max_row_chars = 0;
         self.wrapped_heights = None;
+        self.raw_wrapped_heights = None;
         self.copied_until = None;
-        self.json_tree = self
-            .state
-            .response
-            .as_ref()
-            .and_then(|resp| resp.pretty_json.as_deref())
-            .and_then(JsonTree::parse);
+        let (raw_lines, max_raw_line_chars) = index_raw_lines(&self.state.body_text);
+        self.raw_lines = raw_lines;
+        self.max_raw_line_chars = max_raw_line_chars;
+        self.json_tree = self.state.response.as_ref().and_then(|resp| {
+            resp.json_tree.clone().or_else(|| {
+                resp.pretty_json
+                    .as_deref()
+                    .and_then(JsonTree::parse)
+                    .map(Arc::new)
+            })
+        });
         self.rows_dirty = self.json_tree.is_some();
     }
 
@@ -133,7 +149,12 @@ impl ResponseView {
             self.max_row_chars = self
                 .visible_rows
                 .iter()
-                .map(|row| row.depth * 2 + tree.row_display_text(row).chars().count() + 4)
+                .map(|row| {
+                    let text_chars = tree
+                        .row_fast_ascii_len(row)
+                        .unwrap_or_else(|| tree.row_display_text(row).chars().count());
+                    row.depth * 2 + text_chars + 4
+                })
                 .max()
                 .unwrap_or(0);
         } else {
@@ -436,7 +457,7 @@ impl ResponseView {
 
         let has_foldables = self
             .json_tree
-            .as_ref()
+            .as_deref()
             .is_some_and(JsonTree::has_foldable_nodes);
         let can_collapse = self
             .json_tree
@@ -532,6 +553,7 @@ impl ResponseView {
                     {
                         self.word_wrap = !self.word_wrap;
                         self.wrapped_heights = None;
+                        self.raw_wrapped_heights = None;
                     }
 
                     if has_json && !self.state.raw {
@@ -615,18 +637,18 @@ impl ResponseView {
         let stroke_color = if focused { p.accent } else { p.border };
 
         // Compute match count for the subtle badge when query is non-empty.
-        let match_count = if !self.filter_query.trim().is_empty() {
+        let trimmed_query = self.filter_query.trim();
+        let match_count = if !trimmed_query.is_empty() {
             if filtering_json {
                 self.ensure_visible_rows();
                 Some(self.visible_rows.iter().filter(|r| r.matched).count())
             } else {
-                let query = self.filter_query.trim().to_ascii_lowercase();
                 self.state.response.as_ref().map(|r| {
                     r.headers
                         .iter()
                         .filter(|(k, v)| {
-                            k.to_ascii_lowercase().contains(&query)
-                                || v.to_ascii_lowercase().contains(&query)
+                            contains_ascii_case_insensitive(k, trimmed_query)
+                                || contains_ascii_case_insensitive(v, trimmed_query)
                         })
                         .count()
                 })
@@ -797,25 +819,45 @@ impl ResponseView {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let row_width = ui.available_width().max(80.0);
                             let width_px = row_width.round() as u32;
+                            let dragging = ui.ctx().input(|i| i.pointer.any_down());
+                            let fast_drag = dragging && total_rows > 256;
                             let needs_rebuild = self.wrapped_heights.as_ref().is_none_or(|cache| {
                                 cache.width_px != width_px
                                     || cache.font_bits != font_bits
                                     || cache.prefix_y.len() != total_rows + 1
+                                    || (!fast_drag && !cache.exact)
                             });
                             if needs_rebuild {
-                                let prefix_y = compute_wrapped_prefix_y(
-                                    ui,
-                                    tree,
-                                    &self.visible_rows,
-                                    &colors,
-                                    &mono_font,
-                                    gutter_w,
-                                    row_width,
-                                    char_w,
-                                );
+                                let (prefix_y, exact) = if fast_drag {
+                                    (
+                                        estimate_wrapped_prefix_y(
+                                            tree,
+                                            &self.visible_rows,
+                                            gutter_w,
+                                            row_width,
+                                            char_w,
+                                        ),
+                                        false,
+                                    )
+                                } else {
+                                    (
+                                        compute_wrapped_prefix_y(
+                                            ui,
+                                            tree,
+                                            &self.visible_rows,
+                                            &colors,
+                                            &mono_font,
+                                            gutter_w,
+                                            row_width,
+                                            char_w,
+                                        ),
+                                        true,
+                                    )
+                                };
                                 self.wrapped_heights = Some(WrappedHeightCache {
                                     width_px,
                                     font_bits,
+                                    exact,
                                     prefix_y,
                                 });
                             }
@@ -979,240 +1021,370 @@ impl ResponseView {
         }
     }
 
-    fn show_raw_body_card(&self, ui: &mut egui::Ui, p: &Palette) {
+    fn show_raw_body_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
+        let line_h = ui.ctx().fonts_mut(|f| f.row_height(&mono_font)).max(16.0);
+        let char_w = ui
+            .ctx()
+            .fonts_mut(|f| f.glyph_width(&mono_font, '0').max(7.0));
+
         theme::response_card_frame(p).show(ui, |ui| {
-            let scroll = if self.word_wrap {
-                egui::ScrollArea::vertical().id_salt("response_content_raw_wrapped")
-            } else {
-                egui::ScrollArea::both().id_salt("response_content_raw")
-            };
-            scroll.auto_shrink([false, false]).show(ui, |ui| {
-                theme::response_content_frame().show(ui, |ui| {
-                    if self.state.binary {
-                        theme::pill(
-                            ui,
-                            "Binary/non-UTF-8 body · hex preview (first 4096 bytes)",
-                            p.warning,
-                            p.tint(p.warning, if p.dark { 38 } else { 24 }),
-                        );
-                        ui.add_space(6.0);
-                    }
-                    if self.state.body_text.is_empty() {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space(20.0);
-                            ui.label(egui::RichText::new("Empty body").small().color(p.weak));
+            if self.state.body_text.is_empty() {
+                egui::ScrollArea::vertical()
+                    .id_salt("response_content_raw_empty")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        theme::response_content_frame().show(ui, |ui| {
+                            if self.state.binary {
+                                theme::pill(
+                                    ui,
+                                    "Binary/non-UTF-8 body · hex preview (first 4096 bytes)",
+                                    p.warning,
+                                    p.tint(p.warning, if p.dark { 38 } else { 24 }),
+                                );
+                                ui.add_space(6.0);
+                            }
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(20.0);
+                                ui.label(egui::RichText::new("Empty body").small().color(p.weak));
+                            });
                         });
-                    } else {
-                        let label = egui::Label::new(
-                            egui::RichText::new(self.state.body_text.as_str()).monospace(),
-                        )
-                        .selectable(true);
-                        let label = if self.word_wrap {
-                            label.wrap()
-                        } else {
-                            label.extend()
-                        };
-                        ui.add(label);
-                    }
-                });
-            });
+                    });
+                return;
+            }
+
+            let total_lines = self.raw_lines.len();
+            if self.word_wrap {
+                // Small wrapped bodies render directly so selection & layout stay effortless;
+                // large multi-line wrapped bodies virtualize via cached prefix heights.
+                if total_lines <= 128 && self.state.body_text.len() <= 64 * 1024 {
+                    egui::ScrollArea::vertical()
+                        .id_salt("response_content_raw_wrapped")
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            theme::response_content_frame().show(ui, |ui| {
+                                if self.state.binary {
+                                    theme::pill(
+                                        ui,
+                                        "Binary/non-UTF-8 body · hex preview (first 4096 bytes)",
+                                        p.warning,
+                                        p.tint(p.warning, if p.dark { 38 } else { 24 }),
+                                    );
+                                    ui.add_space(6.0);
+                                }
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for range in &self.raw_lines {
+                                    let line = &self.state.body_text[range.clone()];
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(line).monospace())
+                                            .selectable(true)
+                                            .wrap(),
+                                    );
+                                }
+                            });
+                        });
+                } else {
+                    let font_bits = mono_font.size.to_bits();
+                    egui::ScrollArea::vertical()
+                        .id_salt("response_content_raw_wrapped")
+                        .auto_shrink([false, false])
+                        .show_viewport(ui, |ui, viewport| {
+                            theme::response_content_frame().show(ui, |ui| {
+                                let header_offset = if self.state.binary {
+                                    theme::pill(
+                                        ui,
+                                        "Binary/non-UTF-8 body · hex preview (first 4096 bytes)",
+                                        p.warning,
+                                        p.tint(p.warning, if p.dark { 38 } else { 24 }),
+                                    );
+                                    ui.add_space(6.0);
+                                    28.0
+                                } else {
+                                    0.0
+                                };
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                let row_width = ui.available_width().max(80.0);
+                                let width_px = row_width.round() as u32;
+                                let dragging = ui.ctx().input(|i| i.pointer.any_down());
+                                let fast_drag = dragging && total_lines > 256;
+                                let needs_rebuild =
+                                    self.raw_wrapped_heights.as_ref().is_none_or(|cache| {
+                                        cache.width_px != width_px
+                                            || cache.font_bits != font_bits
+                                            || cache.prefix_y.len() != total_lines + 1
+                                            || (!fast_drag && !cache.exact)
+                                    });
+                                if needs_rebuild {
+                                    let (prefix_y, exact) = if fast_drag {
+                                        (
+                                            estimate_raw_wrapped_prefix_y(
+                                                &self.state.body_text,
+                                                &self.raw_lines,
+                                                row_width,
+                                                char_w,
+                                                line_h,
+                                            ),
+                                            false,
+                                        )
+                                    } else {
+                                        (
+                                            compute_raw_wrapped_prefix_y(
+                                                ui,
+                                                &self.state.body_text,
+                                                &self.raw_lines,
+                                                &mono_font,
+                                                p.text,
+                                                row_width,
+                                                char_w,
+                                                line_h,
+                                            ),
+                                            true,
+                                        )
+                                    };
+                                    self.raw_wrapped_heights = Some(WrappedHeightCache {
+                                        width_px,
+                                        font_bits,
+                                        exact,
+                                        prefix_y,
+                                    });
+                                }
+                                let prefix_y = &self.raw_wrapped_heights.as_ref().unwrap().prefix_y;
+                                let total_h = *prefix_y.last().unwrap_or(&0.0);
+                                let top_pad = 8.0 + header_offset;
+                                let view_top = (viewport.min.y - top_pad).max(0.0);
+                                let view_bottom = (viewport.max.y - top_pad).max(view_top);
+                                let first_row = prefix_y
+                                    .partition_point(|&y| y <= view_top)
+                                    .saturating_sub(1)
+                                    .min(total_lines);
+                                let last_row = (prefix_y.partition_point(|&y| y < view_bottom) + 1)
+                                    .max((first_row + 1).min(total_lines))
+                                    .min(total_lines);
+
+                                let top_space = prefix_y[first_row];
+                                if top_space > 0.0 {
+                                    ui.allocate_exact_size(
+                                        Vec2::new(row_width, top_space),
+                                        Sense::hover(),
+                                    );
+                                }
+                                for range in &self.raw_lines[first_row..last_row] {
+                                    let line = &self.state.body_text[range.clone()];
+                                    ui.add(
+                                        egui::Label::new(egui::RichText::new(line).monospace())
+                                            .selectable(true)
+                                            .wrap(),
+                                    );
+                                }
+                                let bottom_space = (total_h - prefix_y[last_row]).max(0.0);
+                                if bottom_space > 0.0 {
+                                    ui.allocate_exact_size(
+                                        Vec2::new(row_width, bottom_space),
+                                        Sense::hover(),
+                                    );
+                                }
+                            });
+                        });
+                }
+            } else {
+                let content_min_w = (self.max_raw_line_chars as f32) * char_w + 16.0;
+                egui::ScrollArea::both()
+                    .id_salt("response_content_raw")
+                    .auto_shrink([false, false])
+                    .show_viewport(ui, |ui, viewport| {
+                        theme::response_content_frame().show(ui, |ui| {
+                            let header_offset = if self.state.binary {
+                                theme::pill(
+                                    ui,
+                                    "Binary/non-UTF-8 body · hex preview (first 4096 bytes)",
+                                    p.warning,
+                                    p.tint(p.warning, if p.dark { 38 } else { 24 }),
+                                );
+                                ui.add_space(6.0);
+                                28.0
+                            } else {
+                                0.0
+                            };
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let row_width = ui.available_width().max(content_min_w);
+                            let top_pad = 8.0 + header_offset;
+                            let first_row = (((viewport.min.y - top_pad) / line_h).floor().max(0.0)
+                                as usize)
+                                .min(total_lines);
+                            let last_row = ((((viewport.max.y - top_pad) / line_h).ceil().max(0.0)
+                                as usize)
+                                + 1)
+                            .max((first_row + 1).min(total_lines))
+                            .min(total_lines);
+
+                            if first_row > 0 {
+                                ui.allocate_exact_size(
+                                    Vec2::new(row_width, first_row as f32 * line_h),
+                                    Sense::hover(),
+                                );
+                            }
+                            for range in &self.raw_lines[first_row..last_row] {
+                                let line = &self.state.body_text[range.clone()];
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_width, line_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(egui::RichText::new(line).monospace())
+                                                .selectable(true)
+                                                .extend(),
+                                        );
+                                    },
+                                );
+                            }
+                            if last_row < total_lines {
+                                ui.allocate_exact_size(
+                                    Vec2::new(row_width, (total_lines - last_row) as f32 * line_h),
+                                    Sense::hover(),
+                                );
+                            }
+                        });
+                    });
+            }
         });
     }
 
     fn show_headers_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
-        let Some(response) = &self.state.response else {
-            return;
-        };
-        let url = response.url.clone();
-        let headers = response.headers.clone();
-        let query = self.filter_query.trim().to_ascii_lowercase();
-        let filtered: Vec<&(String, String)> = if query.is_empty() {
-            headers.iter().collect()
-        } else {
-            headers
-                .iter()
-                .filter(|(name, value)| {
-                    name.to_ascii_lowercase().contains(&query)
-                        || value.to_ascii_lowercase().contains(&query)
-                })
-                .collect()
-        };
-
         let key_color = highlight::json_colors(p.dark).key;
         let mut copy_text: Option<String> = None;
         let mut clear_filter_clicked = false;
 
-        theme::response_card_frame(p).show(ui, |ui| {
-            egui::ScrollArea::vertical()
-                .id_salt("response_headers")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    theme::response_content_frame().show(ui, |ui| {
-                        // URL bar preserving exact `URL: <url>` selectable label.
-                        ui.horizontal(|ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if theme::icon_button(
-                                        ui,
-                                        icons::COPY,
-                                        "Copy URL",
-                                        false,
-                                        true,
-                                        p,
-                                    )
-                                    .on_hover_text("Copy response URL")
-                                    .clicked()
-                                    {
-                                        copy_text = Some(url.clone());
-                                    }
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(format!("URL: {url}"))
-                                                        .monospace()
-                                                        .small()
-                                                        .color(p.weak),
+        if let Some(response) = &self.state.response {
+            let url = response.url.as_str();
+            let headers = response.headers.as_slice();
+            let query = self.filter_query.trim();
+            let filtered: Vec<&(String, String)> = if query.is_empty() {
+                headers.iter().collect()
+            } else {
+                headers
+                    .iter()
+                    .filter(|(name, value)| {
+                        contains_ascii_case_insensitive(name, query)
+                            || contains_ascii_case_insensitive(value, query)
+                    })
+                    .collect()
+            };
+
+            theme::response_card_frame(p).show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("response_headers")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        theme::response_content_frame().show(ui, |ui| {
+                            // URL bar preserving exact `URL: <url>` selectable label.
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if theme::icon_button(
+                                            ui,
+                                            icons::COPY,
+                                            "Copy URL",
+                                            false,
+                                            true,
+                                            p,
+                                        )
+                                        .on_hover_text("Copy response URL")
+                                        .clicked()
+                                        {
+                                            copy_text = Some(url.to_owned());
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(format!("URL: {url}"))
+                                                            .monospace()
+                                                            .small()
+                                                            .color(p.weak),
+                                                    )
+                                                    .selectable(true)
+                                                    .truncate(),
                                                 )
-                                                .selectable(true)
-                                                .truncate(),
-                                            )
-                                            .on_hover_text(&url);
-                                        },
-                                    );
-                                },
-                            );
-                        });
-
-                        ui.add_space(6.0);
-
-                        if headers.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(16.0);
-                                ui.label(
-                                    egui::RichText::new("No response headers")
-                                        .small()
-                                        .color(p.weak),
+                                                .on_hover_text(url);
+                                            },
+                                        );
+                                    },
                                 );
                             });
-                            return;
-                        }
 
-                        if filtered.is_empty() {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(16.0);
-                                ui.label(
-                                    icons::rich(ui.ctx(), icons::SEARCH)
-                                        .size(20.0)
-                                        .color(p.weak),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new("No matching headers")
-                                        .strong()
-                                        .color(p.text),
-                                );
-                                ui.add_space(6.0);
-                                if ui.add(egui::Button::new("Clear filter").small()).clicked() {
-                                    clear_filter_clicked = true;
-                                }
-                            });
-                            return;
-                        }
+                            ui.add_space(6.0);
 
-                        let total_w = ui.available_width().max(180.0);
-                        let inner_w = (total_w - 2.0 - 16.0).max(150.0);
-                        let item_gap = ui.spacing().item_spacing.x;
-                        let sep_w = 1.0;
-                        let action_w = 22.0;
-                        let fixed_w = sep_w + action_w + item_gap * 3.0;
-                        let name_w = (inner_w * 0.34)
-                            .clamp(90.0, 240.0)
-                            .min((inner_w - fixed_w - 50.0).max(50.0));
-                        let val_w = (inner_w - fixed_w - name_w).max(50.0);
-
-                        theme::card_table_frame(p).show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-
-                            theme::table_header_frame(p).show(ui, |ui| {
-                                ui.set_min_width(inner_w);
-                                ui.horizontal(|ui| {
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(name_w, 16.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.set_width(name_w);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new("HEADER")
-                                                        .small()
-                                                        .strong()
-                                                        .color(p.weak),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                    let (sep_rect, _) = ui.allocate_exact_size(
-                                        Vec2::new(sep_w, 14.0),
-                                        Sense::hover(),
-                                    );
-                                    ui.painter().vline(
-                                        sep_rect.center().x,
-                                        sep_rect.y_range(),
-                                        Stroke::new(1.0, p.border),
-                                    );
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(val_w, 16.0),
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            ui.set_width(val_w);
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new("VALUE")
-                                                        .small()
-                                                        .strong()
-                                                        .color(p.weak),
-                                                )
-                                                .truncate(),
-                                            );
-                                        },
-                                    );
-                                    ui.allocate_exact_size(
-                                        Vec2::new(action_w, 16.0),
-                                        Sense::hover(),
+                            if headers.is_empty() {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(16.0);
+                                    ui.label(
+                                        egui::RichText::new("No response headers")
+                                            .small()
+                                            .color(p.weak),
                                     );
                                 });
-                            });
+                                return;
+                            }
 
-                            for (name, value) in filtered {
-                                theme::hairline(ui, p);
-                                let row_bg_idx = ui.painter().add(egui::Shape::Noop);
-                                let row_h = ui.spacing().interact_size.y;
-                                let row_resp = theme::table_row_frame().show(ui, |ui| {
+                            if filtered.is_empty() {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(16.0);
+                                    ui.label(
+                                        icons::rich(ui.ctx(), icons::SEARCH)
+                                            .size(20.0)
+                                            .color(p.weak),
+                                    );
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new("No matching headers")
+                                            .strong()
+                                            .color(p.text),
+                                    );
+                                    ui.add_space(6.0);
+                                    if ui.add(egui::Button::new("Clear filter").small()).clicked() {
+                                        clear_filter_clicked = true;
+                                    }
+                                });
+                                return;
+                            }
+
+                            let total_w = ui.available_width().max(180.0);
+                            let inner_w = (total_w - 2.0 - 16.0).max(150.0);
+                            let item_gap = ui.spacing().item_spacing.x;
+                            let sep_w = 1.0;
+                            let action_w = 22.0;
+                            let fixed_w = sep_w + action_w + item_gap * 3.0;
+                            let name_w = (inner_w * 0.34)
+                                .clamp(90.0, 240.0)
+                                .min((inner_w - fixed_w - 50.0).max(50.0));
+                            let val_w = (inner_w - fixed_w - name_w).max(50.0);
+
+                            theme::card_table_frame(p).show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+
+                                theme::table_header_frame(p).show(ui, |ui| {
+                                    ui.set_min_width(inner_w);
                                     ui.horizontal(|ui| {
                                         ui.allocate_ui_with_layout(
-                                            Vec2::new(name_w, row_h),
+                                            Vec2::new(name_w, 16.0),
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
                                                 ui.set_width(name_w);
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(name)
-                                                            .monospace()
-                                                            .color(key_color),
+                                                        egui::RichText::new("HEADER")
+                                                            .small()
+                                                            .strong()
+                                                            .color(p.weak),
                                                     )
-                                                    .selectable(true)
                                                     .truncate(),
-                                                )
-                                                .on_hover_text(name);
+                                                );
                                             },
                                         );
-
                                         let (sep_rect, _) = ui.allocate_exact_size(
-                                            Vec2::new(sep_w, row_h),
+                                            Vec2::new(sep_w, 14.0),
                                             Sense::hover(),
                                         );
                                         ui.painter().vline(
@@ -1220,55 +1392,112 @@ impl ResponseView {
                                             sep_rect.y_range(),
                                             Stroke::new(1.0, p.border),
                                         );
-
                                         ui.allocate_ui_with_layout(
-                                            Vec2::new(val_w, row_h),
+                                            Vec2::new(val_w, 16.0),
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
                                                 ui.set_width(val_w);
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(value)
-                                                            .monospace()
-                                                            .color(p.text),
+                                                        egui::RichText::new("VALUE")
+                                                            .small()
+                                                            .strong()
+                                                            .color(p.weak),
                                                     )
-                                                    .selectable(true)
-                                                    .wrap(),
+                                                    .truncate(),
                                                 );
                                             },
                                         );
-
-                                        if theme::icon_button(
-                                            ui,
-                                            icons::COPY,
-                                            &format!("Copy {name}"),
-                                            false,
-                                            true,
-                                            p,
-                                        )
-                                        .on_hover_text(format!("Copy {name} value"))
-                                        .clicked()
-                                        {
-                                            copy_text = Some(value.clone());
-                                        }
+                                        ui.allocate_exact_size(
+                                            Vec2::new(action_w, 16.0),
+                                            Sense::hover(),
+                                        );
                                     });
                                 });
 
-                                if ui.rect_contains_pointer(row_resp.response.rect) {
-                                    ui.painter().set(
-                                        row_bg_idx,
-                                        egui::Shape::rect_filled(
-                                            row_resp.response.rect,
-                                            CornerRadius::ZERO,
-                                            p.tint(p.text, if p.dark { 10 } else { 7 }),
-                                        ),
-                                    );
+                                for (name, value) in filtered {
+                                    theme::hairline(ui, p);
+                                    let row_bg_idx = ui.painter().add(egui::Shape::Noop);
+                                    let row_h = ui.spacing().interact_size.y;
+                                    let row_resp = theme::table_row_frame().show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(name_w, row_h),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.set_width(name_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(name)
+                                                                .monospace()
+                                                                .color(key_color),
+                                                        )
+                                                        .selectable(true)
+                                                        .truncate(),
+                                                    )
+                                                    .on_hover_text(name);
+                                                },
+                                            );
+
+                                            let (sep_rect, _) = ui.allocate_exact_size(
+                                                Vec2::new(sep_w, row_h),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().vline(
+                                                sep_rect.center().x,
+                                                sep_rect.y_range(),
+                                                Stroke::new(1.0, p.border),
+                                            );
+
+                                            ui.allocate_ui_with_layout(
+                                                Vec2::new(val_w, row_h),
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.set_width(val_w);
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(value)
+                                                                .monospace()
+                                                                .color(p.text),
+                                                        )
+                                                        .selectable(true)
+                                                        .wrap(),
+                                                    );
+                                                },
+                                            );
+
+                                            if theme::icon_button(
+                                                ui,
+                                                icons::COPY,
+                                                &format!("Copy {name}"),
+                                                false,
+                                                true,
+                                                p,
+                                            )
+                                            .on_hover_text(format!("Copy {name} value"))
+                                            .clicked()
+                                            {
+                                                copy_text = Some(value.clone());
+                                            }
+                                        });
+                                    });
+
+                                    if ui.rect_contains_pointer(row_resp.response.rect) {
+                                        ui.painter().set(
+                                            row_bg_idx,
+                                            egui::Shape::rect_filled(
+                                                row_resp.response.rect,
+                                                CornerRadius::ZERO,
+                                                p.tint(p.text, if p.dark { 10 } else { 7 }),
+                                            ),
+                                        );
+                                    }
                                 }
-                            }
+                            });
                         });
                     });
-                });
-        });
+            });
+        }
 
         if clear_filter_clicked {
             self.filter_query.clear();
@@ -1294,15 +1523,127 @@ struct JsonRowRenderCtx<'a> {
 
 enum PreLaidRow {
     Simple {
-        galley: std::sync::Arc<egui::Galley>,
+        galley: Arc<egui::Galley>,
     },
     Collapsed {
-        prefix_galley: std::sync::Arc<egui::Galley>,
-        summary_text: String,
+        prefix_galley: Arc<egui::Galley>,
+        badge_galley: Arc<egui::Galley>,
         badge_size: Vec2,
-        close_galley: std::sync::Arc<egui::Galley>,
+        close_galley: Arc<egui::Galley>,
         stacked: bool,
     },
+}
+
+fn index_raw_lines(text: &str) -> (Vec<Range<usize>>, usize) {
+    if text.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut lines = Vec::new();
+    let mut max_chars = 0usize;
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' {
+            let end = if idx > start && bytes[idx - 1] == b'\r' {
+                idx - 1
+            } else {
+                idx
+            };
+            max_chars = max_chars.max(text[start..end].chars().count());
+            lines.push(start..end);
+            start = idx + 1;
+        }
+    }
+    if start < bytes.len() {
+        max_chars = max_chars.max(text[start..].chars().count());
+        lines.push(start..bytes.len());
+    } else if bytes.last() == Some(&b'\n') {
+        lines.push(start..start);
+    }
+    (lines, max_chars)
+}
+
+fn estimate_raw_wrapped_prefix_y(
+    text: &str,
+    lines: &[Range<usize>],
+    row_width: f32,
+    char_w: f32,
+    line_h: f32,
+) -> Vec<f32> {
+    let mut prefix = Vec::with_capacity(lines.len() + 1);
+    prefix.push(0.0);
+    let mut y = 0.0_f32;
+    let chars_per_line = (row_width / char_w).floor().max(1.0);
+    for range in lines {
+        let len = text[range.clone()].len().max(1) as f32;
+        let wrapped_lines = (len / chars_per_line).ceil().max(1.0);
+        y += wrapped_lines * line_h;
+        prefix.push(y);
+    }
+    prefix
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compute_raw_wrapped_prefix_y(
+    ui: &egui::Ui,
+    text: &str,
+    lines: &[Range<usize>],
+    mono_font: &FontId,
+    color: egui::Color32,
+    row_width: f32,
+    char_w: f32,
+    line_h: f32,
+) -> Vec<f32> {
+    let mut prefix = Vec::with_capacity(lines.len() + 1);
+    prefix.push(0.0);
+    let mut y = 0.0_f32;
+    for range in lines {
+        let line = &text[range.clone()];
+        let h = if line.is_empty()
+            || (line.is_ascii() && (line.len() as f32) * char_w + 8.0 <= row_width)
+        {
+            line_h
+        } else {
+            let mut job = LayoutJob::simple(line.to_owned(), mono_font.clone(), color, row_width);
+            job.wrap = TextWrapping::wrap_at_width(row_width);
+            let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
+            galley.size().y.max(line_h)
+        };
+        y += h;
+        prefix.push(y);
+    }
+    prefix
+}
+
+fn estimate_wrapped_prefix_y(
+    tree: &JsonTree,
+    rows: &[JsonRow],
+    gutter_w: f32,
+    row_width: f32,
+    char_w: f32,
+) -> Vec<f32> {
+    let mut prefix = Vec::with_capacity(rows.len() + 1);
+    prefix.push(0.0);
+    let mut y = 0.0_f32;
+    for row in rows {
+        let max_text_w = (row_width - gutter_w - (row.depth as f32) * JSON_INDENT - 6.0).max(40.0);
+        let row_h = match row.kind {
+            JsonRowKind::ContainerClose => JSON_ROW_HEIGHT,
+            _ => {
+                let est_chars = tree.row_fast_ascii_len(row).unwrap_or(64);
+                let est_px = (est_chars as f32) * char_w;
+                if est_px + 24.0 <= max_text_w {
+                    JSON_ROW_HEIGHT
+                } else {
+                    let wrapped = (est_px / max_text_w).ceil().max(1.0);
+                    (wrapped * (JSON_ROW_HEIGHT - 2.0) + 4.0).max(JSON_ROW_HEIGHT)
+                }
+            }
+        };
+        y += row_h;
+        prefix.push(y);
+    }
+    prefix
 }
 
 fn build_row_job(
@@ -1339,7 +1680,7 @@ fn build_row_job(
                     JsonNodeKind::Bool(_) | JsonNodeKind::Null => colors.keyword,
                     JsonNodeKind::Object { .. } | JsonNodeKind::Array { .. } => colors.plain,
                 };
-                job.append(&val_str, 0.0, TextFormat::simple(font.clone(), val_color));
+                job.append(val_str, 0.0, TextFormat::simple(font.clone(), val_color));
             }
             if node.has_trailing_comma {
                 job.append(",", 0.0, TextFormat::simple(font.clone(), colors.plain));
@@ -1380,9 +1721,10 @@ fn compute_wrapped_prefix_y(
             None => JSON_ROW_HEIGHT,
             Some(_) if matches!(row.kind, JsonRowKind::ContainerClose) => JSON_ROW_HEIGHT,
             Some(node) => {
-                let display = tree.row_display_text(row);
-                // O(1) fast path for short ASCII lines that fit comfortably on one line.
-                if display.is_ascii() && (display.len() as f32) * char_w + 24.0 <= max_text_w {
+                // O(1) zero-allocation fast path for short ASCII lines that fit comfortably on one line.
+                if let Some(ascii_len) = tree.row_fast_ascii_len(row)
+                    && (ascii_len as f32) * char_w + 24.0 <= max_text_w
+                {
                     JSON_ROW_HEIGHT
                 } else if matches!(row.kind, JsonRowKind::ContainerOpen { collapsed: true }) {
                     let prefix_job = build_row_job(node, row.kind, mono_font, colors, max_text_w);
@@ -1437,10 +1779,10 @@ fn show_json_row(
             let prefix_job = build_row_job(node, row.kind, ctx.mono_font, ctx.colors, max_text_w);
             let prefix_galley = ui.ctx().fonts_mut(|f| f.layout_job(prefix_job));
             let summary_text = format!("… {}", node.collapsed_summary().unwrap_or_default());
-            let badge_size = ui.ctx().fonts_mut(|f| {
-                f.layout_no_wrap(summary_text.clone(), badge_font.clone(), p.weak)
-                    .size()
-            }) + Vec2::new(10.0, 3.0);
+            let badge_galley = ui.ctx().fonts_mut(|f| {
+                f.layout_no_wrap(summary_text, badge_font.clone(), egui::Color32::PLACEHOLDER)
+            });
+            let badge_size = badge_galley.size() + Vec2::new(10.0, 3.0);
             let close_str = close_token(node.is_object(), node.has_trailing_comma);
             let close_galley = ui.ctx().fonts_mut(|f| {
                 f.layout_no_wrap(
@@ -1461,7 +1803,7 @@ fn show_json_row(
             (
                 PreLaidRow::Collapsed {
                     prefix_galley,
-                    summary_text,
+                    badge_galley,
                     badge_size,
                     close_galley,
                     stacked,
@@ -1583,7 +1925,7 @@ fn show_json_row(
     match pre_laid {
         PreLaidRow::Collapsed {
             prefix_galley,
-            summary_text,
+            badge_galley,
             badge_size,
             close_galley,
             stacked,
@@ -1594,9 +1936,6 @@ fn show_json_row(
             } else {
                 p.tint(p.text, if p.dark { 22 } else { 14 })
             };
-            let badge_galley = ui
-                .ctx()
-                .fonts_mut(|f| f.layout_no_wrap(summary_text, badge_font, badge_fg));
 
             if stacked {
                 let prefix_y = rect.top() + 2.0;
@@ -1662,9 +2001,9 @@ fn show_json_row(
         }
     }
 
-    // 5. Accessible WidgetInfo & interaction.
-    let row_label = ctx.tree.row_display_text(row);
+    // 5. Accessible WidgetInfo (computed lazily only when queried) & interaction.
     response.widget_info(|| {
+        let row_label = ctx.tree.row_display_text(row);
         egui::WidgetInfo::labeled(
             if is_container_open {
                 egui::WidgetType::Button
@@ -1752,7 +2091,7 @@ fn append_key_prefix(
     colors: &highlight::JsonColors,
 ) {
     if let Some(quoted) = node.quoted_key() {
-        job.append(&quoted, 0.0, TextFormat::simple(font.clone(), colors.key));
+        job.append(quoted, 0.0, TextFormat::simple(font.clone(), colors.key));
         job.append(": ", 0.0, TextFormat::simple(font.clone(), colors.plain));
     }
 }

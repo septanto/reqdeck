@@ -1,5 +1,5 @@
 use crate::{
-    editor::{self, HighlightCache, SliceConfig, SliceSyntax, VariableFieldConfig},
+    editor::{self, EditBuffer, HighlightCache, SliceConfig, SliceSyntax, VariableFieldConfig},
     icons,
     theme::{self, Palette},
 };
@@ -7,6 +7,7 @@ use eframe::egui;
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
     highlight::{ResponseHighlightContext, TokenKind, headers_json_content_type},
+    json_tree::contains_ascii_case_insensitive,
     parser::{self, Document, Request, RequestBlock},
 };
 use std::{
@@ -58,6 +59,28 @@ pub struct FileCardState {
     /// newly opened empty/preamble-only file so typing `### Name` never loses focus.
     pub raw_fallback: bool,
     drafts: HashMap<usize, BlockEditDraft>,
+    /// Cached `(buffer_revision, byte_offset, char_offset)` to avoid O(file_len)
+    /// `chars().count()` scans on every frame while a card field is focused.
+    cached_char_offset: Option<(u64, usize, usize)>,
+    /// Cached matching block indices keyed by `(buffer_revision, filter_text)`.
+    cached_matching: Option<(u64, String, Vec<usize>)>,
+    /// Measured card heights (including trailing gap) for off-screen culling in large files.
+    card_heights: HashMap<usize, f32>,
+    collapsed_card_height: f32,
+}
+
+impl FileCardState {
+    fn char_offset_for(&mut self, buffer_rev: u64, source: &str, byte_offset: usize) -> usize {
+        if let Some((rev, cached_byte, cached_char)) = self.cached_char_offset
+            && rev == buffer_rev
+            && cached_byte == byte_offset
+        {
+            return cached_char;
+        }
+        let char_offset = source[..byte_offset].chars().count();
+        self.cached_char_offset = Some((buffer_rev, byte_offset, char_offset));
+        char_offset
+    }
 }
 
 struct RenameState {
@@ -72,7 +95,8 @@ struct RenameState {
 pub struct CardViewState {
     pub mode: EditorViewMode,
     per_file: HashMap<PathBuf, FileCardState>,
-    caches: HashMap<egui::Id, HighlightCache>,
+    caches: HashMap<egui::Id, (u64, HighlightCache)>,
+    frame_counter: u64,
     cached_file: Option<(Option<PathBuf>, PathBuf)>,
     pending_focus_block: Option<usize>,
     pending_scroll_block: Option<usize>,
@@ -99,8 +123,10 @@ pub struct CardShowContext<'a> {
     pub buffer: &'a mut EditorBuffer,
     pub doc: &'a Document,
     pub raw_cache: &'a mut HighlightCache,
-    pub layers: Option<&'a BTreeSet<String>>,
+    pub known: Option<&'a BTreeSet<String>>,
+    pub known_rev: u64,
     pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
+    pub responses_rev: u64,
     pub cursor_index: &'a mut usize,
     pub focus_editor: &'a mut bool,
     pub any_sending: bool,
@@ -331,13 +357,17 @@ impl CardViewState {
 
     pub fn show(&mut self, ui: &mut egui::Ui, ctx: CardShowContext<'_>) -> CardShowOutput {
         let p = Palette::of(ui.ctx());
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        let current_frame = self.frame_counter;
         let CardShowContext {
             root,
             buffer,
             doc,
             raw_cache,
-            layers,
+            known,
+            known_rev,
             cached_responses,
+            responses_rev,
             cursor_index,
             focus_editor,
             any_sending,
@@ -346,6 +376,7 @@ impl CardViewState {
         } = ctx;
 
         self.ensure_cache_file(root, &buffer.path);
+        let buffer_rev = buffer.revision();
 
         let raw_id = egui::Id::new((root, &buffer.path));
         let raw_has_focus = ui.ctx().memory(|memory| memory.has_focus(raw_id));
@@ -413,8 +444,10 @@ impl CardViewState {
                         buffer,
                         raw_cache,
                         raw_id,
-                        layers,
+                        known,
+                        Some(known_rev),
                         Some(cached_responses),
+                        Some(responses_rev),
                     );
                     if let Some(range) = output.cursor_range {
                         *cursor_index = range.primary.index.0;
@@ -426,6 +459,7 @@ impl CardViewState {
                 });
             if append_clicked {
                 let new_idx = parser::append_request(&mut buffer.text, "New request");
+                buffer.mark_modified();
                 file_state.filter.clear();
                 file_state.raw_fallback = false;
                 file_state.expanded_blocks.insert(new_idx);
@@ -444,6 +478,9 @@ impl CardViewState {
             .body_shown_blocks
             .retain(|&idx| idx < doc.blocks.len());
         file_state.drafts.retain(|&idx, _| idx < doc.blocks.len());
+        file_state
+            .card_heights
+            .retain(|&idx, _| idx < doc.blocks.len());
         if let Some(active) = file_state.active_block
             && active >= doc.blocks.len()
         {
@@ -453,14 +490,26 @@ impl CardViewState {
             file_state.active_block = Some(0);
         }
 
-        let matching: Vec<usize> = doc
-            .blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(index, block)| {
-                block_matches_filter(block, &file_state.filter).then_some(index)
-            })
-            .collect();
+        let needs_matching_rebuild = file_state
+            .cached_matching
+            .as_ref()
+            .is_none_or(|(rev, filter, _)| *rev != buffer_rev || filter != &file_state.filter);
+        if needs_matching_rebuild {
+            let computed: Vec<usize> = doc
+                .blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(index, block)| {
+                    block_matches_filter(block, &file_state.filter).then_some(index)
+                })
+                .collect();
+            file_state.cached_matching = Some((buffer_rev, file_state.filter.clone(), computed));
+        }
+        let matching: Vec<usize> = file_state
+            .cached_matching
+            .as_ref()
+            .map(|(_, _, list)| list.clone())
+            .unwrap_or_default();
 
         if self.renaming.as_ref().is_some_and(|r| {
             r.path != buffer.path
@@ -592,7 +641,6 @@ impl CardViewState {
         });
         ui.add_space(4.0);
 
-        let known = editor::known_variables(&buffer.text, layers);
         let response_highlight = ResponseHighlightContext {
             current_file: &buffer.path,
             cached_responses,
@@ -603,11 +651,10 @@ impl CardViewState {
             if query.is_empty() {
                 return true;
             }
-            let query = query.to_ascii_lowercase();
             preamble
                 .variable_names
                 .iter()
-                .any(|name| name.to_ascii_lowercase().contains(&query))
+                .any(|name| contains_ascii_case_insensitive(name, query))
         });
 
         let pending_focus_block = &mut self.pending_focus_block;
@@ -620,7 +667,8 @@ impl CardViewState {
         egui::ScrollArea::vertical()
             .id_salt(("cards_vscroll", root, &buffer.path))
             .auto_shrink([false, false])
-            .show(ui, |ui| {
+            .show_viewport(ui, |ui, viewport| {
+                let scroll_origin_y = ui.cursor().top();
                 // Preamble card.
                 if show_preamble && let Some(preamble) = &doc.preamble {
                     let preamble_bg_idx = ui.painter().add(egui::Shape::Noop);
@@ -759,11 +807,14 @@ impl CardViewState {
                             } else {
                                 (raw_slice, false)
                             };
-                            let mut edit_text = initial_slice.to_owned();
-                            let line_count = edit_text.bytes().filter(|&b| b == b'\n').count() + 1;
+                            let mut edit_buf = EditBuffer::new(initial_slice);
+                            let line_count =
+                                initial_slice.bytes().filter(|&b| b == b'\n').count() + 1;
                             let editor_id = egui::Id::new(("preamble_editor", root, &buffer.path));
                             let editor_focused = ui.ctx().memory(|mem| mem.has_focus(editor_id));
-                            let cache = caches.entry(editor_id).or_default();
+                            let entry = caches.entry(editor_id).or_default();
+                            entry.0 = current_frame;
+                            let cache = &mut entry.1;
                             let output = theme::card_field_frame_focused(&p, editor_focused)
                                 .show(ui, |ui| {
                                     egui::ScrollArea::horizontal()
@@ -773,13 +824,15 @@ impl CardViewState {
                                         .show(ui, |ui| {
                                             editor::show_slice(
                                                 ui,
-                                                &mut edit_text,
+                                                &mut edit_buf,
                                                 cache,
                                                 SliceConfig {
                                                     syntax: SliceSyntax::File(SyntaxKind::Http),
                                                     id: editor_id,
-                                                    known: known.as_ref(),
+                                                    known,
+                                                    known_rev: Some(known_rev),
                                                     responses: Some(response_highlight),
+                                                    responses_rev: Some(responses_rev),
                                                     first_line_number: 1,
                                                     desired_rows: line_count.max(2),
                                                     min_gutter_digits: 1,
@@ -799,7 +852,7 @@ impl CardViewState {
                             {
                                 *cursor_index = range.primary.index.0;
                             }
-                            if edit_text != initial_slice {
+                            if let Some(mut edit_text) = edit_buf.into_changed() {
                                 if trimmed_nl {
                                     edit_text.push('\n');
                                 }
@@ -847,6 +900,13 @@ impl CardViewState {
                         }
                     });
                 } else {
+                    let enable_culling = matching.len() > 20;
+                    let default_collapsed_h = if file_state.collapsed_card_height > 0.0 {
+                        file_state.collapsed_card_height
+                    } else {
+                        44.0
+                    };
+                    let overscan = 250.0_f32;
                     for &index in &matching {
                         let block = &doc.blocks[index];
                         let is_expanded = file_state.expanded_blocks.contains(&index);
@@ -856,6 +916,27 @@ impl CardViewState {
                         let is_renaming = renaming
                             .as_ref()
                             .is_some_and(|r| r.block_index == index);
+
+                        if enable_culling
+                            && !is_expanded
+                            && !is_renaming
+                            && *pending_scroll_block != Some(index)
+                            && *pending_focus_block != Some(index)
+                            && !(*focus_editor && is_active)
+                        {
+                            let est_h = file_state
+                                .card_heights
+                                .get(&index)
+                                .copied()
+                                .unwrap_or(default_collapsed_h);
+                            let rel_y = ui.cursor().top() - scroll_origin_y;
+                            if rel_y + est_h < viewport.min.y - overscan
+                                || rel_y > viewport.max.y + overscan
+                            {
+                                ui.allocate_space(egui::vec2(ui.available_width().max(1.0), est_h));
+                                continue;
+                            }
+                        }
 
                         let bg_idx = ui.painter().add(egui::Shape::Noop);
                         let mut card_frame = theme::card_container_frame().begin(ui);
@@ -1225,13 +1306,17 @@ impl CardViewState {
                                         StructuredCardParams {
                                             root,
                                             buffer_path: &buffer.path,
+                                            buffer_rev,
                                             source: &buffer.text,
                                             index,
                                             block,
                                             req,
                                             is_active,
-                                            known: known.as_ref(),
+                                            known,
+                                            known_rev,
                                             response_highlight,
+                                            responses_rev,
+                                            current_frame,
                                             file_state,
                                             caches,
                                             cursor_index,
@@ -1246,13 +1331,17 @@ impl CardViewState {
                                         MalformedCardParams {
                                             root,
                                             buffer_path: &buffer.path,
+                                            buffer_rev,
                                             source: &buffer.text,
                                             index,
                                             block,
                                             err,
                                             is_active,
-                                            known: known.as_ref(),
+                                            known,
+                                            known_rev,
                                             response_highlight,
+                                            responses_rev,
+                                            current_frame,
                                             file_state,
                                             caches,
                                             cursor_index,
@@ -1274,6 +1363,11 @@ impl CardViewState {
                             card_hovered,
                             &p,
                         );
+                        let measured_h = card_resp.rect.height() + 5.0;
+                        if !is_expanded {
+                            file_state.card_heights.insert(index, measured_h);
+                            file_state.collapsed_card_height = measured_h;
+                        }
                         if *pending_scroll_block == Some(index) {
                             card_resp.scroll_to_me(Some(egui::Align::Center));
                             *pending_scroll_block = None;
@@ -1282,6 +1376,10 @@ impl CardViewState {
                     }
                 }
             });
+
+        // Evict stale highlight caches for collapsed cards / removed headers.
+        self.caches
+            .retain(|_, (last_frame, _)| current_frame.saturating_sub(*last_frame) <= 2);
 
         // Clear any unconsumed focus request (e.g. when a multi-request file opens collapsed).
         *focus_editor = false;
@@ -1421,6 +1519,9 @@ impl CardViewState {
             }
         }
 
+        if buffer_mutated {
+            buffer.mark_modified();
+        }
         if let Some(index) = start_rename {
             let initial = if buffer_mutated {
                 let fresh = parser::parse_document(&buffer.text);
@@ -1480,15 +1581,19 @@ fn shift_card_indices(file_state: &mut FileCardState, index: usize, delta: usize
 struct StructuredCardParams<'a> {
     root: Option<&'a Path>,
     buffer_path: &'a Path,
+    buffer_rev: u64,
     source: &'a str,
     index: usize,
     block: &'a RequestBlock,
     req: &'a Request,
     is_active: bool,
     known: Option<&'a BTreeSet<String>>,
+    known_rev: u64,
     response_highlight: ResponseHighlightContext<'a>,
+    responses_rev: u64,
+    current_frame: u64,
     file_state: &'a mut FileCardState,
-    caches: &'a mut HashMap<egui::Id, HighlightCache>,
+    caches: &'a mut HashMap<egui::Id, (u64, HighlightCache)>,
     cursor_index: &'a mut usize,
     pending_focus_block: &'a mut Option<usize>,
     focus_editor: &'a mut bool,
@@ -1499,13 +1604,17 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
     let StructuredCardParams {
         root,
         buffer_path,
+        buffer_rev,
         source,
         index,
         block,
         req,
         is_active,
         known,
+        known_rev,
         response_highlight,
+        responses_rev,
+        current_frame,
         file_state,
         caches,
         cursor_index,
@@ -1514,7 +1623,7 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
         pending_edit,
     } = params;
 
-    let block_char_offset = || source[..block.body_bytes.start].chars().count();
+    let block_byte_start = block.body_bytes.start;
 
     // 1. Method selector + dedicated URL field.
     ui.horizontal(|ui| {
@@ -1557,51 +1666,59 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
             });
         if combo.response.clicked() || combo.response.has_focus() {
             file_state.active_block = Some(index);
-            *cursor_index = block_char_offset();
+            *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
         }
         if selected_method != req.method {
             file_state.active_block = Some(index);
-            *cursor_index = block_char_offset();
+            *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
             *pending_edit = Some(PendingEdit::SetMethod {
                 index,
                 method: selected_method,
             });
         }
 
-        let initial_url = file_state
-            .drafts
-            .get(&index)
-            .and_then(|d| d.url.as_ref())
-            .cloned()
-            .unwrap_or_else(|| req.url.clone());
-        let mut url_text = initial_url.clone();
         let url_id = egui::Id::new(("card_url", root, buffer_path, index));
         let url_focused = ui.ctx().memory(|mem| mem.has_focus(url_id));
         let url_outer_w = ui.available_width().max(120.0);
-        let url_output = theme::inline_input_frame(p, url_focused)
-            .show(ui, |ui| {
-                editor::show_variable_singleline(
-                    ui,
-                    &mut url_text,
-                    VariableFieldConfig {
-                        id: url_id,
-                        base_kind: TokenKind::Url,
-                        known,
-                        responses: Some(response_highlight),
-                        hint_text: "Request URL…",
-                        desired_width: (url_outer_w - 16.0).max(104.0),
-                        frame: false,
-                    },
-                )
-            })
-            .inner;
+        let url_cache_entry = caches.entry(url_id).or_default();
+        url_cache_entry.0 = current_frame;
+        let url_cache = &mut url_cache_entry.1;
+        let (url_output, url_changed) = {
+            let initial_url = file_state
+                .drafts
+                .get(&index)
+                .and_then(|d| d.url.as_deref())
+                .unwrap_or(req.url.as_str());
+            let mut url_buf = EditBuffer::new(initial_url);
+            let output = theme::inline_input_frame(p, url_focused)
+                .show(ui, |ui| {
+                    editor::show_variable_singleline(
+                        ui,
+                        &mut url_buf,
+                        url_cache,
+                        VariableFieldConfig {
+                            id: url_id,
+                            base_kind: TokenKind::Url,
+                            known,
+                            known_rev: Some(known_rev),
+                            responses: Some(response_highlight),
+                            responses_rev: Some(responses_rev),
+                            hint_text: "Request URL…",
+                            desired_width: (url_outer_w - 16.0).max(104.0),
+                            frame: false,
+                        },
+                    )
+                })
+                .inner;
+            (output, url_buf.into_changed())
+        };
 
         if url_output.response.has_focus()
             || url_output.response.gained_focus()
             || url_output.response.clicked()
         {
             file_state.active_block = Some(index);
-            *cursor_index = block_char_offset();
+            *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
         }
         if *pending_focus_block == Some(index) {
             url_output.response.request_focus();
@@ -1612,7 +1729,7 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
             *focus_editor = false;
         }
 
-        if url_text != initial_url {
+        if let Some(url_text) = url_changed {
             let trimmed = url_text.trim();
             if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
                 file_state.drafts.entry(index).or_default().url = Some(url_text);
@@ -1642,13 +1759,19 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
         p,
         root,
         buffer_path,
+        buffer_rev,
+        source,
+        block_byte_start,
         index,
         req,
         known,
+        known_rev,
         response_highlight,
+        responses_rev,
+        current_frame,
         file_state,
+        caches,
         cursor_index,
-        block_char_offset,
         pending_edit,
     );
 
@@ -1681,11 +1804,13 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
         });
         ui.add_space(2.0);
 
-        let mut body_text = initial_body.to_owned();
-        let line_count = body_text.bytes().filter(|&b| b == b'\n').count() + 1;
+        let mut body_buf = EditBuffer::new(initial_body);
+        let line_count = initial_body.bytes().filter(|&b| b == b'\n').count() + 1;
         let body_id = egui::Id::new(("card_body_editor", root, buffer_path, index));
         let body_focused = ui.ctx().memory(|mem| mem.has_focus(body_id));
-        let cache = caches.entry(body_id).or_default();
+        let entry = caches.entry(body_id).or_default();
+        entry.0 = current_frame;
+        let cache = &mut entry.1;
         let output = theme::card_field_frame_focused(p, body_focused)
             .show(ui, |ui| {
                 egui::ScrollArea::horizontal()
@@ -1695,13 +1820,15 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
                     .show(ui, |ui| {
                         editor::show_slice(
                             ui,
-                            &mut body_text,
+                            &mut body_buf,
                             cache,
                             SliceConfig {
                                 syntax: SliceSyntax::Body { json_content_type },
                                 id: body_id,
                                 known,
+                                known_rev: Some(known_rev),
                                 responses: Some(response_highlight),
+                                responses_rev: Some(responses_rev),
                                 first_line_number: 1,
                                 desired_rows: line_count.max(3),
                                 min_gutter_digits: 1,
@@ -1727,10 +1854,10 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
             || output.response.clicked()
         {
             file_state.active_block = Some(index);
-            *cursor_index = block_char_offset();
+            *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
         }
 
-        if body_text != initial_body {
+        if let Some(mut body_text) = body_buf.into_changed() {
             if body_text.is_empty() {
                 file_state.body_shown_blocks.insert(index);
             } else if trimmed_nl {
@@ -1751,7 +1878,8 @@ fn show_structured_card_body(ui: &mut egui::Ui, p: &Palette, params: StructuredC
                     .clicked()
                 {
                     file_state.active_block = Some(index);
-                    *cursor_index = block_char_offset();
+                    *cursor_index =
+                        file_state.char_offset_for(buffer_rev, source, block_byte_start);
                     file_state.body_shown_blocks.insert(index);
                     file_state.drafts.entry(index).or_default().focus_body = true;
                 }
@@ -1766,13 +1894,19 @@ fn show_headers_table(
     p: &Palette,
     root: Option<&Path>,
     buffer_path: &Path,
+    buffer_rev: u64,
+    source: &str,
+    block_byte_start: usize,
     index: usize,
     req: &Request,
     known: Option<&BTreeSet<String>>,
+    known_rev: u64,
     response_highlight: ResponseHighlightContext<'_>,
+    responses_rev: u64,
+    current_frame: u64,
     file_state: &mut FileCardState,
+    caches: &mut HashMap<egui::Id, (u64, HighlightCache)>,
     cursor_index: &mut usize,
-    block_char_offset: impl Fn() -> usize,
     pending_edit: &mut Option<PendingEdit>,
 ) {
     let has_pending_header = file_state
@@ -1798,7 +1932,7 @@ fn show_headers_table(
                 .clicked()
             {
                 file_state.active_block = Some(index);
-                *cursor_index = block_char_offset();
+                *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
                 let draft = file_state.drafts.entry(index).or_default();
                 if draft.pending_header.is_none() {
                     draft.pending_header = Some((String::new(), String::new()));
@@ -1881,65 +2015,82 @@ fn show_headers_table(
             theme::hairline(ui, p);
             theme::table_row_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let initial_name = file_state
-                        .drafts
-                        .get(&index)
-                        .and_then(|d| d.header_names.get(&h_idx))
-                        .cloned()
-                        .unwrap_or_else(|| orig_name.clone());
-                    let initial_val = file_state
-                        .drafts
-                        .get(&index)
-                        .and_then(|d| d.header_values.get(&h_idx))
-                        .cloned()
-                        .unwrap_or_else(|| orig_val.clone());
-
-                    let mut name_buf = initial_name.clone();
-                    let mut val_buf = initial_val.clone();
-
                     let name_id = egui::Id::new(("card_hdr_name", root, buffer_path, index, h_idx));
-                    let name_resp = ui.add(
-                        egui::TextEdit::singleline(&mut name_buf)
-                            .id(name_id)
-                            .font(mono_font.clone())
-                            .frame(egui::Frame::NONE)
-                            .margin(egui::Margin::symmetric(0, 2))
-                            .hint_text("Header name")
-                            .desired_width(name_w),
-                    );
-
-                    let (sep_rect, _) =
-                        ui.allocate_exact_size(egui::vec2(sep_w, row_h), egui::Sense::hover());
-                    ui.painter().vline(
-                        sep_rect.center().x,
-                        sep_rect.y_range(),
-                        egui::Stroke::new(1.0, p.border),
-                    );
-
                     let val_id = egui::Id::new(("card_hdr_val", root, buffer_path, index, h_idx));
-                    let val_output = editor::show_variable_singleline(
-                        ui,
-                        &mut val_buf,
-                        VariableFieldConfig {
-                            id: val_id,
-                            base_kind: TokenKind::Plain,
-                            known,
-                            responses: Some(response_highlight),
-                            hint_text: "Value",
-                            desired_width: val_w,
-                            frame: false,
-                        },
-                    );
+                    let val_cache_entry = caches.entry(val_id).or_default();
+                    val_cache_entry.0 = current_frame;
+                    let val_cache = &mut val_cache_entry.1;
 
-                    let remove_clicked = theme::danger_icon_button(
-                        ui,
-                        icons::X,
-                        "×",
-                        egui::vec2(action_w, row_h),
-                        p,
-                    )
-                    .on_hover_text("Remove header")
-                    .clicked();
+                    let (name_resp, val_output, remove_clicked, name_changed, val_changed) = {
+                        let initial_name = file_state
+                            .drafts
+                            .get(&index)
+                            .and_then(|d| d.header_names.get(&h_idx))
+                            .map(String::as_str)
+                            .unwrap_or(orig_name.as_str());
+                        let initial_val = file_state
+                            .drafts
+                            .get(&index)
+                            .and_then(|d| d.header_values.get(&h_idx))
+                            .map(String::as_str)
+                            .unwrap_or(orig_val.as_str());
+
+                        let mut name_buf = EditBuffer::new(initial_name);
+                        let mut val_buf = EditBuffer::new(initial_val);
+
+                        let name_resp = ui.add(
+                            egui::TextEdit::singleline(&mut name_buf)
+                                .id(name_id)
+                                .font(mono_font.clone())
+                                .frame(egui::Frame::NONE)
+                                .margin(egui::Margin::symmetric(0, 2))
+                                .hint_text("Header name")
+                                .desired_width(name_w),
+                        );
+
+                        let (sep_rect, _) =
+                            ui.allocate_exact_size(egui::vec2(sep_w, row_h), egui::Sense::hover());
+                        ui.painter().vline(
+                            sep_rect.center().x,
+                            sep_rect.y_range(),
+                            egui::Stroke::new(1.0, p.border),
+                        );
+
+                        let val_output = editor::show_variable_singleline(
+                            ui,
+                            &mut val_buf,
+                            val_cache,
+                            VariableFieldConfig {
+                                id: val_id,
+                                base_kind: TokenKind::Plain,
+                                known,
+                                known_rev: Some(known_rev),
+                                responses: Some(response_highlight),
+                                responses_rev: Some(responses_rev),
+                                hint_text: "Value",
+                                desired_width: val_w,
+                                frame: false,
+                            },
+                        );
+
+                        let remove_clicked = theme::danger_icon_button(
+                            ui,
+                            icons::X,
+                            "×",
+                            egui::vec2(action_w, row_h),
+                            p,
+                        )
+                        .on_hover_text("Remove header")
+                        .clicked();
+
+                        (
+                            name_resp,
+                            val_output,
+                            remove_clicked,
+                            name_buf.into_changed(),
+                            val_buf.into_changed(),
+                        )
+                    };
 
                     if name_resp.has_focus()
                         || name_resp.clicked()
@@ -1947,12 +2098,14 @@ fn show_headers_table(
                         || val_output.response.clicked()
                     {
                         file_state.active_block = Some(index);
-                        *cursor_index = block_char_offset();
+                        *cursor_index =
+                            file_state.char_offset_for(buffer_rev, source, block_byte_start);
                     }
 
                     if remove_clicked {
                         file_state.active_block = Some(index);
-                        *cursor_index = block_char_offset();
+                        *cursor_index =
+                            file_state.char_offset_for(buffer_rev, source, block_byte_start);
                         if let Some(draft) = file_state.drafts.get_mut(&index) {
                             draft.header_names.clear();
                             draft.header_values.clear();
@@ -1961,7 +2114,23 @@ fn show_headers_table(
                             index,
                             header_index: h_idx,
                         });
-                    } else if name_buf != initial_name || val_buf != initial_val {
+                    } else if name_changed.is_some() || val_changed.is_some() {
+                        let name_buf = name_changed.unwrap_or_else(|| {
+                            file_state
+                                .drafts
+                                .get(&index)
+                                .and_then(|d| d.header_names.get(&h_idx))
+                                .cloned()
+                                .unwrap_or_else(|| orig_name.clone())
+                        });
+                        let val_buf = val_changed.unwrap_or_else(|| {
+                            file_state
+                                .drafts
+                                .get(&index)
+                                .and_then(|d| d.header_values.get(&h_idx))
+                                .cloned()
+                                .unwrap_or_else(|| orig_val.clone())
+                        });
                         let trimmed_name = name_buf.trim();
                         if trimmed_name.is_empty() || trimmed_name.contains(':') {
                             let draft = file_state.drafts.entry(index).or_default();
@@ -2045,14 +2214,20 @@ fn show_headers_table(
                     );
 
                     let val_id = egui::Id::new(("card_hdr_val", root, buffer_path, index, slot));
+                    let val_cache_entry = caches.entry(val_id).or_default();
+                    val_cache_entry.0 = current_frame;
+                    let val_cache = &mut val_cache_entry.1;
                     let val_output = editor::show_variable_singleline(
                         ui,
                         &mut p_val,
+                        val_cache,
                         VariableFieldConfig {
                             id: val_id,
                             base_kind: TokenKind::Plain,
                             known,
+                            known_rev: Some(known_rev),
                             responses: Some(response_highlight),
+                            responses_rev: Some(responses_rev),
                             hint_text: "Value",
                             desired_width: val_w,
                             frame: false,
@@ -2075,7 +2250,8 @@ fn show_headers_table(
                         || val_output.response.clicked()
                     {
                         file_state.active_block = Some(index);
-                        *cursor_index = block_char_offset();
+                        *cursor_index =
+                            file_state.char_offset_for(buffer_rev, source, block_byte_start);
                     }
 
                     if cancel_clicked {
@@ -2112,15 +2288,19 @@ fn show_headers_table(
 struct MalformedCardParams<'a> {
     root: Option<&'a Path>,
     buffer_path: &'a Path,
+    buffer_rev: u64,
     source: &'a str,
     index: usize,
     block: &'a RequestBlock,
     err: &'a str,
     is_active: bool,
     known: Option<&'a BTreeSet<String>>,
+    known_rev: u64,
     response_highlight: ResponseHighlightContext<'a>,
+    responses_rev: u64,
+    current_frame: u64,
     file_state: &'a mut FileCardState,
-    caches: &'a mut HashMap<egui::Id, HighlightCache>,
+    caches: &'a mut HashMap<egui::Id, (u64, HighlightCache)>,
     cursor_index: &'a mut usize,
     pending_focus_block: &'a mut Option<usize>,
     focus_editor: &'a mut bool,
@@ -2131,13 +2311,17 @@ fn show_malformed_card_body(ui: &mut egui::Ui, p: &Palette, params: MalformedCar
     let MalformedCardParams {
         root,
         buffer_path,
+        buffer_rev,
         source,
         index,
         block,
         err,
         is_active,
         known,
+        known_rev,
         response_highlight,
+        responses_rev,
+        current_frame,
         file_state,
         caches,
         cursor_index,
@@ -2159,11 +2343,13 @@ fn show_malformed_card_body(ui: &mut egui::Ui, p: &Palette, params: MalformedCar
     } else {
         (raw_slice, false)
     };
-    let mut edit_text = initial_slice.to_owned();
-    let line_count = edit_text.bytes().filter(|&b| b == b'\n').count() + 1;
+    let mut edit_buf = EditBuffer::new(initial_slice);
+    let line_count = initial_slice.bytes().filter(|&b| b == b'\n').count() + 1;
     let editor_id = egui::Id::new(("card_editor", root, buffer_path, index));
     let editor_focused = ui.ctx().memory(|mem| mem.has_focus(editor_id));
-    let cache = caches.entry(editor_id).or_default();
+    let entry = caches.entry(editor_id).or_default();
+    entry.0 = current_frame;
+    let cache = &mut entry.1;
     let output = theme::card_field_frame_focused(p, editor_focused)
         .show(ui, |ui| {
             egui::ScrollArea::horizontal()
@@ -2173,13 +2359,15 @@ fn show_malformed_card_body(ui: &mut egui::Ui, p: &Palette, params: MalformedCar
                 .show(ui, |ui| {
                     editor::show_slice(
                         ui,
-                        &mut edit_text,
+                        &mut edit_buf,
                         cache,
                         SliceConfig {
                             syntax: SliceSyntax::File(SyntaxKind::Http),
                             id: editor_id,
                             known,
+                            known_rev: Some(known_rev),
                             responses: Some(response_highlight),
+                            responses_rev: Some(responses_rev),
                             first_line_number: block.body_start_line + 1,
                             desired_rows: line_count.max(3),
                             min_gutter_digits: 1,
@@ -2196,7 +2384,8 @@ fn show_malformed_card_body(ui: &mut egui::Ui, p: &Palette, params: MalformedCar
     if output.response.has_focus() || output.response.gained_focus() || output.response.clicked() {
         file_state.active_block = Some(index);
         if let Some(range) = output.cursor_range {
-            let prefix_chars = source[..block.body_bytes.start].chars().count();
+            let prefix_chars =
+                file_state.char_offset_for(buffer_rev, source, block.body_bytes.start);
             *cursor_index = prefix_chars + range.primary.index.0;
         }
     }
@@ -2210,7 +2399,7 @@ fn show_malformed_card_body(ui: &mut egui::Ui, p: &Palette, params: MalformedCar
         *focus_editor = false;
     }
 
-    if edit_text != initial_slice {
+    if let Some(mut edit_text) = edit_buf.into_changed() {
         if trimmed_nl {
             edit_text.push('\n');
         }
@@ -2246,20 +2435,19 @@ pub fn block_matches_filter(block: &RequestBlock, filter: &str) -> bool {
     if query.is_empty() {
         return true;
     }
-    let query = query.to_ascii_lowercase();
-    if block.name.to_ascii_lowercase().contains(&query) {
+    if contains_ascii_case_insensitive(&block.name, query) {
         return true;
     }
     if block
         .request_id
         .as_deref()
-        .is_some_and(|id| id.to_ascii_lowercase().contains(&query))
+        .is_some_and(|id| contains_ascii_case_insensitive(id, query))
     {
         return true;
     }
     if let Ok(req) = &block.request
-        && (req.method.to_ascii_lowercase().contains(&query)
-            || req.url.to_ascii_lowercase().contains(&query))
+        && (contains_ascii_case_insensitive(&req.method, query)
+            || contains_ascii_case_insensitive(&req.url, query))
     {
         return true;
     }

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::{borrow::Cow, fs::File, io::Read, path::Path};
+use std::{borrow::Cow, collections::HashSet, fs::File, io::Read, path::Path};
 
 pub const MAX_SPEC_BYTES: u64 = 8 * 1024 * 1024;
 pub const MAX_REF_DEPTH: usize = 32;
@@ -125,6 +125,7 @@ pub fn load_spec_str(source: &str, hint_stem: Option<&str>, is_json: bool) -> Re
 pub struct Resolver<'a> {
     root: &'a Value,
     pub warnings: Vec<String>,
+    seen_warnings: HashSet<String>,
 }
 
 impl<'a> Resolver<'a> {
@@ -132,11 +133,13 @@ impl<'a> Resolver<'a> {
         Self {
             root,
             warnings: Vec::new(),
+            seen_warnings: HashSet::new(),
         }
     }
 
     pub fn warn(&mut self, message: String) {
-        if !self.warnings.contains(&message) {
+        if !self.seen_warnings.contains(&message) {
+            self.seen_warnings.insert(message.clone());
             self.warnings.push(message);
         }
     }
