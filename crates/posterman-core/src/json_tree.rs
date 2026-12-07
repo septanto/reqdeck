@@ -1,6 +1,32 @@
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::sync::OnceLock;
+
+/// Zero-allocation ASCII case-insensitive substring check matching
+/// `haystack.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())`.
+pub fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return true;
+    }
+    let haystack_bytes = haystack.as_bytes();
+    if needle_bytes.len() > haystack_bytes.len() {
+        return false;
+    }
+    let first = needle_bytes[0].to_ascii_lowercase();
+    let last_start = haystack_bytes.len() - needle_bytes.len();
+    let mut i = 0;
+    while i <= last_start {
+        if haystack_bytes[i].to_ascii_lowercase() == first
+            && haystack_bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsonNodeKind {
@@ -23,6 +49,8 @@ pub struct JsonNode {
     pub open_line: usize,
     pub close_line: usize,
     pub kind: JsonNodeKind,
+    quoted_key_cache: OnceLock<String>,
+    scalar_display_cache: OnceLock<String>,
 }
 
 impl JsonNode {
@@ -69,23 +97,29 @@ impl JsonNode {
     }
 
     /// JSON-encoded literal for scalar values or empty containers.
-    pub fn scalar_display(&self) -> Option<String> {
+    pub fn scalar_display(&self) -> Option<&str> {
         match &self.kind {
-            JsonNodeKind::String(s) => serde_json::to_string(s).ok(),
-            JsonNodeKind::Number(n) => Some(n.clone()),
-            JsonNodeKind::Bool(b) => Some(if *b { "true" } else { "false" }.to_owned()),
-            JsonNodeKind::Null => Some("null".to_owned()),
-            JsonNodeKind::Object { children } if children.is_empty() => Some("{}".to_owned()),
-            JsonNodeKind::Array { children } if children.is_empty() => Some("[]".to_owned()),
+            JsonNodeKind::String(s) => Some(
+                self.scalar_display_cache
+                    .get_or_init(|| serde_json::to_string(s).unwrap_or_default())
+                    .as_str(),
+            ),
+            JsonNodeKind::Number(n) => Some(n.as_str()),
+            JsonNodeKind::Bool(b) => Some(if *b { "true" } else { "false" }),
+            JsonNodeKind::Null => Some("null"),
+            JsonNodeKind::Object { children } if children.is_empty() => Some("{}"),
+            JsonNodeKind::Array { children } if children.is_empty() => Some("[]"),
             _ => None,
         }
     }
 
     /// JSON-encoded object key including surrounding quotes (e.g. `"id"`).
-    pub fn quoted_key(&self) -> Option<String> {
-        self.key
-            .as_deref()
-            .and_then(|k| serde_json::to_string(k).ok())
+    pub fn quoted_key(&self) -> Option<&str> {
+        self.key.as_deref().map(|k| {
+            self.quoted_key_cache
+                .get_or_init(|| serde_json::to_string(k).unwrap_or_default())
+                .as_str()
+        })
     }
 }
 
@@ -118,11 +152,17 @@ impl JsonTree {
     /// and arbitrary-precision numbers.
     pub fn parse(text: &str) -> Option<Self> {
         let value: Value = serde_json::from_str(text).ok()?;
+        Some(Self::from_value(value))
+    }
+
+    /// Build a foldable node arena from an already-parsed owned [`serde_json::Value`],
+    /// moving keys and strings directly without re-parsing or cloning.
+    pub fn from_value(value: Value) -> Self {
         let mut nodes = Vec::new();
         let mut foldable_ids = Vec::new();
         let mut next_line = 1usize;
         build_node(
-            &value,
+            value,
             None,
             None,
             None,
@@ -134,12 +174,12 @@ impl JsonTree {
         );
         let total_lines = next_line.saturating_sub(1).max(1);
         let has_nested_foldables = foldable_ids.iter().any(|&id| nodes[id].depth > 0);
-        Some(Self {
+        Self {
             nodes,
             total_lines,
             foldable_ids,
             has_nested_foldables,
-        })
+        }
     }
 
     pub fn total_lines(&self) -> usize {
@@ -213,7 +253,7 @@ impl JsonTree {
         if self.nodes.is_empty() {
             return Vec::new();
         }
-        let query = filter.trim().to_ascii_lowercase();
+        let query = filter.trim();
         let mut rows = Vec::new();
         if query.is_empty() {
             self.emit_unfiltered(0, collapsed, &mut rows);
@@ -222,7 +262,7 @@ impl JsonTree {
 
         let mut self_matched = vec![false; self.nodes.len()];
         let mut subtree_matched = vec![false; self.nodes.len()];
-        self.mark_matches(0, &query, &mut self_matched, &mut subtree_matched);
+        self.mark_matches(0, query, &mut self_matched, &mut subtree_matched);
         if !subtree_matched[0] {
             return rows;
         }
@@ -289,16 +329,16 @@ impl JsonTree {
         let mut direct = node
             .key
             .as_deref()
-            .is_some_and(|key| key.to_ascii_lowercase().contains(query));
+            .is_some_and(|key| contains_ascii_case_insensitive(key, query));
         if !direct {
             direct = match &node.kind {
-                JsonNodeKind::String(s) => s.to_ascii_lowercase().contains(query),
-                JsonNodeKind::Number(n) => n.to_ascii_lowercase().contains(query),
+                JsonNodeKind::String(s) => contains_ascii_case_insensitive(s, query),
+                JsonNodeKind::Number(n) => contains_ascii_case_insensitive(n, query),
                 JsonNodeKind::Bool(b) => {
                     let lit = if *b { "true" } else { "false" };
-                    lit.contains(query)
+                    contains_ascii_case_insensitive(lit, query)
                 }
-                JsonNodeKind::Null => "null".contains(query),
+                JsonNodeKind::Null => contains_ascii_case_insensitive("null", query),
                 JsonNodeKind::Object { .. } | JsonNodeKind::Array { .. } => false,
             };
         }
@@ -461,7 +501,7 @@ impl JsonTree {
                         out.push(' ');
                     }
                     if let Some(quoted) = child.quoted_key() {
-                        out.push_str(&quoted);
+                        out.push_str(quoted);
                         out.push_str(": ");
                     }
                     self.write_pretty_node(child_id, indent + 1, out);
@@ -498,8 +538,56 @@ impl JsonTree {
             }
             _ => {
                 if let Some(lit) = node.scalar_display() {
-                    out.push_str(&lit);
+                    out.push_str(lit);
                 }
+            }
+        }
+    }
+
+    /// Zero-allocation fast ASCII character length for a row when its rendered text
+    /// contains only plain printable ASCII (no JSON escapes or multi-byte UTF-8).
+    /// Returns `None` if full display formatting / shaping is needed.
+    pub fn row_fast_ascii_len(&self, row: &JsonRow) -> Option<usize> {
+        let node = self.nodes.get(row.node_id)?;
+        let comma = usize::from(node.has_trailing_comma);
+        match row.kind {
+            JsonRowKind::ContainerClose => Some(1 + comma),
+            JsonRowKind::ContainerOpen { collapsed } => {
+                let key_len = match node.key.as_deref() {
+                    Some(key) if is_plain_json_ascii(key) => key.len() + 4, // `"key": `
+                    Some(_) => return None,
+                    None => 0,
+                };
+                if collapsed {
+                    // `{ … N keys },` (approx <= key_len + 20)
+                    let count = node.child_count();
+                    let digits = count.checked_ilog10().map_or(1, |d| d as usize + 1);
+                    Some(key_len + digits + 14 + comma)
+                } else {
+                    Some(key_len + 1)
+                }
+            }
+            JsonRowKind::Leaf => {
+                let key_len = match node.key.as_deref() {
+                    Some(key) if is_plain_json_ascii(key) => key.len() + 4,
+                    Some(_) => return None,
+                    None => 0,
+                };
+                let val_len = match &node.kind {
+                    JsonNodeKind::String(s) if is_plain_json_ascii(s) => s.len() + 2,
+                    JsonNodeKind::String(_) => return None,
+                    JsonNodeKind::Number(n) => n.len(),
+                    JsonNodeKind::Bool(b) => {
+                        if *b {
+                            4
+                        } else {
+                            5
+                        }
+                    }
+                    JsonNodeKind::Null => 4,
+                    JsonNodeKind::Object { .. } | JsonNodeKind::Array { .. } => 2,
+                };
+                Some(key_len + val_len + comma)
             }
         }
     }
@@ -520,7 +608,7 @@ impl JsonTree {
             }
             JsonRowKind::ContainerOpen { collapsed } => {
                 if let Some(key) = node.quoted_key() {
-                    out.push_str(&key);
+                    out.push_str(key);
                     out.push_str(": ");
                 }
                 if collapsed {
@@ -540,11 +628,11 @@ impl JsonTree {
             }
             JsonRowKind::Leaf => {
                 if let Some(key) = node.quoted_key() {
-                    out.push_str(&key);
+                    out.push_str(key);
                     out.push_str(": ");
                 }
                 if let Some(val) = node.scalar_display() {
-                    out.push_str(&val);
+                    out.push_str(val);
                 }
                 if node.has_trailing_comma {
                     out.push(',');
@@ -555,9 +643,14 @@ impl JsonTree {
     }
 }
 
+fn is_plain_json_ascii(s: &str) -> bool {
+    s.bytes()
+        .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_node(
-    value: &Value,
+    value: Value,
     parent: Option<usize>,
     key: Option<String>,
     index_in_parent: Option<usize>,
@@ -571,83 +664,151 @@ fn build_node(
     let open_line = *next_line;
     *next_line += 1;
 
-    let placeholder_kind = match value {
-        Value::Object(_) => JsonNodeKind::Object {
-            children: Vec::new(),
-        },
-        Value::Array(_) => JsonNodeKind::Array {
-            children: Vec::new(),
-        },
-        Value::String(s) => JsonNodeKind::String(s.clone()),
-        Value::Number(n) => JsonNodeKind::Number(n.to_string()),
-        Value::Bool(b) => JsonNodeKind::Bool(*b),
-        Value::Null => JsonNodeKind::Null,
-    };
-
-    nodes.push(JsonNode {
-        id,
-        parent,
-        key,
-        index_in_parent,
-        depth,
-        has_trailing_comma,
-        open_line,
-        close_line: open_line,
-        kind: placeholder_kind,
-    });
-
     match value {
-        Value::Object(map) if !map.is_empty() => {
-            foldable_ids.push(id);
-            let len = map.len();
-            let mut child_ids = Vec::with_capacity(len);
-            for (idx, (child_key, child_val)) in map.iter().enumerate() {
-                let child_id = build_node(
-                    child_val,
-                    Some(id),
-                    Some(child_key.clone()),
-                    None,
-                    depth + 1,
-                    idx + 1 < len,
-                    nodes,
-                    foldable_ids,
-                    next_line,
-                );
-                child_ids.push(child_id);
+        Value::Object(map) => {
+            nodes.push(JsonNode {
+                id,
+                parent,
+                key,
+                index_in_parent,
+                depth,
+                has_trailing_comma,
+                open_line,
+                close_line: open_line,
+                kind: JsonNodeKind::Object {
+                    children: Vec::new(),
+                },
+                quoted_key_cache: OnceLock::new(),
+                scalar_display_cache: OnceLock::new(),
+            });
+            if !map.is_empty() {
+                foldable_ids.push(id);
+                let len = map.len();
+                let mut child_ids = Vec::with_capacity(len);
+                for (idx, (child_key, child_val)) in map.into_iter().enumerate() {
+                    let child_id = build_node(
+                        child_val,
+                        Some(id),
+                        Some(child_key),
+                        None,
+                        depth + 1,
+                        idx + 1 < len,
+                        nodes,
+                        foldable_ids,
+                        next_line,
+                    );
+                    child_ids.push(child_id);
+                }
+                let close_line = *next_line;
+                *next_line += 1;
+                nodes[id].close_line = close_line;
+                nodes[id].kind = JsonNodeKind::Object {
+                    children: child_ids,
+                };
             }
-            let close_line = *next_line;
-            *next_line += 1;
-            nodes[id].close_line = close_line;
-            nodes[id].kind = JsonNodeKind::Object {
-                children: child_ids,
-            };
         }
-        Value::Array(items) if !items.is_empty() => {
-            foldable_ids.push(id);
-            let len = items.len();
-            let mut child_ids = Vec::with_capacity(len);
-            for (idx, child_val) in items.iter().enumerate() {
-                let child_id = build_node(
-                    child_val,
-                    Some(id),
-                    None,
-                    Some(idx),
-                    depth + 1,
-                    idx + 1 < len,
-                    nodes,
-                    foldable_ids,
-                    next_line,
-                );
-                child_ids.push(child_id);
+        Value::Array(items) => {
+            nodes.push(JsonNode {
+                id,
+                parent,
+                key,
+                index_in_parent,
+                depth,
+                has_trailing_comma,
+                open_line,
+                close_line: open_line,
+                kind: JsonNodeKind::Array {
+                    children: Vec::new(),
+                },
+                quoted_key_cache: OnceLock::new(),
+                scalar_display_cache: OnceLock::new(),
+            });
+            if !items.is_empty() {
+                foldable_ids.push(id);
+                let len = items.len();
+                let mut child_ids = Vec::with_capacity(len);
+                for (idx, child_val) in items.into_iter().enumerate() {
+                    let child_id = build_node(
+                        child_val,
+                        Some(id),
+                        None,
+                        Some(idx),
+                        depth + 1,
+                        idx + 1 < len,
+                        nodes,
+                        foldable_ids,
+                        next_line,
+                    );
+                    child_ids.push(child_id);
+                }
+                let close_line = *next_line;
+                *next_line += 1;
+                nodes[id].close_line = close_line;
+                nodes[id].kind = JsonNodeKind::Array {
+                    children: child_ids,
+                };
             }
-            let close_line = *next_line;
-            *next_line += 1;
-            nodes[id].close_line = close_line;
-            nodes[id].kind = JsonNodeKind::Array {
-                children: child_ids,
-            };
         }
-        _ => {}
+        Value::String(s) => {
+            nodes.push(JsonNode {
+                id,
+                parent,
+                key,
+                index_in_parent,
+                depth,
+                has_trailing_comma,
+                open_line,
+                close_line: open_line,
+                kind: JsonNodeKind::String(s),
+                quoted_key_cache: OnceLock::new(),
+                scalar_display_cache: OnceLock::new(),
+            });
+        }
+        Value::Number(n) => {
+            nodes.push(JsonNode {
+                id,
+                parent,
+                key,
+                index_in_parent,
+                depth,
+                has_trailing_comma,
+                open_line,
+                close_line: open_line,
+                kind: JsonNodeKind::Number(n.to_string()),
+                quoted_key_cache: OnceLock::new(),
+                scalar_display_cache: OnceLock::new(),
+            });
+        }
+        Value::Bool(b) => {
+            nodes.push(JsonNode {
+                id,
+                parent,
+                key,
+                index_in_parent,
+                depth,
+                has_trailing_comma,
+                open_line,
+                close_line: open_line,
+                kind: JsonNodeKind::Bool(b),
+                quoted_key_cache: OnceLock::new(),
+                scalar_display_cache: OnceLock::new(),
+            });
+        }
+        Value::Null => {
+            nodes.push(JsonNode {
+                id,
+                parent,
+                key,
+                index_in_parent,
+                depth,
+                has_trailing_comma,
+                open_line,
+                close_line: open_line,
+                kind: JsonNodeKind::Null,
+                quoted_key_cache: OnceLock::new(),
+                scalar_display_cache: OnceLock::new(),
+            });
+        }
     }
 
     id
@@ -829,5 +990,24 @@ mod tests {
         assert_eq!(format_bytes(512), "512 B");
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.00 MB");
+    }
+
+    #[test]
+    fn zero_alloc_ascii_case_insensitive_contains_and_cached_displays() {
+        assert!(contains_ascii_case_insensitive("Hello World", ""));
+        assert!(contains_ascii_case_insensitive("Hello World", "world"));
+        assert!(contains_ascii_case_insensitive("Hello World", "HELLO"));
+        assert!(!contains_ascii_case_insensitive("Hi", "Hello"));
+        assert!(contains_ascii_case_insensitive("café-API", "api"));
+        assert!(contains_ascii_case_insensitive("接口/用户", "用户"));
+
+        let tree = JsonTree::parse(r#"{"plain":"abc","escaped":"a\"b"}"#).unwrap();
+        let rows = tree.visible_rows(&HashSet::new(), "");
+        let plain_node = tree.node(rows[1].node_id).unwrap();
+        assert_eq!(plain_node.quoted_key(), Some("\"plain\""));
+        assert_eq!(plain_node.scalar_display(), Some("\"abc\""));
+        assert_eq!(tree.row_fast_ascii_len(&rows[1]), Some(15));
+        // Escaped strings fall back to None on fast ASCII length check.
+        assert_eq!(tree.row_fast_ascii_len(&rows[2]), None);
     }
 }

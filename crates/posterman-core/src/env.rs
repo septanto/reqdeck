@@ -4,7 +4,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
 };
@@ -235,7 +235,13 @@ impl Variables {
     }
 
     pub fn interpolate(&self, text: &str) -> Result<String> {
-        self.expand(text, &mut Vec::new(), &mut Values::new(), None)
+        self.expand(
+            text,
+            &mut Vec::new(),
+            &mut Values::new(),
+            None,
+            &mut HashMap::new(),
+        )
     }
 
     pub fn interpolate_with_responses(
@@ -249,6 +255,7 @@ impl Variables {
             &mut Vec::new(),
             &mut Values::new(),
             Some((current_file, responses)),
+            &mut HashMap::new(),
         )
     }
 
@@ -258,6 +265,7 @@ impl Variables {
         stack: &mut Vec<String>,
         cache: &mut Values,
         response_ctx: Option<(&Path, &ResponseCache)>,
+        json_cache: &mut HashMap<(PathBuf, String), serde_json::Value>,
     ) -> Result<String> {
         let mut output = String::new();
         let mut rest = text;
@@ -278,7 +286,7 @@ impl Variables {
                                 reference.display_target(current_file)
                             );
                         };
-                        reference.extract(cached)?
+                        reference.extract_with_json_cache(cached, target_file, json_cache)?
                     }
                     None => {
                         bail!("Request '{}' has not been run yet", reference.request_id);
@@ -307,7 +315,7 @@ impl Variables {
                     .get(name)
                     .with_context(|| format!("Undefined variable: {name}"))?;
                 stack.push(name.into());
-                let expanded = self.expand(value, stack, cache, response_ctx)?;
+                let expanded = self.expand(value, stack, cache, response_ctx, json_cache)?;
                 stack.pop();
                 cache.insert(name.into(), expanded);
             }
@@ -336,27 +344,32 @@ impl Variables {
         request: Request,
         response_ctx: Option<(&Path, &ResponseCache)>,
     ) -> Result<Request> {
-        let interpolate =
-            |text: &str| self.expand(text, &mut Vec::new(), &mut Values::new(), response_ctx);
+        let mut stack = Vec::new();
+        let mut cache = Values::new();
+        let mut json_cache = HashMap::new();
+        let mut interpolate = |text: &str| {
+            stack.clear();
+            self.expand(text, &mut stack, &mut cache, response_ctx, &mut json_cache)
+        };
+        let method = interpolate(&request.method).context("Could not resolve request method")?;
+        let url = interpolate(&request.url).context("Could not resolve request URL")?;
+        let mut headers = Vec::with_capacity(request.headers.len());
+        for (name, value) in &request.headers {
+            let resolved_name = interpolate(name).context("Could not resolve header name")?;
+            let resolved_value = interpolate(value).context("Could not resolve header value")?;
+            headers.push((resolved_name, resolved_value));
+        }
+        let body = request
+            .body
+            .as_deref()
+            .map(|body| interpolate(body).context("Could not resolve request body"))
+            .transpose()?;
         Ok(Request {
-            method: interpolate(&request.method).context("Could not resolve request method")?,
-            url: interpolate(&request.url).context("Could not resolve request URL")?,
+            method,
+            url,
             version: request.version,
-            headers: request
-                .headers
-                .iter()
-                .map(|(name, value)| {
-                    Ok((
-                        interpolate(name).context("Could not resolve header name")?,
-                        interpolate(value).context("Could not resolve header value")?,
-                    ))
-                })
-                .collect::<Result<_>>()?,
-            body: request
-                .body
-                .as_deref()
-                .map(|body| interpolate(body).context("Could not resolve request body"))
-                .transpose()?,
+            headers,
+            body,
         })
     }
 }

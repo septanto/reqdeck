@@ -2,8 +2,9 @@ use crate::http::HttpResponse;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, VecDeque},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 pub const MAX_CACHE_ENTRIES: usize = 32;
@@ -34,17 +35,42 @@ pub struct ResponseCache {
     entries: BTreeMap<(PathBuf, String), CachedResponse>,
     order: VecDeque<(PathBuf, String)>,
     total_bytes: usize,
+    revision: u64,
+    keys_snapshot: Arc<BTreeSet<(PathBuf, String)>>,
 }
 
 impl ResponseCache {
+    fn sync_snapshot(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+        self.keys_snapshot = Arc::new(self.entries.keys().cloned().collect());
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn keys_arc(&self) -> Arc<BTreeSet<(PathBuf, String)>> {
+        Arc::clone(&self.keys_snapshot)
+    }
+
+    pub fn keys_ref(&self) -> &BTreeSet<(PathBuf, String)> {
+        &self.keys_snapshot
+    }
+
     pub fn insert(&mut self, file: PathBuf, request_id: String, response: CachedResponse) {
         let key = (file, request_id);
         let body_len = response.body.len();
-        if let Some(old) = self.entries.remove(&key) {
+        let removed_old = if let Some(old) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
             self.order.retain(|existing| existing != &key);
-        }
+            true
+        } else {
+            false
+        };
         if body_len > MAX_CACHE_TOTAL_BYTES {
+            if removed_old {
+                self.sync_snapshot();
+            }
             return;
         }
         while self.entries.len() >= MAX_CACHE_ENTRIES
@@ -60,6 +86,7 @@ impl ResponseCache {
         self.total_bytes = self.total_bytes.saturating_add(body_len);
         self.order.push_back(key.clone());
         self.entries.insert(key, response);
+        self.sync_snapshot();
     }
 
     pub fn get(&self, file: &Path, request_id: &str) -> Option<&CachedResponse> {
@@ -72,7 +99,7 @@ impl ResponseCache {
     }
 
     pub fn keys(&self) -> BTreeSet<(PathBuf, String)> {
-        self.entries.keys().cloned().collect()
+        (*self.keys_snapshot).clone()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Path, &str, &CachedResponse)> {
@@ -94,6 +121,7 @@ impl ResponseCache {
         if let Some(removed) = self.entries.remove(&key) {
             self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
             self.order.retain(|existing| existing != &key);
+            self.sync_snapshot();
             true
         } else {
             false
@@ -101,9 +129,12 @@ impl ResponseCache {
     }
 
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.order.clear();
-        self.total_bytes = 0;
+        if !self.entries.is_empty() {
+            self.entries.clear();
+            self.order.clear();
+            self.total_bytes = 0;
+            self.sync_snapshot();
+        }
     }
 
     fn rekey(&mut self, old_key: &(PathBuf, String), new_key: (PathBuf, String)) {
@@ -130,10 +161,14 @@ impl ResponseCache {
             .filter(|(path, _)| path == old_path)
             .cloned()
             .collect();
+        if matching.is_empty() {
+            return;
+        }
         for key in matching {
             let new_key = (new_path.to_path_buf(), key.1.clone());
             self.rekey(&key, new_key);
         }
+        self.sync_snapshot();
     }
 
     pub fn remove_file(&mut self, path: &Path) {
@@ -143,12 +178,16 @@ impl ResponseCache {
             .filter(|(entry_path, _)| entry_path == path)
             .cloned()
             .collect();
+        if matching.is_empty() {
+            return;
+        }
         for key in matching {
             if let Some(removed) = self.entries.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
                 self.order.retain(|existing| existing != &key);
             }
         }
+        self.sync_snapshot();
     }
 
     pub fn rename_dir(&mut self, old_dir: &Path, new_dir: &Path) {
@@ -161,12 +200,16 @@ impl ResponseCache {
             .filter(|(path, _)| path.starts_with(old_dir))
             .cloned()
             .collect();
+        if matching.is_empty() {
+            return;
+        }
         for key in matching {
             if let Ok(rest) = key.0.strip_prefix(old_dir) {
                 let new_key = (new_dir.join(rest), key.1.clone());
                 self.rekey(&key, new_key);
             }
         }
+        self.sync_snapshot();
     }
 
     pub fn remove_dir(&mut self, dir: &Path) {
@@ -176,12 +219,16 @@ impl ResponseCache {
             .filter(|(path, _)| path.starts_with(dir))
             .cloned()
             .collect();
+        if matching.is_empty() {
+            return;
+        }
         for key in matching {
             if let Some(removed) = self.entries.remove(&key) {
                 self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
                 self.order.retain(|existing| existing != &key);
             }
         }
+        self.sync_snapshot();
     }
 }
 
@@ -281,6 +328,43 @@ impl ResponseRef {
     }
 
     pub fn extract(&self, response: &CachedResponse) -> Result<String> {
+        let mut parsed = None;
+        self.extract_inner(response, |resp| {
+            let root: Value = serde_json::from_slice(&resp.body).with_context(|| {
+                format!(
+                    "Response body for '{}' (HTTP {}) is not valid JSON",
+                    self.request_id, resp.status
+                )
+            })?;
+            Ok(parsed.insert(root))
+        })
+    }
+
+    pub(crate) fn extract_with_json_cache(
+        &self,
+        response: &CachedResponse,
+        target_file: &Path,
+        json_cache: &mut HashMap<(PathBuf, String), Value>,
+    ) -> Result<String> {
+        self.extract_inner(response, |resp| {
+            let key = (target_file.to_path_buf(), self.request_id.clone());
+            if !json_cache.contains_key(&key) {
+                let root: Value = serde_json::from_slice(&resp.body).with_context(|| {
+                    format!(
+                        "Response body for '{}' (HTTP {}) is not valid JSON",
+                        self.request_id, resp.status
+                    )
+                })?;
+                json_cache.insert(key.clone(), root);
+            }
+            Ok(&json_cache[&key])
+        })
+    }
+
+    fn extract_inner<'a, F>(&self, response: &'a CachedResponse, parse_json: F) -> Result<String>
+    where
+        F: FnOnce(&'a CachedResponse) -> Result<&'a Value>,
+    {
         let value = match &self.selector {
             ResponseSelector::Status => response.status.to_string(),
             ResponseSelector::BodyRaw => {
@@ -304,13 +388,8 @@ impl ResponseRef {
                     )
                 })?,
             ResponseSelector::BodyJson(segments) => {
-                let root: Value = serde_json::from_slice(&response.body).with_context(|| {
-                    format!(
-                        "Response body for '{}' (HTTP {}) is not valid JSON",
-                        self.request_id, response.status
-                    )
-                })?;
-                let mut current = &root;
+                let root = parse_json(response)?;
+                let mut current = root;
                 for segment in segments {
                     match segment {
                         JsonSegment::Key(key) => {
@@ -842,5 +921,33 @@ mod tests {
         assert_eq!(cache.total_bytes, 5);
         assert_eq!(cache.order.len(), 1);
         assert_eq!(cache.get(Path::new("b.http"), "r").unwrap().body, b"12345");
+    }
+
+    #[test]
+    fn revision_advances_only_on_actual_cache_mutations() {
+        let mut cache = ResponseCache::default();
+        let r0 = cache.revision();
+        cache.clear();
+        assert_eq!(cache.revision(), r0);
+        assert!(!cache.remove(Path::new("missing.http"), "r"));
+        assert_eq!(cache.revision(), r0);
+
+        cache.insert(
+            PathBuf::from("a.http"),
+            "login".into(),
+            json_response(200, "{}"),
+        );
+        let r1 = cache.revision();
+        assert!(r1 > r0);
+        assert!(
+            cache
+                .keys_ref()
+                .contains(&(PathBuf::from("a.http"), "login".into()))
+        );
+
+        cache.rename_file(Path::new("other.http"), Path::new("other2.http"));
+        assert_eq!(cache.revision(), r1);
+        cache.rename_file(Path::new("a.http"), Path::new("b.http"));
+        assert!(cache.revision() > r1);
     }
 }

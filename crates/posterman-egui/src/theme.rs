@@ -512,23 +512,29 @@ pub fn workspace_chip(
 
     let pad_x = 8.0;
     let gap = 6.0;
-    let icon_size = text_size(ui, icon, &icon_font);
-    let chevron_size =
-        has_workspace.then(|| text_size(ui, crate::icons::CHEVRON_DOWN, &chevron_font));
-    let trailing_w = chevron_size.map_or(0.0, |size| 4.0 + size.x);
+    let icon_galley = galley(ui, icon, &icon_font, icon_color);
+    let icon_size = icon_galley.size();
+    let chevron_galley = has_workspace.then(|| {
+        galley(
+            ui,
+            crate::icons::CHEVRON_DOWN,
+            &chevron_font,
+            Color32::PLACEHOLDER,
+        )
+    });
+    let trailing_w = chevron_galley.as_ref().map_or(0.0, |g| 4.0 + g.size().x);
     // Keep the chip compact on wide windows; the remainder is for the toolbar.
     let available = ui.available_width().clamp(0.0, 360.0);
     let content = (available - 2.0 * pad_x - icon_size.x - gap - trailing_w).max(0.0);
 
-    let name = truncate_end(ui, &name, content.min(180.0), &name_font);
-    let name_size = text_size(ui, &name, &name_font);
+    let name_galley = galley_truncated(ui, &name, content.min(180.0), &name_font, name_color);
+    let name_size = name_galley.size();
     let parent_budget = (content - name_size.x - gap).max(0.0);
-    let parent = parent
-        .filter(|_| parent_budget > 40.0)
-        .map(|parent| elide_left(ui, &parent, parent_budget, &parent_font));
-    let parent_size = parent
-        .as_ref()
-        .map(|parent| text_size(ui, parent, &parent_font));
+    let parent_galley = parent.filter(|_| parent_budget > 40.0).map(|parent| {
+        let elided = elide_left(ui, &parent, parent_budget, &parent_font);
+        galley(ui, &elided, &parent_font, p.weak)
+    });
+    let parent_size = parent_galley.as_ref().map(|g| g.size());
 
     let size = Vec2::new(
         2.0 * pad_x
@@ -568,34 +574,28 @@ pub fn workspace_chip(
 
     let mut x = rect.left() + pad_x;
     let center_y = rect.center().y;
-    let icon_galley = galley(ui, icon, &icon_font, icon_color);
     painter.galley(
-        egui::pos2(x, center_y - icon_galley.size().y / 2.0),
+        egui::pos2(x, center_y - icon_size.y / 2.0),
         icon_galley,
         icon_color,
     );
     x += icon_size.x + gap;
 
-    let name_galley = galley(ui, &name, &name_font, name_color);
     painter.galley(
-        egui::pos2(x, center_y - name_galley.size().y / 2.0),
+        egui::pos2(x, center_y - name_size.y / 2.0),
         name_galley,
         name_color,
     );
     x += name_size.x;
 
-    if let Some(parent) = &parent {
+    if let Some(parent_galley) = parent_galley {
         x += gap;
-        let parent_galley = galley(ui, parent, &parent_font, p.weak);
-        painter.galley(
-            egui::pos2(x, center_y - parent_galley.size().y / 2.0),
-            parent_galley,
-            p.weak,
-        );
-        x += parent_size.map_or(0.0, |s| s.x);
+        let ps = parent_galley.size();
+        painter.galley(egui::pos2(x, center_y - ps.y / 2.0), parent_galley, p.weak);
+        x += ps.x;
     }
 
-    if chevron_size.is_some() {
+    if let Some(chevron_galley) = chevron_galley {
         x += 4.0;
         let chevron_color = if open {
             p.accent
@@ -604,7 +604,6 @@ pub fn workspace_chip(
         } else {
             p.weak
         };
-        let chevron_galley = galley(ui, crate::icons::CHEVRON_DOWN, &chevron_font, chevron_color);
         painter.galley(
             egui::pos2(x, center_y - chevron_galley.size().y / 2.0),
             chevron_galley,
@@ -629,8 +628,15 @@ pub fn toolbar_brand_menu_button(ui: &mut egui::Ui, open: bool, p: &Palette) -> 
 
     let title = "Posterman";
     let mark_size = 16.0;
-    let title_size = text_size(ui, title, &title_font);
-    let chevron_size = text_size(ui, crate::icons::CHEVRON_DOWN, &chevron_font);
+    let title_galley = galley(ui, title, &title_font, p.text);
+    let title_size = title_galley.size();
+    let chevron_galley = galley(
+        ui,
+        crate::icons::CHEVRON_DOWN,
+        &chevron_font,
+        Color32::PLACEHOLDER,
+    );
+    let chevron_size = chevron_galley.size();
     let pad_x = 7.0;
     let gap_title = 7.0;
     let gap_chevron = 4.0;
@@ -682,12 +688,7 @@ pub fn toolbar_brand_menu_button(ui: &mut egui::Ui, open: bool, p: &Palette) -> 
     );
     x += mark_size + gap_title;
 
-    let title_galley = galley(ui, title, &title_font, p.text);
-    painter.galley(
-        egui::pos2(x, cy - title_galley.size().y / 2.0),
-        title_galley,
-        p.text,
-    );
+    painter.galley(egui::pos2(x, cy - title_size.y / 2.0), title_galley, p.text);
     x += title_size.x + gap_chevron;
 
     let chevron_color = if open {
@@ -697,9 +698,8 @@ pub fn toolbar_brand_menu_button(ui: &mut egui::Ui, open: bool, p: &Palette) -> 
     } else {
         p.weak
     };
-    let chevron_galley = galley(ui, crate::icons::CHEVRON_DOWN, &chevron_font, chevron_color);
     painter.galley(
-        egui::pos2(x, cy - chevron_galley.size().y / 2.0),
+        egui::pos2(x, cy - chevron_size.y / 2.0),
         chevron_galley,
         chevron_color,
     );
@@ -866,14 +866,28 @@ pub fn toolbar_env_button(
     let text_font = FontId::proportional(12.0);
     let chevron_font = crate::icons::font(ui.ctx(), 11.0);
 
-    let display = if has_env {
-        truncate_end(ui, label, 118.0, &text_font)
+    let icon_color = if has_env {
+        p.success
+    } else if open {
+        p.accent
     } else {
-        "No env".to_owned()
+        p.weak
     };
-    let icon_size = text_size(ui, crate::icons::FILE_KEY, &icon_font);
-    let text_size_val = text_size(ui, &display, &text_font);
-    let chevron_size = text_size(ui, crate::icons::CHEVRON_DOWN, &chevron_font);
+    let icon_galley = galley(ui, crate::icons::FILE_KEY, &icon_font, icon_color);
+    let icon_size = icon_galley.size();
+    let text_galley = if has_env {
+        galley_truncated(ui, label, 118.0, &text_font, Color32::PLACEHOLDER)
+    } else {
+        galley(ui, "No env", &text_font, Color32::PLACEHOLDER)
+    };
+    let text_size_val = text_galley.size();
+    let chevron_galley = galley(
+        ui,
+        crate::icons::CHEVRON_DOWN,
+        &chevron_font,
+        Color32::PLACEHOLDER,
+    );
+    let chevron_size = chevron_galley.size();
 
     let pad_x = 8.0;
     let gap = 5.0;
@@ -910,16 +924,8 @@ pub fn toolbar_env_button(
     );
 
     let cy = rect.center().y;
-    let icon_color = if has_env {
-        p.success
-    } else if open {
-        p.accent
-    } else {
-        p.weak
-    };
-    let icon_galley = galley(ui, crate::icons::FILE_KEY, &icon_font, icon_color);
     painter.galley(
-        egui::pos2(rect.left() + pad_x, cy - icon_galley.size().y / 2.0),
+        egui::pos2(rect.left() + pad_x, cy - icon_size.y / 2.0),
         icon_galley,
         icon_color,
     );
@@ -929,11 +935,10 @@ pub fn toolbar_env_button(
     } else {
         p.weak
     };
-    let text_galley = galley(ui, &display, &text_font, text_color);
     painter.galley(
         egui::pos2(
             rect.left() + pad_x + icon_size.x + gap,
-            cy - text_galley.size().y / 2.0,
+            cy - text_size_val.y / 2.0,
         ),
         text_galley,
         text_color,
@@ -946,11 +951,10 @@ pub fn toolbar_env_button(
     } else {
         p.weak
     };
-    let chevron_galley = galley(ui, crate::icons::CHEVRON_DOWN, &chevron_font, chevron_color);
     painter.galley(
         egui::pos2(
             rect.right() - pad_x - chevron_size.x,
-            cy - chevron_galley.size().y / 2.0,
+            cy - chevron_size.y / 2.0,
         ),
         chevron_galley,
         chevron_color,
@@ -966,8 +970,15 @@ pub fn toolbar_env_button(
 pub fn toolbar_send_button(ui: &mut egui::Ui, enabled: bool, p: &Palette) -> egui::Response {
     let icon_font = crate::icons::font(ui.ctx(), 12.5);
     let label_font = FontId::proportional(12.5);
-    let icon_size = text_size(ui, crate::icons::SEND, &icon_font);
-    let label_size = text_size(ui, "Send", &label_font);
+    let fg = if enabled {
+        p.on_accent
+    } else {
+        p.tint(p.on_accent, 140)
+    };
+    let icon_galley = galley(ui, crate::icons::SEND, &icon_font, fg);
+    let label_galley = galley(ui, "Send", &label_font, fg);
+    let icon_size = icon_galley.size();
+    let label_size = label_galley.size();
 
     let pad_x = 11.0;
     let gap = 5.0;
@@ -999,26 +1010,12 @@ pub fn toolbar_send_button(ui: &mut egui::Ui, enabled: bool, p: &Palette) -> egu
         }
     }
 
-    let fg = if enabled {
-        p.on_accent
-    } else {
-        p.tint(p.on_accent, 140)
-    };
     let content_w = icon_size.x + gap + label_size.x;
     let start_x = rect.center().x - content_w / 2.0;
     let cy = rect.center().y;
-    let icon_galley = galley(ui, crate::icons::SEND, &icon_font, fg);
+    painter.galley(egui::pos2(start_x, cy - icon_size.y / 2.0), icon_galley, fg);
     painter.galley(
-        egui::pos2(start_x, cy - icon_galley.size().y / 2.0),
-        icon_galley,
-        fg,
-    );
-    let label_galley = galley(ui, "Send", &label_font, fg);
-    painter.galley(
-        egui::pos2(
-            start_x + icon_size.x + gap,
-            cy - label_galley.size().y / 2.0,
-        ),
+        egui::pos2(start_x + icon_size.x + gap, cy - label_size.y / 2.0),
         label_galley,
         fg,
     );
@@ -1193,9 +1190,8 @@ pub fn dropdown_check_item(
     let check_space = 24.0;
     let max_label_w = (rect.right() - check_space - label_x).max(20.0);
     let label_font = FontId::proportional(12.5);
-    let display = truncate_end(ui, label, max_label_w, &label_font);
     let text_color = if selected { p.accent } else { p.text };
-    let label_galley = galley(ui, &display, &label_font, text_color);
+    let label_galley = galley_truncated(ui, label, max_label_w, &label_font, text_color);
     painter.galley(
         egui::pos2(label_x, cy - label_galley.size().y / 2.0),
         label_galley,
@@ -1240,25 +1236,17 @@ fn text_size(ui: &egui::Ui, text: &str, font: &FontId) -> Vec2 {
     galley(ui, text, font, Color32::WHITE).size()
 }
 
-/// Truncate `text` at a character boundary, appending an ellipsis.
-pub(crate) fn truncate_end(ui: &egui::Ui, text: &str, max_width: f32, font: &FontId) -> String {
-    if text_size(ui, text, font).x <= max_width {
-        return text.to_owned();
-    }
-    let ellipsis_width = text_size(ui, "…", font).x;
-    let mut width = ellipsis_width;
-    let mut out = String::new();
-    for ch in text.chars() {
-        let mut buffer = [0_u8; 4];
-        let ch_width = text_size(ui, ch.encode_utf8(&mut buffer), font).x;
-        if width + ch_width > max_width {
-            break;
-        }
-        out.push(ch);
-        width += ch_width;
-    }
-    out.push('…');
-    out
+/// Lay out single-line `text` truncated with an ellipsis to fit within `max_width`.
+pub(crate) fn galley_truncated(
+    ui: &egui::Ui,
+    text: &str,
+    max_width: f32,
+    font: &FontId,
+    color: Color32,
+) -> std::sync::Arc<egui::Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font.clone(), color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(0.0));
+    ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
 }
 
 /// Compact borderless Lucide icon button used in panel headers and toolbars.
@@ -1391,8 +1379,10 @@ fn labeled_icon_button_impl(
 ) -> egui::Response {
     let icon_font = crate::icons::font(ui.ctx(), 13.5);
     let label_font = FontId::proportional(12.0);
-    let icon_size = text_size(ui, icon, &icon_font);
-    let label_size = text_size(ui, label, &label_font);
+    let icon_galley = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
+    let label_galley = galley(ui, label, &label_font, Color32::PLACEHOLDER);
+    let icon_size = icon_galley.size();
+    let label_size = label_galley.size();
     let gap = 5.0;
     let size = Vec2::new(20.0 + icon_size.x + gap + label_size.x, 26.0);
     let sense = if enabled {
@@ -1444,16 +1434,11 @@ fn labeled_icon_button_impl(
     let content_width = icon_size.x + gap + label_size.x;
     let mut x = rect.center().x - content_width / 2.0;
     let center_y = rect.center().y;
-    let icon_galley = galley(ui, icon, &icon_font, fg);
-    ui.painter().galley(
-        egui::pos2(x, center_y - icon_galley.size().y / 2.0),
-        icon_galley,
-        fg,
-    );
+    ui.painter()
+        .galley(egui::pos2(x, center_y - icon_size.y / 2.0), icon_galley, fg);
     x += icon_size.x + gap;
-    let label_galley = galley(ui, label, &label_font, fg);
     ui.painter().galley(
-        egui::pos2(x, center_y - label_galley.size().y / 2.0),
+        egui::pos2(x, center_y - label_size.y / 2.0),
         label_galley,
         fg,
     );
@@ -1500,8 +1485,10 @@ pub fn ghost_action_button(
 ) -> egui::Response {
     let icon_font = crate::icons::font(ui.ctx(), 11.5);
     let text_font = FontId::proportional(11.5);
-    let icon_size = text_size(ui, icon, &icon_font);
-    let label_size = text_size(ui, text, &text_font);
+    let icon_galley = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
+    let text_galley = galley(ui, text, &text_font, Color32::PLACEHOLDER);
+    let icon_size = icon_galley.size();
+    let label_size = text_galley.size();
     let pad = Vec2::new(6.0, 3.0);
     let gap = 4.0;
     let size = Vec2::new(
@@ -1523,17 +1510,15 @@ pub fn ghost_action_button(
 
     let fg = if response.hovered() { p.text } else { p.weak };
     let cy = rect.center().y;
-    let icon_galley = galley(ui, icon, &icon_font, fg);
     ui.painter().galley(
-        egui::pos2(rect.left() + pad.x, cy - icon_galley.size().y / 2.0),
+        egui::pos2(rect.left() + pad.x, cy - icon_size.y / 2.0),
         icon_galley,
         fg,
     );
-    let text_galley = galley(ui, text, &text_font, fg);
     ui.painter().galley(
         egui::pos2(
             rect.left() + pad.x + icon_size.x + gap,
-            cy - text_galley.size().y / 2.0,
+            cy - label_size.y / 2.0,
         ),
         text_galley,
         fg,
@@ -1553,20 +1538,22 @@ pub fn segmented_toggle(
     second: (&str, &str, bool),
     p: &Palette,
 ) -> (egui::Response, egui::Response) {
-    let seg_size = |ui: &egui::Ui, icon: &str, label: &str| {
-        let icon_font = crate::icons::font(ui.ctx(), 11.5);
-        let text_font = FontId::proportional(11.5);
-        let icon_size = text_size(ui, icon, &icon_font);
-        let label_size = text_size(ui, label, &text_font);
-        let pad = Vec2::new(7.0, 2.0);
-        let gap = 4.0;
-        Vec2::new(
-            pad.x * 2.0 + icon_size.x + gap + label_size.x,
-            icon_size.y.max(label_size.y) + pad.y * 2.0,
-        )
+    let icon_font = crate::icons::font(ui.ctx(), 11.5);
+    let text_font = FontId::proportional(11.5);
+    let pad = Vec2::new(7.0, 2.0);
+    let seg_gap = 4.0;
+
+    let layout_seg = |icon: &str, label: &str| {
+        let icon_galley = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
+        let text_galley = galley(ui, label, &text_font, Color32::PLACEHOLDER);
+        let size = Vec2::new(
+            pad.x * 2.0 + icon_galley.size().x + seg_gap + text_galley.size().x,
+            icon_galley.size().y.max(text_galley.size().y) + pad.y * 2.0,
+        );
+        (icon_galley, text_galley, size)
     };
-    let s1 = seg_size(ui, first.0, first.1);
-    let s2 = seg_size(ui, second.0, second.1);
+    let (icon1, text1, s1) = layout_seg(first.0, first.1);
+    let (icon2, text2, s2) = layout_seg(second.0, second.1);
     let inner_pad = 2.0;
     let gap = 2.0;
     let total = Vec2::new(
@@ -1591,15 +1578,16 @@ pub fn segmented_toggle(
         egui::pos2(r1_rect.right() + gap, r1_rect.top()),
         Vec2::new(s2.x, total.y - inner_pad * 2.0),
     );
-    let resp1 = paint_segment(ui, r1_rect, first.0, first.1, first.2, p);
-    let resp2 = paint_segment(ui, r2_rect, second.0, second.1, second.2, p);
+    let resp1 = paint_segment(ui, r1_rect, icon1, text1, first.1, first.2, p);
+    let resp2 = paint_segment(ui, r2_rect, icon2, text2, second.1, second.2, p);
     (resp1, resp2)
 }
 
 fn paint_segment(
     ui: &mut egui::Ui,
     rect: egui::Rect,
-    icon: &str,
+    icon_galley: std::sync::Arc<egui::Galley>,
+    text_galley: std::sync::Arc<egui::Galley>,
     label: &str,
     selected: bool,
     p: &Palette,
@@ -1625,24 +1613,16 @@ fn paint_segment(
     } else {
         p.weak
     };
-    let icon_font = crate::icons::font(ui.ctx(), 11.5);
-    let text_font = FontId::proportional(11.5);
-    let icon_galley = galley(ui, icon, &icon_font, fg);
-    let text_galley = galley(ui, label, &text_font, fg);
     let gap = 4.0;
-    let content_w = icon_galley.size().x + gap + text_galley.size().x;
+    let icon_size = icon_galley.size();
+    let text_size = text_galley.size();
+    let content_w = icon_size.x + gap + text_size.x;
     let start_x = rect.center().x - content_w / 2.0;
     let cy = rect.center().y;
+    ui.painter()
+        .galley(egui::pos2(start_x, cy - icon_size.y / 2.0), icon_galley, fg);
     ui.painter().galley(
-        egui::pos2(start_x, cy - icon_galley.size().y / 2.0),
-        icon_galley.clone(),
-        fg,
-    );
-    ui.painter().galley(
-        egui::pos2(
-            start_x + icon_galley.size().x + gap,
-            cy - text_galley.size().y / 2.0,
-        ),
+        egui::pos2(start_x + icon_size.x + gap, cy - text_size.y / 2.0),
         text_galley,
         fg,
     );

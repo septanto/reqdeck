@@ -15,20 +15,38 @@ const INDENT: f32 = 14.0;
 const CHEVRON_SLOT: f32 = 14.0;
 const ICON_SLOT: f32 = 16.0;
 
+struct FlatExplorerRow {
+    path: PathBuf,
+    name: String,
+    depth: usize,
+    is_directory: bool,
+    expanded: bool,
+}
+
 #[derive(Default)]
 pub struct ExplorerState {
     collapsed: HashSet<PathBuf>,
+    collapsed_rev: u64,
     pub filter_open: bool,
     pub filter_query: String,
     focus_filter: bool,
+    cached_dirs_rev: Option<u64>,
+    cached_dirs: Vec<PathBuf>,
+    cached_rows_key: Option<(u64, u64, String)>,
+    cached_rows: Vec<FlatExplorerRow>,
 }
 
 impl ExplorerState {
     pub fn reset(&mut self) {
         self.collapsed.clear();
+        self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
         self.filter_open = false;
         self.filter_query.clear();
         self.focus_filter = false;
+        self.cached_dirs_rev = None;
+        self.cached_dirs.clear();
+        self.cached_rows_key = None;
+        self.cached_rows.clear();
     }
 
     pub fn toggle_filter(&mut self) {
@@ -42,27 +60,28 @@ impl ExplorerState {
         }
     }
 
-    pub fn is_collapsed(&self, path: &Path) -> bool {
-        self.collapsed.contains(path)
-    }
-
     pub fn set_collapsed(&mut self, path: PathBuf, collapsed: bool) {
-        if collapsed {
-            self.collapsed.insert(path);
+        let changed = if collapsed {
+            self.collapsed.insert(path)
         } else {
-            self.collapsed.remove(&path);
+            self.collapsed.remove(&path)
+        };
+        if changed {
+            self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
         }
     }
 
-    pub fn collapse_all(&mut self, entries: &[Entry]) {
+    fn collapse_all_cached(&mut self) {
         self.collapsed.clear();
-        for dir in explorer::directory_paths(entries) {
-            self.collapsed.insert(dir);
-        }
+        self.collapsed.extend(self.cached_dirs.iter().cloned());
+        self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
     }
 
     pub fn expand_all(&mut self) {
-        self.collapsed.clear();
+        if !self.collapsed.is_empty() {
+            self.collapsed.clear();
+            self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
+        }
     }
 
     pub fn on_dir_renamed(&mut self, old: &Path, new: &Path) {
@@ -82,16 +101,86 @@ impl ExplorerState {
             })
             .collect();
         self.collapsed = updated;
+        self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
     }
 
     pub fn on_dir_deleted(&mut self, dir: &Path) {
+        let before = self.collapsed.len();
         self.collapsed.retain(|path| !path.starts_with(dir));
+        if self.collapsed.len() != before {
+            self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
+        }
+    }
+
+    fn ensure_dirs(&mut self, entries: &[Entry], tree_rev: u64) {
+        if self.cached_dirs_rev != Some(tree_rev) {
+            self.cached_dirs = explorer::directory_paths(entries);
+            self.cached_dirs_rev = Some(tree_rev);
+        }
+    }
+
+    fn ensure_rows(&mut self, entries: &[Entry], tree_rev: u64) {
+        let filtering = !self.filter_query.trim().is_empty();
+        let effective_collapsed_rev = if filtering { 0 } else { self.collapsed_rev };
+        let needs_rebuild = self.cached_rows_key.as_ref().is_none_or(|(t, c, q)| {
+            *t != tree_rev || *c != effective_collapsed_rev || q != &self.filter_query
+        });
+        if !needs_rebuild {
+            return;
+        }
+        self.cached_rows.clear();
+        if filtering {
+            let filtered = explorer::filter_tree(entries, &self.filter_query);
+            flatten_entries(&filtered, 0, true, &self.collapsed, &mut self.cached_rows);
+        } else {
+            flatten_entries(entries, 0, false, &self.collapsed, &mut self.cached_rows);
+        }
+        self.cached_rows_key = Some((tree_rev, effective_collapsed_rev, self.filter_query.clone()));
+    }
+}
+
+fn flatten_entries(
+    entries: &[Entry],
+    depth: usize,
+    force_expanded: bool,
+    collapsed: &HashSet<PathBuf>,
+    out: &mut Vec<FlatExplorerRow>,
+) {
+    for entry in entries {
+        let name = entry
+            .path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if entry.is_directory {
+            let expanded = force_expanded || !collapsed.contains(&entry.path);
+            out.push(FlatExplorerRow {
+                path: entry.path.clone(),
+                name,
+                depth,
+                is_directory: true,
+                expanded,
+            });
+            if expanded {
+                flatten_entries(&entry.children, depth + 1, force_expanded, collapsed, out);
+            }
+        } else {
+            out.push(FlatExplorerRow {
+                path: entry.path.clone(),
+                name,
+                depth,
+                is_directory: false,
+                expanded: false,
+            });
+        }
     }
 }
 
 pub struct ExplorerContext<'a> {
     pub has_workspace: bool,
     pub entries: &'a [Entry],
+    pub tree_revision: u64,
     pub selected: Option<&'a Path>,
     pub selected_dirty: bool,
     pub selected_env: Option<&'a Path>,
@@ -111,9 +200,13 @@ pub fn show_panel(
     let p = Palette::of(ui.ctx());
     let mut action = None;
 
-    let all_dirs = explorer::directory_paths(ctx.entries);
-    let has_dirs = !all_dirs.is_empty();
-    let all_collapsed = has_dirs && all_dirs.iter().all(|dir| state.is_collapsed(dir));
+    state.ensure_dirs(ctx.entries, ctx.tree_revision);
+    let has_dirs = !state.cached_dirs.is_empty();
+    let all_collapsed = has_dirs
+        && state
+            .cached_dirs
+            .iter()
+            .all(|dir| state.collapsed.contains(dir));
 
     // Single-row sleek Explorer header with compact Lucide icon actions.
     ui.horizontal(|ui| {
@@ -156,7 +249,7 @@ pub fn show_panel(
                 if all_collapsed {
                     state.expand_all();
                 } else {
-                    state.collapse_all(ctx.entries);
+                    state.collapse_all_cached();
                 }
             }
 
@@ -214,58 +307,77 @@ pub fn show_panel(
     ui.add_space(4.0);
 
     let filtering = !state.filter_query.trim().is_empty();
-    let filtered_entries;
-    let visible_entries = if filtering {
-        filtered_entries = explorer::filter_tree(ctx.entries, &state.filter_query);
-        filtered_entries.as_slice()
-    } else {
-        ctx.entries
-    };
+    state.ensure_rows(ctx.entries, ctx.tree_revision);
 
-    egui::ScrollArea::vertical()
-        .id_salt("explorer_tree")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = ROW_GAP;
-            if !ctx.has_workspace {
-                show_empty_state(
-                    ui,
-                    &p,
-                    icons::FOLDER_PLUS,
-                    "No workspace open",
-                    "Open a folder with Ctrl+O.",
-                    "Open workspace",
-                    || action = Some(ExplorerUiAction::OpenWorkspace),
-                );
-            } else if ctx.entries.is_empty() {
-                show_empty_state(
-                    ui,
-                    &p,
-                    icons::FILE_PLUS,
-                    "No visible files",
-                    "Create your first .http file to get started.",
-                    "+ New file",
-                    || action = Some(ExplorerUiAction::Core(Action::Create(PathBuf::new()))),
-                );
-            } else if visible_entries.is_empty() {
-                show_empty_state(
-                    ui,
-                    &p,
-                    icons::SEARCH,
-                    "No matching files",
-                    "Try a different filename or folder query.",
-                    "Clear filter",
-                    || {
-                        state.filter_query.clear();
-                        state.focus_filter = true;
-                    },
-                );
-            } else if let Some(core_action) =
-                show_entries(ui, state, ctx, visible_entries, 0, filtering, &p)
-            {
-                action = Some(ExplorerUiAction::Core(core_action));
-            }
-        });
+    let mut toggle_dir: Option<(PathBuf, bool)> = None;
+    let total_rows = state.cached_rows.len();
+    if !ctx.has_workspace || ctx.entries.is_empty() || total_rows == 0 {
+        egui::ScrollArea::vertical()
+            .id_salt("explorer_tree")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = ROW_GAP;
+                if !ctx.has_workspace {
+                    show_empty_state(
+                        ui,
+                        &p,
+                        icons::FOLDER_PLUS,
+                        "No workspace open",
+                        "Open a folder with Ctrl+O.",
+                        "Open workspace",
+                        || action = Some(ExplorerUiAction::OpenWorkspace),
+                    );
+                } else if ctx.entries.is_empty() {
+                    show_empty_state(
+                        ui,
+                        &p,
+                        icons::FILE_PLUS,
+                        "No visible files",
+                        "Create your first .http file to get started.",
+                        "+ New file",
+                        || action = Some(ExplorerUiAction::Core(Action::Create(PathBuf::new()))),
+                    );
+                } else {
+                    show_empty_state(
+                        ui,
+                        &p,
+                        icons::SEARCH,
+                        "No matching files",
+                        "Try a different filename or folder query.",
+                        "Clear filter",
+                        || {
+                            state.filter_query.clear();
+                            state.focus_filter = true;
+                        },
+                    );
+                }
+            });
+    } else {
+        egui::ScrollArea::vertical()
+            .id_salt("explorer_tree")
+            .auto_shrink([false, false])
+            .show_rows(ui, ROW_HEIGHT, total_rows, |ui, row_range| {
+                ui.spacing_mut().item_spacing.y = ROW_GAP;
+                for row in &state.cached_rows[row_range] {
+                    if row.is_directory {
+                        let (row_action, toggled) = show_folder_row(ui, row, filtering, &p);
+                        if let Some(core_action) = row_action {
+                            action = Some(ExplorerUiAction::Core(core_action));
+                        }
+                        if toggled {
+                            toggle_dir = Some((row.path.clone(), row.expanded));
+                        }
+                    } else if let Some(core_action) = show_file_row(ui, row, ctx, &p) {
+                        action = Some(ExplorerUiAction::Core(core_action));
+                    }
+                }
+            });
+    }
+
+    if let Some((path, was_expanded)) = toggle_dir {
+        state.set_collapsed(path, was_expanded);
+        ui.ctx().request_repaint();
+    }
 
     action
 }
@@ -354,66 +466,17 @@ fn show_empty_state(
     });
 }
 
-fn show_entries(
-    ui: &mut egui::Ui,
-    state: &mut ExplorerState,
-    ctx: &ExplorerContext<'_>,
-    entries: &[Entry],
-    depth: usize,
-    force_expanded: bool,
-    p: &Palette,
-) -> Option<Action> {
-    let mut clicked = None;
-
-    for entry in entries {
-        let name = entry.path.file_name().unwrap_or_default().to_string_lossy();
-        if entry.is_directory {
-            let expanded = force_expanded || !state.is_collapsed(&entry.path);
-            if let Some(action) = show_folder_row(
-                ui,
-                entry,
-                name.as_ref(),
-                depth,
-                expanded,
-                state,
-                force_expanded,
-                p,
-            ) {
-                clicked = Some(action);
-            }
-            if expanded
-                && let Some(child_action) = show_entries(
-                    ui,
-                    state,
-                    ctx,
-                    &entry.children,
-                    depth + 1,
-                    force_expanded,
-                    p,
-                )
-            {
-                clicked = Some(child_action);
-            }
-        } else if let Some(action) = show_file_row(ui, entry, name.as_ref(), depth, ctx, p) {
-            clicked = Some(action);
-        }
-    }
-
-    clicked
-}
-
-#[allow(clippy::too_many_arguments)]
 fn show_folder_row(
     ui: &mut egui::Ui,
-    entry: &Entry,
-    name: &str,
-    depth: usize,
-    expanded: bool,
-    state: &mut ExplorerState,
+    row: &FlatExplorerRow,
     force_expanded: bool,
     p: &Palette,
-) -> Option<Action> {
+) -> (Option<Action>, bool) {
     let mut action = None;
+    let mut toggled = false;
+    let name = row.name.as_str();
+    let depth = row.depth;
+    let expanded = row.expanded;
     let width = ui.available_width().max(1.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::click());
 
@@ -476,10 +539,7 @@ fn show_folder_row(
     let right_reserve = if hovered { 24.0 } else { 6.0 };
     let max_text_w = (rect.right() - right_reserve - x).max(0.0);
     let name_font = FontId::proportional(13.0);
-    let display_name = theme::truncate_end(ui, name, max_text_w, &name_font);
-    let name_galley = ui
-        .ctx()
-        .fonts_mut(|f| f.layout_no_wrap(display_name, name_font, p.text));
+    let name_galley = theme::galley_truncated(ui, name, max_text_w, &name_font, p.text);
     painter.galley(
         egui::pos2(x, cy - name_galley.size().y / 2.0),
         name_galley,
@@ -515,29 +575,29 @@ fn show_folder_row(
             .interact_pointer_pos()
             .is_some_and(|pos| plus_rect.contains(pos));
         if clicked_plus {
-            action = Some(Action::Create(entry.path.clone()));
+            action = Some(Action::Create(row.path.clone()));
         } else if !force_expanded {
-            state.set_collapsed(entry.path.clone(), expanded);
+            toggled = true;
         }
     }
 
     let response = if pointer_on_plus {
         response.on_hover_text(format!("New file in {name}…"))
     } else {
-        response.on_hover_text(entry.path.display().to_string())
+        response.on_hover_text(row.path.display().to_string())
     };
 
     response.context_menu(|ui| {
         if ui.button("New file here…").clicked() {
-            action = Some(Action::Create(entry.path.clone()));
+            action = Some(Action::Create(row.path.clone()));
             ui.close();
         }
         if ui.button("New folder here…").clicked() {
-            action = Some(Action::CreateDir(entry.path.clone()));
+            action = Some(Action::CreateDir(row.path.clone()));
             ui.close();
         }
         if ui.button("Rename…").clicked() {
-            action = Some(Action::RenameDir(entry.path.clone()));
+            action = Some(Action::RenameDir(row.path.clone()));
             ui.close();
         }
         ui.separator();
@@ -545,26 +605,26 @@ fn show_folder_row(
             .button(egui::RichText::new("Delete…").color(p.danger))
             .clicked()
         {
-            action = Some(Action::DeleteDir(entry.path.clone()));
+            action = Some(Action::DeleteDir(row.path.clone()));
             ui.close();
         }
     });
 
-    action
+    (action, toggled)
 }
 
 fn show_file_row(
     ui: &mut egui::Ui,
-    entry: &Entry,
-    name: &str,
-    depth: usize,
+    row: &FlatExplorerRow,
     ctx: &ExplorerContext<'_>,
     p: &Palette,
 ) -> Option<Action> {
     let mut action = None;
-    let is_selected = ctx.selected == Some(entry.path.as_path());
+    let name = row.name.as_str();
+    let depth = row.depth;
+    let is_selected = ctx.selected == Some(row.path.as_path());
     let is_dirty = is_selected && ctx.selected_dirty;
-    let is_active_env = ctx.selected_env == Some(entry.path.as_path());
+    let is_active_env = ctx.selected_env == Some(row.path.as_path());
 
     let width = ui.available_width().max(1.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::click());
@@ -578,7 +638,7 @@ fn show_file_row(
     let cy = rect.center().y;
 
     // File-type icon
-    let (icon, icon_color) = file_icon(&entry.path, is_active_env, p);
+    let (icon, icon_color) = file_icon(&row.path, is_active_env, p);
     let icon_font = icons::font(ui.ctx(), 13.5);
     paint_centered_glyph(
         ui,
@@ -623,15 +683,12 @@ fn show_file_row(
     // Truncated file name
     let max_text_w = (right_edge - x).max(0.0);
     let name_font = FontId::proportional(13.0);
-    let display_name = theme::truncate_end(ui, name, max_text_w, &name_font);
     let text_color = if is_selected {
         p.text
     } else {
         p.tint(p.text, if p.dark { 220 } else { 225 })
     };
-    let name_galley = ui
-        .ctx()
-        .fonts_mut(|f| f.layout_no_wrap(display_name, name_font, text_color));
+    let name_galley = theme::galley_truncated(ui, name, max_text_w, &name_font, text_color);
     painter.galley(
         egui::pos2(x, cy - name_galley.size().y / 2.0),
         name_galley,
@@ -642,10 +699,10 @@ fn show_file_row(
         .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
 
     if response.clicked() {
-        action = Some(Action::Open(entry.path.clone()));
+        action = Some(Action::Open(row.path.clone()));
     }
 
-    let mut tooltip = entry.path.display().to_string();
+    let mut tooltip = row.path.display().to_string();
     if is_active_env {
         tooltip.push_str(" · Active environment");
     }
@@ -655,9 +712,9 @@ fn show_file_row(
     let response = response.on_hover_text(tooltip);
 
     response.context_menu(|ui| {
-        let parent = entry.path.parent().unwrap_or(Path::new("")).to_path_buf();
+        let parent = row.path.parent().unwrap_or(Path::new("")).to_path_buf();
         if ui.button("Open").clicked() {
-            action = Some(Action::Open(entry.path.clone()));
+            action = Some(Action::Open(row.path.clone()));
             ui.close();
         }
         if ui.button("New file here…").clicked() {
@@ -669,7 +726,7 @@ fn show_file_row(
             ui.close();
         }
         if ui.button("Rename…").clicked() {
-            action = Some(Action::Rename(entry.path.clone()));
+            action = Some(Action::Rename(row.path.clone()));
             ui.close();
         }
         ui.separator();
@@ -677,7 +734,7 @@ fn show_file_row(
             .button(egui::RichText::new("Delete…").color(p.danger))
             .clicked()
         {
-            action = Some(Action::Delete(entry.path.clone()));
+            action = Some(Action::Delete(row.path.clone()));
             ui.close();
         }
     });

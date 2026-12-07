@@ -1,14 +1,76 @@
-use eframe::egui::{self, FontId, text::LayoutJob};
+use eframe::egui::{self, FontId};
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
     highlight::{ResponseHighlightContext, TokenKind},
 };
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{collections::BTreeSet, ops::Range, path::PathBuf, sync::Arc};
+
+/// Copy-on-write `egui::TextBuffer` backed by an immutable `&str` slice so unmodified
+/// card/header/body fields avoid cloning their text on every frame.
+pub struct EditBuffer<'a> {
+    original: &'a str,
+    edited: Option<String>,
+}
+
+impl<'a> EditBuffer<'a> {
+    pub fn new(original: &'a str) -> Self {
+        Self {
+            original,
+            edited: None,
+        }
+    }
+
+    /// Returns `Some(new_text)` if the buffer was modified to differ from `original`.
+    pub fn into_changed(self) -> Option<String> {
+        self.edited.filter(|s| s != self.original)
+    }
+}
+
+impl egui::TextBuffer for EditBuffer<'_> {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        self.edited.as_deref().unwrap_or(self.original)
+    }
+
+    fn insert_text(&mut self, text: &str, char_index: egui::text::CharIndex) -> usize {
+        self.edited
+            .get_or_insert_with(|| self.original.to_owned())
+            .insert_text(text, char_index)
+    }
+
+    fn delete_char_range(&mut self, char_range: Range<egui::text::CharIndex>) {
+        self.edited
+            .get_or_insert_with(|| self.original.to_owned())
+            .delete_char_range(char_range);
+    }
+
+    fn clear(&mut self) {
+        self.edited = Some(String::new());
+    }
+
+    fn replace_with(&mut self, text: &str) {
+        self.edited = Some(text.to_owned());
+    }
+
+    fn take(&mut self) -> String {
+        self.edited
+            .take()
+            .unwrap_or_else(|| self.original.to_owned())
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<String>()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SliceSyntax {
     File(SyntaxKind),
     Body { json_content_type: Option<bool> },
+    Variable(TokenKind),
 }
 
 impl Default for SliceSyntax {
@@ -19,21 +81,135 @@ impl Default for SliceSyntax {
 
 #[derive(Default)]
 pub struct HighlightCache {
-    job: LayoutJob,
+    galley: Option<Arc<egui::Galley>>,
     font: Option<FontId>,
+    pixels_per_point_bits: u32,
     dark: bool,
     syntax: SliceSyntax,
+    known_rev: Option<u64>,
     known: BTreeSet<String>,
     trust_known: bool,
+    responses_rev: Option<u64>,
     current_file: Option<PathBuf>,
     cached_responses: BTreeSet<(PathBuf, String)>,
+}
+
+impl HighlightCache {
+    #[allow(clippy::too_many_arguments)]
+    fn layout_cached(
+        &mut self,
+        ui: &egui::Ui,
+        content: &str,
+        font: &FontId,
+        dark: bool,
+        syntax: SliceSyntax,
+        known: Option<&BTreeSet<String>>,
+        known_rev: Option<u64>,
+        responses: Option<ResponseHighlightContext<'_>>,
+        responses_rev: Option<u64>,
+    ) -> Arc<egui::Galley> {
+        let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        let trust_known = known.is_some();
+        let known_changed = match (known_rev, self.known_rev) {
+            (Some(rev), Some(cached_rev)) => rev != cached_rev || self.trust_known != trust_known,
+            (None, None) => match known {
+                Some(k) => !self.trust_known || &self.known != k,
+                None => self.trust_known,
+            },
+            _ => true,
+        };
+        let responses_changed = match (responses_rev, self.responses_rev) {
+            (Some(rev), Some(cached_rev)) => {
+                rev != cached_rev
+                    || self.current_file.as_deref() != responses.map(|ctx| ctx.current_file)
+            }
+            (None, None) => match responses {
+                Some(ctx) => {
+                    self.current_file.as_deref() != Some(ctx.current_file)
+                        || &self.cached_responses != ctx.cached_responses
+                }
+                None => self.current_file.is_some() || !self.cached_responses.is_empty(),
+            },
+            _ => true,
+        };
+
+        if let Some(galley) = &self.galley
+            && galley.job.text == content
+            && self.font.as_ref() == Some(font)
+            && self.pixels_per_point_bits == ppp_bits
+            && self.dark == dark
+            && self.syntax == syntax
+            && !known_changed
+            && !responses_changed
+        {
+            return Arc::clone(galley);
+        }
+
+        let job = match syntax {
+            SliceSyntax::File(SyntaxKind::Http) => {
+                crate::highlight::http_layout(content, font.clone(), dark, known, responses)
+            }
+            SliceSyntax::File(SyntaxKind::Env) => {
+                crate::highlight::env_layout(content, font.clone(), dark, known)
+            }
+            SliceSyntax::File(SyntaxKind::Plain) => {
+                crate::highlight::plain_layout(content, font.clone(), dark)
+            }
+            SliceSyntax::Body { json_content_type } => crate::highlight::body_layout(
+                content,
+                font.clone(),
+                dark,
+                json_content_type,
+                known,
+                responses,
+            ),
+            SliceSyntax::Variable(base_kind) => crate::highlight::variable_layout(
+                content,
+                font.clone(),
+                dark,
+                base_kind,
+                known,
+                responses,
+            ),
+        };
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        self.galley = Some(Arc::clone(&galley));
+        self.font = Some(font.clone());
+        self.pixels_per_point_bits = ppp_bits;
+        self.dark = dark;
+        self.syntax = syntax;
+        self.trust_known = trust_known;
+        self.known_rev = known_rev;
+        if known_rev.is_some() {
+            self.known.clear();
+        } else if let Some(known) = known {
+            self.known.clone_from(known);
+        } else {
+            self.known.clear();
+        }
+        self.responses_rev = responses_rev;
+        if let Some(ctx) = responses {
+            self.current_file = Some(ctx.current_file.to_path_buf());
+            if responses_rev.is_some() {
+                self.cached_responses.clear();
+            } else {
+                self.cached_responses.clone_from(ctx.cached_responses);
+            }
+        } else {
+            self.current_file = None;
+            self.cached_responses.clear();
+        }
+        galley
+    }
 }
 
 pub struct SliceConfig<'a> {
     pub syntax: SliceSyntax,
     pub id: egui::Id,
     pub known: Option<&'a BTreeSet<String>>,
+    pub known_rev: Option<u64>,
     pub responses: Option<ResponseHighlightContext<'a>>,
+    pub responses_rev: Option<u64>,
     pub first_line_number: usize,
     pub desired_rows: usize,
     pub min_gutter_digits: usize,
@@ -60,32 +236,35 @@ pub fn known_variables(
 /// One unwrapped row per logical line. The gutter uses the TextEdit's actual
 /// galley positions, so edits, empty lines, and scrolling cannot desynchronise it.
 ///
-/// `layers` is the disk and process name snapshot. `None` means that snapshot
-/// failed to load, so unknown names are not painted red. File-level names are
-/// merged from the buffer either way, but only trusted when `layers` is `Some`.
+/// `known` is the pre-merged disk, process, and file variable snapshot (`None` means
+/// the environment snapshot failed to load, so unknown names are not painted red).
+#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     buffer: &mut EditorBuffer,
     cache: &mut HighlightCache,
     id: egui::Id,
-    layers: Option<&BTreeSet<String>>,
+    known: Option<&BTreeSet<String>>,
+    known_rev: Option<u64>,
     cached_responses: Option<&BTreeSet<(PathBuf, String)>>,
+    responses_rev: Option<u64>,
 ) -> egui::text_edit::TextEditOutput {
     let kind = buffer.syntax_kind();
-    let known = known_variables(&buffer.text, layers);
     let responses = cached_responses.map(|cached_responses| ResponseHighlightContext {
         current_file: &buffer.path,
         cached_responses,
     });
-    show_slice(
+    let output = show_slice(
         ui,
         &mut buffer.text,
         cache,
         SliceConfig {
             syntax: SliceSyntax::File(kind),
             id,
-            known: known.as_ref(),
+            known,
+            known_rev,
             responses,
+            responses_rev,
             first_line_number: 1,
             desired_rows: 30,
             min_gutter_digits: 1,
@@ -93,85 +272,39 @@ pub fn show(
             hint_text: None,
             frame: true,
         },
-    )
+    );
+    if output.response.changed() {
+        buffer.mark_modified();
+    }
+    output
 }
 
-/// Render a syntax-highlighted `TextEdit` over an arbitrary string slice, optionally with
+/// Render a syntax-highlighted `TextEdit` over an arbitrary `TextBuffer`, optionally with
 /// line numbers (used by full-file Raw view and expanded collapsible request/preamble cards).
-pub fn show_slice(
+pub fn show_slice<T: egui::TextBuffer>(
     ui: &mut egui::Ui,
-    text: &mut String,
+    text: &mut T,
     cache: &mut HighlightCache,
     config: SliceConfig<'_>,
 ) -> egui::text_edit::TextEditOutput {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let dark = ui.visuals().dark_mode;
-    let trust_known = config.known.is_some();
     let syntax = config.syntax;
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _width: f32| {
-        let content = buf.as_str();
-        let known_changed = match config.known {
-            Some(known) => !cache.trust_known || &cache.known != known,
-            None => cache.trust_known,
-        };
-        let responses_changed = match config.responses {
-            Some(ctx) => {
-                cache.current_file.as_deref() != Some(ctx.current_file)
-                    || &cache.cached_responses != ctx.cached_responses
-            }
-            None => cache.current_file.is_some() || !cache.cached_responses.is_empty(),
-        };
-        if cache.job.text != content
-            || cache.font.as_ref() != Some(&font)
-            || cache.dark != dark
-            || cache.syntax != syntax
-            || known_changed
-            || responses_changed
-        {
-            cache.job = match syntax {
-                SliceSyntax::File(SyntaxKind::Http) => crate::highlight::http_layout(
-                    content,
-                    font.clone(),
-                    dark,
-                    config.known,
-                    config.responses,
-                ),
-                SliceSyntax::File(SyntaxKind::Env) => {
-                    crate::highlight::env_layout(content, font.clone(), dark, config.known)
-                }
-                SliceSyntax::File(SyntaxKind::Plain) => {
-                    crate::highlight::plain_layout(content, font.clone(), dark)
-                }
-                SliceSyntax::Body { json_content_type } => crate::highlight::body_layout(
-                    content,
-                    font.clone(),
-                    dark,
-                    json_content_type,
-                    config.known,
-                    config.responses,
-                ),
-            };
-            cache.font = Some(font.clone());
-            cache.dark = dark;
-            cache.syntax = syntax;
-            if let Some(known) = config.known {
-                cache.known.clone_from(known);
-            } else {
-                cache.known.clear();
-            }
-            cache.trust_known = trust_known;
-            if let Some(ctx) = config.responses {
-                cache.current_file = Some(ctx.current_file.to_path_buf());
-                cache.cached_responses.clone_from(ctx.cached_responses);
-            } else {
-                cache.current_file = None;
-                cache.cached_responses.clear();
-            }
-        }
-        ui.fonts_mut(|fonts| fonts.layout_job(cache.job.clone()))
+        cache.layout_cached(
+            ui,
+            buf.as_str(),
+            &font,
+            dark,
+            syntax,
+            config.known,
+            config.known_rev,
+            config.responses,
+            config.responses_rev,
+        )
     };
 
-    let line_count = text.bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let line_count = text.as_str().bytes().filter(|&byte| byte == b'\n').count() + 1;
 
     let mut edit = egui::TextEdit::multiline(text)
         .id(config.id)
@@ -194,25 +327,31 @@ pub fn show_slice(
     }
 
     let max_line = config.first_line_number + line_count.saturating_sub(1);
-    let digits = max_line
-        .max(1)
-        .to_string()
-        .len()
-        .max(config.min_gutter_digits);
+    let digits = (max_line.max(1).ilog10() as usize + 1).max(config.min_gutter_digits);
     let gutter_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0')) * digits as f32 + 16.0;
 
     ui.horizontal_top(|ui| {
         let (_, gutter) = ui.allocate_space(egui::vec2(gutter_width, 0.0));
         let output = edit.show(ui);
-        for (index, row) in output.galley.rows.iter().enumerate() {
-            let y = output.galley_pos.y + row.rect().center().y;
-            if ui.clip_rect().y_range().contains(y) {
+        let clip_y = ui.clip_rect().y_range();
+        let galley_y = output.galley_pos.y;
+        let first_visible = output
+            .galley
+            .rows
+            .partition_point(|row| galley_y + row.rect().bottom() < clip_y.min);
+        let gutter_color = ui.visuals().weak_text_color().gamma_multiply(0.5);
+        for (index, row) in output.galley.rows.iter().enumerate().skip(first_visible) {
+            let y = galley_y + row.rect().center().y;
+            if y > clip_y.max {
+                break;
+            }
+            if clip_y.contains(y) {
                 ui.painter().text(
                     egui::pos2(gutter.right() - 6.0, y),
                     egui::Align2::RIGHT_CENTER,
                     (config.first_line_number + index).to_string(),
                     font.clone(),
-                    ui.visuals().weak_text_color().gamma_multiply(0.5),
+                    gutter_color,
                 );
             }
         }
@@ -225,31 +364,37 @@ pub struct VariableFieldConfig<'a> {
     pub id: egui::Id,
     pub base_kind: TokenKind,
     pub known: Option<&'a BTreeSet<String>>,
+    pub known_rev: Option<u64>,
     pub responses: Option<ResponseHighlightContext<'a>>,
+    pub responses_rev: Option<u64>,
     pub hint_text: &'a str,
     pub desired_width: f32,
     pub frame: bool,
 }
 
-/// Render a single-line monospace `TextEdit` with live `{{variable}}` and response-reference
+/// Render a single-line monospace `TextEdit` with cached live `{{variable}}` and response-reference
 /// syntax highlighting (used for URL and HTTP header value fields in Cards view).
-pub fn show_variable_singleline(
+pub fn show_variable_singleline<T: egui::TextBuffer>(
     ui: &mut egui::Ui,
-    text: &mut String,
+    text: &mut T,
+    cache: &mut HighlightCache,
     config: VariableFieldConfig<'_>,
 ) -> egui::text_edit::TextEditOutput {
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let dark = ui.visuals().dark_mode;
+    let syntax = SliceSyntax::Variable(config.base_kind);
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _width: f32| {
-        let job = crate::highlight::variable_layout(
+        cache.layout_cached(
+            ui,
             buf.as_str(),
-            font.clone(),
+            &font,
             dark,
-            config.base_kind,
+            syntax,
             config.known,
+            config.known_rev,
             config.responses,
-        );
-        ui.fonts_mut(|fonts| fonts.layout_job(job))
+            config.responses_rev,
+        )
     };
     let mut edit = egui::TextEdit::singleline(text)
         .id(config.id)
@@ -295,6 +440,8 @@ mod tests {
                         egui::Id::new("test"),
                         None,
                         None,
+                        None,
+                        None,
                     );
                     assert_eq!(output.galley.rows.len(), 4);
                 });
@@ -336,7 +483,9 @@ mod tests {
                             },
                             id: egui::Id::new("with_gutter"),
                             known: None,
+                            known_rev: None,
                             responses: None,
+                            responses_rev: None,
                             first_line_number: 1,
                             desired_rows: 3,
                             min_gutter_digits: 2,
@@ -357,7 +506,9 @@ mod tests {
                             },
                             id: egui::Id::new("without_gutter"),
                             known: None,
+                            known_rev: None,
                             responses: None,
+                            responses_rev: None,
                             first_line_number: 1,
                             desired_rows: 3,
                             min_gutter_digits: 2,
@@ -377,5 +528,78 @@ mod tests {
             with_gutter_x > without_gutter_x + 20.0,
             "gutter should offset galley horizontally when line numbers are enabled: with={with_gutter_x}, without={without_gutter_x}"
         );
+    }
+
+    #[test]
+    fn highlight_cache_reuses_arc_galley_on_hit_and_invalidates_on_rev_change() {
+        let ctx = egui::Context::default();
+        let mut slice_text = "GET {{base}}/users\n".to_owned();
+        let mut slice_cache = HighlightCache::default();
+        let mut single_text = "{{base}}/users".to_owned();
+        let mut single_cache = HighlightCache::default();
+        let known = BTreeSet::from(["base".to_owned()]);
+
+        let mut slice_galleys = Vec::new();
+        let mut single_galleys = Vec::new();
+
+        for (known_rev, expected_same_as_prev) in [(1_u64, false), (1_u64, true), (2_u64, false)] {
+            ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let out_slice = show_slice(
+                        ui,
+                        &mut slice_text,
+                        &mut slice_cache,
+                        SliceConfig {
+                            syntax: SliceSyntax::File(SyntaxKind::Http),
+                            id: egui::Id::new("cached_slice"),
+                            known: Some(&known),
+                            known_rev: Some(known_rev),
+                            responses: None,
+                            responses_rev: Some(0),
+                            first_line_number: 1,
+                            desired_rows: 2,
+                            min_gutter_digits: 1,
+                            show_line_numbers: false,
+                            hint_text: None,
+                            frame: false,
+                        },
+                    );
+                    let out_single = show_variable_singleline(
+                        ui,
+                        &mut single_text,
+                        &mut single_cache,
+                        VariableFieldConfig {
+                            id: egui::Id::new("cached_single"),
+                            base_kind: TokenKind::Url,
+                            known: Some(&known),
+                            known_rev: Some(known_rev),
+                            responses: None,
+                            responses_rev: Some(0),
+                            hint_text: "",
+                            desired_width: 200.0,
+                            frame: false,
+                        },
+                    );
+                    if let Some(prev) = slice_galleys.last() {
+                        assert_eq!(
+                            Arc::ptr_eq(prev, &out_slice.galley),
+                            expected_same_as_prev,
+                            "slice galley reuse mismatch at rev={known_rev}"
+                        );
+                    }
+                    if let Some(prev) = single_galleys.last() {
+                        assert_eq!(
+                            Arc::ptr_eq(prev, &out_single.galley),
+                            expected_same_as_prev,
+                            "singleline galley reuse mismatch at rev={known_rev}"
+                        );
+                    }
+                    slice_galleys.push(out_slice.galley);
+                    single_galleys.push(out_single.galley);
+                });
+            })
+            .textures_delta
+            .clear();
+        }
     }
 }

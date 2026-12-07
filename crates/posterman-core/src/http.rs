@@ -1,4 +1,4 @@
-use crate::parser::Request;
+use crate::{json_tree::JsonTree, parser::Request};
 use anyhow::{Context, Result, bail};
 use reqwest::{
     Method, Url, Version,
@@ -7,12 +7,30 @@ use reqwest::{
 };
 use std::{
     io::Read,
-    sync::mpsc,
+    sync::{Arc, OnceLock, mpsc},
     time::{Duration, Instant},
 };
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn shared_client() -> Result<&'static Client> {
+    static CLIENT: OnceLock<std::result::Result<Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            // Redirects are returned rather than followed: never silently resend credentials or
+            // change POST into GET. Cookies are not persisted between requests.
+            Client::builder()
+                .user_agent(concat!("posterman/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(CONNECT_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("Could not build HTTP client: {error}"))
+}
 
 #[derive(Debug)]
 pub struct HttpResponse {
@@ -23,6 +41,7 @@ pub struct HttpResponse {
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
     pub pretty_json: Option<String>,
+    pub json_tree: Option<Arc<JsonTree>>,
 }
 
 /// Run HTTP work off the caller thread and invoke `on_done` once the channel is ready.
@@ -99,16 +118,11 @@ fn execute_inner(
             HeaderValue::from_str(value).context("Invalid header value")?,
         );
     }
-    // Redirects are returned rather than followed: never silently resend credentials or
-    // change POST into GET. Cookies are not persisted between requests.
-    let client = Client::builder()
-        .user_agent(concat!("posterman/", env!("CARGO_PKG_VERSION")))
-        .timeout(timeout)
-        .connect_timeout(timeout.min(Duration::from_secs(10)))
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .context("Could not build HTTP client")?;
-    let mut builder = client.request(method, url).headers(headers);
+    let client = shared_client()?;
+    let mut builder = client
+        .request(method, url)
+        .headers(headers)
+        .timeout(timeout);
     if let Some(version) = &request.version {
         builder = builder.version(match version.as_str() {
             "HTTP/1.0" => Version::HTTP_10,
@@ -144,8 +158,8 @@ fn execute_inner(
         bail!("Response exceeds the 16 MiB limit");
     }
     let elapsed = started.elapsed();
-    // Parsing/formatting can be expensive; keep it on the HTTP worker as well.
-    let pretty_json = crate::response::pretty_json(&body);
+    // Parse JSON once on the HTTP worker for both pretty-print copy and foldable JsonTree.
+    let (pretty_json, json_tree) = crate::response::prepare_json(&body);
     Ok(HttpResponse {
         status: status.as_u16(),
         reason: status.canonical_reason().unwrap_or("").into(),
@@ -154,6 +168,7 @@ fn execute_inner(
         headers,
         body,
         pretty_json,
+        json_tree,
     })
 }
 
@@ -398,6 +413,8 @@ mod tests {
             response.pretty_json.as_deref(),
             Some("{\n  \"z\": 1,\n  \"a\": 2\n}")
         );
+        assert!(response.json_tree.is_some());
+        assert_eq!(response.json_tree.as_ref().unwrap().total_lines(), 4);
         server.join().unwrap();
     }
 
