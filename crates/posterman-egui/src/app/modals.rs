@@ -24,6 +24,8 @@ impl PostermanApp {
             FileOperation::Rename(ticket) => {
                 self.cards.on_file_renamed(&ticket.path, dest);
                 self.state.on_file_renamed(&ticket.path, dest);
+                self.panel_cache.rename_file(&ticket.path, dest);
+                self.retarget_response_path(&ticket.path, dest);
                 if let Some((sending_path, _)) = &mut self.sending_block
                     && *sending_path == ticket.path
                 {
@@ -44,6 +46,8 @@ impl PostermanApp {
                 self.cards.on_dir_renamed(&ticket.path, dest);
                 self.state.on_dir_renamed(&ticket.path, dest);
                 self.explorer_ui.on_dir_renamed(&ticket.path, dest);
+                self.panel_cache.rename_dir(&ticket.path, dest);
+                self.retarget_response_dir(&ticket.path, dest);
                 if let Some((sending_path, _)) = &mut self.sending_block
                     && let Ok(rest) = sending_path.strip_prefix(&ticket.path)
                 {
@@ -63,6 +67,8 @@ impl PostermanApp {
             FileOperation::Delete(ticket) => {
                 self.cards.on_file_deleted(&ticket.path);
                 self.state.on_file_deleted(&ticket.path);
+                self.panel_cache.remove_file(&ticket.path);
+                self.forget_response_path(&ticket.path, false);
                 if self
                     .sending_block
                     .as_ref()
@@ -82,6 +88,8 @@ impl PostermanApp {
                 self.cards.on_dir_deleted(&ticket.path);
                 self.state.on_dir_deleted(&ticket.path);
                 self.explorer_ui.on_dir_deleted(&ticket.path);
+                self.panel_cache.remove_dir(&ticket.path);
+                self.forget_response_path(&ticket.path, true);
                 if self
                     .sending_block
                     .as_ref()

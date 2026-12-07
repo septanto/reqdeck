@@ -438,6 +438,19 @@ impl CardViewState {
         parser::rename_block(text, block, &state.draft).then_some(block_index)
     }
 
+    /// Stable runtime id for the block at `index` in `path`, creating ids as needed.
+    ///
+    /// Used by the session-scoped response panel cache so a response follows its request
+    /// block across insertions and reorders, in Cards view and Raw view alike. Ids are
+    /// never truncated here; [`FileCardState::sync_block_count`] prunes them while cards
+    /// are rendered.
+    pub fn stable_block_id(&mut self, path: &Path, index: usize) -> BlockId {
+        self.per_file
+            .entry(path.to_path_buf())
+            .or_default()
+            .ensure_id(index)
+    }
+
     pub fn active_block(&self, path: &Path) -> Option<usize> {
         self.per_file
             .get(path)

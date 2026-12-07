@@ -39,6 +39,7 @@ All work preserves Posterman's core guarantees:
 ## Response & Inspection
 
 - [x] **Foldable JSON tree & inline filtering**: collapsible JSON tree viewer with syntax highlighting, word-wrap toggle, right-click copy value/path, and an inline filter bar for JSON keys/values and response headers.
+- [x] **Per-request response panel cache**: the response panel follows the active request (active card in Cards view, block under the cursor in Raw view) and keeps each request's last response in memory for the session. Cleared on workspace/environment switch and never persisted to disk.
 - [ ] **Additional HTTP response formats & renderers**: pretty-printing, folding/tree inspection, and syntax highlighting for non-JSON HTTP response formats—including **XML**, **HTML**, **YAML**, **CSV/tabular**, and **Server-Sent Events (SSE)**—plus inline preview for image responses (`image/png`, `image/jpeg`, `image/webp`, `image/svg+xml`).
 - [ ] **Response search & advanced filtering**: keyboard-triggered find-in-response (`Ctrl+F`) with next/previous match navigation across all formats (including raw/plain text), plus JSONPath / jq-style query filtering on JSON responses.
 - [ ] **Per-session response history & diff**: browse recent request/response pairs from the current session (in-memory only, never persisted to disk) and diff two responses side by side.
