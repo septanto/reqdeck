@@ -36,24 +36,10 @@ pub fn slugify(input: &str, fallback: &str) -> String {
     } else {
         trimmed
     };
-    if is_windows_device_name(&slug) {
+    if crate::fs_safe::is_windows_device_name(&slug) {
         slug.push_str("-api");
     }
     slug
-}
-
-fn is_windows_device_name(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(prefix).is_some_and(|suffix| {
-                suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9')
-            })
-        })
 }
 
 /// Sanitize a parameter name into a valid Posterman variable name (`env::is_valid_name`).
@@ -357,15 +343,13 @@ where
         .or(operation_id)
         .unwrap_or_else(|| context.clone());
 
-    let mut out = String::new();
-    out.push_str(&format!("### {title}\n"));
-
+    let mut comments: Vec<String> = Vec::new();
     if op
         .and_then(|o| o.get("deprecated"))
         .and_then(Value::as_bool)
         == Some(true)
     {
-        out.push_str("# DEPRECATED\n");
+        comments.push("DEPRECATED".into());
     }
 
     if let Some(desc) = op
@@ -375,11 +359,12 @@ where
         .filter(|s| !s.is_empty())
         && summary.as_deref() != Some(desc.as_str())
     {
-        out.push_str(&format!(
-            "# {}\n",
-            truncate_chars(&desc, MAX_DESCRIPTION_CHARS)
-        ));
+        comments.push(truncate_chars(&desc, MAX_DESCRIPTION_CHARS));
     }
+
+    // Security scheme resolution (before partitioning parameters so security schemes
+    // take ownership of matching query/cookie/header names without duplicates).
+    let auth = resolve_auth(spec, entry.operation.as_object(), resolver, &context);
 
     // Partition parameters by location.
     let mut path_param_examples: BTreeMap<String, String> = BTreeMap::new();
@@ -395,6 +380,24 @@ where
         let Some(loc) = param.get("in").and_then(Value::as_str) else {
             continue;
         };
+        let owned_by_auth = match (&auth, loc) {
+            (Some(AuthKind::ApiKeyQuery(auth_name)), "query") => {
+                collapse_whitespace(name) == collapse_whitespace(auth_name)
+            }
+            (Some(AuthKind::ApiKeyCookie(auth_name)), "cookie") => {
+                collapse_whitespace(name) == collapse_whitespace(auth_name)
+            }
+            (Some(AuthKind::ApiKeyHeader(auth_name)), "header") => {
+                collapse_whitespace(name).eq_ignore_ascii_case(&collapse_whitespace(auth_name))
+            }
+            (Some(AuthKind::Bearer | AuthKind::Basic), "header") => {
+                collapse_whitespace(name).eq_ignore_ascii_case("authorization")
+            }
+            _ => false,
+        };
+        if owned_by_auth {
+            continue;
+        }
         let required = param
             .get("required")
             .and_then(Value::as_bool)
@@ -428,70 +431,83 @@ where
         }
     }
 
-    // Security scheme resolution.
-    let auth = resolve_auth(spec, entry.operation.as_object(), resolver, &context);
     if let Some(AuthKind::ApiKeyQuery(ref key_name)) = auth {
         required_query.push((key_name.clone(), "{{apiKey}}".into()));
     }
 
     // Build URL with {{baseUrl}} and {{pathParam}} substitutions.
     let rendered_path = replace_path_templates(&entry.path, &path_param_examples, declare_var);
-    out.push_str(&format!(
-        "{} {{{{baseUrl}}}}{rendered_path}\n",
-        entry.method
-    ));
+    let url = format!("{{{{baseUrl}}}}{rendered_path}");
 
     // Required query parameters (active continuation lines).
-    for (idx, (name, value)) in required_query.iter().enumerate() {
-        let prefix = if idx == 0 { '?' } else { '&' };
-        let name = collapse_whitespace(name);
-        let value = collapse_whitespace(value);
-        out.push_str(&format!("  {prefix}{name}={value}\n"));
-    }
+    let query_lines: Vec<String> = required_query
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, value))| {
+            let prefix = if idx == 0 { '?' } else { '&' };
+            format!(
+                "{prefix}{}={}",
+                collapse_whitespace(name),
+                collapse_whitespace(value)
+            )
+        })
+        .collect();
 
     // Optional query parameters (commented continuation lines).
-    for (idx, (name, value)) in optional_query.iter().enumerate() {
-        let prefix = if required_query.is_empty() && idx == 0 {
-            '?'
-        } else {
-            '&'
-        };
-        let name = collapse_whitespace(name);
-        let value = collapse_whitespace(value);
-        out.push_str(&format!("  # {prefix}{name}={value}\n"));
-    }
+    let commented_query_lines: Vec<String> = optional_query
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, value))| {
+            let prefix = if required_query.is_empty() && idx == 0 {
+                '?'
+            } else {
+                '&'
+            };
+            format!(
+                "{prefix}{}={}",
+                collapse_whitespace(name),
+                collapse_whitespace(value)
+            )
+        })
+        .collect();
 
     // Prepare request body if present.
     let (content_type, body_text) = extract_request_body(op, resolver, &context);
+    if let Some(body) = &body_text
+        && body.contains("{{")
+    {
+        resolver.warn(format!(
+            "Example body in {context} contains '{{{{' which Posterman treats as a variable placeholder"
+        ));
+    }
 
-    // Emit headers.
+    // Collect deduplicated headers.
+    let mut headers: Vec<(String, String)> = Vec::new();
     let mut emitted_headers: HashSet<String> = HashSet::new();
 
     if let Some(accept) = extract_accept_header(op, resolver, &context) {
-        let accept = collapse_whitespace(&accept);
-        out.push_str(&format!("Accept: {accept}\n"));
+        headers.push(("Accept".into(), collapse_whitespace(&accept)));
         emitted_headers.insert("accept".into());
     }
 
     if let Some(ct) = &content_type {
-        let ct = collapse_whitespace(ct);
-        out.push_str(&format!("Content-Type: {ct}\n"));
+        headers.push(("Content-Type".into(), collapse_whitespace(ct)));
         emitted_headers.insert("content-type".into());
     }
 
     match &auth {
         Some(AuthKind::Bearer) => {
-            out.push_str("Authorization: Bearer {{token}}\n");
+            headers.push(("Authorization".into(), "Bearer {{token}}".into()));
             emitted_headers.insert("authorization".into());
         }
         Some(AuthKind::Basic) => {
-            out.push_str("Authorization: Basic {{basicAuth}}\n");
+            headers.push(("Authorization".into(), "Basic {{basicAuth}}".into()));
             emitted_headers.insert("authorization".into());
         }
         Some(AuthKind::ApiKeyHeader(name)) => {
             let name = collapse_whitespace(name);
-            out.push_str(&format!("{name}: {{{{apiKey}}}}\n"));
             emitted_headers.insert(name.to_ascii_lowercase());
+            headers.push((name, "{{apiKey}}".into()));
         }
         Some(AuthKind::ApiKeyCookie(name)) => {
             cookie_params.push((collapse_whitespace(name), "{{apiKey}}".into()));
@@ -506,8 +522,8 @@ where
         if emitted_headers.contains(&lower) {
             continue;
         }
-        out.push_str(&format!("{name}: {value}\n"));
         emitted_headers.insert(lower);
+        headers.push((name, value));
     }
 
     if !cookie_params.is_empty() {
@@ -516,23 +532,24 @@ where
             .map(|(k, v)| format!("{}={}", collapse_whitespace(k), collapse_whitespace(v)))
             .collect::<Vec<_>>()
             .join("; ");
-        out.push_str(&format!("Cookie: {cookie_val}\n"));
+        headers.push(("Cookie".into(), cookie_val));
     }
 
-    if let Some(body) = body_text {
-        if body.contains("{{") {
-            resolver.warn(format!(
-                "Example body in {context} contains '{{{{' which Posterman treats as a variable placeholder"
-            ));
-        }
-        out.push('\n');
-        out.push_str(&body);
-        if !body.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-
-    out
+    let request = crate::parser::Request {
+        method: entry.method.clone(),
+        url,
+        version: None,
+        headers,
+        body: body_text,
+    };
+    request.format_http_block(&crate::parser::HttpBlockFormat {
+        title: Some(&title),
+        comments: &comments,
+        request_id: None,
+        query_lines: &query_lines,
+        commented_query_lines: &commented_query_lines,
+        eol: "\n",
+    })
 }
 
 fn replace_path_templates<F>(
@@ -585,49 +602,54 @@ fn resolve_auth(
         .or_else(|| spec.root.get("security"))
         .and_then(Value::as_array)?;
 
-    // Explicit `security: []` disables auth.
-    let first_req = security.first()?.as_object()?;
+    // Explicit `security: []` disables auth. Otherwise inspect alternatives in order
+    // so fallback schemes are used when an earlier alternative is unsupported or empty.
     let schemes = spec
         .root
         .get("components")
         .and_then(|c| c.get("securitySchemes"))
         .and_then(Value::as_object)?;
 
-    for scheme_name in first_req.keys() {
-        let Some(raw_scheme) = schemes.get(scheme_name) else {
+    for requirement in security {
+        let Some(req_obj) = requirement.as_object() else {
             continue;
         };
-        let scheme = resolver.resolve(raw_scheme, context);
-        let Some(obj) = scheme.as_object() else {
-            continue;
-        };
-        let scheme_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
-        match scheme_type {
-            "http" => {
-                let http_scheme = obj
-                    .get("scheme")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if http_scheme == "bearer" {
-                    return Some(AuthKind::Bearer);
-                } else if http_scheme == "basic" {
-                    return Some(AuthKind::Basic);
+        for scheme_name in req_obj.keys() {
+            let Some(raw_scheme) = schemes.get(scheme_name) else {
+                continue;
+            };
+            let scheme = resolver.resolve(raw_scheme, context);
+            let Some(obj) = scheme.as_object() else {
+                continue;
+            };
+            let scheme_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+            match scheme_type {
+                "http" => {
+                    let http_scheme = obj
+                        .get("scheme")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if http_scheme == "bearer" {
+                        return Some(AuthKind::Bearer);
+                    } else if http_scheme == "basic" {
+                        return Some(AuthKind::Basic);
+                    }
                 }
-            }
-            "apiKey" => {
-                let Some(name) = obj.get("name").and_then(Value::as_str) else {
-                    continue;
-                };
-                match obj.get("in").and_then(Value::as_str) {
-                    Some("header") => return Some(AuthKind::ApiKeyHeader(name.to_owned())),
-                    Some("query") => return Some(AuthKind::ApiKeyQuery(name.to_owned())),
-                    Some("cookie") => return Some(AuthKind::ApiKeyCookie(name.to_owned())),
-                    _ => {}
+                "apiKey" => {
+                    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    match obj.get("in").and_then(Value::as_str) {
+                        Some("header") => return Some(AuthKind::ApiKeyHeader(name.to_owned())),
+                        Some("query") => return Some(AuthKind::ApiKeyQuery(name.to_owned())),
+                        Some("cookie") => return Some(AuthKind::ApiKeyCookie(name.to_owned())),
+                        _ => {}
+                    }
                 }
+                "oauth2" | "openIdConnect" => return Some(AuthKind::Bearer),
+                _ => {}
             }
-            "oauth2" | "openIdConnect" => return Some(AuthKind::Bearer),
-            _ => {}
         }
     }
     None
@@ -1270,5 +1292,115 @@ paths:
         let blocks = parser::parse(&http.contents);
         let req = blocks[0].request.as_ref().unwrap();
         assert_eq!(req.body.as_deref(), Some("note=a%26b%3Dc+d\n"));
+    }
+
+    #[test]
+    fn deduplicates_security_query_cookie_params_and_falls_back_to_later_security_alternatives() {
+        let yaml = r#"
+openapi: 3.1.0
+info:
+  title: Auth Edge Cases
+  version: 1.0.0
+components:
+  securitySchemes:
+    mtls:
+      type: mutualTLS
+    apiKeyQuery:
+      type: apiKey
+      in: query
+      name: api_key
+    apiKeyCookie:
+      type: apiKey
+      in: cookie
+      name: sid
+    bearerAuth:
+      type: http
+      scheme: bearer
+paths:
+  /query-auth:
+    get:
+      summary: Query auth fallback
+      security:
+        - mtls: []
+        - apiKeyQuery: []
+      parameters:
+        - name: api_key
+          in: query
+          required: true
+          schema:
+            type: string
+            example: manual-key
+        - name: page
+          in: query
+          required: true
+          schema:
+            type: integer
+            example: 1
+      responses:
+        '200':
+          description: ok
+  /cookie-auth:
+    get:
+      summary: Cookie auth dedup
+      security:
+        - apiKeyCookie: []
+      parameters:
+        - name: sid
+          in: cookie
+          schema:
+            type: string
+            example: manual-sid
+        - name: theme
+          in: cookie
+          schema:
+            type: string
+            example: dark
+      responses:
+        '200':
+          description: ok
+  /optional-bearer:
+    get:
+      summary: Optional bearer fallback
+      security:
+        - {}
+        - bearerAuth: []
+      responses:
+        '200':
+          description: ok
+"#;
+        let spec = openapi::load_spec_str(yaml, None, false).unwrap();
+        let plan = openapi::plan_import(&spec, &openapi::default_options(&spec)).unwrap();
+        let http = plan.files.iter().find(|f| !f.is_env).unwrap();
+        let blocks = parser::parse(&http.contents);
+        assert_eq!(blocks.len(), 3);
+
+        // Fallback past unsupported `mutualTLS` to `apiKeyQuery`, without duplicating `api_key`.
+        let q_req = blocks[0].request.as_ref().unwrap();
+        assert_eq!(
+            q_req.url,
+            "{{baseUrl}}/query-auth?page={{page}}&api_key={{apiKey}}"
+        );
+        assert_eq!(q_req.url.matches("api_key=").count(), 1);
+        let file_vars = env::file_variables(&http.contents).unwrap();
+        assert!(!file_vars.contains_key("api_key"));
+        assert!(!file_vars.contains_key("sid"));
+
+        // Cookie param matching `apiKeyCookie` is not duplicated.
+        let c_req = blocks[1].request.as_ref().unwrap();
+        let cookie_header = c_req
+            .headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+            .map(|(_, v)| v.as_str())
+            .unwrap();
+        assert_eq!(cookie_header, "theme={{theme}}; sid={{apiKey}}");
+
+        // Fallback past empty `{}` security alternative picks `bearerAuth`.
+        let b_req = blocks[2].request.as_ref().unwrap();
+        assert!(
+            b_req
+                .headers
+                .contains(&("Authorization".into(), "Bearer {{token}}".into()))
+        );
     }
 }

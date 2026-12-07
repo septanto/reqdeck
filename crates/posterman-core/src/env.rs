@@ -1,4 +1,5 @@
 use crate::{
+    fs_safe,
     parser::Request,
     response_ref::{ResponseCache, ResponseRef},
 };
@@ -10,9 +11,36 @@ use std::{
 };
 
 pub type Values = BTreeMap<String, String>;
-const MAX_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_FILE_BYTES: u64 = fs_safe::MAX_TEXT_FILE_BYTES;
 const MAX_EXPANSION_BYTES: usize = 8 * 1024 * 1024;
 const MAX_DEPTH: usize = 32;
+
+/// Provenance layer indicating where a variable value was defined.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VarLayer {
+    /// Declared with `@name = value` inside the active `.http` file.
+    File,
+    /// Loaded from a selected `env/<name>.env` file.
+    Environment(PathBuf),
+    /// Loaded from the workspace-root `.env.local` secret file.
+    Local,
+    /// Inherited from the operating system process environment.
+    Process,
+}
+
+impl VarLayer {
+    /// Returns `true` when values from this layer should be treated as secrets and masked in UI previews.
+    pub fn is_secret(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+}
+
+/// A resolved variable together with the layer that provided its winning value.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedVar {
+    pub value: String,
+    pub layer: VarLayer,
+}
 
 /// Environment discovery is independent of explorer ignores: secret files may
 /// be gitignored and still be intentionally selected. Paths remain relative.
@@ -39,7 +67,7 @@ pub fn discover(root: &Path) -> Result<Vec<PathBuf>> {
             && entry
                 .path()
                 .extension()
-                .is_some_and(|extension| extension == "env")
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("env"))
         {
             paths.push(Path::new("env").join(entry.file_name()));
         }
@@ -48,11 +76,11 @@ pub fn discover(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn read_values(root: &Path, relative: &Path, optional: bool) -> Result<Values> {
+fn read_env_source(root: &Path, relative: &Path, optional: bool) -> Result<Option<String>> {
     let path = root.join(relative);
     let metadata = match fs::symlink_metadata(&path) {
         Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Values::new());
+            return Ok(None);
         }
         Err(error) => {
             return Err(error).with_context(|| format!("Could not read {}", relative.display()));
@@ -65,32 +93,39 @@ fn read_values(root: &Path, relative: &Path, optional: bool) -> Result<Values> {
             relative.display()
         );
     }
-    let canonical_root = root
-        .canonicalize()
-        .context("Workspace folder is no longer available")?;
-    let canonical = path
-        .canonicalize()
-        .with_context(|| format!("Could not open {}", relative.display()))?;
-    if !canonical.starts_with(&canonical_root) || !canonical.is_file() {
-        bail!("{} must be a file inside the workspace", relative.display());
-    }
-    let file = fs::File::open(canonical)?;
-    use std::io::Read;
-    let mut source = String::new();
-    file.take(MAX_FILE_BYTES + 1)
-        .read_to_string(&mut source)
-        .with_context(|| format!("{} must be UTF-8 text", relative.display()))?;
-    if source.len() as u64 > MAX_FILE_BYTES {
-        bail!(
-            "{} exceeds the 8 MiB environment file limit",
-            relative.display()
-        );
-    }
+    let canonical = fs_safe::resolve_existing_in_workspace(root, relative)?;
+    let source = fs_safe::read_utf8_bounded(
+        &canonical,
+        MAX_FILE_BYTES,
+        &relative.display().to_string(),
+        "8 MiB environment file limit",
+    )?;
+    Ok(Some(source))
+}
+
+fn read_values(root: &Path, relative: &Path, optional: bool) -> Result<Values> {
+    let Some(source) = read_env_source(root, relative, optional)? else {
+        return Ok(Values::new());
+    };
     parse_env(&source).with_context(|| format!("Invalid {}", relative.display()))
 }
 
-pub fn parse_env(source: &str) -> Result<Values> {
-    let mut values = Values::new();
+fn read_names(
+    root: &Path,
+    relative: &Path,
+    optional: bool,
+    out: &mut BTreeSet<String>,
+) -> Result<()> {
+    let Some(source) = read_env_source(root, relative, optional)? else {
+        return Ok(());
+    };
+    parse_env_names(&source, out).with_context(|| format!("Invalid {}", relative.display()))
+}
+
+fn parse_env_entries<F>(source: &str, mut on_entry: F) -> Result<()>
+where
+    F: FnMut(&str, &str),
+{
     for (i, line) in source.trim_start_matches('\u{feff}').lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
@@ -103,13 +138,29 @@ pub fn parse_env(source: &str) -> Result<Values> {
             .filter(|rest| rest.starts_with(char::is_whitespace))
             .map(str::trim_start)
             .unwrap_or(line);
-        let (name, value) = assignment(line, i + 1, true)?;
-        values.insert(name, value);
+        let (name, value) = assignment_slices(line, i + 1, true)?;
+        on_entry(name, value);
     }
+    Ok(())
+}
+
+pub fn parse_env(source: &str) -> Result<Values> {
+    let mut values = Values::new();
+    parse_env_entries(source, |name, value| {
+        values.insert(name.into(), value.into());
+    })?;
     Ok(values)
 }
 
-fn assignment(line: &str, number: usize, unquote: bool) -> Result<(String, String)> {
+fn parse_env_names(source: &str, out: &mut BTreeSet<String>) -> Result<()> {
+    parse_env_entries(source, |name, _value| {
+        if !out.contains(name) {
+            out.insert(name.to_owned());
+        }
+    })
+}
+
+fn assignment_slices(line: &str, number: usize, unquote: bool) -> Result<(&str, &str)> {
     let Some((name, value)) = line.split_once('=') else {
         bail!("Line {number}: expected NAME=value");
     };
@@ -134,7 +185,7 @@ fn assignment(line: &str, number: usize, unquote: bool) -> Result<(String, Strin
     if value.contains('\0') {
         bail!("Line {number}: values cannot contain NUL bytes");
     }
-    Ok((name.into(), value.into()))
+    Ok((name, value))
 }
 
 pub fn is_valid_name(name: &str) -> bool {
@@ -145,16 +196,17 @@ pub fn is_valid_name(name: &str) -> bool {
         && chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-'))
 }
 
-/// File-level declarations may appear in any block's preamble, not in headers
-/// or body. All declarations share one scope; later duplicates win.
-pub fn file_variables(source: &str) -> Result<Values> {
+fn scan_file_variables<F>(source: &str, strict: bool, mut on_entry: F) -> Result<()>
+where
+    F: FnMut(&str, &str),
+{
     enum State {
         Preamble,
         Headers,
         Body,
     }
     let mut state = State::Preamble;
-    let mut values = Values::new();
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
     for (i, line) in source.lines().enumerate() {
         let line = line.trim();
         if line.starts_with("###") {
@@ -164,9 +216,13 @@ pub fn file_variables(source: &str) -> Result<Values> {
         match state {
             State::Preamble => {
                 if let Some(declaration) = line.strip_prefix('@') {
-                    let (name, value) = assignment(declaration, i + 1, false)
-                        .context("Invalid file variable declaration")?;
-                    values.insert(name, value);
+                    match assignment_slices(declaration, i + 1, false) {
+                        Ok((name, value)) => on_entry(name, value),
+                        Err(err) if strict => {
+                            return Err(err).context("Invalid file variable declaration");
+                        }
+                        Err(_) => {}
+                    }
                 } else if !line.is_empty() && !line.starts_with('#') && !line.starts_with("//") {
                     state = State::Headers;
                 }
@@ -175,7 +231,30 @@ pub fn file_variables(source: &str) -> Result<Values> {
             _ => {}
         }
     }
+    Ok(())
+}
+
+/// File-level declarations may appear in any block's preamble, not in headers
+/// or body. All declarations share one scope; later duplicates win.
+pub fn file_variables(source: &str) -> Result<Values> {
+    let mut values = Values::new();
+    scan_file_variables(source, true, |name, value| {
+        values.insert(name.into(), value.into());
+    })?;
     Ok(values)
+}
+
+/// Best-effort collection of valid file-level `@var = value` variable names for
+/// editor syntax highlighting. Incomplete or malformed `@...` lines are skipped
+/// instead of dropping all valid declarations in the file while typing.
+pub fn file_variable_names_lossy(source: &str) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let _ = scan_file_variables(source, false, |name, _value| {
+        if !names.contains(name) {
+            names.insert(name.to_owned());
+        }
+    });
+    names
 }
 
 fn process_values() -> Values {
@@ -184,15 +263,36 @@ fn process_values() -> Values {
         .collect()
 }
 
+fn extend_process_names(out: &mut BTreeSet<String>) {
+    for (name, value) in std::env::vars_os() {
+        if value.to_str().is_some()
+            && let Ok(name) = name.into_string()
+        {
+            out.insert(name);
+        }
+    }
+}
+
+pub(crate) fn is_env_file_path(path: &Path) -> bool {
+    path.parent()
+        .is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case("env"))
+        && path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("env"))
+}
+
+fn check_selected_path(selected: &Path) -> Result<()> {
+    if !is_env_file_path(selected) {
+        bail!("Invalid environment path");
+    }
+    Ok(())
+}
+
 fn selected_values(root: &Path, selected: Option<&Path>) -> Result<Values> {
     let Some(selected) = selected else {
         return Ok(Values::new());
     };
-    if selected.parent() != Some(Path::new("env"))
-        || selected.extension() != Some(std::ffi::OsStr::new("env"))
-    {
-        bail!("Invalid environment path");
-    }
+    check_selected_path(selected)?;
     read_values(root, selected, false)
 }
 
@@ -201,37 +301,105 @@ fn selected_values(root: &Path, selected: Option<&Path>) -> Result<Values> {
 /// `source`; pass an empty source for the disk and process layers only.
 pub fn known_names(root: &Path, selected: Option<&Path>, source: &str) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    names.extend(process_values().into_keys());
-    names.extend(read_values(root, Path::new(".env.local"), true)?.into_keys());
-    names.extend(selected_values(root, selected)?.into_keys());
-    names.extend(file_variables(source)?.into_keys());
+    extend_process_names(&mut names);
+    read_names(root, Path::new(".env.local"), true, &mut names)?;
+    if let Some(selected) = selected {
+        check_selected_path(selected)?;
+        read_names(root, selected, false, &mut names)?;
+    }
+    scan_file_variables(source, true, |name, _value| {
+        if !names.contains(name) {
+            names.insert(name.to_owned());
+        }
+    })?;
     Ok(names)
 }
 
 pub struct Variables {
-    values: Values,
+    entries: BTreeMap<String, ResolvedVar>,
 }
 
 impl Variables {
     pub fn load(root: &Path, selected: Option<&Path>, source: &str) -> Result<Self> {
-        Ok(Self::from_layers(
+        Ok(Self::from_layers_with_env_path(
             file_variables(source)?,
             selected_values(root, selected)?,
+            selected.map(Path::to_path_buf),
             read_values(root, Path::new(".env.local"), true)?,
             process_values(),
         ))
     }
 
-    #[cfg(test)]
-    pub fn names(&self) -> BTreeSet<String> {
-        self.values.keys().cloned().collect()
+    pub fn get(&self, name: &str) -> Option<&ResolvedVar> {
+        self.entries.get(name)
     }
 
-    fn from_layers(file: Values, environment: Values, local: Values, mut process: Values) -> Self {
-        process.extend(local);
-        process.extend(environment);
-        process.extend(file);
-        Self { values: process }
+    pub fn entries(&self) -> &BTreeMap<String, ResolvedVar> {
+        &self.entries
+    }
+
+    #[cfg(test)]
+    pub fn names(&self) -> BTreeSet<String> {
+        self.entries.keys().cloned().collect()
+    }
+
+    #[cfg(test)]
+    fn from_layers(file: Values, environment: Values, local: Values, process: Values) -> Self {
+        Self::from_layers_with_env_path(
+            file,
+            environment,
+            Some(PathBuf::from("env/default.env")),
+            local,
+            process,
+        )
+    }
+
+    fn from_layers_with_env_path(
+        file: Values,
+        environment: Values,
+        env_path: Option<PathBuf>,
+        local: Values,
+        process: Values,
+    ) -> Self {
+        let mut entries = BTreeMap::new();
+        for (name, value) in process {
+            entries.insert(
+                name,
+                ResolvedVar {
+                    value,
+                    layer: VarLayer::Process,
+                },
+            );
+        }
+        for (name, value) in local {
+            entries.insert(
+                name,
+                ResolvedVar {
+                    value,
+                    layer: VarLayer::Local,
+                },
+            );
+        }
+        let env_layer = VarLayer::Environment(env_path.unwrap_or_default());
+        for (name, value) in environment {
+            entries.insert(
+                name,
+                ResolvedVar {
+                    value,
+                    layer: env_layer.clone(),
+                },
+            );
+        }
+        for (name, value) in file {
+            entries.insert(
+                name,
+                ResolvedVar {
+                    value,
+                    layer: VarLayer::File,
+                },
+            );
+        }
+        Self { entries }
     }
 
     pub fn interpolate(&self, text: &str) -> Result<String> {
@@ -311,8 +479,9 @@ impl Variables {
             }
             if !cache.contains_key(name) {
                 let value = self
-                    .values
+                    .entries
                     .get(name)
+                    .map(|entry| entry.value.as_str())
                     .with_context(|| format!("Undefined variable: {name}"))?;
                 stack.push(name.into());
                 let expanded = self.expand(value, stack, cache, response_ctx, json_cache)?;
@@ -456,15 +625,18 @@ mod tests {
 
     #[test]
     fn recursively_resolves_unicode_and_rejects_missing_cycles_and_bad_placeholders() {
-        let vars = Variables {
-            values: values(&[
+        let vars = Variables::from_layers(
+            values(&[
                 ("base", "http://{{host}}"),
                 ("host", "localhost"),
                 ("имя", "世界"),
                 ("a", "{{b}}"),
                 ("b", "{{a}}"),
             ]),
-        };
+            Values::new(),
+            Values::new(),
+            Values::new(),
+        );
         assert_eq!(
             vars.interpolate("{{ base }}/{{имя}}/{{host}}").unwrap(),
             "http://localhost/世界/localhost"
@@ -527,9 +699,41 @@ mod tests {
         for i in 0..=MAX_DEPTH {
             entries.insert(format!("v{i}"), format!("{{{{v{}}}}}", i + 1));
         }
-        let vars = Variables { values: entries };
+        let vars = Variables::from_layers(entries, Values::new(), Values::new(), Values::new());
         assert!(vars.interpolate("{{twice}}").is_err());
         assert!(vars.interpolate("{{v0}}").is_err());
+    }
+
+    #[test]
+    fn tracks_variable_layer_provenance_and_secret_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(
+            dir.path().join("env/dev.env"),
+            "shared=from-env\nenv_only=1\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join(".env.local"),
+            "shared=from-local\nsecret_key=s3cr3t\n",
+        )
+        .unwrap();
+        let vars = Variables::load(
+            dir.path(),
+            Some(Path::new("env/dev.env")),
+            "@shared = from-file\n@file_only = 2\n",
+        )
+        .unwrap();
+        assert_eq!(vars.get("shared").unwrap().layer, VarLayer::File);
+        assert_eq!(vars.get("file_only").unwrap().layer, VarLayer::File);
+        assert_eq!(
+            vars.get("env_only").unwrap().layer,
+            VarLayer::Environment(PathBuf::from("env/dev.env"))
+        );
+        let secret = vars.get("secret_key").unwrap();
+        assert_eq!(secret.layer, VarLayer::Local);
+        assert!(secret.layer.is_secret());
+        assert!(!vars.get("env_only").unwrap().layer.is_secret());
     }
 
     #[cfg(unix)]
@@ -636,5 +840,36 @@ mod tests {
                 .unwrap(),
             "Bearer {{secret}}"
         );
+    }
+
+    #[test]
+    fn bom_in_http_source_lossy_file_variables_and_case_insensitive_env_ext() {
+        // Leading UTF-8 BOM does not break line-0 file variable parsing.
+        let bom_source = "\u{feff}@base = https://api.test\n@token = abc\nGET {{base}}\n";
+        let vars = file_variables(bom_source).unwrap();
+        assert_eq!(
+            vars.get("base").map(String::as_str),
+            Some("https://api.test")
+        );
+        assert_eq!(vars.get("token").map(String::as_str), Some("abc"));
+
+        // An incomplete `@foo` declaration fails strict `file_variables` (for sending)
+        // while `file_variable_names_lossy` preserves all other valid names for highlighting.
+        let typing = "\u{feff}@base = https://api.test\n@foo\n@token = abc\nGET {{base}}\n\n@in_body = nope\n";
+        assert!(file_variables(typing).is_err());
+        let lossy = file_variable_names_lossy(typing);
+        assert!(lossy.contains("base"));
+        assert!(lossy.contains("token"));
+        assert!(!lossy.contains("foo"));
+        assert!(!lossy.contains("in_body"));
+
+        // Case-insensitive `.ENV` files are discovered and accepted as selected environments.
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(dir.path().join("env/STAGING.ENV"), "base=https://staging\n").unwrap();
+        let discovered = discover(dir.path()).unwrap();
+        assert_eq!(discovered, [PathBuf::from("env/STAGING.ENV")]);
+        let loaded = Variables::load(dir.path(), Some(Path::new("env/STAGING.ENV")), "").unwrap();
+        assert_eq!(loaded.interpolate("{{base}}").unwrap(), "https://staging");
     }
 }

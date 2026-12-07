@@ -16,8 +16,7 @@ pub struct ToolbarContext<'a> {
     pub folder_picker_busy: bool,
     pub can_send: bool,
     pub send_tooltip: &'a str,
-    pub cached_count: usize,
-    pub show_cached: bool,
+    pub cached_entries: &'a [(PathBuf, String, u16)],
     pub sidebar_open: bool,
     pub dark: bool,
     pub split: SplitDirection,
@@ -33,7 +32,8 @@ pub enum ToolbarAction {
     ToggleTheme,
     SetSplit(SplitDirection),
     SelectEnvironment(Option<PathBuf>),
-    ToggleCached,
+    RemoveCached(PathBuf, String),
+    ClearAllCached,
     Send,
     CopyWorkspacePath(PathBuf),
 }
@@ -42,14 +42,26 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
     let p = Palette::of(ui.ctx());
     let mut action = None;
     let has_workspace = ctx.workspace_root.is_some();
+    let available_w = ui.available_width();
+    let compact_search = available_w < 860.0;
+    let compact_cached = available_w < 820.0;
+    let compact_env = available_w < 800.0;
+    let compact_brand = available_w < 780.0;
+    let item_gap = if available_w < 800.0 { 4.0 } else { 6.0 };
+
+    let shortcut_o = theme::shortcut_label("O");
+    let shortcut_s = theme::shortcut_label("S");
+    let shortcut_p = theme::shortcut_label("P");
+    let shortcut_b = theme::shortcut_label("B");
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = item_gap;
 
         // 1. Branded Main Menu dropdown trigger (`[■ Posterman ⌄]`).
         let menu_popup_id = ui.make_persistent_id("toolbar_main_menu");
         let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_popup_id);
-        let menu_btn = theme::toolbar_brand_menu_button(ui, menu_open, &p).on_hover_text("Main menu");
+        let menu_btn = theme::toolbar_brand_menu_button(ui, menu_open, compact_brand, &p)
+            .on_hover_text("Main menu");
         egui::Popup::menu(&menu_btn)
             .id(menu_popup_id)
             .align(egui::RectAlign::BOTTOM_START)
@@ -64,7 +76,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                     ui,
                     icons::FOLDER_OPEN,
                     "Open folder…",
-                    Some("Ctrl+O"),
+                    Some(&shortcut_o),
                     !ctx.folder_picker_busy,
                     None,
                     &p,
@@ -111,7 +123,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                     ui,
                     icons::SAVE,
                     "Save",
-                    Some("Ctrl+S"),
+                    Some(&shortcut_s),
                     ctx.has_buffer,
                     ctx.buffer_dirty.then_some(p.warning),
                     &p,
@@ -125,7 +137,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                     ui,
                     icons::SEARCH,
                     "Find…",
-                    Some("Ctrl+P"),
+                    Some(&shortcut_p),
                     has_workspace,
                     None,
                     &p,
@@ -148,7 +160,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                     ui,
                     sidebar_icon,
                     sidebar_text,
-                    Some("Ctrl+B"),
+                    Some(&shortcut_b),
                     true,
                     None,
                     &p,
@@ -224,23 +236,23 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
             None,
             &p,
         )
-        .on_hover_text("Toggle sidebar (Ctrl+B)")
+        .on_hover_text(format!("Toggle sidebar ({shortcut_b})"))
         .clicked()
         {
             action = Some(ToolbarAction::ToggleSidebar);
         }
 
-        if theme::toolbar_search_button(ui, has_workspace, &p)
-            .on_hover_text("Fuzzy file finder (Ctrl+P)")
+        if theme::toolbar_search_button(ui, has_workspace, compact_search, &p)
+            .on_hover_text(format!("Fuzzy file finder ({shortcut_p})"))
             .clicked()
         {
             action = Some(ToolbarAction::ToggleFinder);
         }
 
         let save_tip = if ctx.buffer_dirty {
-            "Save changes (Ctrl+S)"
+            format!("Save changes ({shortcut_s})")
         } else {
-            "Save (Ctrl+S)"
+            format!("Save ({shortcut_s})")
         };
         if theme::toolbar_icon_button(
             ui,
@@ -259,7 +271,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
 
         theme::vertical_hairline(ui, 16.0, &p);
 
-        // 3. Environment dropdown pill, optional cached chip, and primary Send button.
+        // 3. Environment dropdown pill, optional cached popover trigger, and primary Send button.
         let env_popup_id = ui.make_persistent_id(("toolbar_env_menu", ctx.workspace_root));
         let env_open = egui::Popup::is_id_open(ui.ctx(), env_popup_id);
         let env_btn = theme::toolbar_env_button(
@@ -267,6 +279,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
             ctx.environment_label,
             ctx.selected_environment.is_some(),
             env_open,
+            compact_env,
             &p,
         )
         .on_hover_text(
@@ -332,16 +345,139 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                 }
             });
 
-        if ctx.cached_count > 0 {
-            let label = format!("Cached ({})", ctx.cached_count);
-            if theme::labeled_icon_button(ui, icons::DATABASE, &label, ctx.show_cached, true, &p)
-                .on_hover_text(
-                    "In-memory cached responses from # @name requests · cleared on env or workspace switch",
-                )
-                .clicked()
-            {
-                action = Some(ToolbarAction::ToggleCached);
-            }
+        let cached_popup_id = ui.make_persistent_id("toolbar_cached_menu");
+        if !ctx.cached_entries.is_empty() {
+            let count = ctx.cached_entries.len();
+            let accessible_label = format!("Cached ({count})");
+            let display_text = if compact_cached {
+                count.to_string()
+            } else {
+                accessible_label.clone()
+            };
+            let cached_open = egui::Popup::is_id_open(ui.ctx(), cached_popup_id);
+            let cached_btn = theme::labeled_icon_button_accessible(
+                ui,
+                icons::DATABASE,
+                &display_text,
+                &accessible_label,
+                cached_open,
+                true,
+                &p,
+            )
+            .on_hover_text(format!(
+                "{accessible_label} · in-memory responses from # @name requests · cleared on env or workspace switch"
+            ));
+            egui::Popup::menu(&cached_btn)
+                .id(cached_popup_id)
+                .align(egui::RectAlign::BOTTOM_START)
+                .gap(6.0)
+                .width(300.0)
+                .frame(theme::dropdown_frame(&p))
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                    theme::dropdown_section(ui, "Cached responses", &p);
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(8, 2))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(
+                                    "In-memory responses from # @name requests (never saved to disk).",
+                                )
+                                .small()
+                                .color(p.weak),
+                            );
+                        });
+                    theme::dropdown_divider(ui, &p);
+                    egui::ScrollArea::vertical()
+                        .id_salt("cached_responses_list")
+                        .max_height(220.0)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (path, id, status) in ctx.cached_entries {
+                                egui::Frame::new()
+                                    .inner_margin(egui::Margin::symmetric(6, 2))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let color = theme::status_color(*status, &p);
+                                            theme::pill(
+                                                ui,
+                                                status.to_string(),
+                                                color,
+                                                p.tint(color, if p.dark { 44 } else { 30 }),
+                                            );
+                                            let label = format!(
+                                                "{}#{id}",
+                                                posterman_core::response_ref::display_posix_path(
+                                                    path
+                                                )
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if theme::danger_icon_button(
+                                                        ui,
+                                                        icons::X,
+                                                        "×",
+                                                        egui::Vec2::splat(20.0),
+                                                        &p,
+                                                    )
+                                                    .on_hover_text(format!("Remove cached @{id}"))
+                                                    .clicked()
+                                                    {
+                                                        action = Some(ToolbarAction::RemoveCached(
+                                                            path.clone(),
+                                                            id.clone(),
+                                                        ));
+                                                        if count == 1 {
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(&label)
+                                                                        .monospace()
+                                                                        .small()
+                                                                        .color(p.text),
+                                                                )
+                                                                .truncate(),
+                                                            )
+                                                            .on_hover_text(&label);
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    });
+                            }
+                        });
+                    theme::dropdown_divider(ui, &p);
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(6, 2))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if ui.add(theme::danger(&p, "Clear all")).clicked() {
+                                    action = Some(ToolbarAction::ClearAllCached);
+                                    ui.close();
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.button("Close").clicked() {
+                                            ui.close();
+                                        }
+                                    },
+                                );
+                            });
+                        });
+                });
+        } else if egui::Popup::is_id_open(ui.ctx(), cached_popup_id) {
+            egui::Popup::close_id(ui.ctx(), cached_popup_id);
         }
 
         if theme::toolbar_send_button(ui, ctx.can_send, &p)
@@ -353,7 +489,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
 
         // 4. Right-aligned controls: theme toggle icon button + workspace dropdown chip.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
+            ui.spacing_mut().item_spacing.x = item_gap;
 
             let (theme_icon, theme_label, theme_tip) = if ctx.dark {
                 (icons::SUN, "Light", "Switch to light theme")
@@ -411,7 +547,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                         ui,
                         icons::FOLDER_OPEN,
                         "Open folder…",
-                        Some("Ctrl+O"),
+                        Some(&shortcut_o),
                         !ctx.folder_picker_busy,
                         None,
                         &p,

@@ -117,7 +117,10 @@ pub fn scan(root: &Path) -> Result<Vec<Entry>> {
         .git_ignore(true)
         .git_global(false)
         .follow_links(false)
-        .filter_entry(|entry| entry.file_name() != ".git" && entry.file_name() != ".posterman")
+        .filter_entry(|entry| {
+            !entry.file_name().eq_ignore_ascii_case(".git")
+                && !entry.file_name().eq_ignore_ascii_case(".posterman")
+        })
         .build();
     for result in walker {
         let entry = result.context("Could not read the workspace tree")?;
@@ -305,5 +308,19 @@ mod tests {
                 PathBuf::from("users.http"),
             ]
         );
+    }
+
+    #[test]
+    fn scan_excludes_git_and_posterman_case_insensitively() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in [".GIT", ".Posterman", "api"] {
+            fs::create_dir_all(dir.path().join(path)).unwrap();
+        }
+        fs::write(dir.path().join(".GIT/HEAD"), "").unwrap();
+        fs::write(dir.path().join(".Posterman/cache"), "").unwrap();
+        fs::write(dir.path().join("api/users.http"), "").unwrap();
+        let tree = scan(dir.path()).unwrap();
+        let paths = file_paths(&tree);
+        assert_eq!(paths, vec![PathBuf::from("api/users.http")]);
     }
 }

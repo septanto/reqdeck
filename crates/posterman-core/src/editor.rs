@@ -1,7 +1,7 @@
+use crate::fs_safe;
 use anyhow::{Context, Result, bail};
 use std::{
     fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -53,13 +53,13 @@ pub struct EditorBuffer {
 
 impl EditorBuffer {
     pub fn load(root: &Path, relative: &Path) -> Result<Self> {
-        let path = checked_path(root, relative)?;
-        let metadata = fs::metadata(&path)?;
-        if !metadata.is_file() || metadata.len() > 8 * 1024 * 1024 {
-            bail!("Only text files up to 8 MiB can be edited");
-        }
-        let original_bytes =
-            fs::read(&path).with_context(|| format!("Could not read {}", relative.display()))?;
+        let path = fs_safe::resolve_existing_in_workspace(root, relative)?;
+        let original_bytes = fs_safe::read_bytes_bounded(
+            &path,
+            fs_safe::MAX_TEXT_FILE_BYTES,
+            &relative.display().to_string(),
+            "8 MiB editable text file limit",
+        )?;
         let source = std::str::from_utf8(&original_bytes).context("File is not UTF-8 text")?;
         if source.contains('\0') {
             bail!("Binary files cannot be edited");
@@ -120,7 +120,7 @@ impl EditorBuffer {
     }
 
     pub fn ensure_unchanged(&self, root: &Path) -> Result<()> {
-        let path = checked_path(root, &self.path)?;
+        let path = fs_safe::resolve_existing_in_workspace(root, &self.path)?;
         if fs::read(path).context("Could not check the current file")? != self.original_bytes {
             bail!(
                 "{} changed outside Posterman. Reopen it after reviewing the changes before renaming or deleting it.",
@@ -134,7 +134,7 @@ impl EditorBuffer {
         if !self.is_dirty() {
             return Ok(false);
         }
-        let path = checked_path(root, &self.path)?;
+        let path = fs_safe::resolve_existing_in_workspace(root, &self.path)?;
         let disk_bytes = fs::read(&path).context("Could not read the file before saving")?;
         if disk_bytes != self.original_bytes {
             bail!(
@@ -144,15 +144,7 @@ impl EditorBuffer {
         }
         let bytes = self.encoded_text();
         // Replace atomically, so a failed or interrupted write never truncates the file.
-        let mut temp =
-            tempfile::NamedTempFile::new_in(path.parent().context("File has no parent")?)?;
-        temp.as_file()
-            .set_permissions(fs::metadata(&path)?.permissions())?;
-        temp.write_all(&bytes).context("Could not write the file")?;
-        temp.as_file().sync_all()?;
-        temp.persist(&path)
-            .map_err(|error| error.error)
-            .context("Could not replace the file")?;
+        fs_safe::write_atomic(&path, &bytes, true)?;
         self.original_bytes = bytes;
         self.saved_text.clone_from(&self.text);
         self.dirty_cached = false;
@@ -179,27 +171,6 @@ impl EditorBuffer {
         }
         output.into_bytes()
     }
-}
-
-fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|part| !matches!(part, std::path::Component::Normal(_)))
-    {
-        bail!("Invalid workspace-relative path");
-    }
-    let canonical_root = root
-        .canonicalize()
-        .context("Workspace folder is no longer available")?;
-    let path = root
-        .join(relative)
-        .canonicalize()
-        .context("File is no longer available")?;
-    if !path.starts_with(&canonical_root) {
-        bail!("File is outside the workspace");
-    }
-    Ok(path)
 }
 
 #[cfg(test)]

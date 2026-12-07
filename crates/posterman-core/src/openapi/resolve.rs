@@ -1,8 +1,9 @@
+use crate::fs_safe;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::{borrow::Cow, collections::HashSet, fs::File, io::Read, path::Path};
+use std::{borrow::Cow, collections::HashSet, path::Path};
 
-pub const MAX_SPEC_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_SPEC_BYTES: u64 = fs_safe::MAX_TEXT_FILE_BYTES;
 pub const MAX_REF_DEPTH: usize = 32;
 
 /// A validated OpenAPI 3.0 / 3.1 specification loaded into memory.
@@ -17,28 +18,12 @@ pub struct OpenApiSpec {
 
 /// Load and validate an OpenAPI 3.0 / 3.1 file (JSON or YAML) from disk.
 pub fn load_spec(path: &Path) -> Result<OpenApiSpec> {
-    let metadata =
-        std::fs::metadata(path).with_context(|| format!("Could not read {}", path.display()))?;
-    if !metadata.is_file() {
-        bail!("{} is not a regular file", path.display());
-    }
-    if metadata.len() > MAX_SPEC_BYTES {
-        bail!(
-            "{} exceeds the 8 MiB OpenAPI specification limit",
-            path.display()
-        );
-    }
-    let file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
-    let mut source = String::new();
-    file.take(MAX_SPEC_BYTES + 1)
-        .read_to_string(&mut source)
-        .with_context(|| format!("{} must be UTF-8 text", path.display()))?;
-    if source.len() as u64 > MAX_SPEC_BYTES {
-        bail!(
-            "{} exceeds the 8 MiB OpenAPI specification limit",
-            path.display()
-        );
-    }
+    let source = fs_safe::read_utf8_bounded(
+        path,
+        MAX_SPEC_BYTES,
+        &path.display().to_string(),
+        "8 MiB OpenAPI specification limit",
+    )?;
     let is_json = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
@@ -155,17 +140,39 @@ impl<'a> Resolver<'a> {
         self.resolve_inner(value, &mut visited, context)
     }
 
-    /// Resolve a `$ref` while sharing an external `visited` stack (used by schema synthesis).
-    pub fn resolve_with_stack<'b>(
+    /// Resolve a single `$ref` hop, preserving OpenAPI 3.1 sibling keywords (`default`,
+    /// `example`, `examples`, `const`, `summary`, `description`, `readOnly`, etc.).
+    /// Callers manage `visited` across chained `$ref`s and nested sub-schemas.
+    pub(crate) fn resolve_one<'b>(
         &mut self,
         value: &'b Value,
-        visited: &mut Vec<String>,
+        visited: &[String],
         context: &str,
-    ) -> Cow<'b, Value>
+    ) -> Option<Cow<'b, Value>>
     where
         'a: 'b,
     {
-        self.resolve_inner(value, visited, context)
+        let obj = value.as_object()?;
+        let ref_str = obj.get("$ref").and_then(Value::as_str)?;
+
+        if !ref_str.starts_with('#') {
+            self.warn(format!("Skipped external $ref '{ref_str}' in {context}"));
+            return None;
+        }
+        if visited.len() >= MAX_REF_DEPTH {
+            self.warn(format!(
+                "Skipped $ref '{ref_str}' in {context} (exceeded max depth {MAX_REF_DEPTH})"
+            ));
+            return None;
+        }
+        let Some(target) = resolve_pointer(self.root, ref_str) else {
+            self.warn(format!(
+                "Could not resolve local $ref '{ref_str}' in {context}"
+            ));
+            return None;
+        };
+
+        Some(merge_ref_siblings(obj, Cow::Borrowed(target)))
     }
 
     fn resolve_inner<'b>(
@@ -212,24 +219,29 @@ impl<'a> Resolver<'a> {
         let resolved = self.resolve_inner(target, visited, context);
         visited.pop();
 
-        // Preserve OpenAPI 3.1 sibling `summary` and `description` overrides.
-        let sibling_summary = obj.get("summary");
-        let sibling_description = obj.get("description");
-        if (sibling_summary.is_some() || sibling_description.is_some())
-            && let Some(target_obj) = resolved.as_object()
-        {
-            let mut merged = target_obj.clone();
-            if let Some(summary) = sibling_summary {
-                merged.insert("summary".into(), summary.clone());
-            }
-            if let Some(description) = sibling_description {
-                merged.insert("description".into(), description.clone());
-            }
-            return Cow::Owned(Value::Object(merged));
-        }
-
-        resolved
+        merge_ref_siblings(obj, resolved)
     }
+}
+
+/// Preserve OpenAPI 3.1 sibling keywords (`summary`, `description`, `default`, `example`,
+/// `examples`, `const`, `readOnly`, etc.) placed alongside `$ref`.
+fn merge_ref_siblings<'b>(
+    ref_obj: &serde_json::Map<String, Value>,
+    resolved: Cow<'b, Value>,
+) -> Cow<'b, Value> {
+    if ref_obj.len() <= 1 {
+        return resolved;
+    }
+    let Some(target_obj) = resolved.as_object() else {
+        return resolved;
+    };
+    let mut merged = target_obj.clone();
+    for (key, val) in ref_obj {
+        if key != "$ref" {
+            merged.insert(key.clone(), val.clone());
+        }
+    }
+    Cow::Owned(Value::Object(merged))
 }
 
 /// Look up an RFC 6901 JSON Pointer (`#` or `#/a/b/c`) inside `root`.
@@ -325,7 +337,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let big = dir.path().join("big.json");
-        let file = File::create(&big).unwrap();
+        let file = std::fs::File::create(&big).unwrap();
         file.set_len(MAX_SPEC_BYTES + 1).unwrap();
         let err = load_spec(&big).unwrap_err();
         assert!(format!("{err:#}").contains("8 MiB"));

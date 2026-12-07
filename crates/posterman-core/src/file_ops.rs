@@ -1,9 +1,10 @@
+use crate::fs_safe;
 use anyhow::{Context, Result, bail};
 use std::{
     collections::HashSet,
     fs,
     io::Write,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -24,136 +25,144 @@ pub struct FileTicket {
     fingerprint: Fingerprint,
 }
 
-fn check_root(root: &Path) -> Result<()> {
-    if root.components().any(|part| {
-        matches!(part, Component::Normal(name)
-        if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".posterman"))
-    }) {
-        bail!("Git internals and .posterman cache cannot be modified");
-    }
-    Ok(())
+enum ParentMode {
+    /// All parent directories must already exist.
+    MustExist,
+    /// Missing parent directories are allowed; the final target must not already exist.
+    AllowMissingParentsForNewFile,
+    /// Missing parent directories are created on disk safely (never following symlinks).
+    CreateMissingParents,
 }
 
-fn check_component_name(name: &std::ffi::OsStr) -> Result<()> {
-    let name_text = name.to_string_lossy();
-    if name_text.eq_ignore_ascii_case(".git") || name_text.eq_ignore_ascii_case(".posterman") {
-        bail!("Git internals and .posterman cache cannot be modified");
+/// Walk each validated normal component of `relative` under `root`, rejecting symlinks,
+/// `.git`/`.posterman`, traversal, and nonportable names.
+fn walk_components(root: &Path, relative: &Path, mode: ParentMode) -> Result<PathBuf> {
+    fs_safe::check_root_safe(root)?;
+    let parts = fs_safe::normal_components(relative)?;
+    let mut path = root.to_path_buf();
+    for (index, name) in parts.iter().enumerate() {
+        path.push(name);
+        let is_last = index + 1 == parts.len();
+        match mode {
+            ParentMode::MustExist => match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    bail!("File operations do not follow symlinks")
+                }
+                Ok(metadata) if !is_last && !metadata.is_dir() => {
+                    bail!("Parent path is not a folder")
+                }
+                Ok(_) => {}
+                Err(error) if is_last && error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("Parent folders must already exist"),
+            },
+            ParentMode::AllowMissingParentsForNewFile => match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    bail!("File operations do not follow symlinks");
+                }
+                Ok(_) if is_last => {
+                    bail!(
+                        "{} already exists; files are never overwritten",
+                        relative.display()
+                    );
+                }
+                Ok(metadata) if !metadata.is_dir() => {
+                    bail!("Parent path is not a folder");
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // Remaining components do not exist on disk yet; keep validating their names.
+                }
+                Err(error) => return Err(error).context("Could not inspect destination"),
+            },
+            ParentMode::CreateMissingParents => {
+                if !is_last {
+                    match fs::symlink_metadata(&path) {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            bail!("File operations do not follow symlinks");
+                        }
+                        Ok(metadata) if metadata.is_dir() => {}
+                        Ok(_) => bail!("Parent path is not a folder"),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            fs::create_dir(&path).with_context(|| {
+                                format!("Could not create folder for {}", relative.display())
+                            })?;
+                        }
+                        Err(error) => return Err(error).context("Could not inspect parent folder"),
+                    }
+                }
+            }
+        }
     }
-    let stem = name_text
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let device_name = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(prefix).is_some_and(|suffix| {
-                suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9')
-            })
-        });
-    if device_name
-        || name_text.ends_with(['.', ' '])
-        || name_text.chars().any(|ch| {
-            ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
-        })
-    {
-        bail!(
-            "File names must be portable: no control characters, Windows device names, reserved punctuation, or trailing dots/spaces"
-        );
-    }
-    Ok(())
+    Ok(path)
 }
 
 /// Guard all mutations, not just UI input. Parents must already exist, and no
 /// component may be a symlink, app cache, git internals, or a nonportable name.
 fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
-    check_root(root)?;
-    if relative.as_os_str().is_empty() || relative.is_absolute() {
-        bail!("Enter a workspace-relative file path");
-    }
-    let parts: Vec<_> = relative.components().collect();
-    let mut path = root.to_path_buf();
-    for (index, part) in parts.iter().enumerate() {
-        let Component::Normal(name) = part else {
-            bail!("File paths cannot contain parent traversal or absolute prefixes");
-        };
-        check_component_name(name)?;
-        path.push(name);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                bail!("File operations do not follow symlinks")
-            }
-            Ok(metadata) if index + 1 < parts.len() && !metadata.is_dir() => {
-                bail!("Parent path is not a folder")
-            }
-            Ok(_) => {}
-            Err(error)
-                if index + 1 == parts.len() && error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("Parent folders must already exist"),
-        }
-    }
-    Ok(path)
+    walk_components(root, relative, ParentMode::MustExist)
 }
 
 /// Validate a brand-new file path whose parent directories may need to be created.
 /// Existing parent folders are allowed if they are real directories inside the
 /// workspace (never symlinks), while the target file itself must not exist.
 pub fn check_new_file_with_parents(root: &Path, relative: &Path) -> Result<()> {
-    check_root(root)?;
-    if relative.as_os_str().is_empty() || relative.is_absolute() {
-        bail!("Enter a workspace-relative file path");
-    }
-    let parts: Vec<_> = relative.components().collect();
-    if parts.is_empty() {
-        bail!("Enter a workspace-relative file path");
-    }
-    let mut path = root.to_path_buf();
-    for (index, part) in parts.iter().enumerate() {
-        let Component::Normal(name) = part else {
-            bail!("File paths cannot contain parent traversal or absolute prefixes");
-        };
-        check_component_name(name)?;
-        path.push(name);
-        let is_last = index + 1 == parts.len();
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                bail!("File operations do not follow symlinks");
-            }
-            Ok(_) if is_last => {
-                bail!(
-                    "{} already exists; files are never overwritten",
-                    relative.display()
-                );
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                bail!("Parent path '{}' is not a folder", path.display());
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // Remaining components do not exist on disk yet; keep validating their names.
-            }
-            Err(error) => return Err(error).context("Could not inspect destination"),
-        }
-    }
+    walk_components(root, relative, ParentMode::AllowMissingParentsForNewFile)?;
     Ok(())
 }
 
 /// Pre-flight check a batch of new files. Returns `(path, error_message)` for each invalid
-/// or colliding destination (including case-insensitive duplicates within the batch).
+/// or colliding destination (including case-insensitive duplicates and file-vs-folder
+/// prefix conflicts within the batch).
 pub fn validate_new_batch(root: &Path, paths: &[&Path]) -> Vec<(PathBuf, String)> {
     let mut errors = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
+    let mut seen_files: HashSet<String> = HashSet::new();
+    let mut seen_dirs: HashSet<String> = HashSet::new();
     for &relative in paths {
-        let normalized = relative
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-            .collect::<Vec<_>>()
-            .join("/");
-        if !normalized.is_empty() && !seen.insert(normalized) {
-            errors.push((
-                relative.to_path_buf(),
-                format!("Duplicate destination path: {}", relative.display()),
-            ));
-            continue;
+        let normalized = fs_safe::format_posix_path(relative).to_ascii_lowercase();
+        if !normalized.is_empty() {
+            if seen_files.contains(&normalized) {
+                errors.push((
+                    relative.to_path_buf(),
+                    format!("Duplicate destination path: {}", relative.display()),
+                ));
+                continue;
+            }
+            if seen_dirs.contains(&normalized) {
+                errors.push((
+                    relative.to_path_buf(),
+                    format!(
+                        "Destination path {} conflicts with a folder needed by another file in this batch",
+                        relative.display()
+                    ),
+                ));
+                continue;
+            }
+            let mut prefix_conflict = false;
+            let mut idx = 0;
+            while let Some(slash) = normalized[idx..].find('/') {
+                let prefix = &normalized[..idx + slash];
+                if seen_files.contains(prefix) {
+                    prefix_conflict = true;
+                    break;
+                }
+                idx += slash + 1;
+            }
+            if prefix_conflict {
+                errors.push((
+                    relative.to_path_buf(),
+                    format!(
+                        "Destination path {} conflicts with another file in this batch",
+                        relative.display()
+                    ),
+                ));
+                continue;
+            }
+            seen_files.insert(normalized.clone());
+            let mut idx = 0;
+            while let Some(slash) = normalized[idx..].find('/') {
+                seen_dirs.insert(normalized[..idx + slash].to_owned());
+                idx += slash + 1;
+            }
         }
         if let Err(err) = check_new_file_with_parents(root, relative) {
             errors.push((relative.to_path_buf(), format!("{err:#}")));
@@ -163,35 +172,7 @@ pub fn validate_new_batch(root: &Path, paths: &[&Path]) -> Vec<(PathBuf, String)
 }
 
 fn ensure_parents_safe(root: &Path, relative: &Path) -> Result<PathBuf> {
-    check_root(root)?;
-    let parts: Vec<_> = relative.components().collect();
-    if parts.is_empty() {
-        bail!("Enter a workspace-relative file path");
-    }
-    let mut path = root.to_path_buf();
-    for (index, part) in parts.iter().enumerate() {
-        let Component::Normal(name) = part else {
-            bail!("File paths cannot contain parent traversal or absolute prefixes");
-        };
-        check_component_name(name)?;
-        path.push(name);
-        let is_last = index + 1 == parts.len();
-        if !is_last {
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    bail!("File operations do not follow symlinks");
-                }
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => bail!("Parent path is not a folder"),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    fs::create_dir(&path)
-                        .with_context(|| format!("Could not create folder {}", path.display()))?;
-                }
-                Err(error) => return Err(error).context("Could not inspect parent folder"),
-            }
-        }
-    }
-    Ok(path)
+    walk_components(root, relative, ParentMode::CreateMissingParents)
 }
 
 /// Atomically pre-flight validate and write a batch of brand-new files without
@@ -321,20 +302,12 @@ pub fn rename(root: &Path, ticket: &FileTicket, destination: &Path) -> Result<()
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn rename_noclobber(source: &Path, destination: &Path) -> Result<()> {
-    // Atomic and race-safe: std::fs::rename would overwrite an existing target.
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        source,
-        rustix::fs::CWD,
-        destination,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )?;
-    Ok(())
+    rename_noclobber_atomic(source, destination)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 fn rename_noclobber(source: &Path, destination: &Path) -> Result<()> {
     // Portable no-clobber fallback on filesystems supporting hard links.
     fs::hard_link(source, destination)?;
@@ -519,8 +492,19 @@ pub fn delete_dir(root: &Path, ticket: &DirTicket) -> Result<()> {
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn rename_dir_noclobber(source: &Path, destination: &Path) -> Result<()> {
+    rename_noclobber_atomic(source, destination)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn rename_dir_noclobber(_source: &Path, _destination: &Path) -> Result<()> {
+    bail!("Folder rename is only supported on Linux, macOS, and Windows");
+}
+
+#[cfg(target_os = "linux")]
+fn rename_noclobber_atomic(source: &Path, destination: &Path) -> Result<()> {
+    // Atomic and race-safe: std::fs::rename would overwrite an existing target.
     rustix::fs::renameat_with(
         rustix::fs::CWD,
         source,
@@ -531,8 +515,36 @@ fn rename_dir_noclobber(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn rename_noclobber_atomic(source: &Path, destination: &Path) -> Result<()> {
+    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+    // Constants from macOS <sys/fcntl.h> and <stdio.h>.
+    const AT_FDCWD: c_int = -2;
+    const RENAME_EXCL: c_uint = 0x0000_0004;
+    unsafe extern "C" {
+        fn renameatx_np(
+            fromfd: c_int,
+            from: *const c_char,
+            tofd: c_int,
+            to: *const c_char,
+            flags: c_uint,
+        ) -> c_int;
+    }
+    let src = CString::new(source.as_os_str().as_bytes())
+        .context("Source path contains an interior NUL byte")?;
+    let dst = CString::new(destination.as_os_str().as_bytes())
+        .context("Destination path contains an interior NUL byte")?;
+    let rc = unsafe { renameatx_np(AT_FDCWD, src.as_ptr(), AT_FDCWD, dst.as_ptr(), RENAME_EXCL) };
+    if rc != 0 {
+        Err(std::io::Error::last_os_error()).context("Could not rename path")
+    } else {
+        Ok(())
+    }
+}
+
 #[cfg(windows)]
-fn rename_dir_noclobber(source: &Path, destination: &Path) -> Result<()> {
+fn rename_noclobber_atomic(source: &Path, destination: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     unsafe extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
@@ -546,18 +558,13 @@ fn rename_dir_noclobber(source: &Path, destination: &Path) -> Result<()> {
     let existing = wide(source);
     let new = wide(destination);
     // Flags 0: fail if the destination exists. Do not pass MOVEFILE_REPLACE_EXISTING.
-    // A cross-volume move is not atomic; on failure the source is left in place.
+    // Works for both files and folders across NTFS, FAT32, exFAT, and network shares.
     let ok = unsafe { MoveFileExW(existing.as_ptr(), new.as_ptr(), 0) };
     if ok == 0 {
-        Err(std::io::Error::last_os_error()).context("Could not rename folder")
+        Err(std::io::Error::last_os_error()).context("Could not rename path")
     } else {
         Ok(())
     }
-}
-
-#[cfg(not(any(target_os = "linux", windows)))]
-fn rename_dir_noclobber(_source: &Path, _destination: &Path) -> Result<()> {
-    bail!("Folder rename is only supported on Linux and Windows");
 }
 
 #[cfg(test)]
@@ -878,5 +885,38 @@ mod tests {
         let batch = [(Path::new("escape/sub/pets.http"), "GET /pets\n")];
         assert!(write_new_batch(dir.path(), &batch).is_err());
         assert!(!outside.path().join("sub").exists());
+    }
+
+    #[test]
+    fn validate_new_batch_rejects_file_vs_parent_dir_conflicts_without_partial_writes() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // File before nested child under same prefix.
+        let forward = [
+            (Path::new("a/b"), "file"),
+            (Path::new("a/b/c.http"), "GET /\n"),
+        ];
+        assert!(write_new_batch(dir.path(), &forward).is_err());
+        assert!(!dir.path().join("a").exists());
+
+        // Nested child before file at ancestor prefix (case-insensitive).
+        let reverse = [
+            (Path::new("a/B/c.http"), "GET /\n"),
+            (Path::new("a/b"), "file"),
+        ];
+        assert!(write_new_batch(dir.path(), &reverse).is_err());
+        assert!(!dir.path().join("a").exists());
+
+        // Error messages use workspace-relative paths and do not leak absolute root paths.
+        fs::write(dir.path().join("existing.http"), "keep").unwrap();
+        let err = format!(
+            "{:#}",
+            check_new_file_with_parents(dir.path(), Path::new("existing.http")).unwrap_err()
+        );
+        assert!(err.contains("existing.http"), "{err}");
+        assert!(
+            !err.contains(&dir.path().display().to_string()),
+            "error leaked absolute workspace path: {err}"
+        );
     }
 }
