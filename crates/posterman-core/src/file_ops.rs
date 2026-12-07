@@ -1,9 +1,10 @@
+use crate::fs_safe;
 use anyhow::{Context, Result, bail};
 use std::{
     collections::HashSet,
     fs,
     io::Write,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     time::SystemTime,
 };
 
@@ -24,116 +25,88 @@ pub struct FileTicket {
     fingerprint: Fingerprint,
 }
 
-fn check_root(root: &Path) -> Result<()> {
-    if root.components().any(|part| {
-        matches!(part, Component::Normal(name)
-        if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".posterman"))
-    }) {
-        bail!("Git internals and .posterman cache cannot be modified");
-    }
-    Ok(())
+enum ParentMode {
+    /// All parent directories must already exist.
+    MustExist,
+    /// Missing parent directories are allowed; the final target must not already exist.
+    AllowMissingParentsForNewFile,
+    /// Missing parent directories are created on disk safely (never following symlinks).
+    CreateMissingParents,
 }
 
-fn check_component_name(name: &std::ffi::OsStr) -> Result<()> {
-    let name_text = name.to_string_lossy();
-    if name_text.eq_ignore_ascii_case(".git") || name_text.eq_ignore_ascii_case(".posterman") {
-        bail!("Git internals and .posterman cache cannot be modified");
+/// Walk each validated normal component of `relative` under `root`, rejecting symlinks,
+/// `.git`/`.posterman`, traversal, and nonportable names.
+fn walk_components(root: &Path, relative: &Path, mode: ParentMode) -> Result<PathBuf> {
+    fs_safe::check_root_safe(root)?;
+    let parts = fs_safe::normal_components(relative)?;
+    let mut path = root.to_path_buf();
+    for (index, name) in parts.iter().enumerate() {
+        path.push(name);
+        let is_last = index + 1 == parts.len();
+        match mode {
+            ParentMode::MustExist => match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    bail!("File operations do not follow symlinks")
+                }
+                Ok(metadata) if !is_last && !metadata.is_dir() => {
+                    bail!("Parent path is not a folder")
+                }
+                Ok(_) => {}
+                Err(error) if is_last && error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).context("Parent folders must already exist"),
+            },
+            ParentMode::AllowMissingParentsForNewFile => match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    bail!("File operations do not follow symlinks");
+                }
+                Ok(_) if is_last => {
+                    bail!(
+                        "{} already exists; files are never overwritten",
+                        relative.display()
+                    );
+                }
+                Ok(metadata) if !metadata.is_dir() => {
+                    bail!("Parent path is not a folder");
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    // Remaining components do not exist on disk yet; keep validating their names.
+                }
+                Err(error) => return Err(error).context("Could not inspect destination"),
+            },
+            ParentMode::CreateMissingParents => {
+                if !is_last {
+                    match fs::symlink_metadata(&path) {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            bail!("File operations do not follow symlinks");
+                        }
+                        Ok(metadata) if metadata.is_dir() => {}
+                        Ok(_) => bail!("Parent path is not a folder"),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            fs::create_dir(&path).with_context(|| {
+                                format!("Could not create folder for {}", relative.display())
+                            })?;
+                        }
+                        Err(error) => return Err(error).context("Could not inspect parent folder"),
+                    }
+                }
+            }
+        }
     }
-    let stem = name_text
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    let device_name = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(prefix).is_some_and(|suffix| {
-                suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9')
-            })
-        });
-    if device_name
-        || name_text.ends_with(['.', ' '])
-        || name_text.chars().any(|ch| {
-            ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
-        })
-    {
-        bail!(
-            "File names must be portable: no control characters, Windows device names, reserved punctuation, or trailing dots/spaces"
-        );
-    }
-    Ok(())
+    Ok(path)
 }
 
 /// Guard all mutations, not just UI input. Parents must already exist, and no
 /// component may be a symlink, app cache, git internals, or a nonportable name.
 fn checked_path(root: &Path, relative: &Path) -> Result<PathBuf> {
-    check_root(root)?;
-    if relative.as_os_str().is_empty() || relative.is_absolute() {
-        bail!("Enter a workspace-relative file path");
-    }
-    let parts: Vec<_> = relative.components().collect();
-    let mut path = root.to_path_buf();
-    for (index, part) in parts.iter().enumerate() {
-        let Component::Normal(name) = part else {
-            bail!("File paths cannot contain parent traversal or absolute prefixes");
-        };
-        check_component_name(name)?;
-        path.push(name);
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                bail!("File operations do not follow symlinks")
-            }
-            Ok(metadata) if index + 1 < parts.len() && !metadata.is_dir() => {
-                bail!("Parent path is not a folder")
-            }
-            Ok(_) => {}
-            Err(error)
-                if index + 1 == parts.len() && error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("Parent folders must already exist"),
-        }
-    }
-    Ok(path)
+    walk_components(root, relative, ParentMode::MustExist)
 }
 
 /// Validate a brand-new file path whose parent directories may need to be created.
 /// Existing parent folders are allowed if they are real directories inside the
 /// workspace (never symlinks), while the target file itself must not exist.
 pub fn check_new_file_with_parents(root: &Path, relative: &Path) -> Result<()> {
-    check_root(root)?;
-    if relative.as_os_str().is_empty() || relative.is_absolute() {
-        bail!("Enter a workspace-relative file path");
-    }
-    let parts: Vec<_> = relative.components().collect();
-    if parts.is_empty() {
-        bail!("Enter a workspace-relative file path");
-    }
-    let mut path = root.to_path_buf();
-    for (index, part) in parts.iter().enumerate() {
-        let Component::Normal(name) = part else {
-            bail!("File paths cannot contain parent traversal or absolute prefixes");
-        };
-        check_component_name(name)?;
-        path.push(name);
-        let is_last = index + 1 == parts.len();
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                bail!("File operations do not follow symlinks");
-            }
-            Ok(_) if is_last => {
-                bail!(
-                    "{} already exists; files are never overwritten",
-                    relative.display()
-                );
-            }
-            Ok(metadata) if !metadata.is_dir() => {
-                bail!("Parent path '{}' is not a folder", path.display());
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                // Remaining components do not exist on disk yet; keep validating their names.
-            }
-            Err(error) => return Err(error).context("Could not inspect destination"),
-        }
-    }
+    walk_components(root, relative, ParentMode::AllowMissingParentsForNewFile)?;
     Ok(())
 }
 
@@ -143,11 +116,7 @@ pub fn validate_new_batch(root: &Path, paths: &[&Path]) -> Vec<(PathBuf, String)
     let mut errors = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     for &relative in paths {
-        let normalized = relative
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
-            .collect::<Vec<_>>()
-            .join("/");
+        let normalized = fs_safe::format_posix_path(relative).to_ascii_lowercase();
         if !normalized.is_empty() && !seen.insert(normalized) {
             errors.push((
                 relative.to_path_buf(),
@@ -163,35 +132,7 @@ pub fn validate_new_batch(root: &Path, paths: &[&Path]) -> Vec<(PathBuf, String)
 }
 
 fn ensure_parents_safe(root: &Path, relative: &Path) -> Result<PathBuf> {
-    check_root(root)?;
-    let parts: Vec<_> = relative.components().collect();
-    if parts.is_empty() {
-        bail!("Enter a workspace-relative file path");
-    }
-    let mut path = root.to_path_buf();
-    for (index, part) in parts.iter().enumerate() {
-        let Component::Normal(name) = part else {
-            bail!("File paths cannot contain parent traversal or absolute prefixes");
-        };
-        check_component_name(name)?;
-        path.push(name);
-        let is_last = index + 1 == parts.len();
-        if !is_last {
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    bail!("File operations do not follow symlinks");
-                }
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => bail!("Parent path is not a folder"),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    fs::create_dir(&path)
-                        .with_context(|| format!("Could not create folder {}", path.display()))?;
-                }
-                Err(error) => return Err(error).context("Could not inspect parent folder"),
-            }
-        }
-    }
-    Ok(path)
+    walk_components(root, relative, ParentMode::CreateMissingParents)
 }
 
 /// Atomically pre-flight validate and write a batch of brand-new files without

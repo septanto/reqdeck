@@ -12,6 +12,154 @@ pub struct Request {
     pub body: Option<String>,
 }
 
+/// Formatting options for serializing a [`Request`] as a canonical `.http` block.
+#[derive(Clone, Debug)]
+pub struct HttpBlockFormat<'a> {
+    pub title: Option<&'a str>,
+    pub comments: &'a [String],
+    pub request_id: Option<&'a str>,
+    /// Active `?param=value` / `&param=value` continuation lines (without leading indentation).
+    pub query_lines: &'a [String],
+    /// Commented optional `?param=value` / `&param=value` lines (without leading `# `).
+    pub commented_query_lines: &'a [String],
+    pub eol: &'a str,
+}
+
+impl Default for HttpBlockFormat<'_> {
+    fn default() -> Self {
+        Self {
+            title: None,
+            comments: &[],
+            request_id: None,
+            query_lines: &[],
+            commented_query_lines: &[],
+            eol: "\n",
+        }
+    }
+}
+
+impl Request {
+    /// Serialize this request as a canonical `.http` block.
+    pub fn format_http_block(&self, fmt: &HttpBlockFormat<'_>) -> String {
+        let eol = if fmt.eol.is_empty() { "\n" } else { fmt.eol };
+        let mut out = String::new();
+        if let Some(title) = fmt.title {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                out.push_str("###");
+            } else {
+                out.push_str("### ");
+                out.push_str(trimmed);
+            }
+            out.push_str(eol);
+        }
+        for comment in fmt.comments {
+            out.push_str("# ");
+            out.push_str(comment);
+            out.push_str(eol);
+        }
+        if let Some(id) = fmt.request_id {
+            out.push_str("# @name ");
+            out.push_str(id);
+            out.push_str(eol);
+        }
+        out.push_str(&self.method);
+        out.push(' ');
+        out.push_str(&self.url);
+        if let Some(version) = &self.version {
+            out.push(' ');
+            out.push_str(version);
+        }
+        out.push_str(eol);
+        for line in fmt.query_lines {
+            out.push_str("  ");
+            out.push_str(line);
+            out.push_str(eol);
+        }
+        for line in fmt.commented_query_lines {
+            out.push_str("  # ");
+            out.push_str(line);
+            out.push_str(eol);
+        }
+        for (name, value) in &self.headers {
+            out.push_str(name);
+            if value.is_empty() {
+                out.push(':');
+            } else {
+                out.push_str(": ");
+                out.push_str(value);
+            }
+            out.push_str(eol);
+        }
+        if let Some(body) = &self.body {
+            out.push_str(eol);
+            out.push_str(body);
+            if !body.ends_with('\n') {
+                out.push_str(eol);
+            }
+        }
+        out
+    }
+}
+
+/// A single byte-range patch into a `.http` document source string.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextEdit {
+    pub range: Range<usize>,
+    pub replacement: String,
+}
+
+impl TextEdit {
+    pub fn new(range: Range<usize>, replacement: impl Into<String>) -> Self {
+        Self {
+            range,
+            replacement: replacement.into(),
+        }
+    }
+
+    pub fn apply(&self, source: &mut String) {
+        source.replace_range(self.range.clone(), &self.replacement);
+    }
+}
+
+/// Apply non-overlapping text edits in reverse byte order so earlier ranges stay valid.
+pub fn apply_edits(source: &mut String, edits: &[TextEdit]) {
+    let mut ordered: Vec<&TextEdit> = edits.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.range
+            .start
+            .cmp(&a.range.start)
+            .then_with(|| b.range.end.cmp(&a.range.end))
+    });
+    for edit in ordered {
+        edit.apply(source);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HeaderSpan {
+    /// Byte range of the full header line including its trailing newline (if any).
+    pub line_bytes: Range<usize>,
+    /// Byte range of the header line excluding trailing `\r`/`\n`.
+    pub content_bytes: Range<usize>,
+}
+
+/// Byte spans recorded during parsing for O(1) structured card display and lossless edits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BlockLayout {
+    pub method_range: Option<Range<usize>>,
+    pub url_range: Range<usize>,
+    pub query_continuations: Vec<Range<usize>>,
+    /// Commented optional query lines (`# ?param=value` or `# &param=value`).
+    pub commented_query_params: Vec<Range<usize>>,
+    pub headers: Vec<HeaderSpan>,
+    pub header_insert_offset: usize,
+    pub body_separator: Option<Range<usize>>,
+    pub body_bytes: Option<Range<usize>>,
+    /// `@var = value` declaration lines inside this block's preamble.
+    pub variable_declarations: Vec<Range<usize>>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preamble {
     /// Zero-based line range of leading comments / `@var` lines before the first block.
@@ -38,6 +186,8 @@ pub struct RequestBlock {
     /// Whether this block starts with a `###` separator line.
     pub has_separator: bool,
     pub request: Result<Request, String>,
+    /// Pre-parsed layout spans when `request` is `Ok`, eliminating redundant block reparsing.
+    pub layout: Option<BlockLayout>,
 }
 
 #[derive(Debug)]
@@ -107,15 +257,20 @@ pub fn parse_document(source: &str) -> Document {
         let body_start_line = range.start + usize::from(has_separator);
         let bytes = offsets[range.start]..offsets[range.end];
         let body_bytes = offsets[body_start_line]..offsets[range.end];
-        let (request_id, request) = match parse_block_request_id(&lines, body_start_line..range.end)
-        {
-            Ok(request_id) => {
-                let request = parse_request(source, &lines, &offsets, body_start_line..range.end)
-                    .map_err(|error| format!("Line {}: {error:#}", range.start + 1));
-                (request_id, request)
-            }
-            Err(error) => (None, Err(error)),
-        };
+        let (request_id, request, layout) =
+            match parse_block_request_id(&lines, body_start_line..range.end) {
+                Ok(request_id) => {
+                    match parse_request(source, &lines, &offsets, body_start_line..range.end) {
+                        Ok((req, layout)) => (request_id, Ok(req), Some(layout)),
+                        Err(error) => (
+                            request_id,
+                            Err(format!("Line {}: {error:#}", range.start + 1)),
+                            None,
+                        ),
+                    }
+                }
+                Err(error) => (None, Err(error), None),
+            };
         blocks.push(RequestBlock {
             name,
             request_id,
@@ -125,6 +280,7 @@ pub fn parse_document(source: &str) -> Document {
             body_start_line,
             has_separator,
             request,
+            layout,
         });
     }
     Document { preamble, blocks }
@@ -143,11 +299,9 @@ pub fn explicit_block_title<'a>(source: &'a str, block: &RequestBlock) -> Option
         .filter(|title| !title.is_empty())
 }
 
-/// Rename a request block's `###` heading in place, preserving line endings, body,
-/// and neighbouring block boundaries. When `block.has_separator` is `false`, a
-/// `### <title>` separator line is prepended if `new_name` is non-empty.
-/// Returns `true` if `source` was modified.
-pub fn rename_block(source: &mut String, block: &RequestBlock, new_name: &str) -> bool {
+/// Compute a [`TextEdit`] to rename a request block's `###` heading in place.
+/// Returns `None` if no change is needed.
+pub fn rename_block_edit(source: &str, block: &RequestBlock, new_name: &str) -> Option<TextEdit> {
     let title = sanitize_block_title(new_name);
     if block.has_separator {
         let sep_range = block.bytes.start..block.body_bytes.start;
@@ -165,23 +319,29 @@ pub fn rename_block(source: &mut String, block: &RequestBlock, new_name: &str) -
             format!("### {title}{line_ending}")
         };
         if replacement == sep_line {
-            return false;
+            return None;
         }
-        source.replace_range(sep_range, &replacement);
-        true
+        Some(TextEdit::new(sep_range, replacement))
     } else {
         if title.is_empty() {
-            return false;
+            return None;
         }
-        let line_ending = if source.contains("\r\n") {
-            "\r\n"
-        } else {
-            "\n"
-        };
+        let line_ending = detect_eol(source);
         let prefix = format!("### {title}{line_ending}");
-        source.insert_str(block.bytes.start, &prefix);
-        true
+        Some(TextEdit::new(block.bytes.start..block.bytes.start, prefix))
     }
+}
+
+/// Rename a request block's `###` heading in place, preserving line endings, body,
+/// and neighbouring block boundaries. When `block.has_separator` is `false`, a
+/// `### <title>` separator line is prepended if `new_name` is non-empty.
+/// Returns `true` if `source` was modified.
+pub fn rename_block(source: &mut String, block: &RequestBlock, new_name: &str) -> bool {
+    let Some(edit) = rename_block_edit(source, block, new_name) else {
+        return false;
+    };
+    edit.apply(source);
+    true
 }
 
 fn sanitize_block_title(raw: &str) -> String {
@@ -197,17 +357,15 @@ fn sanitize_block_title(raw: &str) -> String {
     stripped.to_owned()
 }
 
-/// Replace the editable body slice of `block` inside `source`, preserving neighbouring
-/// `###` block boundaries and EOF trailing-newline fidelity.
-pub fn replace_block_body(source: &mut String, block: &RequestBlock, new_body: &str) {
+/// Compute a [`TextEdit`] replacing the editable body slice of `block` inside `source`.
+pub fn replace_block_body_edit(source: &str, block: &RequestBlock, new_body: &str) -> TextEdit {
     let has_following = block.body_bytes.end < source.len();
     let needs_leading_newline = block.has_separator
         && !source[..block.body_bytes.start].ends_with('\n')
         && !new_body.is_empty();
     let needs_trailing_newline = has_following && !new_body.is_empty() && !new_body.ends_with('\n');
     if !needs_leading_newline && !needs_trailing_newline {
-        source.replace_range(block.body_bytes.clone(), new_body);
-        return;
+        return TextEdit::new(block.body_bytes.clone(), new_body);
     }
     let mut replacement = String::with_capacity(
         new_body.len() + usize::from(needs_leading_newline) + usize::from(needs_trailing_newline),
@@ -219,22 +377,13 @@ pub fn replace_block_body(source: &mut String, block: &RequestBlock, new_body: &
     if needs_trailing_newline {
         replacement.push('\n');
     }
-    source.replace_range(block.body_bytes.clone(), &replacement);
+    TextEdit::new(block.body_bytes.clone(), replacement)
 }
 
-struct HeaderSpan {
-    line_bytes: Range<usize>,
-    content_bytes: Range<usize>,
-}
-
-struct BlockLayout {
-    method_range: Option<Range<usize>>,
-    url_range: Range<usize>,
-    query_continuations: Vec<Range<usize>>,
-    headers: Vec<HeaderSpan>,
-    header_insert_offset: usize,
-    body_separator: Option<Range<usize>>,
-    body_bytes: Option<Range<usize>>,
+/// Replace the editable body slice of `block` inside `source`, preserving neighbouring
+/// `###` block boundaries and EOF trailing-newline fidelity.
+pub fn replace_block_body(source: &mut String, block: &RequestBlock, new_body: &str) {
+    replace_block_body_edit(source, block, new_body).apply(source);
 }
 
 fn detect_eol(source: &str) -> &'static str {
@@ -263,87 +412,12 @@ fn token_ranges(line: &str, base_offset: usize) -> Vec<(Range<usize>, &str)> {
     out
 }
 
-fn analyze_block_layout(source: &str, block: &RequestBlock) -> Option<BlockLayout> {
-    let base = block.body_bytes.start;
-    let end = block.body_bytes.end;
-    let slice = source.get(base..end)?;
-    let lines: Vec<&str> = slice.split_inclusive('\n').collect();
-    if lines.is_empty() {
-        return None;
-    }
-    let mut offsets = Vec::with_capacity(lines.len() + 1);
-    offsets.push(base);
-    for line in &lines {
-        offsets.push(offsets.last().unwrap() + line.len());
-    }
-
-    let first = (0..lines.len()).find(|&i| !is_preamble(lines[i]))?;
-    let first_line_no_nl = lines[first].trim_end_matches(['\r', '\n']);
-    let tokens = token_ranges(first_line_no_nl, offsets[first]);
-    let parts: Vec<&str> = tokens.iter().map(|(_, text)| *text).collect();
-    parse_request_line(&parts).ok()?;
-
-    let (method_range, url_range) =
-        if tokens[0].1.starts_with("http://") || tokens[0].1.starts_with("https://") {
-            (None, tokens[0].0.clone())
-        } else {
-            (Some(tokens[0].0.clone()), tokens[1].0.clone())
-        };
-
-    let mut query_continuations = Vec::new();
-    let mut headers = Vec::new();
-    let mut body_separator = None;
-    let mut body_bytes = None;
-
-    for i in (first + 1)..lines.len() {
-        let line_start = offsets[i];
-        let line_end = offsets[i + 1];
-        let line_no_nl = lines[i].trim_end_matches(['\r', '\n']);
-        let content_end = line_start + line_no_nl.len();
-        if line_no_nl.trim().is_empty() {
-            body_separator = Some(line_start..line_end);
-            if line_end < end {
-                body_bytes = Some(line_end..end);
-            }
-            break;
-        }
-        if comment(line_no_nl) {
-            continue;
-        }
-        let trimmed = line_no_nl.trim();
-        if trimmed.starts_with(['?', '&']) {
-            query_continuations.push(line_start..line_end);
-            continue;
-        }
-        let (name, _) = line_no_nl.split_once(':')?;
-        if name.trim().is_empty() {
-            return None;
-        }
-        headers.push(HeaderSpan {
-            line_bytes: line_start..line_end,
-            content_bytes: line_start..content_end,
-        });
-    }
-
-    let header_insert_offset = body_separator.as_ref().map_or(end, |sep| sep.start);
-
-    Some(BlockLayout {
-        method_range,
-        url_range,
-        query_continuations,
-        headers,
-        header_insert_offset,
-        body_separator,
-        body_bytes,
-    })
-}
-
 /// Return the editable body text slice for a valid request block and whether a single
 /// trailing newline separating a following `###` block was stripped for display.
 pub fn editable_request_body<'a>(source: &'a str, block: &RequestBlock) -> Option<(&'a str, bool)> {
-    let layout = analyze_block_layout(source, block)?;
-    let range = layout.body_bytes?;
-    let raw = &source[range];
+    let layout = block.layout.as_ref()?;
+    let range = layout.body_bytes.as_ref()?;
+    let raw = source.get(range.clone())?;
     let has_following = block.body_bytes.end < source.len();
     if has_following {
         if let Some(stripped) = raw.strip_suffix("\r\n") {
@@ -358,9 +432,12 @@ pub fn editable_request_body<'a>(source: &'a str, block: &RequestBlock) -> Optio
     }
 }
 
-/// Update the HTTP method of a valid request block in place, preserving URL, HTTP version,
-/// comments, headers, body, and line endings. Returns `true` if `source` changed.
-pub fn set_request_method(source: &mut String, block: &RequestBlock, new_method: &str) -> bool {
+/// Compute a [`TextEdit`] updating the HTTP method of a valid request block in place.
+pub fn set_request_method_edit(
+    source: &str,
+    block: &RequestBlock,
+    new_method: &str,
+) -> Option<TextEdit> {
     let trimmed = new_method.trim();
     if trimmed.is_empty()
         || trimmed.chars().any(char::is_whitespace)
@@ -370,7 +447,7 @@ pub fn set_request_method(source: &mut String, block: &RequestBlock, new_method:
         || trimmed.starts_with("http://")
         || trimmed.starts_with("https://")
     {
-        return false;
+        return None;
     }
     let normalized = if KNOWN_METHODS
         .iter()
@@ -380,50 +457,71 @@ pub fn set_request_method(source: &mut String, block: &RequestBlock, new_method:
     } else {
         trimmed.to_owned()
     };
-    let Some(layout) = analyze_block_layout(source, block) else {
-        return false;
-    };
-    if let Some(range) = layout.method_range {
-        if source[range.clone()] == normalized {
-            return false;
+    let layout = block.layout.as_ref()?;
+    if let Some(range) = &layout.method_range {
+        if source.get(range.clone())? == normalized {
+            return None;
         }
-        source.replace_range(range, &normalized);
-        true
+        Some(TextEdit::new(range.clone(), normalized))
     } else {
         if normalized == "GET" {
-            return false;
+            return None;
         }
-        source.insert_str(layout.url_range.start, &format!("{normalized} "));
-        true
+        Some(TextEdit::new(
+            layout.url_range.start..layout.url_range.start,
+            format!("{normalized} "),
+        ))
     }
+}
+
+/// Update the HTTP method of a valid request block in place, preserving URL, HTTP version,
+/// comments, headers, body, and line endings. Returns `true` if `source` changed.
+pub fn set_request_method(source: &mut String, block: &RequestBlock, new_method: &str) -> bool {
+    let Some(edit) = set_request_method_edit(source, block, new_method) else {
+        return false;
+    };
+    edit.apply(source);
+    true
+}
+
+/// Compute [`TextEdit`]s updating the URL of a valid request block in place, folding any
+/// active `?`/`&` query continuation lines.
+pub fn set_request_url_edits(
+    source: &str,
+    block: &RequestBlock,
+    new_url: &str,
+) -> Option<Vec<TextEdit>> {
+    let trimmed = new_url.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
+        return None;
+    }
+    let layout = block.layout.as_ref()?;
+    if layout.query_continuations.is_empty() && source.get(layout.url_range.clone())? == trimmed {
+        return None;
+    }
+    let mut edits = Vec::with_capacity(1 + layout.query_continuations.len());
+    for range in &layout.query_continuations {
+        edits.push(TextEdit::new(range.clone(), ""));
+    }
+    let replacement = if layout.method_range.is_none()
+        && !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
+    {
+        format!("GET {trimmed}")
+    } else {
+        trimmed.to_owned()
+    };
+    edits.push(TextEdit::new(layout.url_range.clone(), replacement));
+    Some(edits)
 }
 
 /// Update the URL of a valid request block in place, folding any active `?`/`&` query
 /// continuation lines while preserving comments, HTTP version, headers, and body.
 /// Returns `true` if `source` changed.
 pub fn set_request_url(source: &mut String, block: &RequestBlock, new_url: &str) -> bool {
-    let trimmed = new_url.trim();
-    if trimmed.is_empty() || trimmed.chars().any(char::is_whitespace) {
-        return false;
-    }
-    let Some(layout) = analyze_block_layout(source, block) else {
+    let Some(edits) = set_request_url_edits(source, block, new_url) else {
         return false;
     };
-    if layout.query_continuations.is_empty() && source[layout.url_range.clone()] == *trimmed {
-        return false;
-    }
-    // Remove active query continuation lines after the request line in reverse byte order first
-    // so `layout.url_range` remains valid.
-    for range in layout.query_continuations.into_iter().rev() {
-        source.replace_range(range, "");
-    }
-    if layout.method_range.is_none()
-        && !(trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-    {
-        source.replace_range(layout.url_range, &format!("GET {trimmed}"));
-    } else {
-        source.replace_range(layout.url_range, trimmed);
-    }
+    apply_edits(source, &edits);
     true
 }
 
@@ -443,6 +541,32 @@ fn is_valid_header_name(name: &str) -> bool {
         && !name.starts_with(['?', '&'])
 }
 
+/// Compute a [`TextEdit`] updating header `header_index` of a valid request block in place.
+pub fn set_request_header_edit(
+    source: &str,
+    block: &RequestBlock,
+    header_index: usize,
+    new_name: &str,
+    new_value: &str,
+) -> Option<TextEdit> {
+    let name = sanitize_header_part(new_name);
+    if !is_valid_header_name(&name) {
+        return None;
+    }
+    let value = sanitize_header_part(new_value);
+    let layout = block.layout.as_ref()?;
+    let header = layout.headers.get(header_index)?;
+    let replacement = if value.is_empty() {
+        format!("{name}:")
+    } else {
+        format!("{name}: {value}")
+    };
+    if source.get(header.content_bytes.clone())? == replacement {
+        return None;
+    }
+    Some(TextEdit::new(header.content_bytes.clone(), replacement))
+}
+
 /// Update header `header_index` of a valid request block in place, preserving surrounding
 /// comments, other headers, body, and line endings. Returns `true` if `source` changed.
 pub fn set_request_header(
@@ -452,45 +576,27 @@ pub fn set_request_header(
     new_name: &str,
     new_value: &str,
 ) -> bool {
-    let name = sanitize_header_part(new_name);
-    if !is_valid_header_name(&name) {
-        return false;
-    }
-    let value = sanitize_header_part(new_value);
-    let Some(layout) = analyze_block_layout(source, block) else {
+    let Some(edit) = set_request_header_edit(source, block, header_index, new_name, new_value)
+    else {
         return false;
     };
-    let Some(header) = layout.headers.get(header_index) else {
-        return false;
-    };
-    let replacement = if value.is_empty() {
-        format!("{name}:")
-    } else {
-        format!("{name}: {value}")
-    };
-    if source[header.content_bytes.clone()] == replacement {
-        return false;
-    }
-    source.replace_range(header.content_bytes.clone(), &replacement);
+    edit.apply(source);
     true
 }
 
-/// Append a new header line to a valid request block before any body or following `###` block.
-/// Returns `true` if `source` changed.
-pub fn add_request_header(
-    source: &mut String,
+/// Compute a [`TextEdit`] appending a new header line to a valid request block.
+pub fn add_request_header_edit(
+    source: &str,
     block: &RequestBlock,
     name: &str,
     value: &str,
-) -> bool {
+) -> Option<TextEdit> {
     let name = sanitize_header_part(name);
     if !is_valid_header_name(&name) {
-        return false;
+        return None;
     }
     let value = sanitize_header_part(value);
-    let Some(layout) = analyze_block_layout(source, block) else {
-        return false;
-    };
+    let layout = block.layout.as_ref()?;
     let eol = detect_eol(source);
     let offset = layout.header_insert_offset;
     let has_prev_nl = offset == 0 || source[..offset].ends_with('\n');
@@ -507,8 +613,29 @@ pub fn add_request_header(
     if offset < source.len() || has_prev_nl {
         insertion.push_str(eol);
     }
-    source.insert_str(offset, &insertion);
+    Some(TextEdit::new(offset..offset, insertion))
+}
+
+/// Append a new header line to a valid request block before any body or following `###` block.
+/// Returns `true` if `source` changed.
+pub fn add_request_header(
+    source: &mut String,
+    block: &RequestBlock,
+    name: &str,
+    value: &str,
+) -> bool {
+    let Some(edit) = add_request_header_edit(source, block, name, value) else {
+        return false;
+    };
+    edit.apply(source);
     true
+}
+
+/// Compute a [`TextEdit`] removing header `header_index` from a valid request block.
+pub fn remove_request_header_edit(block: &RequestBlock, header_index: usize) -> Option<TextEdit> {
+    let layout = block.layout.as_ref()?;
+    let header = layout.headers.get(header_index)?;
+    Some(TextEdit::new(header.line_bytes.clone(), ""))
 }
 
 /// Remove header `header_index` from a valid request block in place.
@@ -518,56 +645,51 @@ pub fn remove_request_header(
     block: &RequestBlock,
     header_index: usize,
 ) -> bool {
-    let Some(layout) = analyze_block_layout(source, block) else {
+    let Some(edit) = remove_request_header_edit(block, header_index) else {
         return false;
     };
-    let Some(header) = layout.headers.get(header_index) else {
-        return false;
-    };
-    source.replace_range(header.line_bytes.clone(), "");
+    edit.apply(source);
     true
 }
 
-/// Replace, add, or clear the literal request body of a valid request block in place,
-/// preserving headers, comments, line endings, and neighbouring `###` block boundaries.
-/// Returns `true` if `source` changed.
-pub fn set_request_body(source: &mut String, block: &RequestBlock, new_body: &str) -> bool {
-    let Some(layout) = analyze_block_layout(source, block) else {
-        return false;
-    };
+/// Compute a [`TextEdit`] replacing, adding, or clearing the literal request body of a valid
+/// request block in place.
+pub fn set_request_body_edit(
+    source: &str,
+    block: &RequestBlock,
+    new_body: &str,
+) -> Option<TextEdit> {
+    let layout = block.layout.as_ref()?;
     let eol = detect_eol(source);
     let has_following = block.body_bytes.end < source.len();
 
     if new_body.is_empty() {
-        let Some(body_range) = layout.body_bytes else {
-            return false;
-        };
-        if has_following {
-            source.replace_range(body_range, "");
-        } else if let Some(sep_range) = layout.body_separator {
-            source.replace_range(sep_range.start..body_range.end, "");
+        let body_range = layout.body_bytes.as_ref()?;
+        let remove_range = if has_following {
+            body_range.clone()
+        } else if let Some(sep_range) = &layout.body_separator {
+            sep_range.start..body_range.end
         } else {
-            source.replace_range(body_range, "");
-        }
-        return true;
+            body_range.clone()
+        };
+        return Some(TextEdit::new(remove_range, ""));
     }
 
     let needs_trailing_nl = has_following && !new_body.ends_with('\n');
-    if let Some(body_range) = layout.body_bytes {
+    if let Some(body_range) = &layout.body_bytes {
         let mut replacement =
             String::with_capacity(new_body.len() + if needs_trailing_nl { eol.len() } else { 0 });
         replacement.push_str(new_body);
         if needs_trailing_nl {
             replacement.push_str(eol);
         }
-        if source[body_range.clone()] == replacement {
-            return false;
+        if source.get(body_range.clone())? == replacement {
+            return None;
         }
-        source.replace_range(body_range, &replacement);
-        return true;
+        return Some(TextEdit::new(body_range.clone(), replacement));
     }
 
-    if let Some(sep_range) = layout.body_separator {
+    if let Some(sep_range) = &layout.body_separator {
         let needs_sep_nl = !source[..sep_range.end].ends_with('\n');
         let mut insertion = String::with_capacity(
             new_body.len()
@@ -581,8 +703,7 @@ pub fn set_request_body(source: &mut String, block: &RequestBlock, new_body: &st
         if needs_trailing_nl {
             insertion.push_str(eol);
         }
-        source.insert_str(sep_range.end, &insertion);
-        return true;
+        return Some(TextEdit::new(sep_range.end..sep_range.end, insertion));
     }
 
     let offset = block.body_bytes.end;
@@ -596,41 +717,55 @@ pub fn set_request_body(source: &mut String, block: &RequestBlock, new_body: &st
     if needs_trailing_nl {
         insertion.push_str(eol);
     }
-    source.insert_str(offset, &insertion);
+    Some(TextEdit::new(offset..offset, insertion))
+}
+
+/// Replace, add, or clear the literal request body of a valid request block in place,
+/// preserving headers, comments, line endings, and neighbouring `###` block boundaries.
+/// Returns `true` if `source` changed.
+pub fn set_request_body(source: &mut String, block: &RequestBlock, new_body: &str) -> bool {
+    let Some(edit) = set_request_body_edit(source, block, new_body) else {
+        return false;
+    };
+    edit.apply(source);
     true
+}
+
+/// Compute a [`TextEdit`] replacing the leading preamble slice inside `source`.
+pub fn replace_preamble_edit(source: &str, preamble: &Preamble, new_preamble: &str) -> TextEdit {
+    let has_following = preamble.bytes.end < source.len();
+    let needs_trailing_newline =
+        has_following && !new_preamble.is_empty() && !new_preamble.ends_with('\n');
+    if !needs_trailing_newline {
+        return TextEdit::new(preamble.bytes.clone(), new_preamble);
+    }
+    let mut replacement = String::with_capacity(new_preamble.len() + 1);
+    replacement.push_str(new_preamble);
+    replacement.push('\n');
+    TextEdit::new(preamble.bytes.clone(), replacement)
 }
 
 /// Replace the leading preamble slice inside `source`, keeping a following `###`
 /// separator on its own line.
 pub fn replace_preamble(source: &mut String, preamble: &Preamble, new_preamble: &str) {
-    let has_following = preamble.bytes.end < source.len();
-    let needs_trailing_newline =
-        has_following && !new_preamble.is_empty() && !new_preamble.ends_with('\n');
-    if !needs_trailing_newline {
-        source.replace_range(preamble.bytes.clone(), new_preamble);
-        return;
-    }
-    let mut replacement = String::with_capacity(new_preamble.len() + 1);
-    replacement.push_str(new_preamble);
-    replacement.push('\n');
-    source.replace_range(preamble.bytes.clone(), &replacement);
+    replace_preamble_edit(source, preamble, new_preamble).apply(source);
 }
 
-/// Append a new `### <name>` request block at the end of `source` and return its
-/// zero-based block index.
-pub fn append_request(source: &mut String, name: &str) -> usize {
+/// Compute a [`TextEdit`] appending a new `### <name>` starter request block at the end of `source`.
+pub fn append_request_edit(source: &str, name: &str) -> TextEdit {
     let heading = name.trim();
     let heading = if heading.is_empty() {
         "New request"
     } else {
         heading
     };
+    let mut prefix = String::new();
     if !source.is_empty() {
         if !source.ends_with('\n') {
-            source.push('\n');
+            prefix.push('\n');
         }
         if !source.ends_with("\n\n") {
-            source.push('\n');
+            prefix.push('\n');
         }
     }
     let starter_url = if source.contains("{{baseUrl}}") || source.contains("@baseUrl") {
@@ -638,12 +773,26 @@ pub fn append_request(source: &mut String, name: &str) -> usize {
     } else {
         "https://example.com"
     };
-    source.push_str("### ");
-    source.push_str(heading);
-    source.push('\n');
-    source.push_str("GET ");
-    source.push_str(starter_url);
-    source.push('\n');
+    let request = Request {
+        method: "GET".into(),
+        url: starter_url.into(),
+        version: None,
+        headers: Vec::new(),
+        body: None,
+    };
+    let block = request.format_http_block(&HttpBlockFormat {
+        title: Some(heading),
+        eol: "\n",
+        ..HttpBlockFormat::default()
+    });
+    prefix.push_str(&block);
+    TextEdit::new(source.len()..source.len(), prefix)
+}
+
+/// Append a new `### <name>` request block at the end of `source` and return its
+/// zero-based block index.
+pub fn append_request(source: &mut String, name: &str) -> usize {
+    append_request_edit(source, name).apply(source);
     parse_document(source).blocks.len().saturating_sub(1)
 }
 
@@ -765,37 +914,79 @@ fn parse_request_line(parts: &[&str]) -> Result<(String, String, Option<String>)
     Ok((method, parts[1].into(), version))
 }
 
+fn is_commented_query_param(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(after) = trimmed
+        .strip_prefix('#')
+        .or_else(|| trimmed.strip_prefix("//"))
+    else {
+        return false;
+    };
+    after.trim_start().starts_with(['?', '&'])
+}
+
 fn parse_request(
     source: &str,
     lines: &[&str],
     offsets: &[usize],
     range: Range<usize>,
-) -> Result<Request> {
+) -> Result<(Request, BlockLayout)> {
     let Some(first) = range.clone().find(|&i| !is_preamble(lines[i])) else {
         bail!("No request line in this block");
     };
-    let parts: Vec<_> = lines[first].split_whitespace().collect();
+    let mut variable_declarations = Vec::new();
+    for i in range.start..first {
+        if lines[i].trim_start().starts_with('@') {
+            variable_declarations.push(offsets[i]..offsets[i + 1]);
+        }
+    }
+    let first_line_no_nl = lines[first].trim_end_matches(['\r', '\n']);
+    let tokens = token_ranges(first_line_no_nl, offsets[first]);
+    let parts: Vec<&str> = tokens.iter().map(|(_, text)| *text).collect();
     let (method, mut url, version) = parse_request_line(&parts)?;
+    let (method_range, url_range) =
+        if tokens[0].1.starts_with("http://") || tokens[0].1.starts_with("https://") {
+            (None, tokens[0].0.clone())
+        } else {
+            (Some(tokens[0].0.clone()), tokens[1].0.clone())
+        };
+
+    let block_end = offsets[range.end];
+    let mut query_continuations = Vec::new();
+    let mut commented_query_params = Vec::new();
     let mut headers = Vec::new();
+    let mut header_spans = Vec::new();
+    let mut body_separator = None;
+    let mut body_bytes = None;
     let mut body = None;
+
     for i in first + 1..range.end {
+        let line_start = offsets[i];
+        let line_end = offsets[i + 1];
         let line = lines[i].trim_end_matches(['\r', '\n']);
+        let content_end = line_start + line.len();
         if line.trim().is_empty() {
-            let start = offsets[i + 1];
-            let end = offsets[range.end];
-            if start < end {
-                // Body bytes, including whitespace and comment-like content, are literal.
-                body = Some(source[start..end].to_owned());
+            if line_start < line_end {
+                body_separator = Some(line_start..line_end);
+                if line_end < block_end {
+                    body_bytes = Some(line_end..block_end);
+                    // Body bytes, including whitespace and comment-like content, are literal.
+                    body = Some(source[line_end..block_end].to_owned());
+                }
             }
             break;
         }
         if comment(line) {
+            if is_commented_query_param(line) {
+                commented_query_params.push(line_start..line_end);
+            }
             continue;
         }
         // Continuations are checked before the header split so `?a=b:c` is not a header.
         let trimmed = line.trim();
         if trimmed.starts_with(['?', '&']) {
             url.push_str(trimmed);
+            query_continuations.push(line_start..line_end);
             continue;
         }
         let Some((name, value)) = line.split_once(':') else {
@@ -805,14 +996,35 @@ fn parse_request(
             bail!("Empty header name on line {}", i + 1);
         }
         headers.push((name.trim().to_owned(), value.trim().to_owned()));
+        header_spans.push(HeaderSpan {
+            line_bytes: line_start..line_end,
+            content_bytes: line_start..content_end,
+        });
     }
-    Ok(Request {
-        method,
-        url,
-        version,
-        headers,
-        body,
-    })
+
+    let header_insert_offset = body_separator.as_ref().map_or(block_end, |sep| sep.start);
+    let layout = BlockLayout {
+        method_range,
+        url_range,
+        query_continuations,
+        commented_query_params,
+        headers: header_spans,
+        header_insert_offset,
+        body_separator,
+        body_bytes,
+        variable_declarations,
+    };
+
+    Ok((
+        Request {
+            method,
+            url,
+            version,
+            headers,
+            body,
+        },
+        layout,
+    ))
 }
 
 #[cfg(test)]
@@ -1474,5 +1686,69 @@ mod tests {
         let reparsed = parse_document(&trailing_ws);
         let req = reparsed.blocks[0].request.as_ref().unwrap();
         assert_eq!(req.body.as_deref(), Some("{\"a\":1}"));
+    }
+
+    #[test]
+    fn block_layout_records_spans_commented_queries_and_var_declarations() {
+        let source = "### Search\n@limit = 20\nGET https://api.test/items\n  ?q=rust\n  # &limit={{limit}}\nAccept: application/json\n\n{\"ok\":true}\n";
+        let doc = parse_document(source);
+        let block = &doc.blocks[0];
+        let layout = block.layout.as_ref().expect("valid layout");
+        assert_eq!(&source[layout.method_range.clone().unwrap()], "GET");
+        assert_eq!(&source[layout.url_range.clone()], "https://api.test/items");
+        assert_eq!(layout.variable_declarations.len(), 1);
+        assert_eq!(
+            &source[layout.variable_declarations[0].clone()],
+            "@limit = 20\n"
+        );
+        assert_eq!(layout.query_continuations.len(), 1);
+        assert_eq!(
+            &source[layout.query_continuations[0].clone()],
+            "  ?q=rust\n"
+        );
+        assert_eq!(layout.commented_query_params.len(), 1);
+        assert_eq!(
+            &source[layout.commented_query_params[0].clone()],
+            "  # &limit={{limit}}\n"
+        );
+        assert_eq!(layout.headers.len(), 1);
+        assert_eq!(
+            &source[layout.headers[0].content_bytes.clone()],
+            "Accept: application/json"
+        );
+        assert_eq!(
+            &source[layout.body_bytes.clone().unwrap()],
+            "{\"ok\":true}\n"
+        );
+    }
+
+    #[test]
+    fn format_http_block_roundtrips_through_parse_document() {
+        let req = Request {
+            method: "POST".into(),
+            url: "{{baseUrl}}/users".into(),
+            version: Some("HTTP/1.1".into()),
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            body: Some("{\"name\":\"Ada\"}".into()),
+        };
+        let rendered = req.format_http_block(&HttpBlockFormat {
+            title: Some("Create user"),
+            comments: &["Creates a new user".into()],
+            request_id: Some("createUser"),
+            query_lines: &["?dryRun=false".into()],
+            commented_query_lines: &["&verbose=true".into()],
+            eol: "\n",
+        });
+        let doc = parse_document(&rendered);
+        assert_eq!(doc.blocks.len(), 1);
+        let block = &doc.blocks[0];
+        assert_eq!(block.name, "Create user");
+        assert_eq!(block.request_id.as_deref(), Some("createUser"));
+        let parsed = block.request.as_ref().unwrap();
+        assert_eq!(parsed.method, "POST");
+        assert_eq!(parsed.url, "{{baseUrl}}/users?dryRun=false");
+        assert_eq!(parsed.version.as_deref(), Some("HTTP/1.1"));
+        assert_eq!(parsed.headers, req.headers);
+        assert_eq!(parsed.body.as_deref(), Some("{\"name\":\"Ada\"}\n"));
     }
 }

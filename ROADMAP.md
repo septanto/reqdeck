@@ -8,7 +8,7 @@ All work preserves Posterman's core guarantees:
 - Lossless line endings/BOMs and atomic saves
 - Clean `posterman-core` / `posterman-egui` separation
 
-> **Legend:** `- [x]` Implemented · `- [ ]` Planned  
+> **Legend:** `- [x]` Implemented · `- [ ]` Planned
 > Core Milestones 1–7 (syntax-highlighted editor, HTTP execution, layered environments, fuzzy file finder, safe explorer operations, OpenAPI 3.0/3.1 import, and initial Request Cards) are complete and documented in [`README.md`](README.md).
 
 ---

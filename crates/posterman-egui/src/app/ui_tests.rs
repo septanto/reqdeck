@@ -73,8 +73,7 @@ fn type_into_focused_editor(h: &mut Harness<'_, PostermanApp>, text: &str) {
 fn wait_for_import_load(h: &mut Harness<'_, PostermanApp>) {
     for _ in 0..600 {
         if h.state()
-            .import_dialog
-            .as_ref()
+            .import_dialog()
             .is_none_or(|dialog| !dialog.is_loading())
         {
             h.run_steps(2);
@@ -144,7 +143,7 @@ fn ctrl_enter_sends_query_continuations_and_a_bare_url_file() {
     ]);
     let mut h = harness(dir.path());
     click(&mut h, "flow.http");
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     wait_for_response(&mut h);
     let received = continuation_server.received();
     assert_eq!(received.method, "GET");
@@ -155,7 +154,7 @@ fn ctrl_enter_sends_query_continuations_and_a_bare_url_file() {
     );
 
     click(&mut h, "bare.http");
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     wait_for_response(&mut h);
     let received = bare_server.received();
     assert_eq!(received.method, "GET");
@@ -170,7 +169,7 @@ fn unresolved_placeholders_are_never_sent() {
     let mut h = harness(dir.path());
     click(&mut h, "flow.http");
     type_into_focused_editor(&mut h, "GET {{missing}}/users\n");
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(4);
     let state = h.state();
     assert!(state.http_worker.is_none(), "must not spawn a worker");
@@ -198,7 +197,7 @@ fn folders_are_created_renamed_and_deleted_through_context_menus() {
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(4);
-    assert!(h.state().file_dialog.is_none(), "no error after create");
+    assert!(h.state().file_dialog().is_none(), "no error after create");
     assert!(dir.path().join("auth/empty").is_dir());
 
     // Rename it by replacing the selected prefill.
@@ -207,7 +206,7 @@ fn folders_are_created_renamed_and_deleted_through_context_menus() {
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(4);
-    assert!(h.state().file_dialog.is_none(), "no error after rename");
+    assert!(h.state().file_dialog().is_none(), "no error after rename");
     assert!(dir.path().join("auth/moved").is_dir());
     assert!(!dir.path().join("auth/empty").exists());
 
@@ -215,7 +214,7 @@ fn folders_are_created_renamed_and_deleted_through_context_menus() {
     context_menu(&mut h, "moved", "Delete…");
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
-    assert!(h.state().file_dialog.is_some(), "Enter did not confirm");
+    assert!(h.state().file_dialog().is_some(), "Enter did not confirm");
     assert!(dir.path().join("auth/moved").is_dir());
     click(&mut h, "Delete permanently");
     assert!(!dir.path().join("auth/moved").exists());
@@ -248,7 +247,7 @@ fn deleting_a_folder_refused_when_it_changed_since_the_dialog_opened() {
     context_menu(&mut h, "empty", "Delete…");
     write_file(dir.path(), "auth/empty/late.http", "GET /late\n");
     click(&mut h, "Delete permanently");
-    let dialog = h.state().file_dialog.as_ref().expect("dialog stays open");
+    let dialog = h.state().file_dialog().expect("dialog stays open");
     assert!(
         dialog
             .error
@@ -270,7 +269,7 @@ fn rename_dialog_rejects_a_collision_and_keeps_the_dialog_open() {
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
-    let dialog = h.state().file_dialog.as_ref().expect("dialog stays open");
+    let dialog = h.state().file_dialog().expect("dialog stays open");
     assert!(
         dialog
             .error
@@ -296,7 +295,7 @@ fn rename_dialog_rejects_paths_through_a_symlink() {
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
-    let dialog = h.state().file_dialog.as_ref().expect("dialog stays open");
+    let dialog = h.state().file_dialog().expect("dialog stays open");
     let error_message = dialog.error.as_deref().unwrap_or_default();
     assert!(error_message.contains("symlink"), "got {error_message:?}");
     assert!(!outside.path().join("nested").exists());
@@ -311,15 +310,15 @@ fn ctrl_p_opens_a_file_by_fuzzy_query() {
         "POST /login\nAuthorization: Bearer t\n",
     )]);
     let mut h = harness(dir.path());
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::P);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
     h.run_steps(3);
-    assert!(h.state().finder.is_some());
+    assert!(h.state().finder().is_some());
     h.event(egui::Event::Text("login".into()));
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
     let state = h.state();
-    assert!(state.finder.is_none());
+    assert!(state.finder().is_none());
     let buffer = state.workspace.buffer().unwrap();
     assert_eq!(buffer.path, Path::new("auth/nested/login.http"));
     assert_eq!(buffer.text, "POST /login\nAuthorization: Bearer t\n");
@@ -353,7 +352,7 @@ paths:
     let mut h = harness(dir.path());
     click(&mut h, "Main menu");
     click(&mut h, "Import…");
-    assert!(h.state().import_dialog.is_some());
+    assert!(h.state().import_dialog().is_some());
 
     h.event(egui::Event::Text(spec_path.display().to_string()));
     h.run_steps(2);
@@ -361,14 +360,14 @@ paths:
     wait_for_import_load(&mut h);
 
     {
-        let dialog = h.state().import_dialog.as_ref().unwrap();
+        let dialog = h.state().import_dialog().unwrap();
         assert!(dialog.can_import(), "expected valid import plan");
         assert_eq!(dialog.plan().unwrap().endpoint_count, 1);
     }
 
     click(&mut h, "Import");
     let state = h.state();
-    assert!(state.import_dialog.is_none());
+    assert!(state.import_dialog().is_none());
     assert!(
         state.status.contains("Imported 1 endpoint into petstore/"),
         "unexpected status: {}",
@@ -406,14 +405,14 @@ fn import_modal_collision_disables_import_and_escape_cancels() {
     wait_for_import_load(&mut h);
 
     {
-        let dialog = h.state().import_dialog.as_ref().unwrap();
+        let dialog = h.state().import_dialog().unwrap();
         assert!(dialog.has_collisions());
         assert!(!dialog.can_import());
     }
 
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(h.state().import_dialog.is_none());
+    assert!(h.state().import_dialog().is_none());
     assert_eq!(
         fs::read_to_string(dir.path().join("petstore/pets.http")).unwrap(),
         "keep me\n"
@@ -492,8 +491,8 @@ fn card_view_defaults_for_empty_single_multi_and_env_files() {
         .cards
         .file_state(Path::new("single.http"))
         .expect("single.http card state");
-    assert!(single_state.expanded_blocks.contains(&0));
-    assert_eq!(single_state.active_block, Some(0));
+    assert!(single_state.is_block_expanded(0));
+    assert_eq!(single_state.active_block_index(), Some(0));
 
     // Multi-request .http file opens collapsed showing all names and method pills.
     click(&mut h, "multi.http");
@@ -555,7 +554,7 @@ fn card_expand_collapse_send_while_collapsed_and_ctrl_enter() {
         h.state().cards.active_block(Path::new("multi.http")),
         Some(0)
     );
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     wait_for_response(&mut h);
     let received = first_server.received();
     assert_eq!(received.method, "GET");
@@ -639,8 +638,8 @@ fn card_body_and_preamble_edits_autosave_losslessly_and_update_variables() {
     // Returning to api.http remembers which cards were expanded in memory.
     click(&mut h, "api.http");
     let state = h.state().cards.file_state(Path::new("api.http")).unwrap();
-    assert!(state.expanded_blocks.contains(&1));
-    assert!(!state.expanded_blocks.contains(&0));
+    assert!(state.is_block_expanded(1));
+    assert!(!state.is_block_expanded(0));
 }
 
 #[test]
@@ -710,8 +709,7 @@ fn invalid_card_shows_err_badge_and_rename_preserves_card_state() {
             .cards
             .file_state(Path::new("api.http"))
             .unwrap()
-            .expanded_blocks
-            .contains(&1)
+            .is_block_expanded(1)
     );
 
     context_menu(&mut h, "api.http", "Rename…");
@@ -720,14 +718,14 @@ fn invalid_card_shows_err_badge_and_rename_preserves_card_state() {
     h.key_press(egui::Key::Enter);
     h.run_steps(4);
 
-    assert!(h.state().file_dialog.is_none());
+    assert!(h.state().file_dialog().is_none());
     assert!(h.state().cards.file_state(Path::new("api.http")).is_none());
     let renamed_state = h
         .state()
         .cards
         .file_state(Path::new("renamed.http"))
         .expect("renamed.http should inherit card state");
-    assert!(renamed_state.expanded_blocks.contains(&1));
+    assert!(renamed_state.is_block_expanded(1));
 }
 
 fn harness_with_state(
@@ -835,8 +833,8 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
         .file_state(Path::new("auth/login.http"))
         .unwrap();
     assert!(login_state.filter.is_empty());
-    assert_eq!(login_state.active_block, Some(1));
-    assert!(login_state.expanded_blocks.contains(&1));
+    assert_eq!(login_state.active_block_index(), Some(1));
+    assert!(login_state.is_block_expanded(1));
 
     // Unpin both items using the sidebar × buttons; section disappears when empty.
     click_leftmost(&mut h, "×");
@@ -890,7 +888,7 @@ fn jumping_to_pin_in_raw_view_stays_raw_moves_cursor_and_sends_pinned_request() 
     assert_eq!(cursor_line, 3, "cursor should land on ### Target line");
 
     // Ctrl+Enter immediately sends the pinned request ("Target").
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     wait_for_response(&mut h);
     let received = second_server.received();
     assert_eq!(received.method, "POST");
@@ -1056,7 +1054,7 @@ fn named_request_caches_response_for_cross_file_bearer_token_and_clears_via_popo
 
     // Sending users.http before getToken runs fails cleanly before any network call.
     click(&mut h, "users.http");
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(4);
     assert!(
         h.state()
@@ -1070,7 +1068,7 @@ fn named_request_caches_response_for_cross_file_bearer_token_and_clears_via_popo
     // Run get token in auth/login.http -> response is cached in memory.
     click(&mut h, "login.http");
     assert!(h.query_by_label("@getToken").is_some());
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = auth_server.received();
@@ -1080,7 +1078,7 @@ fn named_request_caches_response_for_cross_file_bearer_token_and_clears_via_popo
 
     // Send users.http -> receives Bearer token and response header extracted from getToken.
     click(&mut h, "users.http");
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
     let received = api_server.received();
@@ -1095,7 +1093,7 @@ fn named_request_caches_response_for_cross_file_bearer_token_and_clears_via_popo
     assert!(h.query_by_label("Cached (1)").is_none());
 
     // Sending users.http after clearing fails cleanly again.
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(4);
     assert!(
         h.state()
@@ -1131,7 +1129,7 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
 
     // Error state: error text sits inside the padded response card.
     click(&mut h, "bad.http");
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(4);
     let err_text = h.state().response.error.clone().expect("response error");
     let header_rect = h.get_by_label("RESPONSE").rect();
@@ -1151,7 +1149,7 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
 
     // Response Body & Headers tabs in both Horizontal and Vertical split.
     click(&mut h, "ok.http");
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server.received();
@@ -1439,7 +1437,7 @@ fn card_structured_method_url_headers_and_body_editing_roundtrip_and_send() {
     );
 
     // Send via Ctrl+Enter and verify the server received every structured edit.
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
     let received = server.received();
@@ -1708,7 +1706,7 @@ fn sidebar_toggles_via_ctrl_b_and_toolbar_button() {
     assert!(h.query_by_label("users.http").is_some());
 
     // Ctrl+B collapses the sidebar.
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::B);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
     h.run_steps(3);
     assert!(!h.state().sidebar_open);
     assert!(h.query_by_label("users.http").is_none());
@@ -1729,7 +1727,7 @@ fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
     )]);
     let mut h = harness(dir.path());
     click(&mut h, "profile.http");
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server.received();
@@ -1787,8 +1785,8 @@ fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
     // Escape clears and closes the response filter bar.
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(!h.state().response.filter_open);
-    assert!(h.state().response.filter_query.is_empty());
+    assert!(!h.state().response.body_filter_open);
+    assert!(h.state().response.body_filter_query.is_empty());
 
     // Expand JSON unfolds everything back.
     click(&mut h, "Expand JSON");
@@ -1832,7 +1830,7 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     click(&mut h, "token.http");
     // Use Vertical split so the response panel is narrower and long lines clearly wrap.
     click(&mut h, "Vertical");
-    h.key_press_modifiers(egui::Modifiers::CTRL, egui::Key::Enter);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server.received();
@@ -1959,16 +1957,16 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
     // Open path… modal launches from the Main menu dropdown.
     click(&mut h, "Main menu");
     click(&mut h, "Open path…");
-    assert!(h.state().open_path.is_some());
+    assert!(h.state().has_open_path_modal());
     click(&mut h, "Cancel");
-    assert!(h.state().open_path.is_none());
+    assert!(!h.state().has_open_path_modal());
 
     // Quick-find pill in the toolbar opens the fuzzy file finder.
     click(&mut h, "Find…");
-    assert!(h.state().finder.is_some());
+    assert!(h.state().finder().is_some());
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(h.state().finder.is_none());
+    assert!(h.state().finder().is_none());
 
     // Custom Environment dropdown switches between environments and None.
     assert_eq!(h.state().workspace.selected_environment(), None);
@@ -2026,8 +2024,393 @@ fn escape_closes_explorer_filter_and_open_path_modal() {
     // Pressing Escape closes the Open workspace path modal.
     click(&mut h, "Main menu");
     click(&mut h, "Open path…");
-    assert!(h.state().open_path.is_some());
+    assert!(h.state().has_open_path_modal());
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(h.state().open_path.is_none());
+    assert!(!h.state().has_open_path_modal());
+}
+
+#[test]
+fn card_draft_validation_feedback_survives_blur_and_shifts_on_header_delete() {
+    let dir = workspace(&[(
+        "req.http",
+        "### Fetch\nGET https://api.test/items\nX-First: 1\nX-Second: 2\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "req.http");
+
+    // Helper to list TextInputs sorted top-to-bottom, left-to-right:
+    // [0] filter, [1] URL, [2] X-First, [3] 1, [4] X-Second, [5] 2
+    let sorted_inputs = |h: &Harness<'_, PostermanApp>| -> Vec<egui::Rect> {
+        let mut rects: Vec<_> = h
+            .get_all_by_role(Role::TextInput)
+            .map(|n| n.rect())
+            .collect();
+        rects.sort_by(|a, b| {
+            a.min
+                .y
+                .total_cmp(&b.min.y)
+                .then_with(|| a.min.x.total_cmp(&b.min.x))
+        });
+        rects
+    };
+
+    // 1. Enter a space in URL -> inline validation appears and survives losing focus.
+    let inputs = sorted_inputs(&h);
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(inputs[1].center()));
+    h.get_all_by_role(Role::TextInput)
+        .find(|n| n.rect() == inputs[1])
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    h.event(egui::Event::Text(" bad".into()));
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("URL cannot contain spaces · Esc to revert")
+            .is_some()
+    );
+    // Click filter bar to blur URL -> invalid draft stays visible (not silently reverted!).
+    let inputs = sorted_inputs(&h);
+    h.get_all_by_role(Role::TextInput)
+        .find(|n| n.rect() == inputs[0])
+        .unwrap()
+        .click();
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("URL cannot contain spaces · Esc to revert")
+            .is_some()
+    );
+    // Focus URL and press Escape -> reverts cleanly.
+    let inputs = sorted_inputs(&h);
+    h.get_all_by_role(Role::TextInput)
+        .find(|n| n.rect() == inputs[1])
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("URL cannot contain spaces · Esc to revert")
+            .is_none()
+    );
+
+    // 2. Make second header name invalid (`X-Second:bad`), then delete the FIRST header:
+    // the invalid draft on the second header must shift cleanly to index 0 instead of vanishing.
+    let inputs = sorted_inputs(&h);
+    h.get_all_by_role(Role::TextInput)
+        .find(|n| n.rect() == inputs[4])
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    h.event(egui::Event::Text(":bad".into()));
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("Header name cannot contain ':' · Esc to revert")
+            .is_some()
+    );
+
+    // Click the first header's `×` remove button (topmost `×`).
+    let mut remove_buttons: Vec<_> = h.get_all_by_label("×").collect();
+    remove_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    remove_buttons[0].click();
+    h.run_steps(3);
+    assert!(
+        !h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text
+            .contains("X-First")
+    );
+    assert!(
+        h.query_by_label("Header name cannot contain ':' · Esc to revert")
+            .is_some(),
+        "deleting header 0 should shift and preserve header 1's draft"
+    );
+
+    // 3. Add pending header and type ONLY a value -> warns that a header name is required.
+    click(&mut h, "+ Header");
+    let inputs = sorted_inputs(&h);
+    h.get_all_by_role(Role::TextInput)
+        .find(|n| n.rect() == *inputs.last().unwrap())
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("orphan-value".into()));
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("Enter a header name to save this header")
+            .is_some()
+    );
+}
+
+#[test]
+fn rapid_header_toggle_never_triggers_inline_rename() {
+    let dir = workspace(&[(
+        "multi.http",
+        "### Alpha\nGET https://api.test/a\n\n### Beta\nGET https://api.test/b\n",
+    )]);
+    let root = dir.path().to_path_buf();
+    let mut h = Harness::builder()
+        .with_size([1000.0, 700.0])
+        .with_step_dt(1.0 / 60.0)
+        .with_max_steps(60)
+        .build_eframe(move |cc| {
+            crate::icons::install(&cc.egui_ctx);
+            PostermanApp::new(Some(root))
+        });
+    h.run_steps(3);
+    click(&mut h, "multi.http");
+
+    // Click title "Alpha" to expand, then immediately click far right of the header bar to collapse.
+    let title_rect = h.get_by_label("Alpha").rect();
+    let pin_rect = {
+        let mut pins: Vec<_> = h.get_all_by_label("Pin").collect();
+        pins.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+        pins[0].rect()
+    };
+    let empty_header_spot = egui::pos2(pin_rect.min.x - 24.0, title_rect.center().y);
+
+    h.get_by_label("Alpha").click();
+    h.run_steps(2);
+    assert!(h.query_by_label("HEADERS").is_some());
+
+    // Rapid second click on the header away from the title should collapse, NOT rename!
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(empty_header_spot));
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: empty_header_spot,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(1);
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: empty_header_spot,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(3);
+
+    assert!(h.query_by_label("HEADERS").is_none());
+    assert_eq!(
+        h.query_all_by_role(Role::TextInput).count(),
+        1,
+        "only card filter input should exist; rapid header collapse must not open rename"
+    );
+}
+
+#[test]
+fn pre_send_error_preserves_previous_response_and_rerun_keeps_tab_and_raw() {
+    let server1 = TestServer::start(200, "application/json", r#"{"ok":1}"#).unwrap();
+    let server2 = TestServer::start(200, "application/json", r#"{"ok":2}"#).unwrap();
+    let dir = workspace(&[
+        ("ok1.http", &format!("### Ok1\nGET {}/ok1\n", server1.url)),
+        ("ok2.http", &format!("### Ok2\nGET {}/ok2\n", server2.url)),
+        ("bad.http", "### Bad\nGET {{missing}}/bad\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Send ok1.http, enable Raw body, and switch to Headers tab.
+    click(&mut h, "ok1.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server1.received();
+
+    click(&mut h, "Raw body");
+    assert!(h.state().response.raw);
+    click(&mut h, "Headers");
+    assert_eq!(
+        h.state().response.tab,
+        posterman_core::response::ResponseTab::Headers
+    );
+
+    // Trigger a local pre-send error -> previous response, tab, and raw view remain intact,
+    // and a dismissible error banner is shown above the response.
+    click(&mut h, "bad.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(4);
+    assert!(h.state().response.response.is_some());
+    assert!(h.state().response.error.is_some());
+    assert_eq!(
+        h.state().response.tab,
+        posterman_core::response::ResponseTab::Headers
+    );
+    assert!(h.state().response.raw);
+    assert!(h.query_by_label("content-type").is_some());
+    assert!(h.query_by_label("Dismiss error").is_some());
+
+    click(&mut h, "Dismiss error");
+    assert!(h.state().response.error.is_none());
+
+    // Re-running a valid request preserves Headers tab and Raw body preference!
+    click(&mut h, "ok2.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server2.received();
+    assert_eq!(
+        h.state().response.tab,
+        posterman_core::response::ResponseTab::Headers
+    );
+    assert!(h.state().response.raw);
+}
+
+#[test]
+fn response_body_and_headers_filters_are_independent() {
+    let payload = r#"{"user":"Ada","tag":"egui"}"#;
+    let server = TestServer::start(200, "application/json", payload).unwrap();
+    let dir = workspace(&[("api.http", &format!("### Api\nGET {}/api\n", server.url))]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    // Filter Body by "egui".
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("egui".into()));
+    h.run_steps(3);
+    assert_eq!(h.state().response.body_filter_query, "egui");
+    assert!(h.query_by_label("\"tag\": \"egui\"").is_some());
+    assert!(h.query_by_label("\"user\": \"Ada\",").is_none());
+
+    // Switch to Headers tab: Body filter must NOT apply to headers!
+    click(&mut h, "Headers");
+    assert!(h.state().response.headers_filter_query.is_empty());
+    assert!(h.query_by_label("content-type").is_some());
+    assert!(h.query_by_label("x-test").is_some());
+
+    // Filter Headers by "x-test" -> only x-test shows, while Body filter stays "egui".
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("x-test".into()));
+    h.run_steps(3);
+    assert_eq!(h.state().response.headers_filter_query, "x-test");
+    assert!(h.query_by_label("x-test").is_some());
+    assert!(h.query_by_label("content-type").is_none());
+
+    // Switch back to Body: Body's "egui" filter is still active.
+    click(&mut h, "Body");
+    assert_eq!(h.state().response.body_filter_query, "egui");
+    assert!(h.query_by_label("\"tag\": \"egui\"").is_some());
+    assert!(h.query_by_label("\"user\": \"Ada\",").is_none());
+}
+
+#[test]
+fn persists_ui_preferences_across_restarts() {
+    let dir = workspace(&[("api.http", "### Ping\nGET https://api.test/ping\n")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+
+    {
+        let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
+        click(&mut h, "api.http");
+        // Toggle theme -> Light, split -> Vertical, sidebar -> Hidden, editor mode -> Raw.
+        click(&mut h, "Light");
+        click(&mut h, "Vertical");
+        click(&mut h, "Raw");
+        click(&mut h, "Toggle sidebar");
+        assert!(!h.state().dark);
+        assert_eq!(h.state().split, SplitDirection::Vertical);
+        assert!(!h.state().sidebar_open);
+        assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+    }
+
+    // Restart with the same state.json: all 4 preferences are restored.
+    let h = harness_with_state(Some(dir.path()), Some(&state_path));
+    assert!(!h.state().dark);
+    assert_eq!(h.state().split, SplitDirection::Vertical);
+    assert!(!h.state().sidebar_open);
+    assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+}
+
+#[test]
+fn compact_toolbar_fits_at_720px_and_cached_popover_closes_on_outside_click() {
+    let server = TestServer::start(200, "application/json", r#"{"tok":"1"}"#).unwrap();
+    let dir = workspace(&[
+        (
+            "nested/very-long-workspace-name/auth.http",
+            &format!("### Login\n# @name auth\nGET {}/login\n", server.url),
+        ),
+        (
+            "nested/very-long-workspace-name/env/production-environment.env",
+            "host=example.test\n",
+        ),
+    ]);
+    let root = dir.path().join("nested/very-long-workspace-name");
+    let mut h = Harness::builder()
+        .with_size([720.0, 460.0])
+        .with_max_steps(60)
+        .build_eframe(move |cc| {
+            crate::icons::install(&cc.egui_ctx);
+            PostermanApp::new(Some(root))
+        });
+    h.run_steps(4);
+
+    // Select environment and run named request so Cached (1) appears in the toolbar.
+    click(&mut h, "Environment");
+    click(&mut h, "production-environment");
+    click(&mut h, "auth.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    // Every toolbar control must fit cleanly inside 720px without overlapping.
+    let send_rect = h
+        .get_all_by_label("Send")
+        .map(|n| n.rect())
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("toolbar Send button");
+    let cached_rect = h.get_by_label("Cached (1)").rect();
+    let root_label = h.state().workspace.root().unwrap().display().to_string();
+    let chip_rect = h.get_by_label(&root_label).rect();
+    let theme_rect = h.get_by_label("Light").rect();
+    assert!(
+        cached_rect.max.x < send_rect.min.x
+            && send_rect.max.x < chip_rect.min.x
+            && chip_rect.max.x < theme_rect.min.x
+            && theme_rect.max.x <= 720.0,
+        "compact 720px toolbar must not overflow or overlap: cached={cached_rect:?}, send={send_rect:?}, chip={chip_rect:?}, theme={theme_rect:?}"
+    );
+
+    // Open anchored Cached (1) popover -> verify it sits below Cached (1) button and closes on outside click.
+    click(&mut h, "Cached (1)");
+    let entry_rect = h.get_by_label("auth.http#auth").rect();
+    assert!(
+        entry_rect.min.y >= cached_rect.max.y,
+        "cached popover should anchor below toolbar button: btn={cached_rect:?}, entry={entry_rect:?}"
+    );
+
+    // Click outside the popover (near bottom-right corner) -> popover dismisses!
+    let outside = egui::pos2(700.0, 430.0);
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(outside));
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: outside,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(1);
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: outside,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("auth.http#auth").is_none(),
+        "clicking outside should dismiss the anchored Cached popover"
+    );
 }

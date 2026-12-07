@@ -36,24 +36,10 @@ pub fn slugify(input: &str, fallback: &str) -> String {
     } else {
         trimmed
     };
-    if is_windows_device_name(&slug) {
+    if crate::fs_safe::is_windows_device_name(&slug) {
         slug.push_str("-api");
     }
     slug
-}
-
-fn is_windows_device_name(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-        || ["COM", "LPT"].iter().any(|prefix| {
-            stem.strip_prefix(prefix).is_some_and(|suffix| {
-                suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9')
-            })
-        })
 }
 
 /// Sanitize a parameter name into a valid Posterman variable name (`env::is_valid_name`).
@@ -357,15 +343,13 @@ where
         .or(operation_id)
         .unwrap_or_else(|| context.clone());
 
-    let mut out = String::new();
-    out.push_str(&format!("### {title}\n"));
-
+    let mut comments: Vec<String> = Vec::new();
     if op
         .and_then(|o| o.get("deprecated"))
         .and_then(Value::as_bool)
         == Some(true)
     {
-        out.push_str("# DEPRECATED\n");
+        comments.push("DEPRECATED".into());
     }
 
     if let Some(desc) = op
@@ -375,10 +359,7 @@ where
         .filter(|s| !s.is_empty())
         && summary.as_deref() != Some(desc.as_str())
     {
-        out.push_str(&format!(
-            "# {}\n",
-            truncate_chars(&desc, MAX_DESCRIPTION_CHARS)
-        ));
+        comments.push(truncate_chars(&desc, MAX_DESCRIPTION_CHARS));
     }
 
     // Partition parameters by location.
@@ -436,62 +417,77 @@ where
 
     // Build URL with {{baseUrl}} and {{pathParam}} substitutions.
     let rendered_path = replace_path_templates(&entry.path, &path_param_examples, declare_var);
-    out.push_str(&format!(
-        "{} {{{{baseUrl}}}}{rendered_path}\n",
-        entry.method
-    ));
+    let url = format!("{{{{baseUrl}}}}{rendered_path}");
 
     // Required query parameters (active continuation lines).
-    for (idx, (name, value)) in required_query.iter().enumerate() {
-        let prefix = if idx == 0 { '?' } else { '&' };
-        let name = collapse_whitespace(name);
-        let value = collapse_whitespace(value);
-        out.push_str(&format!("  {prefix}{name}={value}\n"));
-    }
+    let query_lines: Vec<String> = required_query
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, value))| {
+            let prefix = if idx == 0 { '?' } else { '&' };
+            format!(
+                "{prefix}{}={}",
+                collapse_whitespace(name),
+                collapse_whitespace(value)
+            )
+        })
+        .collect();
 
     // Optional query parameters (commented continuation lines).
-    for (idx, (name, value)) in optional_query.iter().enumerate() {
-        let prefix = if required_query.is_empty() && idx == 0 {
-            '?'
-        } else {
-            '&'
-        };
-        let name = collapse_whitespace(name);
-        let value = collapse_whitespace(value);
-        out.push_str(&format!("  # {prefix}{name}={value}\n"));
-    }
+    let commented_query_lines: Vec<String> = optional_query
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, value))| {
+            let prefix = if required_query.is_empty() && idx == 0 {
+                '?'
+            } else {
+                '&'
+            };
+            format!(
+                "{prefix}{}={}",
+                collapse_whitespace(name),
+                collapse_whitespace(value)
+            )
+        })
+        .collect();
 
     // Prepare request body if present.
     let (content_type, body_text) = extract_request_body(op, resolver, &context);
+    if let Some(body) = &body_text
+        && body.contains("{{")
+    {
+        resolver.warn(format!(
+            "Example body in {context} contains '{{{{' which Posterman treats as a variable placeholder"
+        ));
+    }
 
-    // Emit headers.
+    // Collect deduplicated headers.
+    let mut headers: Vec<(String, String)> = Vec::new();
     let mut emitted_headers: HashSet<String> = HashSet::new();
 
     if let Some(accept) = extract_accept_header(op, resolver, &context) {
-        let accept = collapse_whitespace(&accept);
-        out.push_str(&format!("Accept: {accept}\n"));
+        headers.push(("Accept".into(), collapse_whitespace(&accept)));
         emitted_headers.insert("accept".into());
     }
 
     if let Some(ct) = &content_type {
-        let ct = collapse_whitespace(ct);
-        out.push_str(&format!("Content-Type: {ct}\n"));
+        headers.push(("Content-Type".into(), collapse_whitespace(ct)));
         emitted_headers.insert("content-type".into());
     }
 
     match &auth {
         Some(AuthKind::Bearer) => {
-            out.push_str("Authorization: Bearer {{token}}\n");
+            headers.push(("Authorization".into(), "Bearer {{token}}".into()));
             emitted_headers.insert("authorization".into());
         }
         Some(AuthKind::Basic) => {
-            out.push_str("Authorization: Basic {{basicAuth}}\n");
+            headers.push(("Authorization".into(), "Basic {{basicAuth}}".into()));
             emitted_headers.insert("authorization".into());
         }
         Some(AuthKind::ApiKeyHeader(name)) => {
             let name = collapse_whitespace(name);
-            out.push_str(&format!("{name}: {{{{apiKey}}}}\n"));
             emitted_headers.insert(name.to_ascii_lowercase());
+            headers.push((name, "{{apiKey}}".into()));
         }
         Some(AuthKind::ApiKeyCookie(name)) => {
             cookie_params.push((collapse_whitespace(name), "{{apiKey}}".into()));
@@ -506,8 +502,8 @@ where
         if emitted_headers.contains(&lower) {
             continue;
         }
-        out.push_str(&format!("{name}: {value}\n"));
         emitted_headers.insert(lower);
+        headers.push((name, value));
     }
 
     if !cookie_params.is_empty() {
@@ -516,23 +512,24 @@ where
             .map(|(k, v)| format!("{}={}", collapse_whitespace(k), collapse_whitespace(v)))
             .collect::<Vec<_>>()
             .join("; ");
-        out.push_str(&format!("Cookie: {cookie_val}\n"));
+        headers.push(("Cookie".into(), cookie_val));
     }
 
-    if let Some(body) = body_text {
-        if body.contains("{{") {
-            resolver.warn(format!(
-                "Example body in {context} contains '{{{{' which Posterman treats as a variable placeholder"
-            ));
-        }
-        out.push('\n');
-        out.push_str(&body);
-        if !body.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-
-    out
+    let request = crate::parser::Request {
+        method: entry.method.clone(),
+        url,
+        version: None,
+        headers,
+        body: body_text,
+    };
+    request.format_http_block(&crate::parser::HttpBlockFormat {
+        title: Some(&title),
+        comments: &comments,
+        request_id: None,
+        query_lines: &query_lines,
+        commented_query_lines: &commented_query_lines,
+        eol: "\n",
+    })
 }
 
 fn replace_path_templates<F>(

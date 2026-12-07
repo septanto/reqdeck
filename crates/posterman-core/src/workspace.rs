@@ -25,6 +25,42 @@ pub struct PreparedRequest {
     pub selected_environment: Option<PathBuf>,
 }
 
+/// Resolve a request directly from `.http` source text without requiring an [`EditorBuffer`]
+/// or autosave. Shared by GUI request execution and headless/CLI callers.
+pub fn prepare_request_from_source<F>(
+    root: &Path,
+    selected_environment: Option<&Path>,
+    file_path: &Path,
+    source: &str,
+    cached_responses: &ResponseCache,
+    select: F,
+) -> Result<PreparedRequest>
+where
+    F: for<'a> FnOnce(&'a str, &'a [parser::RequestBlock]) -> Result<&'a parser::RequestBlock>,
+{
+    if crate::editor::SyntaxKind::for_path(file_path) != crate::editor::SyntaxKind::Http {
+        bail!("Requests can only be sent from .http files");
+    }
+    let blocks = parser::parse(source);
+    let block = select(source, &blocks)?;
+    let request = block
+        .request
+        .as_ref()
+        .map_err(|error| anyhow::anyhow!("{error}"))?
+        .clone();
+    let variables = env::Variables::load(root, selected_environment, source)?;
+    let resolved =
+        variables.resolve_request_with_responses(request, file_path, cached_responses)?;
+    Ok(PreparedRequest {
+        request: resolved,
+        name: block.name.clone(),
+        request_id: block.request_id.clone(),
+        file_path: file_path.to_path_buf(),
+        workspace_root: root.to_path_buf(),
+        selected_environment: selected_environment.map(Path::to_path_buf),
+    })
+}
+
 #[derive(Default)]
 pub struct Workspace {
     root: Option<PathBuf>,
@@ -270,38 +306,20 @@ impl Workspace {
         F: for<'a> FnOnce(&'a str, &'a [parser::RequestBlock]) -> Result<&'a parser::RequestBlock>,
     {
         let buffer = self.buffer.as_ref().context("Select a .http file first")?;
-        if !buffer
-            .path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("http"))
-        {
+        if buffer.syntax_kind() != crate::editor::SyntaxKind::Http {
             bail!("Requests can only be sent from .http files");
         }
         self.save()?;
         let buffer = self.buffer.as_ref().unwrap();
-        let blocks = parser::parse(&buffer.text);
-        let block = select(&buffer.text, &blocks)?;
-        let request = block
-            .request
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("{error}"))?
-            .clone();
         let root = self.root.as_ref().unwrap();
-        let variables =
-            env::Variables::load(root, self.selected_environment.as_deref(), &buffer.text)?;
-        let resolved = variables.resolve_request_with_responses(
-            request,
+        prepare_request_from_source(
+            root,
+            self.selected_environment.as_deref(),
             &buffer.path,
+            &buffer.text,
             &self.cached_responses,
-        )?;
-        Ok(PreparedRequest {
-            request: resolved,
-            name: block.name.clone(),
-            request_id: block.request_id.clone(),
-            file_path: buffer.path.clone(),
-            workspace_root: root.clone(),
-            selected_environment: self.selected_environment.clone(),
-        })
+            select,
+        )
     }
 
     /// Save before taking a confirmation snapshot; a failed save never opens a

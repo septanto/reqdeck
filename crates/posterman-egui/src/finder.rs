@@ -33,7 +33,6 @@ impl FileFinder {
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<FinderAction> {
-        let p = crate::theme::Palette::of(ctx);
         let initial = self.focus_query;
         let escape =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -45,11 +44,14 @@ impl FileFinder {
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
         let mut action = None;
         let mut cancel_focused = false;
-        let modal = egui::Modal::new(egui::Id::new("file_finder"))
-            .frame(crate::theme::modal_frame(&p))
-            .show(ctx, |ui| {
-                ui.set_width(520.0_f32.min((ctx.content_rect().width() - 40.0).max(200.0)));
-                crate::theme::section(ui, "Find file");
+        let (_, should_close) = crate::theme::show_modal(
+            ctx,
+            "file_finder",
+            520.0,
+            200.0,
+            "Find file",
+            false,
+            |ui, p| {
                 let mut query = self.inner.query().to_owned();
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut query)
@@ -73,9 +75,10 @@ impl FileFinder {
                     ui.colored_label(p.danger, error);
                 }
                 ui.label(
-                    egui::RichText::new(
-                        "Up / Down select · Enter opens · Esc cancels · Ctrl+P toggles",
-                    )
+                    egui::RichText::new(format!(
+                        "Up / Down select · Enter opens · Esc cancels · {} toggles",
+                        crate::theme::shortcut_label("P")
+                    ))
                     .small()
                     .color(p.weak),
                 );
@@ -126,8 +129,9 @@ impl FileFinder {
                 if cancel.clicked() {
                     action = Some(FinderAction::Cancel);
                 }
-            });
-        if escape || modal.should_close() {
+            },
+        );
+        if escape || should_close {
             return Some(FinderAction::Cancel);
         }
         if enter {

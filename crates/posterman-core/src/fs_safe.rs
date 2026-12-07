@@ -1,0 +1,254 @@
+use anyhow::{Context, Result, bail};
+use std::{
+    ffi::OsStr,
+    fs,
+    io::{Read, Write},
+    path::{Component, Path, PathBuf},
+};
+
+/// Maximum size for editable text files, environment files, and OpenAPI specs (8 MiB).
+pub const MAX_TEXT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Returns `true` if `name` matches a Windows reserved device name (e.g. `CON`, `NUL`, `COM1`, `LPT9`),
+/// ignoring any extension after the first `.`.
+pub fn is_windows_device_name(name: &str) -> bool {
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_uppercase();
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|prefix| {
+            stem.strip_prefix(prefix).is_some_and(|suffix| {
+                suffix.len() == 1 && matches!(suffix.as_bytes()[0], b'1'..=b'9')
+            })
+        })
+}
+
+/// Reject workspace roots that point inside `.git` or `.posterman` internals.
+pub fn check_root_safe(root: &Path) -> Result<()> {
+    if root.components().any(|part| {
+        matches!(part, Component::Normal(name)
+            if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".posterman"))
+    }) {
+        bail!("Git internals and .posterman cache cannot be modified");
+    }
+    Ok(())
+}
+
+/// Validate a single workspace-relative path component for portability and safety.
+pub fn check_component_name(name: &OsStr) -> Result<()> {
+    let name_text = name.to_string_lossy();
+    if name_text.eq_ignore_ascii_case(".git") || name_text.eq_ignore_ascii_case(".posterman") {
+        bail!("Git internals and .posterman cache cannot be modified");
+    }
+    if is_windows_device_name(&name_text)
+        || name_text.ends_with(['.', ' '])
+        || name_text.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
+        })
+    {
+        bail!(
+            "File names must be portable: no control characters, Windows device names, reserved punctuation, or trailing dots/spaces"
+        );
+    }
+    Ok(())
+}
+
+/// Extract validated normal components from a non-empty workspace-relative path.
+pub fn normal_components(relative: &Path) -> Result<Vec<&OsStr>> {
+    if relative.as_os_str().is_empty() || relative.is_absolute() {
+        bail!("Enter a workspace-relative file path");
+    }
+    let mut names = Vec::new();
+    for part in relative.components() {
+        let Component::Normal(name) = part else {
+            bail!("File paths cannot contain parent traversal or absolute prefixes");
+        };
+        check_component_name(name)?;
+        names.push(name);
+    }
+    if names.is_empty() {
+        bail!("Enter a workspace-relative file path");
+    }
+    Ok(names)
+}
+
+/// Resolve an existing file inside `root` by verifying `relative` has only normal components
+/// and canonicalizes within `root`.
+pub fn resolve_existing_in_workspace(root: &Path, relative: &Path) -> Result<PathBuf> {
+    if relative.is_absolute()
+        || relative
+            .components()
+            .any(|part| !matches!(part, Component::Normal(_)))
+    {
+        bail!("Invalid workspace-relative path");
+    }
+    let canonical_root = root
+        .canonicalize()
+        .context("Workspace folder is no longer available")?;
+    let path = root
+        .join(relative)
+        .canonicalize()
+        .with_context(|| format!("Could not open {}", relative.display()))?;
+    if !path.starts_with(&canonical_root) {
+        bail!("{} is outside the workspace", relative.display());
+    }
+    Ok(path)
+}
+
+/// Read up to `max_bytes` from a regular file as UTF-8 text.
+pub fn read_utf8_bounded(
+    path: &Path,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<String> {
+    let metadata = fs::metadata(path).with_context(|| format!("Could not read {display_name}"))?;
+    if !metadata.is_file() {
+        bail!("{display_name} is not a regular file");
+    }
+    if metadata.len() > max_bytes {
+        bail!("{display_name} exceeds the {limit_desc}");
+    }
+    let file = fs::File::open(path).with_context(|| format!("Could not open {display_name}"))?;
+    let mut source = String::new();
+    file.take(max_bytes + 1)
+        .read_to_string(&mut source)
+        .with_context(|| format!("{display_name} must be UTF-8 text"))?;
+    if source.len() as u64 > max_bytes {
+        bail!("{display_name} exceeds the {limit_desc}");
+    }
+    Ok(source)
+}
+
+/// Read up to `max_bytes` raw bytes from a regular file.
+pub fn read_bytes_bounded(
+    path: &Path,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<Vec<u8>> {
+    let metadata = fs::metadata(path).with_context(|| format!("Could not read {display_name}"))?;
+    if !metadata.is_file() || metadata.len() > max_bytes {
+        bail!("{display_name} exceeds the {limit_desc}");
+    }
+    let file = fs::File::open(path).with_context(|| format!("Could not open {display_name}"))?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Could not read {display_name}"))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("{display_name} exceeds the {limit_desc}");
+    }
+    Ok(bytes)
+}
+
+/// Atomically replace `path` using a sibling `NamedTempFile`, optionally preserving existing
+/// file permissions. Syncs file contents before persisting so interrupted writes never truncate.
+pub fn write_atomic(path: &Path, bytes: &[u8], preserve_permissions: bool) -> Result<()> {
+    let parent = path.parent().context("Path has no parent directory")?;
+    let mut temp =
+        tempfile::NamedTempFile::new_in(parent).context("Could not create temporary file")?;
+    if preserve_permissions {
+        temp.as_file()
+            .set_permissions(fs::metadata(path)?.permissions())?;
+    }
+    temp.write_all(bytes).context("Could not write file")?;
+    temp.as_file().sync_all().context("Could not sync file")?;
+    temp.persist(path)
+        .map_err(|error| error.error)
+        .context("Could not replace file")?;
+    Ok(())
+}
+
+/// Format a path using forward slashes (`/`), suitable for display and cross-platform keys.
+pub fn format_posix_path(path: &Path) -> String {
+    path.components()
+        .map(|component| component.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Encode a strict workspace-relative path (normal UTF-8 components only) with `/` separators.
+pub fn encode_posix_relative(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::Normal(name) => parts.push(name.to_str()?.to_owned()),
+            _ => return None,
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+/// Decode a persisted POSIX/portable relative path, rejecting empty, absolute, drive-prefixed,
+/// NUL-containing, or parent-traversal paths.
+pub fn decode_posix_relative(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.contains('\0') {
+        return None;
+    }
+    if raw.starts_with('/') || raw.starts_with('\\') || raw.contains(':') {
+        return None;
+    }
+    let mut path = PathBuf::new();
+    for segment in raw.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        path.push(segment);
+    }
+    if path.as_os_str().is_empty() {
+        None
+    } else {
+        Some(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn windows_device_names_detected_case_insensitively() {
+        for name in [
+            "CON", "con.http", "NUL", "aux.env", "COM1", "com9.txt", "LPT1", "lpt9",
+        ] {
+            assert!(is_windows_device_name(name), "expected device name: {name}");
+        }
+        for name in ["console.http", "COM0", "COM10", "LPT0", "users.http"] {
+            assert!(
+                !is_windows_device_name(name),
+                "unexpected device name: {name}"
+            );
+        }
+    }
+
+    #[test]
+    fn posix_relative_roundtrip_and_sanitization() {
+        assert_eq!(
+            encode_posix_relative(Path::new("auth/login.http")).as_deref(),
+            Some("auth/login.http")
+        );
+        assert_eq!(
+            decode_posix_relative("auth/login.http"),
+            Some(PathBuf::from("auth/login.http"))
+        );
+        for bad in [
+            "",
+            "/",
+            "/etc/passwd",
+            "C:/win",
+            "../up",
+            "a/../b",
+            "a//b",
+            "a\0b",
+        ] {
+            assert_eq!(decode_posix_relative(bad), None, "should reject {bad:?}");
+        }
+    }
+}

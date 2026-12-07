@@ -67,7 +67,7 @@ impl JsonNode {
         matches!(self.kind, JsonNodeKind::Object { .. })
     }
 
-    pub fn child_count(&self) -> usize {
+    fn child_count(&self) -> usize {
         match &self.kind {
             JsonNodeKind::Object { children } | JsonNodeKind::Array { children } => children.len(),
             _ => 0,
@@ -821,19 +821,6 @@ fn is_bare_json_path_key(key: &str) -> bool {
             .any(|b| matches!(b, b'.' | b'[' | b']' | b'"' | b'\'') || b.is_ascii_whitespace())
 }
 
-/// Format a byte length into a concise human-readable label (e.g. `512 B`, `1.4 KB`, `2.30 MB`).
-pub fn format_bytes(bytes: usize) -> String {
-    const KB: f64 = 1024.0;
-    const MB: f64 = 1024.0 * 1024.0;
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if (bytes as f64) < MB {
-        format!("{:.1} KB", bytes as f64 / KB)
-    } else {
-        format!("{:.2} MB", bytes as f64 / MB)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -982,14 +969,6 @@ mod tests {
         let copied_users = tree.copy_value(users_row.node_id);
         assert!(copied_users.starts_with("[\n  {\n"));
         assert!(copied_users.contains("\"access_token\": \"tok-123\""));
-    }
-
-    #[test]
-    fn formats_byte_sizes_concisely() {
-        assert_eq!(format_bytes(0), "0 B");
-        assert_eq!(format_bytes(512), "512 B");
-        assert_eq!(format_bytes(1536), "1.5 KB");
-        assert_eq!(format_bytes(2 * 1024 * 1024), "2.00 MB");
     }
 
     #[test]

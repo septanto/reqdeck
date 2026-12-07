@@ -9,31 +9,48 @@ pub enum FinderAction {
     Cancel,
 }
 
-pub struct FileFinder {
+/// An item searchable by [`Finder`]. Implement this trait for workspace files,
+/// `###` requests, or any other fuzzy-searchable entry.
+pub trait SearchableItem {
+    /// Normalized string matched against the user's fuzzy query.
+    fn search_text(&self) -> String;
+
+    /// Tie-breaker ordering when fuzzy scores are equal (and default ordering for empty queries).
+    fn cmp_tiebreak(&self, other: &Self) -> std::cmp::Ordering;
+}
+
+impl SearchableItem for PathBuf {
+    fn search_text(&self) -> String {
+        self.to_string_lossy().replace('\\', "/")
+    }
+
+    fn cmp_tiebreak(&self, other: &Self) -> std::cmp::Ordering {
+        self.cmp(other)
+    }
+}
+
+/// Generic fuzzy finder over any [`SearchableItem`] collection.
+pub struct Finder<T: SearchableItem> {
     query: String,
     last_normalized_query: String,
     matcher: SkimMatcherV2,
-    paths: Vec<PathBuf>,
-    normalized_paths: Vec<String>,
+    items: Vec<T>,
+    normalized_texts: Vec<String>,
     matches: Vec<(i64, usize)>,
     selected: usize,
     pub error: Option<String>,
 }
 
-impl FileFinder {
-    pub fn new(mut paths: Vec<PathBuf>) -> Self {
-        paths.sort();
-        paths.dedup();
-        let normalized_paths = paths
-            .iter()
-            .map(|path| path.to_string_lossy().replace('\\', "/"))
-            .collect();
+impl<T: SearchableItem> Finder<T> {
+    pub fn from_items(mut items: Vec<T>) -> Self {
+        items.sort_by(SearchableItem::cmp_tiebreak);
+        let normalized_texts = items.iter().map(SearchableItem::search_text).collect();
         let mut finder = Self {
             query: String::new(),
             last_normalized_query: String::new(),
             matcher: SkimMatcherV2::default().ignore_case(),
-            paths,
-            normalized_paths,
+            items,
+            normalized_texts,
             matches: Vec::new(),
             selected: 0,
             error: None,
@@ -46,16 +63,16 @@ impl FileFinder {
         self.matches.clear();
         if query.is_empty() {
             self.matches
-                .extend((0..self.paths.len().min(MAX_RESULTS)).map(|index| (0, index)));
+                .extend((0..self.items.len().min(MAX_RESULTS)).map(|index| (0, index)));
         } else {
-            for (index, normalized) in self.normalized_paths.iter().enumerate() {
+            for (index, normalized) in self.normalized_texts.iter().enumerate() {
                 if let Some(score) = self.matcher.fuzzy_match(normalized, query) {
                     self.matches.push((score, index));
                 }
             }
             self.matches.sort_by(|a, b| {
                 b.0.cmp(&a.0)
-                    .then_with(|| self.paths[a.1].cmp(&self.paths[b.1]))
+                    .then_with(|| self.items[a.1].cmp_tiebreak(&self.items[b.1]))
             });
             self.matches.truncate(MAX_RESULTS);
         }
@@ -79,24 +96,22 @@ impl FileFinder {
         }
     }
 
-    pub fn paths(&self) -> &[PathBuf] {
-        &self.paths
+    pub fn items(&self) -> &[T] {
+        &self.items
     }
 
-    pub fn matched_paths(&self) -> impl ExactSizeIterator<Item = &Path> {
-        self.matches
-            .iter()
-            .map(|&(_, index)| self.paths[index].as_path())
+    pub fn matched_items(&self) -> impl ExactSizeIterator<Item = &T> {
+        self.matches.iter().map(|&(_, index)| &self.items[index])
     }
 
     pub fn selected_index(&self) -> usize {
         self.selected
     }
 
-    pub fn selected_path(&self) -> Option<&Path> {
+    pub fn selected_item(&self) -> Option<&T> {
         self.matches
             .get(self.selected)
-            .map(|&(_, index)| self.paths[index].as_path())
+            .map(|&(_, index)| &self.items[index])
     }
 
     pub fn move_selection(&mut self, delta: isize) {
@@ -104,6 +119,28 @@ impl FileFinder {
             .selected
             .saturating_add_signed(delta)
             .min(self.matches.len().saturating_sub(1));
+    }
+}
+
+pub type FileFinder = Finder<PathBuf>;
+
+impl FileFinder {
+    pub fn new(mut paths: Vec<PathBuf>) -> Self {
+        paths.sort();
+        paths.dedup();
+        Self::from_items(paths)
+    }
+
+    pub fn paths(&self) -> &[PathBuf] {
+        self.items()
+    }
+
+    pub fn matched_paths(&self) -> impl ExactSizeIterator<Item = &Path> {
+        self.matched_items().map(PathBuf::as_path)
+    }
+
+    pub fn selected_path(&self) -> Option<&Path> {
+        self.selected_item().map(PathBuf::as_path)
     }
 }
 
@@ -124,7 +161,7 @@ mod tests {
         let finder = finder();
         assert_eq!(finder.matches.len(), 3);
         assert_eq!(finder.selected_path(), Some(Path::new("auth/login.http")));
-        assert!(finder.paths.iter().all(|path| !path.is_absolute()));
+        assert!(finder.paths().iter().all(|path| !path.is_absolute()));
     }
 
     #[test]
@@ -189,5 +226,36 @@ mod tests {
         let picked = finder.selected_path().unwrap().to_path_buf();
         finder.set_query("  http  ".into());
         assert_eq!(finder.selected_path(), Some(picked.as_path()));
+    }
+
+    #[test]
+    fn generic_finder_supports_custom_searchable_items() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct RequestItem {
+            file: String,
+            name: String,
+        }
+        impl SearchableItem for RequestItem {
+            fn search_text(&self) -> String {
+                format!("{} {}", self.file, self.name)
+            }
+            fn cmp_tiebreak(&self, other: &Self) -> std::cmp::Ordering {
+                self.file
+                    .cmp(&other.file)
+                    .then_with(|| self.name.cmp(&other.name))
+            }
+        }
+        let mut finder = Finder::from_items(vec![
+            RequestItem {
+                file: "users.http".into(),
+                name: "List users".into(),
+            },
+            RequestItem {
+                file: "auth.http".into(),
+                name: "Login".into(),
+            },
+        ]);
+        finder.set_query("login".into());
+        assert_eq!(finder.selected_item().unwrap().name, "Login");
     }
 }

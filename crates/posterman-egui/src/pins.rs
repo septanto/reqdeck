@@ -41,6 +41,13 @@ pub fn show(
             p.tint(p.text, if p.dark { 14 } else { 10 }),
         );
     }
+    theme::paint_focus_ring(
+        ui.painter(),
+        header_rect,
+        egui::CornerRadius::same(5),
+        &header_resp,
+        &p,
+    );
 
     let chevron = if is_open {
         icons::CHEVRON_DOWN
@@ -98,123 +105,110 @@ pub fn show(
                         _ => format!("{} · {}", pin.path.display(), pin.name),
                     };
 
-                    let row_frame = egui::Frame::new()
-                        .inner_margin(egui::Margin {
-                            left: 7,
-                            right: 5,
-                            top: 3,
-                            bottom: 3,
-                        })
-                        .begin(ui);
                     let bg_idx = ui.painter().add(egui::Shape::Noop);
-                    let mut row_ui = row_frame;
                     let mut jumped = false;
 
-                    row_ui.content_ui.push_id(("pin_row", index), |ui| {
-                        ui.horizontal(|ui| {
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let unpin_resp = ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("×").small().color(p.weak),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("Unpin request");
-                                    if unpin_resp.clicked() {
-                                        action = Some(PinSidebarAction::Unpin(index));
-                                    }
-
-                                    ui.with_layout(
-                                        egui::Layout::left_to_right(egui::Align::Center),
-                                        |ui| {
-                                            let badge = theme::compact_method_pill(
-                                                ui,
-                                                pin.method.as_deref(),
-                                                &p,
-                                            )
-                                            .on_hover_text(&tooltip);
-                                            if badge.clicked() {
-                                                jumped = true;
-                                            }
-                                            attach_context_menu(&badge, index, count, &mut action);
-
-                                            let name_text = if is_active {
-                                                egui::RichText::new(&pin.name)
-                                                    .strong()
-                                                    .color(p.text)
-                                            } else {
-                                                egui::RichText::new(&pin.name).color(p.text)
-                                            };
-                                            let label = ui
-                                                .add(
-                                                    egui::Label::new(name_text)
-                                                        .truncate()
-                                                        .sense(egui::Sense::click()),
-                                                )
-                                                .on_hover_text(&tooltip);
-                                            if label.clicked() {
-                                                jumped = true;
-                                            }
-                                            attach_context_menu(&label, index, count, &mut action);
-
-                                            let remaining = ui.available_width().max(0.0);
-                                            if remaining > 0.0 {
-                                                let filler = ui
-                                                    .allocate_response(
-                                                        egui::vec2(
-                                                            remaining,
-                                                            ui.spacing().interact_size.y,
-                                                        ),
-                                                        egui::Sense::click(),
+                    let row_scope = ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id_salt(("pin_row", index))
+                            .sense(egui::Sense::click()),
+                        |ui| {
+                            egui::Frame::new()
+                                .inner_margin(egui::Margin {
+                                    left: 7,
+                                    right: 5,
+                                    top: 3,
+                                    bottom: 3,
+                                })
+                                .show(ui, |ui| {
+                                    ui.set_min_width((ui.available_width() - 12.0).max(1.0));
+                                    ui.horizontal(|ui| {
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                let unpin_resp = ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new("×")
+                                                                .small()
+                                                                .color(p.weak),
+                                                        )
+                                                        .frame(false),
                                                     )
-                                                    .on_hover_text(&tooltip);
-                                                if filler.clicked() {
-                                                    jumped = true;
+                                                    .on_hover_text("Unpin request");
+                                                if unpin_resp.clicked() {
+                                                    action = Some(PinSidebarAction::Unpin(index));
                                                 }
-                                                attach_context_menu(
-                                                    &filler,
-                                                    index,
-                                                    count,
-                                                    &mut action,
-                                                );
-                                            }
-                                        },
-                                    );
-                                },
-                            );
-                        });
-                        if jumped && action.is_none() {
-                            action = Some(PinSidebarAction::Jump(index));
-                        }
-                    });
 
-                    let row_resp = row_ui.end(ui);
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        let badge = theme::compact_method_pill(
+                                                            ui,
+                                                            pin.method.as_deref(),
+                                                            &p,
+                                                        )
+                                                        .on_hover_text(&tooltip);
+                                                        if badge.clicked() {
+                                                            jumped = true;
+                                                        }
+                                                        attach_context_menu(
+                                                            &badge,
+                                                            index,
+                                                            count,
+                                                            &mut action,
+                                                        );
+
+                                                        let name_text = if is_active {
+                                                            egui::RichText::new(&pin.name)
+                                                                .strong()
+                                                                .color(p.text)
+                                                        } else {
+                                                            egui::RichText::new(&pin.name)
+                                                                .color(p.text)
+                                                        };
+                                                        ui.add(
+                                                            egui::Label::new(name_text)
+                                                                .selectable(false)
+                                                                .truncate(),
+                                                        )
+                                                        .on_hover_text(&tooltip);
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    });
+                                });
+                        },
+                    );
+
+                    let row_resp = row_scope.response.on_hover_text(&tooltip);
+                    if row_resp.clicked() {
+                        jumped = true;
+                    }
+                    attach_context_menu(&row_resp, index, count, &mut action);
+                    if jumped && action.is_none() {
+                        action = Some(PinSidebarAction::Jump(index));
+                    }
+
                     let row_rect = row_resp.rect;
-                    let row_hovered = ui.rect_contains_pointer(row_rect);
-                    let bg = if is_active {
-                        p.tint(p.accent, if p.dark { 34 } else { 22 })
-                    } else if row_hovered {
-                        p.tint(p.text, if p.dark { 14 } else { 10 })
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    };
-                    if bg != egui::Color32::TRANSPARENT {
-                        ui.painter().set(
-                            bg_idx,
-                            egui::Shape::rect_filled(row_rect, egui::CornerRadius::same(6), bg),
-                        );
-                    }
-                    if is_active {
-                        let bar = egui::Rect::from_min_max(
-                            egui::pos2(row_rect.left() + 1.0, row_rect.top() + 4.0),
-                            egui::pos2(row_rect.left() + 3.5, row_rect.bottom() - 4.0),
-                        );
-                        ui.painter()
-                            .rect_filled(bar, egui::CornerRadius::same(2), p.accent);
-                    }
+                    theme::paint_sidebar_row_bg_at(
+                        ui.painter(),
+                        bg_idx,
+                        row_rect,
+                        is_active,
+                        row_resp.hovered(),
+                        &p,
+                    );
+                    theme::paint_focus_ring(
+                        ui.painter(),
+                        row_rect,
+                        egui::CornerRadius::same(6),
+                        &row_resp,
+                        &p,
+                    );
                 }
             });
     }

@@ -1,8 +1,9 @@
+use crate::fs_safe;
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
-use std::{borrow::Cow, collections::HashSet, fs::File, io::Read, path::Path};
+use std::{borrow::Cow, collections::HashSet, path::Path};
 
-pub const MAX_SPEC_BYTES: u64 = 8 * 1024 * 1024;
+pub const MAX_SPEC_BYTES: u64 = fs_safe::MAX_TEXT_FILE_BYTES;
 pub const MAX_REF_DEPTH: usize = 32;
 
 /// A validated OpenAPI 3.0 / 3.1 specification loaded into memory.
@@ -17,28 +18,12 @@ pub struct OpenApiSpec {
 
 /// Load and validate an OpenAPI 3.0 / 3.1 file (JSON or YAML) from disk.
 pub fn load_spec(path: &Path) -> Result<OpenApiSpec> {
-    let metadata =
-        std::fs::metadata(path).with_context(|| format!("Could not read {}", path.display()))?;
-    if !metadata.is_file() {
-        bail!("{} is not a regular file", path.display());
-    }
-    if metadata.len() > MAX_SPEC_BYTES {
-        bail!(
-            "{} exceeds the 8 MiB OpenAPI specification limit",
-            path.display()
-        );
-    }
-    let file = File::open(path).with_context(|| format!("Could not open {}", path.display()))?;
-    let mut source = String::new();
-    file.take(MAX_SPEC_BYTES + 1)
-        .read_to_string(&mut source)
-        .with_context(|| format!("{} must be UTF-8 text", path.display()))?;
-    if source.len() as u64 > MAX_SPEC_BYTES {
-        bail!(
-            "{} exceeds the 8 MiB OpenAPI specification limit",
-            path.display()
-        );
-    }
+    let source = fs_safe::read_utf8_bounded(
+        path,
+        MAX_SPEC_BYTES,
+        &path.display().to_string(),
+        "8 MiB OpenAPI specification limit",
+    )?;
     let is_json = path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
@@ -153,19 +138,6 @@ impl<'a> Resolver<'a> {
     {
         let mut visited = Vec::new();
         self.resolve_inner(value, &mut visited, context)
-    }
-
-    /// Resolve a `$ref` while sharing an external `visited` stack (used by schema synthesis).
-    pub fn resolve_with_stack<'b>(
-        &mut self,
-        value: &'b Value,
-        visited: &mut Vec<String>,
-        context: &str,
-    ) -> Cow<'b, Value>
-    where
-        'a: 'b,
-    {
-        self.resolve_inner(value, visited, context)
     }
 
     fn resolve_inner<'b>(
@@ -325,7 +297,7 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let big = dir.path().join("big.json");
-        let file = File::create(&big).unwrap();
+        let file = std::fs::File::create(&big).unwrap();
         file.set_len(MAX_SPEC_BYTES + 1).unwrap();
         let err = load_spec(&big).unwrap_err();
         assert!(format!("{err:#}").contains("8 MiB"));
