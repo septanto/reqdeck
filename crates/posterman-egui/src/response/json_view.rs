@@ -686,14 +686,17 @@ fn show_json_row(
                     ),
                 )
             };
-            let len = prefix_galley.text().chars().count() + 1 + close_galley.text().chars().count();
+            let len =
+                prefix_galley.text().chars().count() + 1 + close_galley.text().chars().count();
             (p_pos, c_pos, egui::Pos2::ZERO, len)
         }
     };
 
     let ccursor_at = |pos: egui::Pos2| -> usize {
         match &pre_laid {
-            PreLaidRow::Simple { galley } => usize::from(galley.cursor_from_pos(pos - simple_pos).index),
+            PreLaidRow::Simple { galley } => {
+                usize::from(galley.cursor_from_pos(pos - simple_pos).index)
+            }
             PreLaidRow::Collapsed {
                 prefix_galley,
                 close_galley,
@@ -703,7 +706,9 @@ fn show_json_row(
                 if pos.x < close_pos.x && pos.y <= prefix_pos.y + prefix_galley.size().y + 2.0 {
                     usize::from(prefix_galley.cursor_from_pos(pos - prefix_pos).index)
                 } else {
-                    prefix_len + 1 + usize::from(close_galley.cursor_from_pos(pos - close_pos).index)
+                    prefix_len
+                        + 1
+                        + usize::from(close_galley.cursor_from_pos(pos - close_pos).index)
                 }
             }
         }
@@ -1196,8 +1201,10 @@ mod tests {
 
     #[test]
     fn extract_selected_text_handles_single_and_multi_line_with_indentation() {
-        let tree = JsonTree::parse("{\n  \"user\": {\n    \"name\": \"Ada\",\n    \"role\": \"admin\"\n  }\n}")
-            .unwrap();
+        let tree = JsonTree::parse(
+            "{\n  \"user\": {\n    \"name\": \"Ada\",\n    \"role\": \"admin\"\n  }\n}",
+        )
+        .unwrap();
         let rows = tree.visible_rows(&Default::default(), "");
 
         // Single-line substring: no indentation prefix added.

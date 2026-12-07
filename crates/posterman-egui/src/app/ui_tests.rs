@@ -2465,10 +2465,15 @@ fn response_pretty_mode_allows_selecting_and_copying_text() {
     // Pressing Copy copies the selected text.
     h.input_mut().events.push(egui::Event::Copy);
     h.run_steps(1);
-    let copied_text = h.output().platform_output.commands.iter().find_map(|cmd| match cmd {
-        egui::OutputCommand::CopyText(t) => Some(t.clone()),
-        _ => None,
-    });
+    let copied_text = h
+        .output()
+        .platform_output
+        .commands
+        .iter()
+        .find_map(|cmd| match cmd {
+            egui::OutputCommand::CopyText(t) => Some(t.clone()),
+            _ => None,
+        });
     assert!(
         copied_text.as_deref().is_some_and(|t| {
             t.contains("\"user\": {")
