@@ -1,9 +1,3 @@
-//! Session-scoped cache of response panel states, keyed by request identity.
-//!
-//! Nothing here is ever written to disk: the cache lives in [`super::PostermanApp`] and
-//! disappears when the process exits, and it is cleared whenever the workspace or the
-//! selected environment changes.
-
 use crate::cards::BlockId;
 use posterman_core::{
     parser::RequestBlock,
@@ -33,8 +27,6 @@ pub(super) struct ResponseKey {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RequestIdentity {
     pub key: ResponseKey,
-    /// Cheap fingerprint of the request (`METHOD URL`) so a cached response is never
-    /// shown for a block that has since been edited or shifted to another position.
     pub signature: String,
 }
 
@@ -238,7 +230,6 @@ mod tests {
         assert!(cache.is_empty());
 
         cache.insert(identity("a.http", "one", "GET /a"), state("first"));
-        // The block was edited since the response arrived.
         assert!(cache.take(&identity("a.http", "one", "GET /b")).is_none());
         assert!(cache.is_empty());
     }

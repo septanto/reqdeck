@@ -59,12 +59,8 @@ struct InFlightRequest {
     file_path: PathBuf,
     request_id: Option<String>,
     origin: String,
-    /// Request the response belongs to; `None` when no request block could be resolved.
     identity: Option<RequestIdentity>,
-    /// Bumped whenever the panel context is reset (workspace/environment switch) so a
-    /// response that belongs to the previous context is discarded instead of shown.
     generation: u64,
-    /// Set when the request's file was deleted while the request was in flight.
     discarded: bool,
 }
 
@@ -85,9 +81,7 @@ pub struct PostermanApp {
     http_worker: Option<InFlightRequest>,
     sending_block: Option<(PathBuf, usize)>,
     response: ResponseView,
-    /// Request the response panel currently shows; the panel follows the active request.
     response_identity: Option<RequestIdentity>,
-    /// Session-only cache of panel states per request. Never persisted to disk.
     panel_cache: PanelResponseCache,
     panel_generation: u64,
     dark: bool,
