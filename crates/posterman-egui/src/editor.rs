@@ -1,7 +1,7 @@
 use eframe::egui::{self, FontId};
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
-    highlight::{ResponseHighlightContext, TokenKind},
+    highlight::{ResponseHighlightContext, Span, TokenKind},
 };
 use std::{collections::BTreeSet, ops::Range, path::PathBuf, sync::Arc};
 
@@ -82,6 +82,9 @@ impl Default for SliceSyntax {
 #[derive(Default)]
 pub struct HighlightCache {
     galley: Option<Arc<egui::Galley>>,
+    /// Retained token spans matching the cached galley, enabling hover hit-testing
+    /// (e.g. variable provenance tooltips) without re-lexing the buffer.
+    spans: Vec<Span>,
     font: Option<FontId>,
     pixels_per_point_bits: u32,
     dark: bool,
@@ -95,6 +98,29 @@ pub struct HighlightCache {
 }
 
 impl HighlightCache {
+    #[allow(dead_code)]
+    pub fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+
+    /// Binary-search the retained highlight span covering `byte_offset`, if any.
+    #[allow(dead_code)]
+    pub fn span_at_byte(&self, byte_offset: usize) -> Option<&Span> {
+        let idx = self
+            .spans
+            .binary_search_by(|span| {
+                if byte_offset < span.range.start {
+                    std::cmp::Ordering::Greater
+                } else if byte_offset >= span.range.end {
+                    std::cmp::Ordering::Less
+                } else {
+                    std::cmp::Ordering::Equal
+                }
+            })
+            .ok()?;
+        self.spans.get(idx)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn layout_cached(
         &mut self,
@@ -145,17 +171,22 @@ impl HighlightCache {
             return Arc::clone(galley);
         }
 
-        let job = match syntax {
-            SliceSyntax::File(SyntaxKind::Http) => {
-                crate::highlight::http_layout(content, font.clone(), dark, known, responses)
-            }
+        let (job, spans) = match syntax {
+            SliceSyntax::File(SyntaxKind::Http) => crate::highlight::http_layout_with_spans(
+                content,
+                font.clone(),
+                dark,
+                known,
+                responses,
+            ),
             SliceSyntax::File(SyntaxKind::Env) => {
-                crate::highlight::env_layout(content, font.clone(), dark, known)
+                crate::highlight::env_layout_with_spans(content, font.clone(), dark, known)
             }
-            SliceSyntax::File(SyntaxKind::Plain) => {
-                crate::highlight::plain_layout(content, font.clone(), dark)
-            }
-            SliceSyntax::Body { json_content_type } => crate::highlight::body_layout(
+            SliceSyntax::File(SyntaxKind::Plain) => (
+                crate::highlight::plain_layout(content, font.clone(), dark),
+                Vec::new(),
+            ),
+            SliceSyntax::Body { json_content_type } => crate::highlight::body_layout_with_spans(
                 content,
                 font.clone(),
                 dark,
@@ -163,7 +194,7 @@ impl HighlightCache {
                 known,
                 responses,
             ),
-            SliceSyntax::Variable(base_kind) => crate::highlight::variable_layout(
+            SliceSyntax::Variable(base_kind) => crate::highlight::variable_layout_with_spans(
                 content,
                 font.clone(),
                 dark,
@@ -174,6 +205,7 @@ impl HighlightCache {
         };
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
         self.galley = Some(Arc::clone(&galley));
+        self.spans = spans;
         self.font = Some(font.clone());
         self.pixels_per_point_bits = ppp_bits;
         self.dark = dark;

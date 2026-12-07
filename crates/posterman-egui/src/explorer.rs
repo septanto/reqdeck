@@ -2,7 +2,7 @@ use crate::{
     icons,
     theme::{self, Palette},
 };
-use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, FontId, Sense, Stroke, Vec2};
 use posterman_core::explorer::{self, Action, Entry};
 use std::{
     collections::HashSet,
@@ -301,7 +301,21 @@ pub fn show_panel(
     // Optional inline quick-filter bar.
     if state.filter_open && ctx.has_workspace {
         ui.add_space(4.0);
-        show_filter_bar(ui, state, &p);
+        let input_id = ui.make_persistent_id("explorer_filter_input");
+        let focus = std::mem::take(&mut state.focus_filter);
+        let res = theme::inline_filter_bar(
+            ui,
+            input_id,
+            &mut state.filter_query,
+            "Filter files…",
+            None,
+            "Close filter",
+            focus,
+            &p,
+        );
+        if res.dismissed {
+            state.filter_open = false;
+        }
     }
 
     ui.add_space(4.0);
@@ -319,38 +333,37 @@ pub fn show_panel(
                 ui.spacing_mut().item_spacing.y = ROW_GAP;
                 if !ctx.has_workspace {
                     let open_hint = format!("Open a folder with {}.", theme::shortcut_label("O"));
-                    show_empty_state(
+                    if theme::empty_state(
                         ui,
-                        &p,
-                        icons::FOLDER_PLUS,
+                        Some(icons::FOLDER_PLUS),
                         "No workspace open",
-                        &open_hint,
-                        "Open workspace",
-                        || action = Some(ExplorerUiAction::OpenWorkspace),
-                    );
+                        Some(&open_hint),
+                        Some("Open workspace"),
+                        &p,
+                    ) {
+                        action = Some(ExplorerUiAction::OpenWorkspace);
+                    }
                 } else if ctx.entries.is_empty() {
-                    show_empty_state(
+                    if theme::empty_state(
                         ui,
-                        &p,
-                        icons::FILE_PLUS,
+                        Some(icons::FILE_PLUS),
                         "No visible files",
-                        "Create your first .http file to get started.",
-                        "+ New file",
-                        || action = Some(ExplorerUiAction::Core(Action::Create(PathBuf::new()))),
-                    );
-                } else {
-                    show_empty_state(
-                        ui,
+                        Some("Create your first .http file to get started."),
+                        Some("+ New file"),
                         &p,
-                        icons::SEARCH,
-                        "No matching files",
-                        "Try a different filename or folder query.",
-                        "Clear filter",
-                        || {
-                            state.filter_query.clear();
-                            state.focus_filter = true;
-                        },
-                    );
+                    ) {
+                        action = Some(ExplorerUiAction::Core(Action::Create(PathBuf::new())));
+                    }
+                } else if theme::empty_state(
+                    ui,
+                    Some(icons::SEARCH),
+                    "No matching files",
+                    Some("Try a different filename or folder query."),
+                    Some("Clear filter"),
+                    &p,
+                ) {
+                    state.filter_query.clear();
+                    state.focus_filter = true;
                 }
             });
     } else {
@@ -381,90 +394,6 @@ pub fn show_panel(
     }
 
     action
-}
-
-fn show_filter_bar(ui: &mut egui::Ui, state: &mut ExplorerState, p: &Palette) {
-    let input_id = ui.make_persistent_id("explorer_filter_input");
-    let focused = ui.ctx().memory(|mem| mem.has_focus(input_id));
-    let stroke_color = if focused { p.accent } else { p.border };
-
-    egui::Frame::new()
-        .fill(p.text_edit)
-        .corner_radius(6)
-        .stroke(Stroke::new(1.0, stroke_color))
-        .inner_margin(Margin::symmetric(6, 3))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(
-                    icons::rich(ui.ctx(), icons::SEARCH)
-                        .size(12.5)
-                        .color(p.weak),
-                );
-
-                let clear_btn_width = 18.0;
-                let edit_width = (ui.available_width() - clear_btn_width - 5.0).max(40.0);
-                let output = egui::TextEdit::singleline(&mut state.filter_query)
-                    .id(input_id)
-                    .frame(egui::Frame::NONE)
-                    .hint_text(egui::RichText::new("Filter files…").color(p.weak))
-                    .desired_width(edit_width)
-                    .show(ui);
-
-                if state.focus_filter {
-                    output.response.request_focus();
-                    state.focus_filter = false;
-                }
-
-                if (output.response.has_focus() || output.response.lost_focus())
-                    && ui
-                        .ctx()
-                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                {
-                    state.filter_query.clear();
-                    state.filter_open = false;
-                }
-
-                let clear_resp = ui.add(
-                    egui::Button::new(icons::rich(ui.ctx(), icons::X).size(12.0).color(p.weak))
-                        .frame(false)
-                        .min_size(Vec2::splat(16.0)),
-                );
-                clear_resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(
-                        egui::WidgetType::Button,
-                        ui.is_enabled(),
-                        "Close filter",
-                    )
-                });
-                if clear_resp.on_hover_text("Clear and close filter").clicked() {
-                    state.filter_query.clear();
-                    state.filter_open = false;
-                }
-            });
-        });
-}
-
-fn show_empty_state(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    icon: &str,
-    title: &str,
-    subtitle: &str,
-    button_label: &str,
-    on_click: impl FnOnce(),
-) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(24.0);
-        ui.label(icons::rich(ui.ctx(), icon).size(22.0).color(p.weak));
-        ui.add_space(6.0);
-        ui.label(egui::RichText::new(title).strong().color(p.text));
-        ui.label(egui::RichText::new(subtitle).small().color(p.weak));
-        ui.add_space(8.0);
-        if ui.add(egui::Button::new(button_label).small()).clicked() {
-            on_click();
-        }
-    });
 }
 
 fn show_folder_row(
@@ -643,7 +572,7 @@ fn show_file_row(
     let cy = rect.center().y;
 
     // File-type icon
-    let (icon, icon_color) = file_icon(&row.path, is_active_env, p);
+    let (icon, icon_color) = theme::file_icon(&row.path, is_active_env, p);
     let icon_font = icons::font(ui.ctx(), 13.5);
     paint_centered_glyph(
         ui,
@@ -772,32 +701,4 @@ fn paint_centered_glyph(
         .fonts_mut(|f| f.layout_no_wrap(glyph.to_owned(), font.clone(), color));
     let pos = center - galley.size() / 2.0;
     painter.galley(pos, galley, color);
-}
-
-fn file_icon(path: &Path, is_active_env: bool, p: &Palette) -> (&'static str, Color32) {
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-
-    if ext == "http" {
-        (icons::GLOBE, p.accent)
-    } else if ext == "env" || file_name == ".env" || file_name.starts_with(".env.") {
-        (
-            icons::FILE_KEY,
-            if is_active_env { p.success } else { p.warning },
-        )
-    } else if matches!(ext.as_str(), "json" | "yaml" | "yml" | "toml") {
-        (icons::FILE_BRACES, p.weak)
-    } else if matches!(ext.as_str(), "md" | "txt") {
-        (icons::FILE_TEXT, p.weak)
-    } else {
-        (icons::FILE, p.weak)
-    }
 }

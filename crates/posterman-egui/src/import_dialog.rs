@@ -342,13 +342,15 @@ impl ImportDialog {
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 
         let mut action = None;
-        let p = crate::theme::Palette::of(ctx);
-        let modal = egui::Modal::new(egui::Id::new("openapi_import"))
-            .frame(crate::theme::modal_frame(&p))
-            .show(ctx, |ui| {
-                let width = 560.0_f32.min(ctx.content_rect().width() - 40.0).max(300.0);
-                ui.set_width(width);
-                crate::theme::modal_header(ui, "Import OpenAPI specification", false, &p);
+        let (_, should_close) = crate::theme::show_modal(
+            ctx,
+            "openapi_import",
+            560.0,
+            300.0,
+            "Import OpenAPI specification",
+            false,
+            |ui, p| {
+                let width = ui.available_width();
                 ui.label(
                     egui::RichText::new(
                         "OpenAPI 3.0 / 3.1 (.yaml, .yml, or .json). Existing files are never overwritten.",
@@ -360,7 +362,8 @@ impl ImportDialog {
 
                 // Source file row
                 let loading = self.loader.is_some();
-                let picker_busy = self.picker.is_some() || IMPORT_PICKER_OPEN.load(Ordering::Acquire);
+                let picker_busy =
+                    self.picker.is_some() || IMPORT_PICKER_OPEN.load(Ordering::Acquire);
                 let mut should_load = false;
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("Spec file:").color(p.weak));
@@ -388,7 +391,7 @@ impl ImportDialog {
                         self.start_file_picker(ctx, workspace.root().map(Path::to_path_buf));
                     }
                     if ui
-                        .add_enabled(!loading, crate::theme::primary(&p, "Load"))
+                        .add_enabled(!loading, crate::theme::primary(p, "Load"))
                         .clicked()
                     {
                         should_load = true;
@@ -446,9 +449,7 @@ impl ImportDialog {
                     }
                 }
 
-                if !loading
-                    && let Some(plan) = &self.plan
-                {
+                if !loading && let Some(plan) = &self.plan {
                     ui.add_space(8.0);
                     ui.separator();
                     let header = if plan.version.is_empty() {
@@ -494,43 +495,33 @@ impl ImportDialog {
                                     ui.label(
                                         egui::RichText::new(label)
                                             .monospace()
-                                            .color(if err.is_some() {
-                                                p.danger
-                                            } else {
-                                                p.text
-                                            }),
+                                            .color(if err.is_some() { p.danger } else { p.text }),
                                     );
                                 });
                                 if let Some(err) = err {
-                                    ui.colored_label(
-                                        p.danger,
-                                        format!("  \u{21b3} {err}"),
-                                    );
+                                    ui.colored_label(p.danger, format!("  \u{21b3} {err}"));
                                 }
                             }
                         });
 
                     if !plan.warnings.is_empty() {
                         ui.add_space(6.0);
-                        egui::CollapsingHeader::new(format!(
-                            "Warnings ({})",
-                            plan.warnings.len()
-                        ))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("openapi_warnings_list")
-                                .max_height(100.0)
-                                .show(ui, |ui| {
-                                    for warning in &plan.warnings {
-                                        ui.label(
-                                            egui::RichText::new(format!("\u{2022} {warning}"))
-                                                .small()
-                                                .color(p.warning),
-                                        );
-                                    }
-                                });
-                        });
+                        egui::CollapsingHeader::new(format!("Warnings ({})", plan.warnings.len()))
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                egui::ScrollArea::vertical()
+                                    .id_salt("openapi_warnings_list")
+                                    .max_height(100.0)
+                                    .show(ui, |ui| {
+                                        for warning in &plan.warnings {
+                                            ui.label(
+                                                egui::RichText::new(format!("\u{2022} {warning}"))
+                                                    .small()
+                                                    .color(p.warning),
+                                            );
+                                        }
+                                    });
+                            });
                     }
                 }
 
@@ -551,16 +542,17 @@ impl ImportDialog {
                     }
                     let can_import = self.can_import();
                     if ui
-                        .add_enabled(can_import, crate::theme::primary(&p, "Import"))
+                        .add_enabled(can_import, crate::theme::primary(p, "Import"))
                         .clicked()
                         && let Some(plan) = self.plan.take()
                     {
                         action = Some(ImportAction::Import(plan));
                     }
                 });
-            });
+            },
+        );
 
-        if escape || modal.should_close() {
+        if escape || should_close {
             self.picker = None;
             self.loader = None;
             Some(ImportAction::Cancel)

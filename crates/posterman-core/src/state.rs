@@ -1,36 +1,56 @@
-use crate::parser::{Document, RequestBlock, UNNAMED_REQUEST};
+use crate::{
+    fs_safe,
+    parser::{Document, RequestBlock, UNNAMED_REQUEST},
+};
 use anyhow::{Context, Result, bail};
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fs,
-    io::Write,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 const STATE_VERSION: u64 = 1;
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SplitPreference {
     #[default]
     Horizontal,
     Vertical,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EditorModePreference {
     #[default]
     Cards,
     Raw,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn deserialize_or_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(T::deserialize(deserializer).unwrap_or_default())
+}
+
 /// Basic user-level UI preferences persisted in `state.json`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiPreferences {
+    #[serde(default = "default_true")]
     pub dark: bool,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub split: SplitPreference,
+    #[serde(default = "default_true")]
     pub sidebar_open: bool,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub editor_mode: EditorModePreference,
 }
 
@@ -167,11 +187,6 @@ pub struct StateStore {
 }
 
 impl StateStore {
-    /// Load user state from the OS default path (`state.json`).
-    pub fn load_default() -> Self {
-        Self::with_storage_path(default_storage_path())
-    }
-
     /// Load user state from an explicit path, or keep state in-memory only when `None`.
     pub fn with_storage_path(storage_path: Option<PathBuf>) -> Self {
         let mut store = Self {
@@ -238,12 +253,6 @@ impl StateStore {
             .filter(|pin| pin.path == path)
             .map(|pin| pin.block_index)
             .collect()
-    }
-
-    pub fn is_pinned(&self, path: &Path, block_index: usize) -> bool {
-        self.pins
-            .iter()
-            .any(|pin| pin.path == path && pin.block_index == block_index)
     }
 
     /// Switch the active workspace, loading its saved pins and recording it as `last_workspace`.
@@ -574,40 +583,70 @@ fn workspace_key(root: &Path) -> String {
     root.to_string_lossy().into_owned()
 }
 
-fn encode_relative_path(path: &Path) -> Option<String> {
-    let mut parts = Vec::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(name) => parts.push(name.to_str()?.to_owned()),
-            _ => return None,
-        }
-    }
-    if parts.is_empty() {
-        None
-    } else {
-        Some(parts.join("/"))
-    }
+#[derive(Deserialize)]
+struct VersionHeader {
+    version: Option<u64>,
 }
 
-fn decode_relative_path(raw: &str) -> Option<PathBuf> {
-    if raw.is_empty() || raw.contains('\0') {
-        return None;
+#[derive(Serialize, Deserialize)]
+struct StateFileV1 {
+    version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_workspace: Option<String>,
+    #[serde(default)]
+    ui: UiPreferences,
+    #[serde(default)]
+    workspaces: BTreeMap<String, WorkspacePinsV1>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct WorkspacePinsV1 {
+    #[serde(default)]
+    pins: Vec<RawPinV1>,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct RawPinV1 {
+    #[serde(default)]
+    path: Option<String>,
+    #[serde(default)]
+    block_index: Option<usize>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    method: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    url: Option<String>,
+}
+
+impl RawPinV1 {
+    fn into_pin(self) -> Option<PinnedRequest> {
+        let path = fs_safe::decode_posix_relative(self.path.as_deref()?)?;
+        let block_index = self.block_index?;
+        let name = self
+            .name
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| UNNAMED_REQUEST.to_owned());
+        let method = self.method.filter(|s| !s.is_empty());
+        let url = self.url.filter(|s| !s.is_empty());
+        Some(PinnedRequest {
+            path,
+            block_index,
+            name,
+            method,
+            url,
+        })
     }
-    // Reject absolute or drive-prefixed paths across platforms.
-    if raw.starts_with('/') || raw.starts_with('\\') || raw.contains(':') {
-        return None;
-    }
-    let mut path = PathBuf::new();
-    for segment in raw.split(['/', '\\']) {
-        if segment.is_empty() || segment == "." || segment == ".." {
-            return None;
-        }
-        path.push(segment);
-    }
-    if path.as_os_str().is_empty() {
-        None
-    } else {
-        Some(path)
+
+    fn from_pin(pin: &PinnedRequest) -> Option<Self> {
+        let path = fs_safe::encode_posix_relative(&pin.path)?;
+        Some(Self {
+            path: Some(path),
+            block_index: Some(pin.block_index),
+            name: Some(pin.name.clone()),
+            method: pin.method.clone(),
+            url: pin.url.clone(),
+        })
     }
 }
 
@@ -629,117 +668,57 @@ fn load_disk_state(path: &Path) -> Result<LoadOutcome> {
     if !metadata.is_file() || metadata.len() > MAX_STATE_BYTES {
         bail!("State file is not a regular file within size limits");
     }
-    let bytes = fs::read(path).context("Could not read state file")?;
-    let value: Value = match serde_json::from_slice(&bytes) {
-        Ok(value) => value,
+    let bytes = fs_safe::read_bytes_bounded(path, MAX_STATE_BYTES, "State file", "4 MiB limit")?;
+    let header: VersionHeader = match serde_json::from_slice(&bytes) {
+        Ok(header) => header,
         Err(error) => {
             return Ok(LoadOutcome::Corrupt(format!(
                 "State file is not valid JSON: {error}"
             )));
         }
     };
-    let Some(obj) = value.as_object() else {
-        return Ok(LoadOutcome::Corrupt(
-            "State file root must be a JSON object".into(),
-        ));
-    };
-    let Some(version) = obj.get("version").and_then(Value::as_u64) else {
+    let Some(version) = header.version else {
         return Ok(LoadOutcome::Corrupt("State file is missing version".into()));
     };
     if version != STATE_VERSION {
         bail!("Unsupported state file version: {version}");
     }
+    let raw: StateFileV1 = match serde_json::from_slice(&bytes) {
+        Ok(raw) => raw,
+        Err(error) => {
+            return Ok(LoadOutcome::Corrupt(format!(
+                "State file structure is invalid: {error}"
+            )));
+        }
+    };
 
-    let last_workspace = obj
-        .get("last_workspace")
-        .and_then(Value::as_str)
+    let last_workspace = raw
+        .last_workspace
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
 
-    let mut ui = UiPreferences::default();
-    if let Some(ui_obj) = obj.get("ui").and_then(Value::as_object) {
-        if let Some(dark) = ui_obj.get("dark").and_then(Value::as_bool) {
-            ui.dark = dark;
-        }
-        if let Some(split) = ui_obj.get("split").and_then(Value::as_str) {
-            match split {
-                "horizontal" => ui.split = SplitPreference::Horizontal,
-                "vertical" => ui.split = SplitPreference::Vertical,
-                _ => {}
-            }
-        }
-        if let Some(sidebar_open) = ui_obj.get("sidebar_open").and_then(Value::as_bool) {
-            ui.sidebar_open = sidebar_open;
-        }
-        if let Some(mode) = ui_obj.get("editor_mode").and_then(Value::as_str) {
-            match mode {
-                "cards" => ui.editor_mode = EditorModePreference::Cards,
-                "raw" => ui.editor_mode = EditorModePreference::Raw,
-                _ => {}
-            }
-        }
-    }
-
     let mut workspaces = BTreeMap::new();
-    if let Some(ws_map) = obj.get("workspaces").and_then(Value::as_object) {
-        for (ws_key, ws_val) in ws_map {
-            let Some(pins_arr) = ws_val
-                .as_object()
-                .and_then(|o| o.get("pins"))
-                .and_then(Value::as_array)
-            else {
+    for (ws_key, ws_pins) in raw.workspaces {
+        let mut seen = BTreeSet::new();
+        let mut pins = Vec::new();
+        for item in ws_pins.pins {
+            let Some(pin) = item.into_pin() else {
                 continue;
             };
-            let mut seen = BTreeSet::new();
-            let mut pins = Vec::new();
-            for item in pins_arr {
-                let Some(pin) = parse_pin_value(item) else {
-                    continue;
-                };
-                if seen.insert((pin.path.clone(), pin.block_index)) {
-                    pins.push(pin);
-                }
+            if seen.insert((pin.path.clone(), pin.block_index)) {
+                pins.push(pin);
             }
-            if !pins.is_empty() {
-                workspaces.insert(ws_key.clone(), pins);
-            }
+        }
+        if !pins.is_empty() {
+            workspaces.insert(ws_key, pins);
         }
     }
 
     Ok(LoadOutcome::Loaded(DiskState {
         last_workspace,
-        ui,
+        ui: raw.ui,
         workspaces,
     }))
-}
-
-fn parse_pin_value(value: &Value) -> Option<PinnedRequest> {
-    let obj = value.as_object()?;
-    let path = decode_relative_path(obj.get("path")?.as_str()?)?;
-    let block_index = usize::try_from(obj.get("block_index")?.as_u64()?).ok()?;
-    let name = obj
-        .get("name")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(UNNAMED_REQUEST)
-        .to_owned();
-    let method = obj
-        .get("method")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    let url = obj
-        .get("url")
-        .and_then(Value::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
-    Some(PinnedRequest {
-        path,
-        block_index,
-        name,
-        method,
-        url,
-    })
 }
 
 fn save_disk_state(path: &Path, state: &DiskState) -> Result<()> {
@@ -748,78 +727,33 @@ fn save_disk_state(path: &Path, state: &DiskState) -> Result<()> {
         .context("State path has no parent directory")?;
     fs::create_dir_all(parent).context("Could not create Posterman state directory")?;
 
-    let mut workspaces = Map::new();
+    let mut workspaces = BTreeMap::new();
     for (ws_key, pins) in &state.workspaces {
-        if pins.is_empty() {
-            continue;
-        }
-        let mut encoded_pins = Vec::with_capacity(pins.len());
-        for pin in pins {
-            let Some(rel) = encode_relative_path(&pin.path) else {
-                continue;
-            };
-            let mut pin_obj = Map::new();
-            pin_obj.insert("path".into(), Value::String(rel));
-            pin_obj.insert("block_index".into(), json!(pin.block_index));
-            pin_obj.insert("name".into(), Value::String(pin.name.clone()));
-            if let Some(method) = &pin.method {
-                pin_obj.insert("method".into(), Value::String(method.clone()));
-            }
-            if let Some(url) = &pin.url {
-                pin_obj.insert("url".into(), Value::String(url.clone()));
-            }
-            encoded_pins.push(Value::Object(pin_obj));
-        }
+        let encoded_pins: Vec<RawPinV1> = pins.iter().filter_map(RawPinV1::from_pin).collect();
         if !encoded_pins.is_empty() {
-            workspaces.insert(ws_key.clone(), json!({ "pins": encoded_pins }));
+            workspaces.insert(ws_key.clone(), WorkspacePinsV1 { pins: encoded_pins });
         }
     }
 
-    let mut root = Map::new();
-    root.insert("version".into(), json!(STATE_VERSION));
-    if let Some(last) = &state.last_workspace {
-        root.insert(
-            "last_workspace".into(),
-            Value::String(last.to_string_lossy().into_owned()),
-        );
-    }
-    root.insert(
-        "ui".into(),
-        json!({
-            "dark": state.ui.dark,
-            "split": match state.ui.split {
-                SplitPreference::Horizontal => "horizontal",
-                SplitPreference::Vertical => "vertical",
-            },
-            "sidebar_open": state.ui.sidebar_open,
-            "editor_mode": match state.ui.editor_mode {
-                EditorModePreference::Cards => "cards",
-                EditorModePreference::Raw => "raw",
-            },
-        }),
-    );
-    root.insert("workspaces".into(), Value::Object(workspaces));
+    let file = StateFileV1 {
+        version: STATE_VERSION,
+        last_workspace: state
+            .last_workspace
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        ui: state.ui,
+        workspaces,
+    };
 
-    let bytes = serde_json::to_vec_pretty(&Value::Object(root))
-        .context("Could not serialize state JSON")?;
-
-    let mut temp =
-        tempfile::NamedTempFile::new_in(parent).context("Could not create temporary state file")?;
-    temp.write_all(&bytes)
-        .context("Could not write temporary state file")?;
-    temp.as_file()
-        .sync_all()
-        .context("Could not sync state file")?;
-    temp.persist(path)
-        .map_err(|error| error.error)
-        .context("Could not replace state file")?;
-    Ok(())
+    let bytes = serde_json::to_vec_pretty(&file).context("Could not serialize state JSON")?;
+    fs_safe::write_atomic(path, &bytes, false).context("Could not replace state file")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::parser;
+    use serde_json::json;
 
     fn sample_doc(text: &str) -> Document {
         parser::parse_document(text)

@@ -1,0 +1,857 @@
+use super::{Palette, galley, paint_focus_ring, table_header_frame, text_size};
+use eframe::egui::{
+    self, Color32, CornerRadius, FontId, Sense, Stroke, Vec2, WidgetText, text::LayoutJob,
+};
+
+// Buttons ----------------------------------------------------------------
+
+/// Accent-filled primary action button.
+pub fn primary(p: &Palette, text: impl Into<WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(text.into().color(p.on_accent).strong())
+        .fill(p.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(7.0)
+}
+
+/// Danger-filled destructive action button.
+pub fn danger(p: &Palette, text: impl Into<WidgetText>) -> egui::Button<'static> {
+    egui::Button::new(text.into().color(p.on_accent).strong())
+        .fill(p.danger)
+        .stroke(Stroke::NONE)
+        .corner_radius(7.0)
+}
+
+// Parameterized square icon buttons --------------------------------------
+
+#[derive(Clone, Copy)]
+enum IconButtonTone {
+    Standard { active: bool },
+    Accent,
+    Danger,
+}
+
+struct IconButtonSpec<'a> {
+    icon: &'a str,
+    label: &'a str,
+    size: Vec2,
+    icon_size: f32,
+    radius: u8,
+    enabled: bool,
+    tone: IconButtonTone,
+    badge: Option<Color32>,
+}
+
+fn square_icon_button(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>, p: &Palette) -> egui::Response {
+    let sense = if spec.enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(spec.size, sense);
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+
+    let (bg, fg) = if !spec.enabled {
+        (Color32::TRANSPARENT, p.tint(p.weak, 95))
+    } else {
+        match spec.tone {
+            IconButtonTone::Standard { active } => {
+                let bg = if active {
+                    p.tint(p.accent, if p.dark { 42 } else { 28 })
+                } else if pressed {
+                    p.widget_active
+                } else if hovered {
+                    p.tint(p.text, if p.dark { 20 } else { 14 })
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let fg = if active {
+                    p.accent
+                } else if hovered || spec.badge.is_some() {
+                    p.text
+                } else {
+                    p.weak
+                };
+                (bg, fg)
+            }
+            IconButtonTone::Accent => {
+                let bg = if pressed {
+                    p.accent
+                } else if hovered {
+                    p.tint(p.accent, if p.dark { 62 } else { 44 })
+                } else {
+                    p.tint(p.accent, if p.dark { 34 } else { 22 })
+                };
+                let fg = if pressed { p.on_accent } else { p.accent };
+                (bg, fg)
+            }
+            IconButtonTone::Danger => {
+                let bg = if hovered {
+                    p.tint(p.danger, if p.dark { 34 } else { 22 })
+                } else {
+                    Color32::TRANSPARENT
+                };
+                let fg = if hovered { p.danger } else { p.weak };
+                (bg, fg)
+            }
+        }
+    };
+
+    let radius = CornerRadius::same(spec.radius);
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, radius, bg);
+    }
+    paint_focus_ring(ui.painter(), rect, radius, &response, p);
+
+    let icon_font = crate::icons::font(ui.ctx(), spec.icon_size);
+    let icon_galley = galley(ui, spec.icon, &icon_font, fg);
+    let pos = rect.center() - icon_galley.size() / 2.0;
+    ui.painter().galley(pos, icon_galley, fg);
+
+    if spec.enabled
+        && let Some(badge_color) = spec.badge
+    {
+        let dot_center = egui::pos2(rect.right() - 5.5, rect.top() + 5.5);
+        ui.painter().circle_filled(dot_center, 3.0, badge_color);
+    }
+
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, spec.enabled, spec.label)
+    });
+    response
+}
+
+/// 26×26 borderless Lucide icon button for the top toolbar with an optional status dot badge.
+pub fn toolbar_icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    badge: Option<Color32>,
+    p: &Palette,
+) -> egui::Response {
+    square_icon_button(
+        ui,
+        &IconButtonSpec {
+            icon,
+            label,
+            size: Vec2::splat(26.0),
+            icon_size: 14.0,
+            radius: 7,
+            enabled,
+            tone: IconButtonTone::Standard { active },
+            badge,
+        },
+        p,
+    )
+}
+
+/// Compact borderless Lucide icon button used in panel headers and toolbars.
+pub fn icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    square_icon_button(
+        ui,
+        &IconButtonSpec {
+            icon,
+            label,
+            size: Vec2::splat(22.0),
+            icon_size: 13.5,
+            radius: 6,
+            enabled,
+            tone: IconButtonTone::Standard { active },
+            badge: None,
+        },
+        p,
+    )
+}
+
+/// Compact accent-tinted Lucide icon button matching [`icon_button`]'s footprint,
+/// used for primary inline actions like `+ Request` and per-card `Send`.
+pub fn accent_icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    square_icon_button(
+        ui,
+        &IconButtonSpec {
+            icon,
+            label,
+            size: Vec2::splat(22.0),
+            icon_size: 13.5,
+            radius: 6,
+            enabled,
+            tone: IconButtonTone::Accent,
+            badge: None,
+        },
+        p,
+    )
+}
+
+/// Compact borderless dismiss/remove Lucide icon button that highlights with `p.danger` on hover.
+pub fn danger_icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    size: Vec2,
+    p: &Palette,
+) -> egui::Response {
+    square_icon_button(
+        ui,
+        &IconButtonSpec {
+            icon,
+            label,
+            size,
+            icon_size: 12.0,
+            radius: 5,
+            enabled: ui.is_enabled(),
+            tone: IconButtonTone::Danger,
+            badge: None,
+        },
+        p,
+    )
+}
+
+// Badges & pills ----------------------------------------------------------
+
+/// A small non-interactive rounded badge, e.g. `200 OK` or `Modified`.
+pub fn pill(
+    ui: &mut egui::Ui,
+    text: impl Into<WidgetText>,
+    fg: Color32,
+    bg: Color32,
+) -> egui::Response {
+    pill_with_sense(ui, text, fg, bg, Sense::hover())
+}
+
+/// A small clickable rounded badge used inside clickable card headers.
+pub fn clickable_pill(
+    ui: &mut egui::Ui,
+    text: impl Into<WidgetText>,
+    fg: Color32,
+    bg: Color32,
+) -> egui::Response {
+    pill_with_sense(ui, text, fg, bg, Sense::click())
+}
+
+/// Measure the rendered size of [`pill`] for a given string without allocating space.
+pub fn pill_size(ui: &egui::Ui, text: &str) -> Vec2 {
+    let font = FontId::proportional(11.0);
+    text_size(ui, text, &font) + Vec2::new(16.0, 7.0)
+}
+
+fn pill_with_sense(
+    ui: &mut egui::Ui,
+    text: impl Into<WidgetText>,
+    fg: Color32,
+    bg: Color32,
+    sense: Sense,
+) -> egui::Response {
+    let text: WidgetText = text.into();
+    let label = text.text().to_owned();
+    let font = FontId::proportional(11.0);
+    let job = LayoutJob::simple(label.clone(), font, fg, f32::INFINITY);
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let size = galley.size() + Vec2::new(16.0, 7.0);
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+    let pos = rect.left_top() + Vec2::new(8.0, (size.y - galley.size().y) / 2.0);
+    ui.painter().galley(pos, galley, fg);
+    if sense.senses_click() {
+        let p = Palette::of(ui.ctx());
+        paint_focus_ring(ui.painter(), rect, CornerRadius::same(8), &response, &p);
+    }
+    let widget_type = if sense.senses_click() {
+        egui::WidgetType::Button
+    } else {
+        egui::WidgetType::Label
+    };
+    response.widget_info(|| egui::WidgetInfo::labeled(widget_type, ui.is_enabled(), &label));
+    response
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mono_badge(
+    ui: &mut egui::Ui,
+    label: &str,
+    color: Color32,
+    font_size: f32,
+    min_width: f32,
+    pad: Vec2,
+    radius: u8,
+    p: &Palette,
+) -> egui::Response {
+    let font = FontId::monospace(font_size);
+    let job = LayoutJob::simple(label.to_owned(), font, color, f32::INFINITY);
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+    let size = Vec2::new(
+        (galley.size().x + pad.x).max(min_width),
+        galley.size().y + pad.y,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let bg = p.tint(color, if p.dark { 44 } else { 30 });
+    let corner = CornerRadius::same(radius);
+    ui.painter().rect_filled(rect, corner, bg);
+    paint_focus_ring(ui.painter(), rect, corner, &response, p);
+    let pos = rect.left_top() + (size - galley.size()) / 2.0;
+    ui.painter().galley(pos, galley, color);
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+    });
+    response
+}
+
+/// Fixed-width centered monospace HTTP method pill for request cards.
+pub fn method_pill(ui: &mut egui::Ui, method: &str, p: &Palette) -> egui::Response {
+    let color = super::method_color(method, p);
+    mono_badge(ui, method, color, 11.0, 54.0, Vec2::new(14.0, 7.0), 6, p)
+}
+
+/// Fixed-width centered `ERR` pill for malformed request cards.
+pub fn error_pill(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
+    mono_badge(ui, "ERR", p.danger, 11.0, 54.0, Vec2::new(14.0, 7.0), 6, p)
+}
+
+/// Compact monospace HTTP method pill for the sidebar Pinned list.
+pub fn compact_method_pill(ui: &mut egui::Ui, method: Option<&str>, p: &Palette) -> egui::Response {
+    let (label, color) = match method {
+        Some(method) => (method, super::method_color(method, p)),
+        None => ("ERR", p.danger),
+    };
+    mono_badge(ui, label, color, 10.0, 36.0, Vec2::new(10.0, 5.0), 5, p)
+}
+
+// Labeled icon buttons & toggles -----------------------------------------
+
+/// Exact rendered footprint of [`labeled_icon_button`] / [`accent_labeled_icon_button`]
+/// so replacement states (like a sending spinner) avoid horizontal layout jank.
+pub fn labeled_icon_button_size(ui: &egui::Ui, icon: &str, label: &str) -> Vec2 {
+    let icon_font = crate::icons::font(ui.ctx(), 13.5);
+    let label_font = FontId::proportional(12.0);
+    let icon_size = text_size(ui, icon, &icon_font);
+    let label_size = text_size(ui, label, &label_font);
+    Vec2::new(20.0 + icon_size.x + 5.0 + label_size.x, 26.0)
+}
+
+/// Pill-shaped Lucide icon and text button with a generous click target.
+pub fn labeled_icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    labeled_icon_button_impl(ui, icon, label, label, active, false, enabled, p)
+}
+
+/// Pill-shaped Lucide icon and text button with a distinct accessible label (useful when
+/// narrow toolbars display a shortened text like `3` while keeping `Cached (3)` for accessibility).
+pub fn labeled_icon_button_accessible(
+    ui: &mut egui::Ui,
+    icon: &str,
+    display_text: &str,
+    accessible_label: &str,
+    active: bool,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    labeled_icon_button_impl(
+        ui,
+        icon,
+        display_text,
+        accessible_label,
+        active,
+        false,
+        enabled,
+        p,
+    )
+}
+
+/// Accent-tinted variant of [`labeled_icon_button`] for primary inline actions.
+pub fn accent_labeled_icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    labeled_icon_button_impl(ui, icon, label, label, false, true, enabled, p)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn labeled_icon_button_impl(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    accessible_label: &str,
+    active: bool,
+    accent: bool,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    let icon_font = crate::icons::font(ui.ctx(), 13.5);
+    let label_font = FontId::proportional(12.0);
+    let icon_galley = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
+    let label_galley = galley(ui, label, &label_font, Color32::PLACEHOLDER);
+    let icon_size = icon_galley.size();
+    let label_size = label_galley.size();
+    let gap = 5.0;
+    let size = Vec2::new(20.0 + icon_size.x + gap + label_size.x, 26.0);
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let pressed = response.is_pointer_button_down_on();
+
+    let bg = if !enabled {
+        p.tint(p.weak, if p.dark { 10 } else { 8 })
+    } else if accent {
+        if pressed {
+            p.accent
+        } else if response.hovered() {
+            p.tint(p.accent, if p.dark { 62 } else { 44 })
+        } else {
+            p.tint(p.accent, if p.dark { 34 } else { 22 })
+        }
+    } else if active {
+        if pressed {
+            p.widget_active
+        } else if response.hovered() {
+            p.tint(p.accent, if p.dark { 62 } else { 44 })
+        } else {
+            p.tint(p.accent, if p.dark { 42 } else { 28 })
+        }
+    } else if pressed {
+        p.widget_active
+    } else if response.hovered() {
+        p.widget_hover
+    } else {
+        p.widget
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
+    paint_focus_ring(ui.painter(), rect, CornerRadius::same(13), &response, p);
+
+    let fg = if !enabled {
+        p.tint(p.weak, 95)
+    } else if accent && pressed {
+        p.on_accent
+    } else if active || accent {
+        p.accent
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.weak
+    };
+    let content_width = icon_size.x + gap + label_size.x;
+    let mut x = rect.center().x - content_width / 2.0;
+    let center_y = rect.center().y;
+    ui.painter()
+        .galley(egui::pos2(x, center_y - icon_size.y / 2.0), icon_galley, fg);
+    x += icon_size.x + gap;
+    ui.painter().galley(
+        egui::pos2(x, center_y - label_size.y / 2.0),
+        label_galley,
+        fg,
+    );
+
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, accessible_label)
+    });
+    response
+}
+
+/// Subtle borderless icon + text action button used in card section headers (`+ Header`, `+ Body`).
+pub fn ghost_action_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    text: &str,
+    accessible_label: &str,
+    p: &Palette,
+) -> egui::Response {
+    let icon_font = crate::icons::font(ui.ctx(), 11.5);
+    let text_font = FontId::proportional(11.5);
+    let icon_galley = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
+    let text_galley = galley(ui, text, &text_font, Color32::PLACEHOLDER);
+    let icon_size = icon_galley.size();
+    let label_size = text_galley.size();
+    let pad = Vec2::new(6.0, 3.0);
+    let gap = 4.0;
+    let size = Vec2::new(
+        pad.x * 2.0 + icon_size.x + gap + label_size.x,
+        icon_size.y.max(label_size.y) + pad.y * 2.0,
+    );
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    let bg = if response.is_pointer_button_down_on() {
+        p.widget_active
+    } else if response.hovered() {
+        p.tint(p.text, if p.dark { 20 } else { 14 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    }
+    paint_focus_ring(ui.painter(), rect, CornerRadius::same(5), &response, p);
+
+    let fg = if response.hovered() { p.text } else { p.weak };
+    let cy = rect.center().y;
+    ui.painter().galley(
+        egui::pos2(rect.left() + pad.x, cy - icon_size.y / 2.0),
+        icon_galley,
+        fg,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.left() + pad.x + icon_size.x + gap,
+            cy - label_size.y / 2.0,
+        ),
+        text_galley,
+        fg,
+    );
+
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), accessible_label)
+    });
+    response
+}
+
+/// Compact two-option segmented pill toggle (e.g. `Cards | Raw`) that allocates its exact
+/// intrinsic width so it aligns cleanly inside `right_to_left` panel headers.
+pub fn segmented_toggle(
+    ui: &mut egui::Ui,
+    first: (&str, &str, bool),
+    second: (&str, &str, bool),
+    p: &Palette,
+) -> (egui::Response, egui::Response) {
+    let icon_font = crate::icons::font(ui.ctx(), 11.5);
+    let text_font = FontId::proportional(11.5);
+    let pad = Vec2::new(7.0, 2.0);
+    let seg_gap = 4.0;
+
+    let layout_seg = |icon: &str, label: &str| {
+        let icon_galley = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
+        let text_galley = galley(ui, label, &text_font, Color32::PLACEHOLDER);
+        let size = Vec2::new(
+            pad.x * 2.0 + icon_galley.size().x + seg_gap + text_galley.size().x,
+            icon_galley.size().y.max(text_galley.size().y) + pad.y * 2.0,
+        );
+        (icon_galley, text_galley, size)
+    };
+    let (icon1, text1, s1) = layout_seg(first.0, first.1);
+    let (icon2, text2, s2) = layout_seg(second.0, second.1);
+    let inner_pad = 2.0;
+    let gap = 2.0;
+    let total = Vec2::new(
+        s1.x + s2.x + gap + inner_pad * 2.0,
+        s1.y.max(s2.y) + inner_pad * 2.0,
+    );
+
+    let (track_rect, _) = ui.allocate_exact_size(total, Sense::hover());
+    ui.painter().rect(
+        track_rect,
+        CornerRadius::same(7),
+        p.panel,
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
+    );
+
+    let r1_rect = egui::Rect::from_min_size(
+        track_rect.left_top() + Vec2::splat(inner_pad),
+        Vec2::new(s1.x, total.y - inner_pad * 2.0),
+    );
+    let r2_rect = egui::Rect::from_min_size(
+        egui::pos2(r1_rect.right() + gap, r1_rect.top()),
+        Vec2::new(s2.x, total.y - inner_pad * 2.0),
+    );
+    let resp1 = paint_segment(ui, r1_rect, icon1, text1, first.1, first.2, p);
+    let resp2 = paint_segment(ui, r2_rect, icon2, text2, second.1, second.2, p);
+    (resp1, resp2)
+}
+
+fn paint_segment(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    icon_galley: std::sync::Arc<egui::Galley>,
+    text_galley: std::sync::Arc<egui::Galley>,
+    label: &str,
+    selected: bool,
+    p: &Palette,
+) -> egui::Response {
+    let id = ui.make_persistent_id(("segmented_btn", label));
+    let response = ui.interact(rect, id, Sense::click());
+
+    let bg = if selected {
+        p.tint(p.accent, if p.dark { 42 } else { 26 })
+    } else if response.hovered() {
+        p.tint(p.text, if p.dark { 16 } else { 10 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    }
+    paint_focus_ring(ui.painter(), rect, CornerRadius::same(5), &response, p);
+
+    let fg = if selected {
+        p.accent
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.weak
+    };
+    let gap = 4.0;
+    let icon_size = icon_galley.size();
+    let text_size = text_galley.size();
+    let content_w = icon_size.x + gap + text_size.x;
+    let start_x = rect.center().x - content_w / 2.0;
+    let cy = rect.center().y;
+    ui.painter()
+        .galley(egui::pos2(start_x, cy - icon_size.y / 2.0), icon_galley, fg);
+    ui.painter().galley(
+        egui::pos2(start_x + icon_size.x + gap, cy - text_size.y / 2.0),
+        text_galley,
+        fg,
+    );
+
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::WidgetType::SelectableLabel,
+            ui.is_enabled(),
+            selected,
+            label,
+        )
+    });
+    response
+}
+
+// Shared composite patterns (filter bar, kv table header, empty state) ----
+
+/// Output from [`inline_filter_bar`].
+pub struct FilterBarResponse {
+    pub changed: bool,
+    pub dismissed: bool,
+}
+
+/// Shared recessed inline filter bar (`🔍 [query...] [badge?] [×]`) used across
+/// Explorer, Request Cards, and Response Body/Headers panels.
+#[allow(clippy::too_many_arguments)]
+pub fn inline_filter_bar(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    query: &mut String,
+    hint: &str,
+    badge: Option<(&str, Color32, Color32)>,
+    clear_label: &str,
+    request_focus: bool,
+    p: &Palette,
+) -> FilterBarResponse {
+    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let stroke_color = if focused { p.accent } else { p.border };
+    let mut changed = false;
+    let mut dismissed = false;
+
+    egui::Frame::new()
+        .fill(p.text_edit)
+        .corner_radius(6)
+        .stroke(Stroke::new(1.0, stroke_color))
+        .inner_margin(egui::Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(
+                    crate::icons::rich(ui.ctx(), crate::icons::SEARCH)
+                        .size(12.5)
+                        .color(if focused { p.accent } else { p.weak }),
+                );
+
+                let badge_reserve = badge
+                    .map(|(text, _, _)| pill_size(ui, text).x + 6.0)
+                    .unwrap_or(0.0);
+                let clear_btn_width = 18.0;
+                let edit_width =
+                    (ui.available_width() - badge_reserve - clear_btn_width - 8.0).max(40.0);
+
+                let prev_len = query.len();
+                let output = egui::TextEdit::singleline(query)
+                    .id(id)
+                    .frame(egui::Frame::NONE)
+                    .hint_text(egui::RichText::new(hint).color(p.weak))
+                    .desired_width(edit_width)
+                    .show(ui);
+                if output.response.changed() || query.len() != prev_len {
+                    changed = true;
+                }
+
+                if request_focus {
+                    output.response.request_focus();
+                }
+
+                let mut close_and_clear = (output.response.has_focus()
+                    || output.response.lost_focus())
+                    && ui
+                        .ctx()
+                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let clear_resp = ui.add(
+                        egui::Button::new(
+                            crate::icons::rich(ui.ctx(), crate::icons::X)
+                                .size(12.0)
+                                .color(p.weak),
+                        )
+                        .frame(false)
+                        .min_size(Vec2::splat(16.0)),
+                    );
+                    clear_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            clear_label,
+                        )
+                    });
+                    if clear_resp.on_hover_text("Clear and close filter").clicked() {
+                        close_and_clear = true;
+                    }
+
+                    if let Some((label, fg, bg)) = badge {
+                        pill(ui, label, fg, bg);
+                    }
+                });
+
+                if close_and_clear {
+                    if !query.is_empty() {
+                        query.clear();
+                        changed = true;
+                    }
+                    dismissed = true;
+                }
+            });
+        });
+
+    FilterBarResponse { changed, dismissed }
+}
+
+/// Shared two-column key-value table header bar (`LEFT | RIGHT`) with a crisp vertical divider
+/// and optional trailing action column reservation.
+#[allow(clippy::too_many_arguments)]
+pub fn kv_table_header(
+    ui: &mut egui::Ui,
+    left_label: &str,
+    right_label: &str,
+    inner_width: f32,
+    left_width: f32,
+    right_width: f32,
+    sep_width: f32,
+    action_width: f32,
+    p: &Palette,
+) {
+    table_header_frame(p).show(ui, |ui| {
+        ui.set_min_width(inner_width);
+        ui.horizontal(|ui| {
+            ui.allocate_ui_with_layout(
+                Vec2::new(left_width, 16.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_width(left_width);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(left_label)
+                                .small()
+                                .strong()
+                                .color(p.weak),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+            let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(sep_width, 14.0), Sense::hover());
+            ui.painter().vline(
+                sep_rect.center().x,
+                sep_rect.y_range(),
+                Stroke::new(1.0, p.border),
+            );
+            ui.allocate_ui_with_layout(
+                Vec2::new(right_width, 16.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_width(right_width);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(right_label)
+                                .small()
+                                .strong()
+                                .color(p.weak),
+                        )
+                        .truncate(),
+                    );
+                },
+            );
+            if action_width > 0.0 {
+                ui.allocate_exact_size(Vec2::new(action_width, 16.0), Sense::hover());
+            }
+        });
+    });
+}
+
+/// Centered subtle empty state with optional Lucide icon, primary message, optional secondary hint,
+/// and optional small action button. Returns `true` if the action button was clicked.
+pub fn empty_state(
+    ui: &mut egui::Ui,
+    icon: Option<&str>,
+    title: &str,
+    subtitle: Option<&str>,
+    action_button: Option<&str>,
+    p: &Palette,
+) -> bool {
+    let mut clicked = false;
+    ui.vertical_centered(|ui| {
+        ui.add_space(20.0);
+        if let Some(icon) = icon {
+            ui.label(crate::icons::rich(ui.ctx(), icon).size(22.0).color(p.weak));
+            ui.add_space(6.0);
+        }
+        ui.label(egui::RichText::new(title).strong().color(p.text));
+        if let Some(sub) = subtitle {
+            ui.label(egui::RichText::new(sub).small().color(p.weak));
+        }
+        if let Some(btn) = action_button {
+            ui.add_space(8.0);
+            if ui.add(egui::Button::new(btn).small()).clicked() {
+                clicked = true;
+            }
+        }
+    });
+    clicked
+}
+
+/// A tiny status indicator dot.
+pub fn status_dot(ui: &mut egui::Ui, color: Color32) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+    ui.painter().circle_filled(rect.center(), 3.5, color);
+    response
+}
+
+/// A small, quiet uppercase section header, e.g. `EXPLORER`.
+pub fn section(ui: &mut egui::Ui, text: &str) -> egui::Response {
+    let p = Palette::of(ui.ctx());
+    ui.label(
+        egui::RichText::new(text.to_ascii_uppercase())
+            .small()
+            .strong()
+            .color(p.weak),
+    )
+}

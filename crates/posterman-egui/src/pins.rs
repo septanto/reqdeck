@@ -194,20 +194,14 @@ pub fn show(
                     }
 
                     let row_rect = row_resp.rect;
-                    let row_hovered = row_resp.hovered();
-                    let bg = if is_active {
-                        p.tint(p.accent, if p.dark { 34 } else { 22 })
-                    } else if row_hovered {
-                        p.tint(p.text, if p.dark { 14 } else { 10 })
-                    } else {
-                        egui::Color32::TRANSPARENT
-                    };
-                    if bg != egui::Color32::TRANSPARENT {
-                        ui.painter().set(
-                            bg_idx,
-                            egui::Shape::rect_filled(row_rect, egui::CornerRadius::same(6), bg),
-                        );
-                    }
+                    theme::paint_sidebar_row_bg_at(
+                        ui.painter(),
+                        bg_idx,
+                        row_rect,
+                        is_active,
+                        row_resp.hovered(),
+                        &p,
+                    );
                     theme::paint_focus_ring(
                         ui.painter(),
                         row_rect,
@@ -215,14 +209,6 @@ pub fn show(
                         &row_resp,
                         &p,
                     );
-                    if is_active {
-                        let bar = egui::Rect::from_min_max(
-                            egui::pos2(row_rect.left() + 1.0, row_rect.top() + 4.0),
-                            egui::pos2(row_rect.left() + 3.5, row_rect.bottom() - 4.0),
-                        );
-                        ui.painter()
-                            .rect_filled(bar, egui::CornerRadius::same(2), p.accent);
-                    }
                 }
             });
     }

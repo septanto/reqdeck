@@ -1,0 +1,647 @@
+use super::{PostermanApp, modals::ActiveModal};
+use crate::{
+    cards::{CardAction, CardShowContext, CardViewState, EditorViewMode},
+    editor,
+    explorer::{ExplorerContext, ExplorerUiAction},
+    import_dialog::ImportDialog,
+    pins,
+    response::SplitDirection,
+    theme::{self, Palette},
+    toolbar::{self, ToolbarAction, ToolbarContext},
+};
+use eframe::egui;
+use posterman_core::{
+    editor::{EditorBuffer, SyntaxKind},
+    parser,
+    state::StateStore,
+};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+impl PostermanApp {
+    pub(super) fn show_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        modal_open: bool,
+        buffer_dirty: bool,
+        send_requested: &mut bool,
+        p: &Palette,
+    ) {
+        let cached_entries: Vec<(PathBuf, String, u16)> = self
+            .workspace
+            .cached_responses()
+            .iter()
+            .map(|(path, id, response)| (path.to_path_buf(), id.to_owned(), response.status))
+            .collect();
+        let can_send = self.http_worker.is_none()
+            && self
+                .workspace
+                .buffer()
+                .is_some_and(|buffer| buffer.syntax_kind() == SyntaxKind::Http);
+        let send_shortcut = theme::shortcut_label("Enter");
+        let send_tooltip = if self.cards.mode == EditorViewMode::Cards
+            && self.workspace.buffer().is_some_and(|buffer| {
+                buffer.syntax_kind() == SyntaxKind::Http
+                    && !self.cards.is_raw_fallback(&buffer.path)
+            }) {
+            format!("Send active request · {send_shortcut} · saves first")
+        } else {
+            format!("Send request under cursor · {send_shortcut} · saves first")
+        };
+        let env_label = self.workspace.environment_label();
+        let mut toolbar_action = None;
+        egui::Panel::top("toolbar")
+            .frame(theme::toolbar_frame(p))
+            .show(ui, |ui| {
+                if modal_open {
+                    ui.disable();
+                }
+                let toolbar_ctx = ToolbarContext {
+                    workspace_root: self.workspace.root(),
+                    environments: self.workspace.environments(),
+                    selected_environment: self.workspace.selected_environment(),
+                    environment_label: &env_label,
+                    has_buffer: self.workspace.buffer().is_some(),
+                    buffer_dirty,
+                    folder_picker_busy: self.folder_picker.is_some(),
+                    can_send,
+                    send_tooltip: &send_tooltip,
+                    cached_entries: &cached_entries,
+                    sidebar_open: self.sidebar_open,
+                    dark: self.dark,
+                    split: self.split,
+                };
+                toolbar_action = toolbar::show(ui, &toolbar_ctx);
+            });
+        if let Some(action) = toolbar_action {
+            match action {
+                ToolbarAction::OpenFolder => self.pick_folder(ctx),
+                ToolbarAction::OpenPath => {
+                    let initial = self
+                        .workspace
+                        .root()
+                        .map(|path| path.display().to_string())
+                        .unwrap_or_default();
+                    self.modal = Some(ActiveModal::OpenPath(initial));
+                }
+                ToolbarAction::Save => self.save(),
+                ToolbarAction::ToggleFinder => self.toggle_finder(),
+                ToolbarAction::Import => {
+                    self.modal = Some(ActiveModal::Import(Box::new(ImportDialog::new())));
+                }
+                ToolbarAction::ToggleSidebar => {
+                    self.sidebar_open = !self.sidebar_open;
+                    self.persist_ui_preferences();
+                }
+                ToolbarAction::ToggleTheme => {
+                    self.dark = !self.dark;
+                    theme::apply(ctx, self.dark);
+                    self.persist_ui_preferences();
+                }
+                ToolbarAction::SetSplit(split) => {
+                    self.split = split;
+                    self.persist_ui_preferences();
+                    ctx.request_repaint();
+                }
+                ToolbarAction::SelectEnvironment(selected_environment) => {
+                    let had_cache = !self.workspace.cached_responses().is_empty();
+                    let result = self.workspace.set_environment(selected_environment);
+                    self.report(
+                        result,
+                        if had_cache {
+                            "Environment selected · buffer saved · cached responses cleared"
+                        } else {
+                            "Environment selected · buffer saved"
+                        },
+                    );
+                }
+                ToolbarAction::RemoveCached(path, id) => {
+                    self.workspace.remove_cached_response(&path, &id);
+                    self.status = format!("Removed cached @{id}");
+                    ctx.request_repaint();
+                }
+                ToolbarAction::ClearAllCached => {
+                    self.workspace.clear_cached_responses();
+                    self.status = "Cached responses cleared".into();
+                    ctx.request_repaint();
+                }
+                ToolbarAction::Send => *send_requested = true,
+                ToolbarAction::CopyWorkspacePath(root) => {
+                    ctx.copy_text(root.display().to_string());
+                    self.error = None;
+                    self.status = "Workspace path copied".into();
+                }
+            }
+        }
+    }
+
+    pub(super) fn show_status_bar(&mut self, ui: &mut egui::Ui, buffer_dirty: bool, p: &Palette) {
+        egui::Panel::bottom("status")
+            .frame(theme::status_frame(p))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if let Some(error) = &self.error {
+                        theme::status_dot(ui, p.danger);
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(error.as_str()).color(p.danger))
+                                .truncate(),
+                        )
+                        .on_hover_text(error);
+                        if ui.small_button("Dismiss").clicked() {
+                            self.error = None;
+                        }
+                    } else if self.folder_picker.is_some() {
+                        ui.spinner();
+                        ui.label(egui::RichText::new("Choose a workspace folder…").color(p.weak));
+                    } else {
+                        theme::status_dot(
+                            ui,
+                            if self.http_worker.is_some() {
+                                p.accent
+                            } else {
+                                p.success
+                            },
+                        );
+                        ui.label(&self.status);
+                        if buffer_dirty {
+                            theme::pill(
+                                ui,
+                                "Modified · saves on switch or close",
+                                p.warning,
+                                p.tint(p.warning, if p.dark { 40 } else { 28 }),
+                            );
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.http_worker.is_some() {
+                            theme::pill(ui, "Sending", p.accent, p.tint(p.accent, 40));
+                        }
+                    });
+                });
+            });
+    }
+
+    pub(super) fn show_sidebar(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        modal_open: bool,
+        buffer_dirty: bool,
+        p: &Palette,
+    ) {
+        let active_pin = self.active_pinned_target();
+        let mut pin_action = None;
+        let mut explorer_ui_action = None;
+        if self.sidebar_open {
+            egui::Panel::left("explorer")
+                .default_size(248.0)
+                .min_size(170.0)
+                .max_size(480.0)
+                .frame(theme::panel_frame(p))
+                .show(ui, |ui| {
+                    if modal_open {
+                        ui.disable();
+                    }
+                    if let Some(action) = pins::show(
+                        ui,
+                        self.state.pins(),
+                        active_pin
+                            .as_ref()
+                            .map(|(path, idx)| (path.as_path(), *idx)),
+                    ) {
+                        pin_action = Some(action);
+                    }
+                    let explorer_ctx = ExplorerContext {
+                        has_workspace: self.workspace.root().is_some(),
+                        entries: self.workspace.tree(),
+                        tree_revision: self.workspace.tree_revision(),
+                        selected: self.workspace.buffer().map(|buffer| buffer.path.as_path()),
+                        selected_dirty: buffer_dirty,
+                        selected_env: self.workspace.selected_environment(),
+                    };
+                    if let Some(action) =
+                        crate::explorer::show_panel(ui, &mut self.explorer_ui, &explorer_ctx)
+                    {
+                        explorer_ui_action = Some(action);
+                    }
+                });
+        }
+        if let Some(action) = pin_action {
+            self.handle_pin_sidebar_action(action);
+            ctx.request_repaint();
+        }
+        if let Some(action) = explorer_ui_action {
+            match action {
+                ExplorerUiAction::Core(core_action) => self.explorer_action(core_action),
+                ExplorerUiAction::Refresh => {
+                    let result = self.workspace.refresh();
+                    self.report(result, "Explorer refreshed");
+                }
+                ExplorerUiAction::OpenWorkspace => self.pick_folder(ctx),
+            }
+        }
+    }
+
+    pub(super) fn show_response_panel(&mut self, ui: &mut egui::Ui, modal_open: bool, p: &Palette) {
+        let split_before = self.split;
+        match self.split {
+            SplitDirection::Horizontal => {
+                let max_height = (ui.available_height() - 120.0).max(100.0);
+                egui::Panel::bottom("response")
+                    .resizable(true)
+                    .default_size(260.0)
+                    .min_size(100.0)
+                    .max_size(max_height)
+                    .frame(theme::panel_frame(p))
+                    .show(ui, |ui| {
+                        if modal_open {
+                            ui.disable();
+                        }
+                        ui.set_min_height(ui.available_height());
+                        self.response.show(ui, &mut self.split);
+                    });
+            }
+            SplitDirection::Vertical => {
+                let max_width = (ui.available_width() - 180.0).max(220.0);
+                egui::Panel::right("response_right")
+                    .resizable(true)
+                    .default_size(460.0)
+                    .min_size(220.0)
+                    .max_size(max_width)
+                    .frame(theme::panel_frame(p))
+                    .show(ui, |ui| {
+                        if modal_open {
+                            ui.disable();
+                        }
+                        ui.set_min_size(ui.available_size());
+                        self.response.show(ui, &mut self.split);
+                    });
+            }
+        }
+        if self.split != split_before {
+            self.persist_ui_preferences();
+        }
+    }
+
+    pub(super) fn show_editor_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        modal_open: bool,
+        p: &Palette,
+    ) -> Option<usize> {
+        let root = self.workspace.root().map(Path::to_path_buf);
+        let selected_env = self.workspace.selected_environment().map(Path::to_path_buf);
+        let (known_vars, known_rev) = self.cached_known_variables();
+        let cached_keys = self.workspace.cached_responses().keys_arc();
+        let responses_rev = self.workspace.cached_responses().revision();
+        let env_names_error = self.workspace.env_names_error().map(str::to_owned);
+        let mut cursor_index = self.workspace.cursor_index();
+        let any_sending = self.http_worker.is_some();
+        let sending_block_ref = self.sending_block.clone();
+        let mut card_send_index: Option<usize> = None;
+        let mut pin_toggled: Option<bool> = None;
+        let mut pin_renamed = false;
+        let mut mode_changed = false;
+        let cached_doc = if self.cards.mode == EditorViewMode::Cards {
+            self.ensure_reconciled_document()
+        } else {
+            None
+        };
+        let buffer_dirty = self
+            .workspace
+            .buffer()
+            .is_some_and(EditorBuffer::is_dirty_cached);
+
+        egui::CentralPanel::default()
+            .frame(theme::editor_frame(p))
+            .show(ui, |ui| {
+                if modal_open {
+                    ui.disable();
+                }
+                if let Some(buffer) = self.workspace.buffer_mut() {
+                    let is_http = buffer.syntax_kind() == SyntaxKind::Http;
+                    let is_active_env = selected_env.as_deref() == Some(buffer.path.as_path());
+                    show_editor_header(
+                        ui,
+                        buffer,
+                        is_http,
+                        is_active_env,
+                        buffer_dirty,
+                        cursor_index,
+                        cached_doc.as_deref(),
+                        &mut self.cards,
+                        &mut self.state,
+                        &mut mode_changed,
+                        &mut pin_renamed,
+                        p,
+                    );
+                    if let Some(error) = &env_names_error {
+                        ui.colored_label(p.danger, error);
+                    }
+                    ui.add_space(2.0);
+                    theme::hairline(ui, p);
+                    ui.add_space(4.0);
+                    if is_http && self.cards.mode == EditorViewMode::Cards {
+                        let doc = cached_doc
+                            .unwrap_or_else(|| Arc::new(parser::parse_document(&buffer.text)));
+                        let pinned_blocks = self.state.pinned_indices_for_file(&buffer.path);
+                        let sending_block = sending_block_ref
+                            .as_ref()
+                            .filter(|(path, _)| path == &buffer.path)
+                            .map(|(_, idx)| *idx);
+                        let card_output = self.cards.show(
+                            ui,
+                            CardShowContext {
+                                root: root.as_deref(),
+                                buffer,
+                                doc: &doc,
+                                raw_cache: &mut self.highlight,
+                                known: known_vars.as_deref(),
+                                known_rev,
+                                cached_responses: &cached_keys,
+                                responses_rev,
+                                cursor_index: &mut cursor_index,
+                                focus_editor: &mut self.focus_editor,
+                                any_sending,
+                                sending_block,
+                                pinned_blocks: &pinned_blocks,
+                            },
+                        );
+                        if let Some((after_index, delta)) = card_output.blocks_inserted {
+                            self.state
+                                .on_blocks_inserted(&buffer.path, after_index, delta);
+                        }
+                        if let Some(index) = card_output.renamed_block {
+                            let updated_doc = parser::parse_document(&buffer.text);
+                            if let Some(block) = updated_doc.blocks.get(index)
+                                && self.state.on_block_renamed(&buffer.path, index, block)
+                            {
+                                pin_renamed = true;
+                            }
+                        }
+                        match card_output.action {
+                            Some(CardAction::Send(index)) => {
+                                card_send_index = Some(index);
+                            }
+                            Some(CardAction::TogglePin(index)) => {
+                                if let Some(block) = doc.blocks.get(index) {
+                                    let pinned = self.state.toggle(&buffer.path, index, block);
+                                    pin_toggled = Some(pinned);
+                                }
+                            }
+                            None => {}
+                        }
+                    } else {
+                        egui::ScrollArea::both()
+                            .id_salt((&root, &buffer.path))
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                let id = egui::Id::new((&root, &buffer.path));
+                                let raw_jump = self
+                                    .pending_raw_jump
+                                    .as_ref()
+                                    .filter(|jump| jump.path == buffer.path)
+                                    .map(|jump| (jump.char_index, jump.line));
+                                if let Some((jump_char, _)) = raw_jump {
+                                    let mut state =
+                                        egui::text_edit::TextEditState::load(ui.ctx(), id)
+                                            .unwrap_or_default();
+                                    let ccursor = egui::text::CCursor::new(jump_char);
+                                    state.cursor.set_char_range(Some(
+                                        egui::text::CCursorRange::one(ccursor),
+                                    ));
+                                    state.store(ui.ctx(), id);
+                                }
+                                let output = editor::show(
+                                    ui,
+                                    buffer,
+                                    &mut self.highlight,
+                                    id,
+                                    known_vars.as_deref(),
+                                    Some(known_rev),
+                                    Some(&cached_keys),
+                                    Some(responses_rev),
+                                );
+                                if let Some((jump_char, jump_line)) = raw_jump {
+                                    output.response.request_focus();
+                                    cursor_index = jump_char;
+                                    if let Some(row) = output.galley.rows.get(jump_line) {
+                                        let row_rect =
+                                            row.rect().translate(output.galley_pos.to_vec2());
+                                        ui.scroll_to_rect(row_rect, Some(egui::Align::Center));
+                                    }
+                                    self.pending_raw_jump = None;
+                                    self.focus_editor = false;
+                                } else {
+                                    if let Some(range) = output.cursor_range {
+                                        cursor_index = range.primary.index.0;
+                                    }
+                                    if self.focus_editor {
+                                        output.response.request_focus();
+                                        self.focus_editor = false;
+                                    }
+                                }
+                            });
+                    }
+                } else {
+                    show_welcome_state(ui, p);
+                }
+            });
+
+        self.workspace.set_cursor_index(cursor_index);
+        if mode_changed {
+            self.persist_ui_preferences();
+        }
+        if let Some(pinned) = pin_toggled {
+            self.status = if pinned {
+                "Request pinned"
+            } else {
+                "Request unpinned"
+            }
+            .into();
+            self.flush_state();
+            ctx.request_repaint();
+        } else if pin_renamed {
+            self.flush_state();
+            ctx.request_repaint();
+        }
+
+        card_send_index
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_editor_header(
+    ui: &mut egui::Ui,
+    buffer: &mut EditorBuffer,
+    is_http: bool,
+    is_active_env: bool,
+    buffer_dirty: bool,
+    cursor_index: usize,
+    cached_doc: Option<&parser::Document>,
+    cards: &mut CardViewState,
+    state: &mut StateStore,
+    mode_changed: &mut bool,
+    pin_renamed: &mut bool,
+    p: &Palette,
+) {
+    ui.horizontal(|ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if is_http {
+                let prev_mode = cards.mode;
+                let (cards_resp, raw_resp) = theme::segmented_toggle(
+                    ui,
+                    (
+                        crate::icons::LAYOUT_LIST,
+                        "Cards",
+                        cards.mode == EditorViewMode::Cards,
+                    ),
+                    (crate::icons::CODE, "Raw", cards.mode == EditorViewMode::Raw),
+                    p,
+                );
+                let cards_clicked = cards_resp
+                    .on_hover_text("Show collapsible per-request cards")
+                    .clicked();
+                let raw_clicked = raw_resp
+                    .on_hover_text("Edit full .http file as plain text")
+                    .clicked();
+                if cards_clicked {
+                    cards.mode = EditorViewMode::Cards;
+                    cards.exit_raw_fallback(&buffer.path);
+                } else if raw_clicked {
+                    cards.mode = EditorViewMode::Raw;
+                }
+                if (raw_clicked || cards_clicked) && cards.mode != prev_mode {
+                    *mode_changed = true;
+                    if cards.mode == EditorViewMode::Raw
+                        && let Some(index) =
+                            cards.commit_active_rename(&buffer.path, &mut buffer.text)
+                    {
+                        buffer.mark_modified();
+                        let updated_doc = parser::parse_document(&buffer.text);
+                        if let Some(block) = updated_doc.blocks.get(index)
+                            && state.on_block_renamed(&buffer.path, index, block)
+                        {
+                            *pin_renamed = true;
+                        }
+                    }
+                    ui.ctx().request_repaint();
+                }
+                ui.add_space(4.0);
+                let summary = cached_doc.and_then(|doc| cards.header_summary(&buffer.path, doc));
+                if let Some(summary) = summary {
+                    ui.label(egui::RichText::new(summary).small().color(p.weak));
+                } else {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "line {}",
+                            parser::cursor_line(&buffer.text, cursor_index) + 1
+                        ))
+                        .small()
+                        .color(p.weak),
+                    );
+                }
+            } else {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "line {}",
+                        parser::cursor_line(&buffer.text, cursor_index) + 1
+                    ))
+                    .small()
+                    .color(p.weak),
+                );
+            }
+
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let (file_glyph, file_color) = theme::file_icon(&buffer.path, is_active_env, p);
+                ui.label(
+                    crate::icons::rich(ui.ctx(), file_glyph)
+                        .size(14.0)
+                        .color(file_color),
+                );
+                let full_display = buffer.path.display().to_string();
+                let mut path_job = egui::text::LayoutJob::default();
+                let body_font = egui::TextStyle::Body.resolve(ui.style());
+                if let Some(parent) = buffer
+                    .path
+                    .parent()
+                    .filter(|parent| !parent.as_os_str().is_empty())
+                    && let Some(file_name) = buffer.path.file_name()
+                {
+                    path_job.append(
+                        &format!("{}/", parent.display()),
+                        0.0,
+                        egui::TextFormat::simple(body_font.clone(), p.weak),
+                    );
+                    path_job.append(
+                        &file_name.to_string_lossy(),
+                        0.0,
+                        egui::TextFormat::simple(body_font, p.text),
+                    );
+                } else {
+                    path_job.append(
+                        &full_display,
+                        0.0,
+                        egui::TextFormat::simple(body_font, p.text),
+                    );
+                }
+                ui.add(egui::Label::new(path_job).truncate())
+                    .on_hover_text(&full_display);
+                if buffer_dirty {
+                    theme::pill(
+                        ui,
+                        "Modified",
+                        p.warning,
+                        p.tint(p.warning, if p.dark { 40 } else { 28 }),
+                    )
+                    .on_hover_text("Saves when switching files or closing the window");
+                }
+            });
+        });
+    });
+}
+
+fn show_welcome_state(ui: &mut egui::Ui, p: &Palette) {
+    ui.vertical_centered(|ui| {
+        ui.add_space(ui.available_height() * 0.2);
+        ui.label(
+            crate::icons::rich(ui.ctx(), crate::icons::GLOBE)
+                .size(28.0)
+                .color(p.tint(p.accent, 160)),
+        );
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new("One workspace. One buffer.")
+                .size(21.0)
+                .strong()
+                .color(p.text),
+        );
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("Select a text file in the explorer to edit it.").color(p.weak),
+        );
+        ui.add_space(14.0);
+        ui.label(
+            egui::RichText::new(format!(
+                "{}: open folder    {}: find file    {}: save    {}: send request",
+                theme::shortcut_label("O"),
+                theme::shortcut_label("P"),
+                theme::shortcut_label("S"),
+                theme::shortcut_label("Enter"),
+            ))
+            .small()
+            .color(p.weak),
+        );
+        ui.label(
+            egui::RichText::new(
+                "Changes are saved when switching files, switching workspaces, or closing the window.",
+            )
+            .small()
+            .color(p.weak),
+        );
+    });
+}

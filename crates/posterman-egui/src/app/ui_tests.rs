@@ -73,8 +73,7 @@ fn type_into_focused_editor(h: &mut Harness<'_, PostermanApp>, text: &str) {
 fn wait_for_import_load(h: &mut Harness<'_, PostermanApp>) {
     for _ in 0..600 {
         if h.state()
-            .import_dialog
-            .as_ref()
+            .import_dialog()
             .is_none_or(|dialog| !dialog.is_loading())
         {
             h.run_steps(2);
@@ -198,7 +197,7 @@ fn folders_are_created_renamed_and_deleted_through_context_menus() {
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(4);
-    assert!(h.state().file_dialog.is_none(), "no error after create");
+    assert!(h.state().file_dialog().is_none(), "no error after create");
     assert!(dir.path().join("auth/empty").is_dir());
 
     // Rename it by replacing the selected prefill.
@@ -207,7 +206,7 @@ fn folders_are_created_renamed_and_deleted_through_context_menus() {
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(4);
-    assert!(h.state().file_dialog.is_none(), "no error after rename");
+    assert!(h.state().file_dialog().is_none(), "no error after rename");
     assert!(dir.path().join("auth/moved").is_dir());
     assert!(!dir.path().join("auth/empty").exists());
 
@@ -215,7 +214,7 @@ fn folders_are_created_renamed_and_deleted_through_context_menus() {
     context_menu(&mut h, "moved", "Delete…");
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
-    assert!(h.state().file_dialog.is_some(), "Enter did not confirm");
+    assert!(h.state().file_dialog().is_some(), "Enter did not confirm");
     assert!(dir.path().join("auth/moved").is_dir());
     click(&mut h, "Delete permanently");
     assert!(!dir.path().join("auth/moved").exists());
@@ -248,7 +247,7 @@ fn deleting_a_folder_refused_when_it_changed_since_the_dialog_opened() {
     context_menu(&mut h, "empty", "Delete…");
     write_file(dir.path(), "auth/empty/late.http", "GET /late\n");
     click(&mut h, "Delete permanently");
-    let dialog = h.state().file_dialog.as_ref().expect("dialog stays open");
+    let dialog = h.state().file_dialog().expect("dialog stays open");
     assert!(
         dialog
             .error
@@ -270,7 +269,7 @@ fn rename_dialog_rejects_a_collision_and_keeps_the_dialog_open() {
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
-    let dialog = h.state().file_dialog.as_ref().expect("dialog stays open");
+    let dialog = h.state().file_dialog().expect("dialog stays open");
     assert!(
         dialog
             .error
@@ -296,7 +295,7 @@ fn rename_dialog_rejects_paths_through_a_symlink() {
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
-    let dialog = h.state().file_dialog.as_ref().expect("dialog stays open");
+    let dialog = h.state().file_dialog().expect("dialog stays open");
     let error_message = dialog.error.as_deref().unwrap_or_default();
     assert!(error_message.contains("symlink"), "got {error_message:?}");
     assert!(!outside.path().join("nested").exists());
@@ -313,13 +312,13 @@ fn ctrl_p_opens_a_file_by_fuzzy_query() {
     let mut h = harness(dir.path());
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
     h.run_steps(3);
-    assert!(h.state().finder.is_some());
+    assert!(h.state().finder().is_some());
     h.event(egui::Event::Text("login".into()));
     h.run_steps(2);
     h.key_press(egui::Key::Enter);
     h.run_steps(3);
     let state = h.state();
-    assert!(state.finder.is_none());
+    assert!(state.finder().is_none());
     let buffer = state.workspace.buffer().unwrap();
     assert_eq!(buffer.path, Path::new("auth/nested/login.http"));
     assert_eq!(buffer.text, "POST /login\nAuthorization: Bearer t\n");
@@ -353,7 +352,7 @@ paths:
     let mut h = harness(dir.path());
     click(&mut h, "Main menu");
     click(&mut h, "Import…");
-    assert!(h.state().import_dialog.is_some());
+    assert!(h.state().import_dialog().is_some());
 
     h.event(egui::Event::Text(spec_path.display().to_string()));
     h.run_steps(2);
@@ -361,14 +360,14 @@ paths:
     wait_for_import_load(&mut h);
 
     {
-        let dialog = h.state().import_dialog.as_ref().unwrap();
+        let dialog = h.state().import_dialog().unwrap();
         assert!(dialog.can_import(), "expected valid import plan");
         assert_eq!(dialog.plan().unwrap().endpoint_count, 1);
     }
 
     click(&mut h, "Import");
     let state = h.state();
-    assert!(state.import_dialog.is_none());
+    assert!(state.import_dialog().is_none());
     assert!(
         state.status.contains("Imported 1 endpoint into petstore/"),
         "unexpected status: {}",
@@ -406,14 +405,14 @@ fn import_modal_collision_disables_import_and_escape_cancels() {
     wait_for_import_load(&mut h);
 
     {
-        let dialog = h.state().import_dialog.as_ref().unwrap();
+        let dialog = h.state().import_dialog().unwrap();
         assert!(dialog.has_collisions());
         assert!(!dialog.can_import());
     }
 
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(h.state().import_dialog.is_none());
+    assert!(h.state().import_dialog().is_none());
     assert_eq!(
         fs::read_to_string(dir.path().join("petstore/pets.http")).unwrap(),
         "keep me\n"
@@ -492,8 +491,8 @@ fn card_view_defaults_for_empty_single_multi_and_env_files() {
         .cards
         .file_state(Path::new("single.http"))
         .expect("single.http card state");
-    assert!(single_state.expanded_blocks.contains(&0));
-    assert_eq!(single_state.active_block, Some(0));
+    assert!(single_state.is_block_expanded(0));
+    assert_eq!(single_state.active_block_index(), Some(0));
 
     // Multi-request .http file opens collapsed showing all names and method pills.
     click(&mut h, "multi.http");
@@ -639,8 +638,8 @@ fn card_body_and_preamble_edits_autosave_losslessly_and_update_variables() {
     // Returning to api.http remembers which cards were expanded in memory.
     click(&mut h, "api.http");
     let state = h.state().cards.file_state(Path::new("api.http")).unwrap();
-    assert!(state.expanded_blocks.contains(&1));
-    assert!(!state.expanded_blocks.contains(&0));
+    assert!(state.is_block_expanded(1));
+    assert!(!state.is_block_expanded(0));
 }
 
 #[test]
@@ -710,8 +709,7 @@ fn invalid_card_shows_err_badge_and_rename_preserves_card_state() {
             .cards
             .file_state(Path::new("api.http"))
             .unwrap()
-            .expanded_blocks
-            .contains(&1)
+            .is_block_expanded(1)
     );
 
     context_menu(&mut h, "api.http", "Rename…");
@@ -720,14 +718,14 @@ fn invalid_card_shows_err_badge_and_rename_preserves_card_state() {
     h.key_press(egui::Key::Enter);
     h.run_steps(4);
 
-    assert!(h.state().file_dialog.is_none());
+    assert!(h.state().file_dialog().is_none());
     assert!(h.state().cards.file_state(Path::new("api.http")).is_none());
     let renamed_state = h
         .state()
         .cards
         .file_state(Path::new("renamed.http"))
         .expect("renamed.http should inherit card state");
-    assert!(renamed_state.expanded_blocks.contains(&1));
+    assert!(renamed_state.is_block_expanded(1));
 }
 
 fn harness_with_state(
@@ -835,8 +833,8 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
         .file_state(Path::new("auth/login.http"))
         .unwrap();
     assert!(login_state.filter.is_empty());
-    assert_eq!(login_state.active_block, Some(1));
-    assert!(login_state.expanded_blocks.contains(&1));
+    assert_eq!(login_state.active_block_index(), Some(1));
+    assert!(login_state.is_block_expanded(1));
 
     // Unpin both items using the sidebar × buttons; section disappears when empty.
     click_leftmost(&mut h, "×");
@@ -1959,16 +1957,16 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
     // Open path… modal launches from the Main menu dropdown.
     click(&mut h, "Main menu");
     click(&mut h, "Open path…");
-    assert!(h.state().open_path.is_some());
+    assert!(h.state().has_open_path_modal());
     click(&mut h, "Cancel");
-    assert!(h.state().open_path.is_none());
+    assert!(!h.state().has_open_path_modal());
 
     // Quick-find pill in the toolbar opens the fuzzy file finder.
     click(&mut h, "Find…");
-    assert!(h.state().finder.is_some());
+    assert!(h.state().finder().is_some());
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(h.state().finder.is_none());
+    assert!(h.state().finder().is_none());
 
     // Custom Environment dropdown switches between environments and None.
     assert_eq!(h.state().workspace.selected_environment(), None);
@@ -2026,10 +2024,10 @@ fn escape_closes_explorer_filter_and_open_path_modal() {
     // Pressing Escape closes the Open workspace path modal.
     click(&mut h, "Main menu");
     click(&mut h, "Open path…");
-    assert!(h.state().open_path.is_some());
+    assert!(h.state().has_open_path_modal());
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(h.state().open_path.is_none());
+    assert!(!h.state().has_open_path_modal());
 }
 
 #[test]

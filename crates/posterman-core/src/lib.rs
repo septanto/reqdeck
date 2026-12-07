@@ -1,9 +1,9 @@
 pub mod editor;
 pub mod env;
 pub mod explorer;
-pub mod file_dialog;
 pub mod file_ops;
 pub mod finder;
+pub mod fs_safe;
 pub mod highlight;
 pub mod http;
 pub mod json_tree;
