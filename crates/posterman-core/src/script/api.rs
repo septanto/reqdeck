@@ -242,6 +242,13 @@ impl HostState {
         if let Some(staged) = self.staged_overlay.take() {
             self.working_overlay = staged;
         }
+        self.commit_staged_ops();
+    }
+
+    /// Promote staged `vars.set` / `vars.unset` calls into the committed overlay.
+    /// Used both for successful hooks and for writes made while the sidecar is evaluated
+    /// (outside a per-hook transaction) after the file has loaded cleanly.
+    fn commit_staged_ops(&mut self) {
         let ops = std::mem::take(&mut self.staged_ops);
         for op in ops {
             if let OverlayOp::Set { name, .. } = &op
@@ -304,12 +311,14 @@ impl HostState {
     }
 
     fn expand_from_variables(&mut self, name: &str) -> Result<Option<String>> {
-        let Some((value, _layer, accessed_process)) = self.variables.get_expanded_with_responses(
+        let overlay = self.active_overlay().as_values_ref();
+        let resolved = self.variables.get_expanded_with_responses_and_overlay(
             name,
             &self.file_path,
             &self.cached_responses,
-        )?
-        else {
+            Some(overlay),
+        )?;
+        let Some((value, _layer, accessed_process)) = resolved else {
             return Ok(None);
         };
         let mut mask_dirty = false;
@@ -504,11 +513,17 @@ fn execute_with_script(
                 effective_url,
             };
         }
-        host_state.borrow_mut().report.hooks.push(HookExecution {
-            phase: HookPhase::Load,
-            elapsed: load_started.elapsed(),
-            error: None,
-        });
+        {
+            let mut state = host_state.borrow_mut();
+            // Writes made at module scope run outside a per-hook transaction, so commit them
+            // once the file has evaluated successfully; a failed load discards them.
+            state.commit_staged_ops();
+            state.report.hooks.push(HookExecution {
+                phase: HookPhase::Load,
+                elapsed: load_started.elapsed(),
+                error: None,
+            });
+        }
 
         // 2. Inspect registered hooks and emit diagnostics.
         let request_id_json =
@@ -1497,6 +1512,114 @@ posterman.script({
             listener.accept(),
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock
         ));
+    }
+
+    #[test]
+    fn module_scope_vars_set_is_committed_and_visible_to_hooks() {
+        let server = TestServer::start(200, "text/plain", "ok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("module.http"),
+            format!("GET {}/module\n", server.url),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("module.http.js"),
+            r#"
+vars.set("module_scope", "kept");
+posterman.script({
+  before(req) {
+    expect(vars.get("module_scope")).toBe("kept");
+    vars.set("from_hook", "hook-value");
+  },
+});
+"#,
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        let root = ws.root().unwrap().to_path_buf();
+        ws.select(Path::new("module.http")).unwrap();
+        let outcome = run_outcome(
+            ws.prepare_request().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        assert!(outcome.response.is_ok());
+        assert!(
+            outcome.overlay.contains(&OverlayOp::Set {
+                name: "module_scope".into(),
+                value: "kept".into(),
+            }),
+            "overlay={:?}",
+            outcome.overlay
+        );
+        assert!(outcome.overlay.contains(&OverlayOp::Set {
+            name: "from_hook".into(),
+            value: "hook-value".into(),
+        }));
+        let report = outcome.report.unwrap();
+        assert!(!report.has_failures(), "report={report:?}");
+
+        ws.apply_script_overlay(&root, None, &outcome.overlay)
+            .unwrap();
+        assert_eq!(ws.script_vars().get("module_scope"), Some("kept"));
+        assert_eq!(ws.script_vars().get("from_hook"), Some("hook-value"));
+    }
+
+    #[test]
+    fn vars_get_expands_file_and_env_values_against_live_overlay() {
+        let server = TestServer::start(200, "text/plain", "ok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(dir.path().join("env/dev.env"), "envBase=env-{{token}}\n").unwrap();
+        fs::write(
+            dir.path().join("flow.http"),
+            format!("@base = pre-{{{{token}}}}\nGET {}/flow\n", server.url),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("flow.http.js"),
+            r#"
+posterman.script({
+  before() {
+    expect(vars.get("token")).toBe("old");
+    vars.set("token", "new");
+    expect(vars.get("token")).toBe("new");
+    // Nested references in file @var and environment values must use the live overlay,
+    // not the overlay snapshot captured when the send started.
+    expect(vars.get("base")).toBe("pre-new");
+    expect(vars.get("envBase")).toBe("env-new");
+  },
+});
+"#,
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
+        let root = ws.root().unwrap().to_path_buf();
+        ws.apply_script_overlay(
+            &root,
+            Some(Path::new("env/dev.env")),
+            &[OverlayOp::Set {
+                name: "token".into(),
+                value: "old".into(),
+            }],
+        )
+        .unwrap();
+        ws.select(Path::new("flow.http")).unwrap();
+        let outcome = run_outcome(
+            ws.prepare_request().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        assert!(outcome.response.is_ok());
+        let report = outcome.report.unwrap();
+        assert!(!report.has_failures(), "report={report:?}");
     }
 
     #[test]

@@ -507,6 +507,7 @@ impl Variables {
             None,
             &mut HashMap::new(),
             None,
+            None,
         )
     }
 
@@ -523,6 +524,7 @@ impl Variables {
             Some((current_file, responses)),
             &mut HashMap::new(),
             None,
+            None,
         )
     }
 
@@ -535,14 +537,42 @@ impl Variables {
         current_file: &Path,
         responses: &ResponseCache,
     ) -> Result<Option<(String, VarLayer, BTreeSet<String>)>> {
+        self.get_expanded_with_responses_and_overlay(name, current_file, responses, None)
+    }
+
+    /// Like [`Self::get_expanded_with_responses`], but expands against a live script overlay.
+    ///
+    /// `script_overlay` is authoritative for `VarLayer::Script` entries: values present in the
+    /// overlay win over the send-start snapshot (except when a file `@var` shadows the name),
+    /// and script entries missing from the overlay are treated as unset for this send.
+    pub fn get_expanded_with_responses_and_overlay(
+        &self,
+        name: &str,
+        current_file: &Path,
+        responses: &ResponseCache,
+        script_overlay: Option<&Values>,
+    ) -> Result<Option<(String, VarLayer, BTreeSet<String>)>> {
+        let overlay_value = script_overlay.and_then(|overlay| overlay.get(name));
         let Some(entry) = self.entries.get(name) else {
-            return Ok(None);
+            return Ok(
+                overlay_value.map(|value| (value.clone(), VarLayer::Script, BTreeSet::new()))
+            );
         };
         let mut accessed_process = BTreeSet::new();
         if entry.layer == VarLayer::Process {
             accessed_process.insert(name.to_owned());
         }
+        if let Some(value) = overlay_value
+            && entry.layer != VarLayer::File
+        {
+            return Ok(Some((value.clone(), VarLayer::Script, accessed_process)));
+        }
         if entry.layer == VarLayer::Script {
+            if script_overlay.is_some() {
+                // The entry came from the send-start overlay but is absent from the live one,
+                // so the script unset it during this send.
+                return Ok(None);
+            }
             return Ok(Some((
                 entry.value.clone(),
                 entry.layer.clone(),
@@ -559,10 +589,12 @@ impl Variables {
             Some((current_file, responses)),
             &mut json_cache,
             Some(&mut accessed_process),
+            script_overlay,
         )?;
         Ok(Some((expanded, entry.layer.clone(), accessed_process)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn expand(
         &self,
         text: &str,
@@ -571,6 +603,7 @@ impl Variables {
         response_ctx: Option<(&Path, &ResponseCache)>,
         json_cache: &mut HashMap<(PathBuf, String), serde_json::Value>,
         mut accessed_process: Option<&mut BTreeSet<String>>,
+        script_overlay: Option<&Values>,
     ) -> Result<String> {
         let mut output = String::new();
         let mut rest = text;
@@ -615,27 +648,44 @@ impl Variables {
                 bail!("Variable nesting exceeds {MAX_DEPTH} levels");
             }
             if !cache.contains_key(name) {
-                let entry = self
-                    .entries
-                    .get(name)
-                    .with_context(|| format!("Undefined variable: {name}"))?;
-                if entry.layer == VarLayer::Process
+                let overlay_value = script_overlay.and_then(|overlay| overlay.get(name));
+                let entry = self.entries.get(name);
+                let (raw_value, layer) = if let Some(entry) = entry {
+                    if entry.layer == VarLayer::File {
+                        // File @var declarations keep the highest precedence.
+                        (entry.value.as_str(), entry.layer.clone())
+                    } else if let Some(value) = overlay_value {
+                        (value.as_str(), VarLayer::Script)
+                    } else if entry.layer == VarLayer::Script && script_overlay.is_some() {
+                        // The live overlay is authoritative for script entries, so a missing
+                        // one was unset during this send.
+                        bail!("Undefined variable: {name}");
+                    } else {
+                        (entry.value.as_str(), entry.layer.clone())
+                    }
+                } else if let Some(value) = overlay_value {
+                    (value.as_str(), VarLayer::Script)
+                } else {
+                    bail!("Undefined variable: {name}");
+                };
+                if layer == VarLayer::Process
                     && let Some(set) = accessed_process.as_deref_mut()
                 {
                     set.insert(name.to_owned());
                 }
-                let expanded = if entry.layer == VarLayer::Script {
+                let expanded = if layer == VarLayer::Script {
                     // Script-set variables are inserted literally and never re-expanded.
-                    entry.value.clone()
+                    raw_value.to_owned()
                 } else {
                     stack.push(name.into());
                     let value = self.expand(
-                        &entry.value,
+                        raw_value,
                         stack,
                         cache,
                         response_ctx,
                         json_cache,
                         accessed_process.as_deref_mut(),
+                        script_overlay,
                     )?;
                     stack.pop();
                     value
@@ -693,6 +743,7 @@ impl Variables {
                 response_ctx,
                 &mut json_cache,
                 Some(&mut accessed_process),
+                None,
             )
         };
         let method = interpolate(&request.method).context("Could not resolve request method")?;

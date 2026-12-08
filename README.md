@@ -401,9 +401,13 @@ posterman.script({
   `file:line` error jumps straight to that line.
 - **Trust & revocation:** the first Send with a sidecar in an untrusted workspace prompts
   with **Trust scripts**, **Send without scripts**, **View script**, and **Cancel**. Trust
-  is stored in user-local `state.json` (never inside the workspace) and can be reversed
-  anytime via **Revoke script trust** in the workspace menu. Use the **Scripts** toolbar
-  toggle to bypass sidecars completely.
+  is workspace-wide (sidecars added later, including via `git pull`, run without a new prompt),
+  stored in user-local `state.json` (never inside the workspace), and can be reversed
+  anytime via **Revoke script trust** in the workspace menu. Scripts cannot access the
+  filesystem, modules, or direct network APIs, but they **can** read all workspace and
+  process variables (including `.env.local` secrets and cached responses) and transmit
+  them by changing the outgoing request, so only trust scripts you have reviewed. Use the
+  **Scripts** toolbar toggle to bypass sidecars completely.
 - **Limits, masking & caveats:**
   - Fresh QuickJS runtime per send: 64 MiB heap cap, 256 KiB script stack, 2 s per-hook
     deadline (leading `// @timeout <ms>` and `// @memory <MiB>` directives may only lower
