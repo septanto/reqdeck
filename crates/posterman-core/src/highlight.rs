@@ -789,6 +789,568 @@ fn push_json(
     }
 }
 
+/// UTF-8-safe lexer for XML and HTML: tags, attribute names/values, comments,
+/// CDATA sections, declarations, and character/entity references.
+pub fn markup_spans(text: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let (offset, content) = split_leading_bom(&mut spans, text);
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    while i < len {
+        if content[i..].starts_with("<!--") {
+            let end = content[i..].find("-->").map_or(len, |n| i + n + 3);
+            push_span(&mut spans, offset + i, offset + end, TokenKind::Comment);
+            i = end;
+            continue;
+        }
+        if content[i..].starts_with("<![CDATA[") {
+            let open_end = i + 9;
+            let close = content[open_end..].find("]]>");
+            let (body_end, end) = match close {
+                Some(n) => (open_end + n, open_end + n + 3),
+                None => (len, len),
+            };
+            push_span(
+                &mut spans,
+                offset + i,
+                offset + open_end,
+                TokenKind::Separator,
+            );
+            push_span(
+                &mut spans,
+                offset + open_end,
+                offset + body_end,
+                TokenKind::Plain,
+            );
+            push_span(
+                &mut spans,
+                offset + body_end,
+                offset + end,
+                TokenKind::Separator,
+            );
+            i = end;
+            continue;
+        }
+        if content[i..].starts_with("<!") {
+            // Doctype and other declarations, including an internal subset.
+            let mut end = i + 2;
+            let mut depth = 0usize;
+            let mut quote: Option<u8> = None;
+            while end < len {
+                let byte = bytes[end];
+                match quote {
+                    Some(open) if byte == open => quote = None,
+                    Some(_) => {}
+                    None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+                    None if byte == b'[' => depth += 1,
+                    None if byte == b']' => depth = depth.saturating_sub(1),
+                    None if byte == b'>' && depth == 0 => {
+                        end += 1;
+                        break;
+                    }
+                    None => {}
+                }
+                end += 1;
+            }
+            push_span(&mut spans, offset + i, offset + end, TokenKind::Separator);
+            i = end;
+            continue;
+        }
+        if content[i..].starts_with("<?") {
+            let end = content[i..].find("?>").map_or(len, |n| i + n + 2);
+            push_span(&mut spans, offset + i, offset + end, TokenKind::Separator);
+            i = end;
+            continue;
+        }
+        if bytes[i] == b'<'
+            && bytes
+                .get(i + 1)
+                .is_some_and(|&next| next == b'/' || next.is_ascii_alphabetic())
+        {
+            let end = markup_tag_end(content, i + 1);
+            push_markup_tag(&mut spans, offset + i, &content[i..end]);
+            i = end;
+            continue;
+        }
+        // Text run: highlight `&entity;` / `&#123;` references, keep the rest plain.
+        let next = content[i..].find('<').map_or(len, |n| i + n);
+        if next == i {
+            // A `<` that does not start a recognized construct.
+            let ch_len = content[i..].chars().next().map_or(1, char::len_utf8);
+            push_span(
+                &mut spans,
+                offset + i,
+                offset + i + ch_len,
+                TokenKind::Plain,
+            );
+            i += ch_len;
+        } else {
+            push_markup_text(&mut spans, offset + i, &content[i..next]);
+            i = next;
+        }
+    }
+    spans
+}
+
+fn markup_tag_end(content: &str, start: usize) -> usize {
+    let bytes = content.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'>' => return i + 1,
+            None => {}
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn push_markup_tag(spans: &mut Vec<Span>, offset: usize, raw: &str) {
+    let bytes = raw.as_bytes();
+    let len = bytes.len();
+    let open_len = if raw.starts_with("</") { 2 } else { 1 };
+    push_span(spans, offset, offset + open_len, TokenKind::Plain);
+    let mut i = open_len;
+    let name_start = i;
+    while i < len && !bytes[i].is_ascii_whitespace() && !matches!(bytes[i], b'>' | b'/') {
+        i += 1;
+    }
+    if i > name_start {
+        push_span(spans, offset + name_start, offset + i, TokenKind::Method);
+    }
+    while i < len {
+        let byte = bytes[i];
+        if byte.is_ascii_whitespace() {
+            let start = i;
+            while i < len && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            push_span(spans, offset + start, offset + i, TokenKind::Plain);
+        } else if matches!(byte, b'>' | b'/' | b'=') {
+            push_span(spans, offset + i, offset + i + 1, TokenKind::Plain);
+            i += 1;
+        } else if byte == b'"' || byte == b'\'' {
+            let start = i;
+            i += 1;
+            while i < len && bytes[i] != byte {
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            push_span(spans, offset + start, offset + i, TokenKind::String);
+        } else {
+            let start = i;
+            while i < len
+                && !bytes[i].is_ascii_whitespace()
+                && !matches!(bytes[i], b'=' | b'>' | b'/')
+            {
+                i += 1;
+            }
+            push_span(spans, offset + start, offset + i, TokenKind::Header);
+        }
+    }
+}
+
+fn push_markup_text(spans: &mut Vec<Span>, offset: usize, text: &str) {
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    let mut plain_start = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&' {
+            let mut end = i + 1;
+            if bytes.get(end) == Some(&b'#') {
+                end += 1;
+            }
+            let digits_start = end;
+            while end < bytes.len() && bytes[end].is_ascii_alphanumeric() {
+                end += 1;
+            }
+            if end > digits_start && bytes.get(end) == Some(&b';') {
+                push_span(spans, offset + plain_start, offset + i, TokenKind::Plain);
+                push_span(spans, offset + i, offset + end + 1, TokenKind::Variable);
+                plain_start = end + 1;
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    push_span(
+        spans,
+        offset + plain_start,
+        offset + text.len(),
+        TokenKind::Plain,
+    );
+}
+
+fn is_yaml_number(word: &str) -> bool {
+    let trimmed = word.trim_end_matches(['.', ',', ']', '}']);
+    if trimmed.is_empty() {
+        return false;
+    }
+    let body = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+    if body.is_empty() {
+        return false;
+    }
+    let mut seen_digit = false;
+    let mut seen_dot = false;
+    let mut seen_exp = false;
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        if byte.is_ascii_digit() {
+            seen_digit = true;
+        } else if byte == b'.' && !seen_dot && !seen_exp {
+            seen_dot = true;
+        } else if matches!(byte, b'e' | b'E') && seen_digit && !seen_exp {
+            seen_exp = true;
+            if matches!(bytes.get(i + 1), Some(b'+' | b'-')) {
+                i += 1;
+            }
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    seen_digit
+}
+
+fn is_yaml_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "true" | "false" | "null" | "~" | "True" | "False" | "Null"
+    )
+}
+
+fn is_yaml_key_byte(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/') || !byte.is_ascii()
+}
+
+/// Lex a YAML scalar value (quoted strings, numbers, keywords, anchors, aliases,
+/// and tags) starting at `start`, returning the end offset.
+fn push_yaml_value(spans: &mut Vec<Span>, offset: usize, text: &str, start: usize) -> usize {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut i = start;
+    while i < len {
+        let byte = bytes[i];
+        if byte == b'#' && (i == start || bytes[i - 1].is_ascii_whitespace()) {
+            push_span(spans, offset + i, offset + len, TokenKind::Comment);
+            return len;
+        }
+        if byte == b'"' || byte == b'\'' {
+            let quote = byte;
+            let open = i;
+            i += 1;
+            while i < len && bytes[i] != quote {
+                if quote == b'"' && bytes[i] == b'\\' && i + 1 < len {
+                    i += 1;
+                }
+                i += 1;
+            }
+            if i < len {
+                i += 1;
+            }
+            push_span(spans, offset + open, offset + i, TokenKind::String);
+            continue;
+        }
+        if matches!(byte, b'&' | b'*') {
+            let open = i;
+            i += 1;
+            while i < len && is_yaml_key_byte(bytes[i]) {
+                i += 1;
+            }
+            push_span(spans, offset + open, offset + i, TokenKind::Variable);
+            continue;
+        }
+        if byte == b'!' {
+            let open = i;
+            i += 1;
+            while i < len && (is_yaml_key_byte(bytes[i]) || bytes[i] == b'!') {
+                i += 1;
+            }
+            push_span(spans, offset + open, offset + i, TokenKind::Separator);
+            continue;
+        }
+        if byte == b'-' || byte == b'+' || byte == b'.' || byte.is_ascii_digit() {
+            let open = i;
+            let mut end = i;
+            while end < len
+                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'.' | b'+' | b'-'))
+            {
+                end += 1;
+            }
+            let word = &text[open..end];
+            if is_yaml_number(word) {
+                push_span(spans, offset + open, offset + end, TokenKind::Number);
+                i = end;
+                continue;
+            }
+        }
+        if byte.is_ascii_alphabetic() || byte == b'~' {
+            let open = i;
+            let mut end = i;
+            while end < len && (is_yaml_key_byte(bytes[end]) || bytes[end] == b'~') {
+                end += 1;
+            }
+            let word = &text[open..end];
+            if is_yaml_keyword(word) {
+                push_span(spans, offset + open, offset + end, TokenKind::Method);
+                i = end;
+                continue;
+            }
+            if matches!(byte, b't' | b'f' | b'n' | b'T' | b'F' | b'N') {
+                i = end;
+                push_span(spans, offset + open, offset + i, TokenKind::Plain);
+                continue;
+            }
+        }
+        let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
+        push_span(spans, offset + i, offset + i + ch_len, TokenKind::Plain);
+        i += ch_len;
+    }
+    i
+}
+
+/// Whether a YAML value is a block scalar header (`|`, `>`, with optional
+/// chomping/indentation indicators), ignoring a trailing comment.
+fn yaml_block_scalar_header(value: &str) -> bool {
+    let value = value.split('#').next().unwrap_or("").trim();
+    let mut chars = value.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    matches!(first, '|' | '>') && chars.all(|ch| matches!(ch, '-' | '+' | '0'..='9'))
+}
+
+/// UTF-8-safe YAML lexer for response bodies: keys, quoted scalars, numbers,
+/// keywords, comments, anchors/aliases, tags, document markers, and block scalars.
+pub fn yaml_spans(text: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let (offset, content) = split_leading_bom(&mut spans, text);
+    let mut block_indent: Option<usize> = None;
+    let mut line_start = 0usize;
+    for line in content.split_inclusive('\n') {
+        let trimmed_start = line.len() - line.trim_start().len();
+        let indent = line[..trimmed_start].chars().count();
+        let body = &line[trimmed_start..];
+        let line_offset = offset + line_start;
+        if let Some(required) = block_indent {
+            if body.trim().is_empty() || indent >= required {
+                push_span(
+                    &mut spans,
+                    line_offset,
+                    line_offset + line.len(),
+                    TokenKind::String,
+                );
+                line_start += line.len();
+                continue;
+            }
+            block_indent = None;
+        }
+        push_span(
+            &mut spans,
+            line_offset,
+            line_offset + trimmed_start,
+            TokenKind::Plain,
+        );
+        if body.starts_with('#') {
+            push_span(
+                &mut spans,
+                line_offset + trimmed_start,
+                line_offset + line.len(),
+                TokenKind::Comment,
+            );
+        } else if matches!(body.trim_end(), "---" | "...") {
+            push_span(
+                &mut spans,
+                line_offset + trimmed_start,
+                line_offset + line.len(),
+                TokenKind::Separator,
+            );
+        } else {
+            let mut cursor = 0usize;
+            // Sequence dashes (`- `) stay plain.
+            while body[cursor..].starts_with("- ") {
+                push_span(
+                    &mut spans,
+                    line_offset + trimmed_start + cursor,
+                    line_offset + trimmed_start + cursor + 2,
+                    TokenKind::Plain,
+                );
+                cursor += 2;
+                while body[cursor..].starts_with(' ') {
+                    push_span(
+                        &mut spans,
+                        line_offset + trimmed_start + cursor,
+                        line_offset + trimmed_start + cursor + 1,
+                        TokenKind::Plain,
+                    );
+                    cursor += 1;
+                }
+            }
+            let rest = &body[cursor..];
+            let colon = yaml_key_end(rest);
+            let is_key = colon.is_some_and(|colon| {
+                !rest[..colon].trim().is_empty()
+                    && rest[colon..].starts_with(':')
+                    && rest[colon + 1..]
+                        .chars()
+                        .next()
+                        .is_none_or(|ch| ch.is_whitespace())
+            });
+            if let (Some(colon), true) = (colon, is_key) {
+                let key = &rest[..colon];
+                let key_start = key.len() - key.trim_start().len();
+                if key_start > 0 {
+                    push_span(
+                        &mut spans,
+                        line_offset + trimmed_start + cursor,
+                        line_offset + trimmed_start + cursor + key_start,
+                        TokenKind::Plain,
+                    );
+                }
+                let key_open = cursor + key_start;
+                push_span(
+                    &mut spans,
+                    line_offset + trimmed_start + key_open,
+                    line_offset + trimmed_start + cursor + colon,
+                    TokenKind::Header,
+                );
+                push_span(
+                    &mut spans,
+                    line_offset + trimmed_start + cursor + colon,
+                    line_offset + trimmed_start + cursor + colon + 1,
+                    TokenKind::Plain,
+                );
+                let value_start = cursor + colon + 1;
+                if yaml_block_scalar_header(&body[value_start..]) {
+                    block_indent = Some(indent + 1);
+                    push_yaml_value(&mut spans, line_offset + trimmed_start, body, value_start);
+                } else {
+                    push_yaml_value(&mut spans, line_offset + trimmed_start, body, value_start);
+                }
+            } else {
+                push_yaml_value(&mut spans, line_offset + trimmed_start, body, cursor);
+            }
+        }
+        line_start += line.len();
+    }
+    spans
+}
+
+/// Offset of the `:` ending a YAML key on `line`, ignoring colons inside quotes
+/// and flow collections.
+fn yaml_key_end(line: &str) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut depth = 0usize;
+    for (index, &byte) in bytes.iter().enumerate() {
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'[' || byte == b'{' => depth += 1,
+            None if byte == b']' || byte == b'}' => depth = depth.saturating_sub(1),
+            None if byte == b':' && depth == 0 => return Some(index),
+            None => {}
+        }
+    }
+    None
+}
+
+fn is_sse_field(name: &str) -> bool {
+    matches!(name, "event" | "data" | "id" | "retry")
+}
+
+/// UTF-8-safe lexer for `text/event-stream` bodies: field names, comment lines,
+/// and JSON payloads inside `data:` fields.
+pub fn sse_spans(text: &str) -> Vec<Span> {
+    let mut spans = Vec::new();
+    let (offset, content) = split_leading_bom(&mut spans, text);
+    let mut line_start = 0usize;
+    for line in content.split_inclusive('\n') {
+        let line_offset = offset + line_start;
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.starts_with(':') {
+            push_span(
+                &mut spans,
+                line_offset,
+                line_offset + line.len(),
+                TokenKind::Comment,
+            );
+        } else if let Some(colon) = trimmed.find(':') {
+            let name = &trimmed[..colon];
+            if is_sse_field(name) {
+                push_span(
+                    &mut spans,
+                    line_offset,
+                    line_offset + colon,
+                    TokenKind::Header,
+                );
+                push_span(
+                    &mut spans,
+                    line_offset + colon,
+                    line_offset + colon + 1,
+                    TokenKind::Plain,
+                );
+                let value_start = colon + 1;
+                let value = &trimmed[value_start..];
+                let leading = value.len() - value.trim_start().len();
+                let value_body = &value[leading..];
+                let value_offset = line_offset + value_start + leading;
+                if name == "data" && (value_body.starts_with('{') || value_body.starts_with('[')) {
+                    push_span(
+                        &mut spans,
+                        line_offset + value_start,
+                        value_offset,
+                        TokenKind::Plain,
+                    );
+                    push_json(&mut spans, value_offset, value_body, None, None, false);
+                    push_span(
+                        &mut spans,
+                        value_offset + value_body.len(),
+                        line_offset + line.len(),
+                        TokenKind::Plain,
+                    );
+                } else {
+                    push_span(
+                        &mut spans,
+                        line_offset + value_start,
+                        line_offset + line.len(),
+                        TokenKind::Plain,
+                    );
+                }
+            } else {
+                push_span(
+                    &mut spans,
+                    line_offset,
+                    line_offset + line.len(),
+                    TokenKind::Plain,
+                );
+            }
+        } else {
+            push_span(
+                &mut spans,
+                line_offset,
+                line_offset + line.len(),
+                TokenKind::Plain,
+            );
+        }
+        line_start += line.len();
+    }
+    spans
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1293,6 +1855,263 @@ mod tests {
         assert_eq!(
             kind_at(&json_sp, bom_json.find("\"a\"").unwrap()),
             TokenKind::Header
+        );
+    }
+
+    #[test]
+    fn markup_highlights_tags_attributes_comments_cdata_and_entities() {
+        let text = concat!(
+            "<?xml version=\"1.0\"?>\n",
+            "<!-- note -->\n",
+            "<root xmlns:x=\"urn:x\" count='2'>\n",
+            "  <![CDATA[<raw> & text]]>\n",
+            "  <x:child a=\"1\"/>text &amp; more &#65;\n",
+            "</root>\n",
+        );
+        let spans = markup_spans(text);
+        assert_full_coverage(text, &spans);
+        assert_eq!(
+            kind_at(&spans, text.find("<!--").unwrap()),
+            TokenKind::Comment
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("<?xml").unwrap()),
+            TokenKind::Separator
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("<![CDATA[").unwrap()),
+            TokenKind::Separator
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("<raw>").unwrap()),
+            TokenKind::Plain
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("root").unwrap()),
+            TokenKind::Method
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("x:child").unwrap()),
+            TokenKind::Method
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("xmlns:x").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("\"urn:x\"").unwrap()),
+            TokenKind::String
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("'2'").unwrap()),
+            TokenKind::String
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("&amp;").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("&#65;").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("count").unwrap()),
+            TokenKind::Header
+        );
+
+        let html = "<!DOCTYPE html>\n<html lang=\"en\"><body>hi<br></body></html>\n";
+        let html_spans = markup_spans(html);
+        assert_full_coverage(html, &html_spans);
+        assert_eq!(kind_at(&html_spans, 0), TokenKind::Separator);
+        assert_eq!(
+            kind_at(&html_spans, html.find("lang").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&html_spans, html.find("br").unwrap()),
+            TokenKind::Method
+        );
+    }
+
+    #[test]
+    fn markup_highlighting_is_utf8_safe_for_unterminated_constructs() {
+        for text in [
+            "<a title=\"café 世界\">é</a>",
+            "<!-- unterminated 世界",
+            "<![CDATA[ unterminated 世界",
+            "<!DOCTYPE x [ 世界",
+            "<unterminated attr=\"世界\"",
+            "text & 世界 &amp",
+            "<<>>&;",
+            "",
+        ] {
+            let spans = markup_spans(text);
+            assert_full_coverage(text, &spans);
+        }
+    }
+
+    #[test]
+    fn yaml_highlights_keys_scalars_comments_anchors_and_block_scalars() {
+        let text = concat!(
+            "---\n",
+            "# top comment\n",
+            "name: \"Ada 世界\"\n",
+            "count: 42\n",
+            "ratio: -1.5e+3\n",
+            "active: true\n",
+            "missing: null\n",
+            "list:\n",
+            "  - one\n",
+            "  - 2\n",
+            "anchor: &base value\n",
+            "alias: *base\n",
+            "tagged: !!str 7\n",
+            "script: |\n",
+            "  line one: not a key\n",
+            "  # still scalar\n",
+            "url: https://example.test:8443/path\n",
+            "empty:\n",
+            "...\n",
+        );
+        let spans = yaml_spans(text);
+        assert_full_coverage(text, &spans);
+        assert_eq!(
+            kind_at(&spans, text.find("---").unwrap()),
+            TokenKind::Separator
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("...").unwrap()),
+            TokenKind::Separator
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("# top comment").unwrap()),
+            TokenKind::Comment
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("name:").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("\"Ada 世界\"").unwrap()),
+            TokenKind::String
+        );
+        assert_eq!(kind_at(&spans, text.find("42").unwrap()), TokenKind::Number);
+        assert_eq!(
+            kind_at(&spans, text.find("-1.5e+3").unwrap()),
+            TokenKind::Number
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("true").unwrap()),
+            TokenKind::Method
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("null").unwrap()),
+            TokenKind::Method
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("&base").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("*base").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("!!str").unwrap()),
+            TokenKind::Separator
+        );
+        // Block scalar content stays one string, including what looks like a key or comment.
+        assert_eq!(
+            kind_at(&spans, text.find("line one").unwrap()),
+            TokenKind::String
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("# still scalar").unwrap()),
+            TokenKind::String
+        );
+        // A colon inside a URL value does not turn it into a key.
+        assert_eq!(
+            kind_at(&spans, text.find("https://example.test").unwrap()),
+            TokenKind::Plain
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("url:").unwrap()),
+            TokenKind::Header
+        );
+    }
+
+    #[test]
+    fn yaml_highlighting_is_utf8_safe_and_handles_odd_input() {
+        for text in [
+            "key: \"unterminated 世界",
+            "- item 世界\n- 2\n",
+            "flow: [1, \"two\", {a: b}]\n",
+            "\u{feff}key: value\n",
+            "just a scalar line 世界\n",
+            "",
+        ] {
+            let spans = yaml_spans(text);
+            assert_full_coverage(text, &spans);
+        }
+        let flow = "flow: [1, \"two\", {a: b}]";
+        let spans = yaml_spans(flow);
+        assert_eq!(
+            kind_at(&spans, flow.find("flow").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&spans, flow.find("\"two\"").unwrap()),
+            TokenKind::String
+        );
+    }
+
+    #[test]
+    fn sse_highlights_fields_comments_and_json_data() {
+        let text = concat!(
+            ": keep-alive\n",
+            "event: message\n",
+            "id: 42\n",
+            "retry: 1500\n",
+            "data: {\"a\": 1, \"b\": [true]}\n",
+            "data: plain 世界\n",
+            "\n",
+            "unknown: value\n",
+            "no-colon-line\n",
+        );
+        let spans = sse_spans(text);
+        assert_full_coverage(text, &spans);
+        assert_eq!(
+            kind_at(&spans, text.find(": keep-alive").unwrap()),
+            TokenKind::Comment
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("event").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("retry").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("\"a\"").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(kind_at(&spans, text.find("1,").unwrap()), TokenKind::Number);
+        assert_eq!(
+            kind_at(&spans, text.find("true").unwrap()),
+            TokenKind::Method
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("plain 世界").unwrap()),
+            TokenKind::Plain
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("unknown").unwrap()),
+            TokenKind::Plain
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("no-colon-line").unwrap()),
+            TokenKind::Plain
         );
     }
 }
