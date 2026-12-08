@@ -15,6 +15,7 @@ fn next_buffer_revision() -> u64 {
 pub enum SyntaxKind {
     Http,
     Env,
+    Js,
     #[default]
     Plain,
 }
@@ -32,6 +33,12 @@ impl SyntaxKind {
             || path.file_name().is_some_and(|name| name == ".env.local")
         {
             Self::Env
+        } else if path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("js")
+                || ext.eq_ignore_ascii_case("mjs")
+                || ext.eq_ignore_ascii_case("cjs")
+        }) {
+            Self::Js
         } else {
             Self::Plain
         }

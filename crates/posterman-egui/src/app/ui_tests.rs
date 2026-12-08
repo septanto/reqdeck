@@ -3154,3 +3154,23 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
     assert!(h.query_by_label("u_9").is_some());
     assert!(h.query_by_label("sec_1234").is_none());
 }
+
+#[test]
+fn plus_script_button_scaffolds_and_opens_sidecar_with_request_ids() {
+    let ws = workspace(&[(
+        "orders.http",
+        "### List\n# @name list_orders\nGET https://example.test/orders\n",
+    )]);
+    let mut h = harness(ws.path());
+
+    click(&mut h, "orders.http");
+    assert!(h.query_by_label("+ Script").is_some());
+    click(&mut h, "+ Script");
+
+    let buffer = h.state().workspace.buffer().expect("sidecar opened");
+    assert_eq!(buffer.path, Path::new("orders.http.js"));
+    assert_eq!(buffer.syntax_kind(), SyntaxKind::Js);
+    assert!(buffer.text.contains("list_orders: {"));
+    assert!(ws.path().join("orders.http.js").is_file());
+    assert!(h.query_by_label("← orders.http").is_some());
+}

@@ -2,10 +2,12 @@
 @name = sip
 
 ### Get user
+# @name get_user
 GET {{baseUrl}}/users/{{userId}}
 Accept: application/json
 
 ### Create user
+# @name create_user
 POST {{baseUrl}}/users
 Content-Type: application/json
 

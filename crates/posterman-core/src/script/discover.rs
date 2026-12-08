@@ -77,6 +77,70 @@ pub fn load(root: &Path, http_path: &Path) -> Result<Option<ScriptPlan>> {
     }))
 }
 
+/// Generate a starter `<file>.http.js` sidecar scaffold, pre-populated with any `# @name`
+/// request ids found in the paired `.http` file.
+pub fn scaffold_sidecar(http_path: &Path, request_ids: &[String]) -> String {
+    use std::fmt::Write;
+    let posix = fs_safe::format_posix_path(http_path);
+    let mut out = String::new();
+    let _ = writeln!(out, "// Scripts for {posix}");
+    let _ = writeln!(out, "// @timeout 1500");
+    out.push('\n');
+    out.push_str("posterman.script({\n");
+    out.push_str("  before(req, ctx) {\n");
+    out.push_str("    // Runs before every request in this file.\n");
+    out.push_str("  },\n");
+    out.push_str("  after(req, res, ctx) {\n");
+    out.push_str("    log(`${req.method} ${req.url} -> ${res ? res.status : ctx.error}`);\n");
+    out.push_str("  },\n");
+    if !request_ids.is_empty() {
+        out.push_str("  requests: {\n");
+        let mut seen = std::collections::BTreeSet::new();
+        for id in request_ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            let key = format_js_property_key(id);
+            let _ = writeln!(out, "    {key}: {{");
+            out.push_str("      after(req, res, ctx) {\n");
+            let _ = writeln!(out, "        test(\"{id} succeeds\", () => {{");
+            out.push_str("          expect(res.status).toBe(200);\n");
+            out.push_str("        });\n");
+            out.push_str("      },\n");
+            out.push_str("    },\n");
+        }
+        out.push_str("  },\n");
+    } else {
+        out.push_str(
+            "  // Add `# @name my_request` above a request in the .http file to target it here:\n",
+        );
+        out.push_str("  // requests: {\n");
+        out.push_str("  //   my_request: {\n");
+        out.push_str("  //     after(req, res, ctx) {\n");
+        out.push_str("  //       expect(res.status).toBe(200);\n");
+        out.push_str("  //     },\n");
+        out.push_str("  //   },\n");
+        out.push_str("  // },\n");
+    }
+    out.push_str("});\n");
+    out
+}
+
+fn format_js_property_key(id: &str) -> String {
+    let valid_ident = id
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_' || ch == '$')
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$');
+    if valid_ident {
+        id.to_owned()
+    } else {
+        serde_json::to_string(id).unwrap_or_else(|_| format!("\"{id}\""))
+    }
+}
+
 fn parse_directives(source: &str, display: &str) -> Result<ScriptLimits> {
     let mut limits = ScriptLimits::default();
     let text = source.strip_prefix('\u{feff}').unwrap_or(source);
@@ -257,5 +321,21 @@ mod tests {
             load(dir.path(), Path::new("users.http")).unwrap_err()
         );
         assert!(err.contains("symlink"), "err={err}");
+    }
+
+    #[test]
+    fn scaffolds_sidecar_with_named_requests_and_quoted_non_identifier_ids() {
+        let with_ids = scaffold_sidecar(
+            Path::new("api/users.http"),
+            &["login".into(), "create-user".into(), "login".into()],
+        );
+        assert!(with_ids.contains("// Scripts for api/users.http"));
+        assert!(with_ids.contains("    login: {"));
+        assert!(with_ids.contains("    \"create-user\": {"));
+        assert_eq!(with_ids.matches("login: {").count(), 1);
+
+        let empty = scaffold_sidecar(Path::new("plain.http"), &[]);
+        assert!(empty.contains("posterman.script({"));
+        assert!(empty.contains("# @name"));
     }
 }

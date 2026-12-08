@@ -455,10 +455,22 @@ impl Workspace {
     }
 
     pub fn create_file(&mut self, path: &Path) -> Result<Option<String>> {
+        self.create_file_with_contents(path, "")
+    }
+
+    pub fn create_file_with_contents(
+        &mut self,
+        path: &Path,
+        contents: &str,
+    ) -> Result<Option<String>> {
         let root = self.root.clone().context("Open a workspace first")?;
         file_ops::check_destination(&root, path)?;
         self.save()?;
-        file_ops::create(&root, path)?;
+        if contents.is_empty() {
+            file_ops::create(&root, path)?;
+        } else {
+            file_ops::write_new_batch(&root, &[(path, contents)])?;
+        }
         let load_warning = match EditorBuffer::load(&root, path) {
             Ok(buffer) => {
                 self.buffer = Some(buffer);

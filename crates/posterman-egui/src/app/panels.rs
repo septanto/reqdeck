@@ -579,6 +579,39 @@ impl PostermanApp {
                 self.report(res, "File opened · previous buffer saved");
                 ctx.request_repaint();
             }
+            Some(EditorHeaderAction::CreateSidecar(http_path)) => {
+                let sidecar = discover::sidecar_path(&http_path);
+                let request_ids: Vec<String> = self
+                    .workspace
+                    .buffer()
+                    .filter(|buf| buf.path == http_path)
+                    .map(|buf| {
+                        parser::parse(&buf.text)
+                            .into_iter()
+                            .filter_map(|block| block.request_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let scaffold = discover::scaffold_sidecar(&http_path, &request_ids);
+                let preserved_identity = self.response_identity.clone();
+                self.reconcile_active_buffer();
+                match self
+                    .workspace
+                    .create_file_with_contents(&sidecar, &scaffold)
+                {
+                    Ok(warning) => {
+                        self.cards.on_file_opened(&sidecar);
+                        self.pending_raw_jump = None;
+                        self.focus_editor = true;
+                        self.response_identity = preserved_identity;
+                        self.status = format!("Created {}", sidecar.display());
+                        self.error = warning;
+                        self.flush_state();
+                    }
+                    Err(error) => self.error = Some(format!("{error:#}")),
+                }
+                ctx.request_repaint();
+            }
             Some(EditorHeaderAction::RerunPaired) => {
                 self.start_request(ctx, None);
             }
@@ -591,6 +624,7 @@ impl PostermanApp {
 
 enum EditorHeaderAction {
     OpenFile(PathBuf),
+    CreateSidecar(PathBuf),
     RerunPaired,
 }
 
@@ -745,40 +779,54 @@ fn show_editor_header(
                     )
                     .on_hover_text("Saves when switching files or closing the window");
                 }
-                // 1-click `.http` <-> `.http.js` sidecar switch pill (cheap lstat only).
-                if is_http
-                    && let Some(ws_root) = root
-                    && discover::has_sidecar(ws_root, &buffer.path)
-                {
-                    let sidecar = discover::sidecar_path(&buffer.path);
-                    let pill_name = sidecar
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let (fg, tip) = if !scripts_enabled {
-                        (
-                            p.weak,
-                            format!("Open {pill_name} (scripts currently disabled)"),
+                // 1-click `.http` <-> `.http.js` sidecar switch pill (cheap lstat only),
+                // or `+ Script` to create a starter sidecar pre-populated with `# @name` ids.
+                if is_http && let Some(ws_root) = root {
+                    if discover::has_sidecar(ws_root, &buffer.path) {
+                        let sidecar = discover::sidecar_path(&buffer.path);
+                        let pill_name = sidecar
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        let (fg, tip) = if !scripts_enabled {
+                            (
+                                p.weak,
+                                format!("Open {pill_name} (scripts currently disabled)"),
+                            )
+                        } else if workspace_trusted {
+                            (p.accent, format!("Open paired script {pill_name}"))
+                        } else {
+                            (
+                                p.warning,
+                                format!("Open paired script {pill_name} (not yet trusted)"),
+                            )
+                        };
+                        if theme::clickable_pill(
+                            ui,
+                            &pill_name,
+                            fg,
+                            p.tint(fg, if p.dark { 40 } else { 26 }),
                         )
-                    } else if workspace_trusted {
-                        (p.accent, format!("Open paired script {pill_name}"))
-                    } else {
-                        (
-                            p.warning,
-                            format!("Open paired script {pill_name} (not yet trusted)"),
-                        )
-                    };
-                    if theme::clickable_pill(
+                        .on_hover_text(tip)
+                        .clicked()
+                        {
+                            header_action = Some(EditorHeaderAction::OpenFile(sidecar));
+                        }
+                    } else if theme::clickable_pill(
                         ui,
-                        &pill_name,
-                        fg,
-                        p.tint(fg, if p.dark { 40 } else { 26 }),
+                        "+ Script",
+                        p.weak,
+                        p.tint(p.text, if p.dark { 22 } else { 14 }),
                     )
-                    .on_hover_text(tip)
+                    .on_hover_text(format!(
+                        "Create paired script {}",
+                        discover::sidecar_path(&buffer.path).display()
+                    ))
                     .clicked()
                     {
-                        header_action = Some(EditorHeaderAction::OpenFile(sidecar));
+                        header_action =
+                            Some(EditorHeaderAction::CreateSidecar(buffer.path.clone()));
                     }
                 } else if !is_http
                     && let Some(ws_root) = root

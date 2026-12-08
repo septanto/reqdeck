@@ -28,7 +28,8 @@ All work preserves Posterman's core guarantees:
 
 - [x] **Request chaining / response capture (V1)**: file-scoped `# @name` response references (`{{[file.http#]req.response.body.<path>}}`, headers, status, raw body) backed by a bounded in-memory response cache and toolbar popover.
 - [ ] **Request chaining / response capture (V2)**: auto-running missing dependency requests on demand and richer JSONPath filters.
-- [ ] **JavaScript scripting (pre-request & post-response hooks)**: execute sandboxed JS hooks before sending a request (e.g., computing signatures, timestamps, dynamic headers/variables) and after receiving a response (e.g., custom assertions, extracting or transforming values into session-scoped variables), defined inline or via workspace `.js` files without hidden state.
+- [x] **JavaScript scripting (pre-request & post-response hooks)**: sandboxed QuickJS-NG (`rquickjs`) `<file>.http.js` sidecars with `before`/`after` hooks, `test()`/`expect()` assertions, literal session variable overlay (`vars`), `Session (N)` popover, workspace trust + revocation in user-local `state.json`, immediate **Cancel**, and in-place re-run from `.http.js`.
+- [ ] **Scripting V2 (deferred)**: `req.mock`, `# @script` path overrides, workspace-level shared hooks/helper includes, opt-in `vars.persist`, and killable child-process isolation.
 - [ ] **cURL import & export**: paste a `curl` command to append a formatted `.http` request block, and copy any request (with or without resolved variables) as a `curl` command.
 - [ ] **Authentication helpers**: first-class ergonomic workflows for Bearer tokens, Basic auth, API keys, and OAuth2 token inspection while keeping credentials strictly in `.env.local` or process env.
 - [ ] **Multipart & binary request bodies**: support `multipart/form-data` file uploads (`< ./file.bin`) and binary payload references with workspace-containment safety checks.
