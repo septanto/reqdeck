@@ -251,14 +251,18 @@ impl ScriptVars {
     }
 
     pub fn apply(&mut self, ops: &[OverlayOp]) -> Result<()> {
+        // Apply to a clone so a later op failing (entry or byte cap) never leaves the
+        // session overlay partially updated.
+        let mut next = self.clone();
         for op in ops {
             match op {
-                OverlayOp::Set { name, value } => self.set(name.clone(), value.clone())?,
+                OverlayOp::Set { name, value } => next.set(name.clone(), value.clone())?,
                 OverlayOp::Unset { name } => {
-                    self.unset(name);
+                    next.unset(name);
                 }
             }
         }
+        *self = next;
         Ok(())
     }
 }
@@ -432,3 +436,31 @@ pub struct ScriptOutcome {
 
 #[cfg(feature = "scripting")]
 pub use api::spawn;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn apply_is_atomic_when_a_later_op_fails() {
+        let mut vars = ScriptVars::default();
+        for index in 0..MAX_SCRIPT_VARS_ENTRIES - 1 {
+            vars.set(format!("v{index}"), "ok".into()).unwrap();
+        }
+        let before = vars.clone();
+        let ops = [
+            OverlayOp::Set {
+                name: "fills_last_slot".into(),
+                value: "yes".into(),
+            },
+            OverlayOp::Set {
+                name: "overflows".into(),
+                value: "no".into(),
+            },
+        ];
+
+        assert!(vars.apply(&ops).is_err());
+        assert_eq!(vars, before, "failed batch must not partially apply");
+        assert!(!vars.contains_key("fills_last_slot"));
+    }
+}
