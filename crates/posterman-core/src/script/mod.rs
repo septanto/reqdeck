@@ -1,22 +1,103 @@
 //! Pre-request and post-response scripting support.
 //!
-//! Engine-neutral types and discovery live here unconditionally so `posterman-core`
-//! builds and tests its data model without a C toolchain. The QuickJS runtime backend
-//! is gated behind `#[cfg(feature = "scripting")]`.
+//! Engine-neutral types live here unconditionally so `posterman-core` builds and tests
+//! its data model without a C toolchain. The QuickJS runtime backend (`js`) is gated
+//! behind `#[cfg(feature = "scripting")]`.
 
 #[cfg(feature = "scripting")]
-pub fn eval_smoke_i32(source: &str) -> anyhow::Result<i32> {
-    let runtime = rquickjs::Runtime::new().map_err(|err| anyhow::anyhow!("{err}"))?;
-    let context = rquickjs::Context::full(&runtime).map_err(|err| anyhow::anyhow!("{err}"))?;
-    context.with(|ctx| ctx.eval(source).map_err(|err| anyhow::anyhow!("{err}")))
+pub mod js;
+
+use std::{fmt, time::Duration};
+
+pub const DEFAULT_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+pub const MIN_MEMORY_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_MEMORY_BYTES: usize = DEFAULT_MEMORY_BYTES;
+
+pub const DEFAULT_STACK_BYTES: usize = 256 * 1024;
+
+pub const DEFAULT_TIMEOUT_MS: u64 = 2_000;
+pub const MIN_TIMEOUT_MS: u64 = 50;
+pub const MAX_TIMEOUT_MS: u64 = DEFAULT_TIMEOUT_MS;
+
+/// Resource limits applied to each script runtime / hook invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScriptLimits {
+    pub memory_bytes: usize,
+    pub stack_bytes: usize,
+    pub timeout: Duration,
 }
 
-#[cfg(all(test, feature = "scripting"))]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn quickjs_runtime_evaluates_basic_expression() {
-        assert_eq!(eval_smoke_i32("1 + 1").expect("eval 1 + 1"), 2);
+impl Default for ScriptLimits {
+    fn default() -> Self {
+        Self {
+            memory_bytes: DEFAULT_MEMORY_BYTES,
+            stack_bytes: DEFAULT_STACK_BYTES,
+            timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
+        }
     }
 }
+
+/// Source location inside a workspace-relative script file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptLocation {
+    /// Workspace-relative POSIX path (e.g. `api/users.http.js`).
+    pub file: String,
+    /// 1-based source line number.
+    pub line: usize,
+}
+
+impl fmt::Display for ScriptLocation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.file, self.line)
+    }
+}
+
+/// Classification of errors produced while parsing or running a script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScriptErrorKind {
+    Syntax,
+    Runtime,
+    /// Best-effort hook timeout. QuickJS invokes its interrupt handler every 10,000
+    /// interpreter loop jumps (not every bytecode op), so a loop body calling an
+    /// expensive native builtin such as `JSON.parse` on a large document delays the
+    /// first check to ~5,000 iterations.
+    Timeout,
+    Cancelled,
+    OutOfMemory,
+    StackOverflow,
+}
+
+/// Structured error returned from script evaluation or hook execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptError {
+    pub kind: ScriptErrorKind,
+    pub message: String,
+    pub location: Option<ScriptLocation>,
+}
+
+impl ScriptError {
+    pub fn new(kind: ScriptErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            location: None,
+        }
+    }
+
+    pub fn with_location(mut self, location: Option<ScriptLocation>) -> Self {
+        self.location = location;
+        self
+    }
+}
+
+impl fmt::Display for ScriptError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(loc) = &self.location {
+            write!(f, "{} ({loc})", self.message)
+        } else {
+            f.write_str(&self.message)
+        }
+    }
+}
+
+impl std::error::Error for ScriptError {}
