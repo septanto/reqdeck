@@ -339,6 +339,8 @@ Authorization: Bearer {{token}}
 
 ## Scripts (pre-request & post-response hooks)
 
+> See the full user guide in [`docs/scripting.md`](docs/scripting.md) for recipes, API details, and troubleshooting.
+
 Posterman supports sandboxed JavaScript hooks via optional `<file>.http.js` sidecar files
 (powered by QuickJS-NG via `rquickjs`), keeping `.http` and `.env` files untouched and
 fully compatible with VS Code REST Client and IntelliJ HTTP Client:
