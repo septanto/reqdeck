@@ -3473,3 +3473,48 @@ fn response_filters_apply_to_markup_tables_and_events() {
     assert!(h.query_by_label("2 events").is_some());
     assert!(h.query_by_label("alpha").is_some());
 }
+
+#[test]
+fn response_panel_renders_yaml_as_a_tree_and_highlights_unparseable_bodies() {
+    let yaml = "user:\n  name: Ada\n  tags:\n    - admin\n    - ops\n";
+    let broken = "<root><user></root>";
+    let yaml_server = TestServer::start(200, "application/yaml", yaml).unwrap();
+    let xml_server = TestServer::start(200, "text/xml", broken).unwrap();
+    let dir = workspace(&[
+        (
+            "profile.http",
+            &format!("### Profile\nGET {}/profile\n", yaml_server.url),
+        ),
+        (
+            "broken.http",
+            &format!("### Broken\nGET {}/broken\n", xml_server.url),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // YAML reuses the foldable tree with JSONPath copy.
+    click(&mut h, "profile.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = yaml_server.received();
+    assert!(h.query_by_label("YAML").is_some());
+    assert!(h.query_by_label("\"user\": {").is_some());
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
+    assert!(h.query_by_label("\"admin\",").is_some());
+    click(&mut h, "\"user\": {");
+    assert!(h.query_by_label("\"user\": { … 2 keys }").is_some());
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_none());
+    click(&mut h, "Expand JSON");
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
+
+    // Malformed XML keeps its exact text with syntax highlighting instead of a tree.
+    click(&mut h, "broken.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = xml_server.received();
+    assert!(h.query_by_label("XML").is_some());
+    assert!(h.query_by_label(broken).is_some());
+    assert!(h.query_by_label("Collapse markup").is_none());
+}

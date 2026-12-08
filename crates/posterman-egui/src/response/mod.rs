@@ -18,6 +18,7 @@ use posterman_core::{
     json_tree::{JsonRow, JsonTree, contains_ascii_case_insensitive},
     markup::MarkupDocument,
     response::{PreparedBody, ResponseState, ResponseTab},
+    response_format::ResponseFormat,
     script::{HookReport, ScriptLocation},
     sse::SseStream,
 };
@@ -94,6 +95,9 @@ pub struct ResponseView {
     pub(super) raw_wrapped_heights: Option<WrappedHeightCache>,
     /// Pretty-printed XML/HTML with fold regions.
     pub(super) markup: Option<Arc<MarkupDocument>>,
+    /// Text shown by the code view: pretty markup, or the raw body for unparseable
+    /// markup/YAML so it still gets syntax highlighting.
+    pub(super) code_text: Option<Arc<str>>,
     /// CSV/TSV table.
     pub(super) table: Option<Arc<CsvTable>>,
     /// Parsed Server-Sent Events.
@@ -142,6 +146,7 @@ impl Default for ResponseView {
             max_raw_line_chars: 0,
             raw_wrapped_heights: None,
             markup: None,
+            code_text: None,
             table: None,
             events: None,
             events_heights: None,
@@ -198,6 +203,7 @@ impl ResponseView {
             Some(PreparedBody::Yaml { tree, .. }) if tree.is_some() => BodyRenderer::JsonTree,
             Some(PreparedBody::Table(_)) => BodyRenderer::Table,
             Some(PreparedBody::Events(_)) => BodyRenderer::Sse,
+            _ if self.code_text.is_some() => BodyRenderer::HighlightedCode,
             _ if response.format.is_image() => BodyRenderer::Image,
             _ if self.state.binary => BodyRenderer::Hex,
             _ => BodyRenderer::Plain,
@@ -237,6 +243,7 @@ impl ResponseView {
         self.max_raw_line_chars = 0;
         self.raw_wrapped_heights = None;
         self.markup = None;
+        self.code_text = None;
         self.table = None;
         self.events = None;
         self.events_heights = None;
@@ -273,11 +280,15 @@ impl ResponseView {
             })
         });
         self.markup = None;
+        self.code_text = None;
         self.table = None;
         self.events = None;
         if let Some(prepared) = response.and_then(|resp| resp.prepared.as_ref()) {
             match prepared {
-                PreparedBody::Markup(document) => self.markup = Some(document.clone()),
+                PreparedBody::Markup(document) => {
+                    self.markup = Some(document.clone());
+                    self.code_text = Some(Arc::from(document.text.as_str()));
+                }
                 PreparedBody::Yaml { tree, .. } => {
                     self.json_tree = self.json_tree.take().or_else(|| tree.clone());
                 }
@@ -285,7 +296,19 @@ impl ResponseView {
                 PreparedBody::Events(events) => self.events = Some(events.clone()),
             }
         }
-        self.code_rows_dirty = self.markup.is_some();
+        // Markup or YAML that could not be prepared still gets syntax highlighting.
+        if self.code_text.is_none()
+            && self.json_tree.is_none()
+            && !self.state.binary
+            && !self.state.body_text.is_empty()
+            && matches!(
+                self.state.format,
+                ResponseFormat::Xml | ResponseFormat::Html | ResponseFormat::Yaml
+            )
+        {
+            self.code_text = Some(Arc::from(self.state.body_text.as_str()));
+        }
+        self.code_rows_dirty = self.code_text.is_some();
         self.rows_dirty = self.json_tree.is_some();
     }
 
@@ -1344,10 +1367,24 @@ mod tests {
     }
 
     #[test]
-    fn unparseable_bodies_fall_back_to_plain_or_hex() {
+    fn unparseable_bodies_fall_back_to_highlighted_text_or_hex() {
+        // Malformed markup keeps its exact text but still gets syntax highlighting.
         let broken_xml = view(&[("Content-Type", "text/xml")], b"<root><a></root>");
-        assert_eq!(broken_xml.active_body_renderer(), BodyRenderer::Plain);
+        assert_eq!(
+            broken_xml.active_body_renderer(),
+            BodyRenderer::HighlightedCode
+        );
         assert!(broken_xml.markup.is_none());
+        assert_eq!(broken_xml.code_text.as_deref(), Some("<root><a></root>"));
+
+        // YAML that cannot be parsed falls back to highlighted source instead of the tree.
+        let broken_yaml = view(&[("Content-Type", "application/yaml")], b"key: [unclosed");
+        assert_eq!(
+            broken_yaml.active_body_renderer(),
+            BodyRenderer::HighlightedCode
+        );
+        assert!(broken_yaml.json_tree.is_none());
+        assert_eq!(broken_yaml.code_text.as_deref(), Some("key: [unclosed"));
 
         let binary = view(
             &[("Content-Type", "application/octet-stream")],

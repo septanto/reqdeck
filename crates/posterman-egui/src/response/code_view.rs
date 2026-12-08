@@ -7,7 +7,10 @@ use eframe::egui::{
     self, CornerRadius, FontId, Sense, TextFormat, Vec2,
     text::{LayoutJob, TextWrapping},
 };
-use posterman_core::highlight::{Span, TokenKind, markup_spans};
+use posterman_core::{
+    highlight::{Span, TokenKind, markup_spans, plain_spans, sse_spans, yaml_spans},
+    response_format::ResponseFormat,
+};
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -16,6 +19,16 @@ use std::{
 
 const CODE_ROW_HEIGHT: f32 = 20.0;
 const CHEVRON_SLOT: f32 = 16.0;
+
+/// Syntax spans for a code document, chosen from the detected response format.
+pub(super) fn code_spans(format: ResponseFormat, text: &str) -> Vec<Span> {
+    match format {
+        ResponseFormat::Xml | ResponseFormat::Html => markup_spans(text),
+        ResponseFormat::Yaml => yaml_spans(text),
+        ResponseFormat::Sse => sse_spans(text),
+        _ => plain_spans(text),
+    }
+}
 
 /// One visible line of a foldable code document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -211,14 +224,14 @@ impl ResponseView {
             return;
         }
         self.code_rows_dirty = false;
-        let Some(document) = &self.markup else {
+        let Some(text) = self.code_text.clone() else {
             self.code_lines.clear();
             self.code_rows.clear();
             self.code_max_line_chars = 0;
             self.code_wrapped_heights = None;
             return;
         };
-        let (lines, max_chars) = super::raw::index_raw_lines(&document.text);
+        let (lines, max_chars) = super::raw::index_raw_lines(&text);
         self.code_lines = lines;
         self.code_max_line_chars = max_chars;
         let query = self.body_filter_query.trim();
@@ -235,7 +248,7 @@ impl ResponseView {
                 .enumerate()
                 .filter(|(_, range)| {
                     posterman_core::json_tree::contains_ascii_case_insensitive(
-                        &document.text[range.start..range.end],
+                        &text[range.start..range.end],
                         query,
                     )
                 })
@@ -251,12 +264,12 @@ impl ResponseView {
 
     pub(super) fn show_code_body_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         self.ensure_code_rows();
-        let Some(document) = self.markup.clone() else {
+        let Some(text) = self.code_text.clone() else {
             self.show_raw_body_card(ui, p);
             return;
         };
         if self.code_spans.is_none() {
-            self.code_spans = Some(Arc::new(markup_spans(&document.text)));
+            self.code_spans = Some(Arc::new(code_spans(self.state.format, &text)));
         }
         let Some(spans) = self.code_spans.clone() else {
             return;
@@ -312,7 +325,7 @@ impl ResponseView {
             }
 
             let mut ctx = CodeRowCtx {
-                text: &document.text,
+                text: &text,
                 spans: &spans,
                 palette: &palette,
                 dark: p.dark,
@@ -702,5 +715,17 @@ mod tests {
         );
         assert_eq!(job.text, "  <b>1</b>  … 2 lines");
         assert!(job.sections.len() > 1);
+    }
+
+    #[test]
+    fn code_spans_picks_a_lexer_from_the_response_format() {
+        let markup = code_spans(ResponseFormat::Xml, "<a b=\"1\"/>");
+        assert!(markup.iter().any(|span| span.kind == TokenKind::Method));
+        let yaml = code_spans(ResponseFormat::Yaml, "key: 1");
+        assert!(yaml.iter().any(|span| span.kind == TokenKind::Header));
+        let sse = code_spans(ResponseFormat::Sse, "data: x");
+        assert!(sse.iter().any(|span| span.kind == TokenKind::Header));
+        let plain = code_spans(ResponseFormat::Csv, "a,b");
+        assert!(plain.iter().all(|span| span.kind == TokenKind::Plain));
     }
 }
