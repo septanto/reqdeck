@@ -7,6 +7,7 @@ use crate::{
     openapi::{ImportPlan, ImportSummary},
     parser,
     response_ref::{CachedResponse, ResponseCache},
+    script::{self, ScriptPlan},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -23,6 +24,7 @@ pub struct PreparedRequest {
     pub file_path: PathBuf,
     pub workspace_root: PathBuf,
     pub selected_environment: Option<PathBuf>,
+    pub script: Option<ScriptPlan>,
 }
 
 /// Resolve a request directly from `.http` source text without requiring an [`EditorBuffer`]
@@ -33,6 +35,7 @@ pub fn prepare_request_from_source<F>(
     file_path: &Path,
     source: &str,
     cached_responses: &ResponseCache,
+    load_scripts: bool,
     select: F,
 ) -> Result<PreparedRequest>
 where
@@ -51,6 +54,11 @@ where
     let variables = env::Variables::load(root, selected_environment, source)?;
     let resolved =
         variables.resolve_request_with_responses(request, file_path, cached_responses)?;
+    let script = if load_scripts {
+        script::discover::load(root, file_path)?
+    } else {
+        None
+    };
     Ok(PreparedRequest {
         request: resolved,
         name: block.name.clone(),
@@ -58,6 +66,7 @@ where
         file_path: file_path.to_path_buf(),
         workspace_root: root.to_path_buf(),
         selected_environment: selected_environment.map(Path::to_path_buf),
+        script,
     })
 }
 
@@ -286,22 +295,34 @@ impl Workspace {
     }
 
     pub fn prepare_request(&mut self) -> Result<PreparedRequest> {
+        self.prepare_request_with_scripts(true)
+    }
+
+    pub fn prepare_request_with_scripts(&mut self, load_scripts: bool) -> Result<PreparedRequest> {
         let cursor = self.cursor_index;
-        self.prepare_request_with(|text, blocks| {
+        self.prepare_request_with(load_scripts, |text, blocks| {
             let line = parser::cursor_line(text, cursor);
             parser::block_at_cursor(blocks, line).context("No request under the cursor")
         })
     }
 
     pub fn prepare_request_by_index(&mut self, block_index: usize) -> Result<PreparedRequest> {
-        self.prepare_request_with(|_text, blocks| {
+        self.prepare_request_by_index_with_scripts(block_index, true)
+    }
+
+    pub fn prepare_request_by_index_with_scripts(
+        &mut self,
+        block_index: usize,
+        load_scripts: bool,
+    ) -> Result<PreparedRequest> {
+        self.prepare_request_with(load_scripts, |_text, blocks| {
             blocks
                 .get(block_index)
                 .with_context(|| format!("Request #{} does not exist", block_index + 1))
         })
     }
 
-    fn prepare_request_with<F>(&mut self, select: F) -> Result<PreparedRequest>
+    fn prepare_request_with<F>(&mut self, load_scripts: bool, select: F) -> Result<PreparedRequest>
     where
         F: for<'a> FnOnce(&'a str, &'a [parser::RequestBlock]) -> Result<&'a parser::RequestBlock>,
     {
@@ -318,6 +339,7 @@ impl Workspace {
             &buffer.path,
             &buffer.text,
             &self.cached_responses,
+            load_scripts,
             select,
         )
     }
@@ -1195,5 +1217,48 @@ paths:
         workspace.buffer_mut().unwrap().text = "baseUrl=http://dev\nnewKey=hello\n".into();
         assert!(workspace.save().unwrap());
         assert!(workspace.env_names().unwrap().contains("newKey"));
+    }
+
+    #[test]
+    fn prepare_request_attaches_sidecar_only_when_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("plain.http"),
+            "GET http://localhost/plain\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("users.http"),
+            "GET http://localhost/users\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("users.http.js"),
+            "// @timeout 750\nposterman.script({});\n",
+        )
+        .unwrap();
+
+        let mut workspace = Workspace::default();
+        workspace.open(dir.path()).unwrap();
+
+        workspace.select(Path::new("plain.http")).unwrap();
+        assert!(workspace.prepare_request().unwrap().script.is_none());
+
+        workspace.select(Path::new("users.http")).unwrap();
+        let with_script = workspace.prepare_request().unwrap();
+        let plan = with_script.script.expect("sidecar plan should attach");
+        assert_eq!(plan.path, PathBuf::from("users.http.js"));
+        assert_eq!(plan.limits.timeout, std::time::Duration::from_millis(750));
+
+        // Disabling scripts bypasses sidecar loading and validation even for invalid sidecars.
+        fs::write(dir.path().join("users.http.js"), [0xff, 0xfe]).unwrap();
+        assert!(workspace.prepare_request().is_err());
+        assert!(
+            workspace
+                .prepare_request_with_scripts(false)
+                .unwrap()
+                .script
+                .is_none()
+        );
     }
 }

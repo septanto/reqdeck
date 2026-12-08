@@ -97,6 +97,46 @@ pub fn resolve_existing_in_workspace(root: &Path, relative: &Path) -> Result<Pat
     Ok(path)
 }
 
+/// Resolve an optional existing regular file inside `root` without following any symlink
+/// component (including workspace-internal symlinks). Returns `Ok(None)` when the file or
+/// an intermediate directory does not exist, and errors on symlinks, non-regular files,
+/// traversal, `.git`/`.posterman`, or nonportable names.
+pub fn resolve_regular_no_symlinks(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
+    check_root_safe(root)?;
+    let parts = normal_components(relative)?;
+    let mut path = root.to_path_buf();
+    for (index, name) in parts.iter().enumerate() {
+        path.push(name);
+        let is_last = index + 1 == parts.len();
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    bail!(
+                        "{} cannot be loaded through a symlink",
+                        format_posix_path(relative)
+                    );
+                }
+                if is_last {
+                    if !metadata.is_file() {
+                        bail!("{} is not a regular file", format_posix_path(relative));
+                    }
+                } else if !metadata.is_dir() {
+                    bail!(
+                        "Parent path of {} is not a folder",
+                        format_posix_path(relative)
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("Could not inspect {}", format_posix_path(relative)));
+            }
+        }
+    }
+    Ok(Some(path))
+}
+
 /// Read up to `max_bytes` from a regular file as UTF-8 text.
 pub fn read_utf8_bounded(
     path: &Path,

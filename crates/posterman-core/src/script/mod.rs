@@ -4,10 +4,11 @@
 //! its data model without a C toolchain. The QuickJS runtime backend (`js`) is gated
 //! behind `#[cfg(feature = "scripting")]`.
 
+pub mod discover;
 #[cfg(feature = "scripting")]
 pub mod js;
 
-use std::{fmt, time::Duration};
+use std::{fmt, path::PathBuf, time::Duration};
 
 pub const DEFAULT_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 pub const MIN_MEMORY_BYTES: usize = 8 * 1024 * 1024;
@@ -34,6 +35,22 @@ impl Default for ScriptLimits {
             stack_bytes: DEFAULT_STACK_BYTES,
             timeout: Duration::from_millis(DEFAULT_TIMEOUT_MS),
         }
+    }
+}
+
+/// Discovered sidecar script source and parsed resource limits.
+/// Carries plain source text (not a live runtime) so it can cross thread boundaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScriptPlan {
+    /// Workspace-relative path to the `<file>.http.js` sidecar.
+    pub path: PathBuf,
+    pub source: String,
+    pub limits: ScriptLimits,
+}
+
+impl ScriptPlan {
+    pub fn posix_path(&self) -> String {
+        crate::fs_safe::format_posix_path(&self.path)
     }
 }
 
