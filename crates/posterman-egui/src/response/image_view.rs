@@ -112,8 +112,11 @@ pub(super) fn decode_image(
 }
 
 /// Checkerboard background so transparent pixels stay readable in both themes.
+///
+/// Only the visible portion is tiled (painter clipping handles the base fill), and
+/// very large previews fall back to a flat fill to keep the shape count bounded.
 fn paint_checkerboard(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
-    let cell = 8.0_f32;
+    let cell = 16.0_f32;
     let light = if p.dark {
         Color32::from_rgb(58, 62, 74)
     } else {
@@ -125,22 +128,33 @@ fn paint_checkerboard(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
         Color32::from_rgb(208, 213, 224)
     };
     ui.painter().rect_filled(rect, 0.0, light);
-    let columns = (rect.width() / cell).ceil() as usize;
-    let rows = (rect.height() / cell).ceil() as usize;
+
+    let visible = rect.intersect(ui.clip_rect());
+    if !visible.is_positive() {
+        return;
+    }
+    let columns = (visible.width() / cell).ceil() as usize;
+    let rows = (visible.height() / cell).ceil() as usize;
+    if columns.saturating_mul(rows) > 4096 {
+        return;
+    }
+    let first_column = ((visible.min.x - rect.min.x) / cell).floor() as i64;
+    let first_row = ((visible.min.y - rect.min.y) / cell).floor() as i64;
     for row in 0..rows {
         for column in 0..columns {
-            if (row + column) % 2 == 0 {
+            let grid_column = first_column + column as i64;
+            let grid_row = first_row + row as i64;
+            if (grid_row + grid_column).rem_euclid(2) == 0 {
                 continue;
             }
-            let origin = rect.min + Vec2::new(column as f32 * cell, row as f32 * cell);
-            let cell_rect = egui::Rect::from_min_size(
-                origin,
-                Vec2::new(
-                    cell.min(rect.max.x - origin.x),
-                    cell.min(rect.max.y - origin.y),
-                ),
+            let origin = egui::pos2(
+                rect.min.x + grid_column as f32 * cell,
+                rect.min.y + grid_row as f32 * cell,
             );
-            ui.painter().rect_filled(cell_rect, 0.0, dark);
+            let cell_rect = egui::Rect::from_min_size(origin, Vec2::splat(cell)).intersect(visible);
+            if cell_rect.is_positive() {
+                ui.painter().rect_filled(cell_rect, 0.0, dark);
+            }
         }
     }
 }
