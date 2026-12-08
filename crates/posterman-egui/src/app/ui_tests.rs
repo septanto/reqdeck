@@ -3340,3 +3340,65 @@ fn response_panel_renders_server_sent_events_as_a_list() {
     click(&mut h, "Raw body");
     assert!(h.query_by_label("2 events").is_some());
 }
+
+#[test]
+fn response_panel_previews_png_and_svg_images_and_falls_back_to_hex() {
+    // 1x1 red PNG encoded at test time.
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        1,
+        1,
+        image::Rgba([255, 0, 0, 255]),
+    ))
+    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+    .unwrap();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#ff0000"/></svg>"##;
+
+    let png_server = TestServer::start_bytes(200, "image/png", png.clone()).unwrap();
+    let svg_server = TestServer::start(200, "image/svg+xml", svg).unwrap();
+    let dir = workspace(&[
+        (
+            "logo.http",
+            &format!("### Logo\nGET {}/logo.png\n", png_server.url),
+        ),
+        (
+            "vector.http",
+            &format!("### Vector\nGET {}/vector.svg\n", svg_server.url),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    click(&mut h, "logo.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = png_server.received();
+
+    // Format pill plus the decoded size pill, and the Fit / 1:1 toggle.
+    assert!(h.query_by_label("PNG").is_some());
+    assert!(h.query_by_label("PNG · 1×1").is_some());
+    assert!(h.query_by_label("Fit").is_some());
+    assert!(h.query_by_label("1:1").is_some());
+
+    // Raw view shows the hex preview of the binary body.
+    click(&mut h, "Raw body");
+    assert!(h.state().response.raw);
+    assert!(
+        h.query_by_label("Binary/non-UTF-8 body · hex preview (first 4096 bytes)")
+            .is_some()
+    );
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label("PNG · 1×1").is_some());
+
+    click(&mut h, "vector.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = svg_server.received();
+
+    // SVG bodies are rasterized for preview and remain readable as source in raw view.
+    assert!(h.query_by_label("SVG").is_some());
+    assert!(h.query_by_label("SVG · 40×20").is_some());
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label(svg).is_some());
+}

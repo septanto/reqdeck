@@ -35,23 +35,34 @@ impl TestServer {
         content_type: impl Into<String>,
         body: impl Into<String>,
     ) -> Result<Self> {
+        Self::start_bytes(status, content_type, body.into().into_bytes())
+    }
+
+    /// Serve a raw (possibly binary) response body.
+    pub fn start_bytes(
+        status: u16,
+        content_type: impl Into<String>,
+        body: impl Into<Vec<u8>>,
+    ) -> Result<Self> {
         let address: SocketAddr = "127.0.0.1:0".parse().unwrap();
         let listener = TcpListener::bind(address).context("binding test server")?;
         let port = listener.local_addr().unwrap().port();
         let (send, received) = std::sync::mpsc::channel();
         let content_type = content_type.into();
-        let body = body.into();
+        let body: Vec<u8> = body.into();
         spawn(move || {
             let Ok((stream, _)) = listener.accept() else {
                 return;
             };
             let _ = record_request(&send, &stream);
-            let reply = format!(
-                "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Test: yes\r\nConnection: close\r\n\r\n{body}",
+            let mut reply = format!(
+                "HTTP/1.1 {status} {}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nX-Test: yes\r\nConnection: close\r\n\r\n",
                 reason(status),
                 body.len()
-            );
-            let _ = write_response(&stream, reply.as_bytes());
+            )
+            .into_bytes();
+            reply.extend_from_slice(&body);
+            let _ = write_response(&stream, &reply);
         });
         Ok(Self {
             url: format!("http://127.0.0.1:{port}"),

@@ -1,5 +1,6 @@
 mod code_view;
 mod headers;
+mod image_view;
 mod json_view;
 mod raw;
 mod scripts;
@@ -99,6 +100,10 @@ pub struct ResponseView {
     pub(super) events: Option<Arc<SseStream>>,
     /// Measured heights of the visible event blocks.
     pub(super) events_heights: Option<WrappedHeightCache>,
+    /// Decoded image preview for the current response.
+    pub(super) image: Option<image_view::ImageState>,
+    /// Scale the image preview to the panel width instead of showing native pixels.
+    pub image_fit: bool,
     /// Line ranges of the prepared code document.
     pub(super) code_lines: Vec<Range<usize>>,
     pub(super) code_max_line_chars: usize,
@@ -138,6 +143,8 @@ impl Default for ResponseView {
             table: None,
             events: None,
             events_heights: None,
+            image: None,
+            image_fit: true,
             code_lines: Vec::new(),
             code_max_line_chars: 0,
             code_rows: Vec::new(),
@@ -230,6 +237,7 @@ impl ResponseView {
         self.table = None;
         self.events = None;
         self.events_heights = None;
+        self.image = None;
         self.code_lines.clear();
         self.code_rows.clear();
         self.code_max_line_chars = 0;
@@ -487,9 +495,8 @@ impl ResponseView {
                         BodyRenderer::HighlightedCode => self.show_code_body_card(ui, &p),
                         BodyRenderer::Table => self.show_table_body_card(ui, &p, now),
                         BodyRenderer::Sse => self.show_events_body_card(ui, &p, now),
-                        BodyRenderer::Image | BodyRenderer::Hex | BodyRenderer::Plain => {
-                            self.show_raw_body_card(ui, &p)
-                        }
+                        BodyRenderer::Image => self.show_image_body_card(ui, &p),
+                        BodyRenderer::Hex | BodyRenderer::Plain => self.show_raw_body_card(ui, &p),
                     }
                 } else if let Some(error) = self.state.error.clone() {
                     self.show_full_error_card(ui, error, copied_recently, now, &p);
