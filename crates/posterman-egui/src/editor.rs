@@ -104,7 +104,6 @@ impl HighlightCache {
     }
 
     /// Binary-search the retained highlight span covering `byte_offset`, if any.
-    #[allow(dead_code)]
     pub fn span_at_byte(&self, byte_offset: usize) -> Option<&Span> {
         let idx = self
             .spans

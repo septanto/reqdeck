@@ -62,7 +62,7 @@ All work preserves Posterman's core guarantees:
 
 - [x] **Layout & navigation shell**: branded main menu toolbar, collapsible sidebar (`Ctrl+B`), horizontal/vertical split layouts, and light/dark theme toggle.
 - [ ] **In-editor find & replace (`Ctrl+F` / `Ctrl+H`)**: search within Raw view or jump directly to matching lines/cards.
-- [ ] **Variable inspection on hover**: hover any `{{variable}}` placeholder to preview which layer provides it (`file`, `env/*.env`, `.env.local`, or `process`) while masking secret values from `.env.local`.
+- [x] **Variable inspection on hover**: hover any `{{variable}}` placeholder to preview which layer provides it (`file`, `env/*.env`, `.env.local`, or `process`) while masking secret values from `.env.local`.
 - [ ] **Undo/redo across card edits**: unified per-file undo stack that works seamlessly across `Cards` and `Raw` views.
 - [ ] **UI preference persistence**: persist theme, split direction, sidebar visibility, and default `Cards`/`Raw` mode in user-local `state.json`.
 - [ ] **CLI runner (`posterman-cli`)**: run `.http` requests or entire files headlessly from CI/terminal using the shared `posterman-core` crate, with exit codes and optional response assertions.
