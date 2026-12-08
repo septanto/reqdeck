@@ -152,14 +152,19 @@ pub fn show(
         return;
     };
     let Some((name, _)) = inner.split_once("}}") else {
-        output.response.show_tooltip_ui(|ui| {
-            tooltip_frame(ui, "{{", "", "}}");
-            ui.label(
-                egui::RichText::new("Unclosed variable placeholder")
-                    .small()
-                    .color(Palette::of(ui.ctx()).danger),
-            );
-        });
+        // Anchor tooltips to the pointer (not the TextEdit rect, which can be huge).
+        let _ = output
+            .response
+            .response
+            .clone()
+            .on_hover_ui_at_pointer(|ui| {
+                tooltip_frame(ui, "{{", "", "}}");
+                ui.label(
+                    egui::RichText::new("Unclosed variable placeholder")
+                        .small()
+                        .color(Palette::of(ui.ctx()).danger),
+                );
+            });
         return;
     };
     let name = name.trim();
@@ -169,24 +174,36 @@ pub fn show(
 
     match ResponseRef::parse(name) {
         Ok(Some(reference)) => {
-            output.response.show_tooltip_ui(|ui| {
-                show_response_reference(ui, name, &reference, &ctx);
-            });
+            let _ = output
+                .response
+                .response
+                .clone()
+                .on_hover_ui_at_pointer(|ui| {
+                    show_response_reference(ui, name, &reference, &ctx);
+                });
         }
         Err(error) => {
-            output.response.show_tooltip_ui(|ui| {
-                tooltip_frame(ui, "{{", name, "}}");
-                ui.label(
-                    egui::RichText::new(format!("Invalid response reference: {error}"))
-                        .small()
-                        .color(Palette::of(ui.ctx()).danger),
-                );
-            });
+            let _ = output
+                .response
+                .response
+                .clone()
+                .on_hover_ui_at_pointer(|ui| {
+                    tooltip_frame(ui, "{{", name, "}}");
+                    ui.label(
+                        egui::RichText::new(format!("Invalid response reference: {error}"))
+                            .small()
+                            .color(Palette::of(ui.ctx()).danger),
+                    );
+                });
         }
         Ok(None) => {
-            output.response.show_tooltip_ui(|ui| {
-                show_variable(ui, name, &ctx);
-            });
+            let _ = output
+                .response
+                .response
+                .clone()
+                .on_hover_ui_at_pointer(|ui| {
+                    show_variable(ui, name, &ctx);
+                });
         }
     }
 }
