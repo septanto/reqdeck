@@ -7,7 +7,7 @@ use crate::{
     openapi::{ImportPlan, ImportSummary},
     parser,
     response_ref::{CachedResponse, ResponseCache},
-    script::{self, ScriptPlan},
+    script::{self, OverlayOp, ScriptExecutionContext, ScriptPlan, ScriptVars},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -25,16 +25,19 @@ pub struct PreparedRequest {
     pub workspace_root: PathBuf,
     pub selected_environment: Option<PathBuf>,
     pub script: Option<ScriptPlan>,
+    pub script_context: Option<ScriptExecutionContext>,
 }
 
 /// Resolve a request directly from `.http` source text without requiring an [`EditorBuffer`]
 /// or autosave. Shared by GUI request execution and headless/CLI callers.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_request_from_source<F>(
     root: &Path,
     selected_environment: Option<&Path>,
     file_path: &Path,
     source: &str,
     cached_responses: &ResponseCache,
+    script_vars: &ScriptVars,
     load_scripts: bool,
     select: F,
 ) -> Result<PreparedRequest>
@@ -51,14 +54,40 @@ where
         .as_ref()
         .map_err(|error| anyhow::anyhow!("{error}"))?
         .clone();
-    let variables = env::Variables::load(root, selected_environment, source)?;
-    let resolved =
-        variables.resolve_request_with_responses(request, file_path, cached_responses)?;
+    let variables = env::Variables::load_with_overlay(
+        root,
+        selected_environment,
+        source,
+        &script_vars.as_values(),
+    )?;
+    let (resolved, accessed_process_vars) =
+        variables.resolve_request_with_responses_tracking(request, file_path, cached_responses)?;
     let script = if load_scripts {
         script::discover::load(root, file_path)?
     } else {
         None
     };
+    let script_context = script.is_some().then(|| {
+        let known_request_ids = blocks
+            .iter()
+            .filter_map(|b| b.request_id.clone())
+            .collect::<BTreeSet<_>>();
+        let file_var_names = env::file_variable_names_lossy(source);
+        let environment_label = selected_environment.map(|path| {
+            path.file_stem()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        });
+        ScriptExecutionContext {
+            variables,
+            cached_responses: cached_responses.clone(),
+            known_request_ids,
+            file_var_names,
+            accessed_process_vars,
+            environment_label,
+        }
+    });
     Ok(PreparedRequest {
         request: resolved,
         name: block.name.clone(),
@@ -67,6 +96,7 @@ where
         workspace_root: root.to_path_buf(),
         selected_environment: selected_environment.map(Path::to_path_buf),
         script,
+        script_context,
     })
 }
 
@@ -79,8 +109,8 @@ pub struct Workspace {
     cursor_index: usize,
     environments: Vec<PathBuf>,
     selected_environment: Option<PathBuf>,
-    /// Process and env-file names. Refreshed on open, environment change, and Refresh.
-    /// Not rebuilt on each keystroke. File-level names are added by the editor.
+    /// Process, env-file, and script-overlay names. Refreshed on open, environment
+    /// change, overlay updates, and Refresh. File-level names are added by the editor.
     env_names: Arc<BTreeSet<String>>,
     env_names_ok: bool,
     env_names_error: Option<String>,
@@ -88,6 +118,9 @@ pub struct Workspace {
     /// In-memory cache of the latest HTTP response per `(file, @name)` request.
     /// Cleared on workspace/environment switch and never persisted to disk.
     cached_responses: ResponseCache,
+    /// In-memory session overlay of variables written by scripts (`vars.set` / `vars.unset`).
+    /// Shares the exact same lifetime as `cached_responses` and is never persisted to disk.
+    script_vars: ScriptVars,
 }
 
 impl Workspace {
@@ -147,6 +180,10 @@ impl Workspace {
         &self.cached_responses
     }
 
+    pub fn script_vars(&self) -> &ScriptVars {
+        &self.script_vars
+    }
+
     /// Store the latest HTTP response for a named (`# @name`) request if and only if
     /// the workspace root and selected environment still match the snapshot taken at
     /// send time. Returns `true` when stored.
@@ -168,12 +205,57 @@ impl Workspace {
         true
     }
 
+    /// Apply committed script overlay operations if and only if the workspace root and
+    /// selected environment still match the snapshot taken at send time. Refreshes
+    /// `env_names` when applied. Returns `Ok(true)` when applied, `Ok(false)` when stale.
+    pub fn apply_script_overlay(
+        &mut self,
+        workspace_root: &Path,
+        selected_environment: Option<&Path>,
+        ops: &[OverlayOp],
+    ) -> Result<bool> {
+        if self.root.as_deref() != Some(workspace_root)
+            || self.selected_environment.as_deref() != selected_environment
+        {
+            return Ok(false);
+        }
+        if ops.is_empty() {
+            return Ok(true);
+        }
+        self.script_vars.apply(ops)?;
+        let _ = self.reload_env_names();
+        Ok(true)
+    }
+
+    pub fn remove_script_var(&mut self, name: &str) -> bool {
+        let removed = self.script_vars.unset(name);
+        if removed {
+            let _ = self.reload_env_names();
+        }
+        removed
+    }
+
+    pub fn clear_script_vars(&mut self) {
+        if !self.script_vars.is_empty() {
+            self.script_vars.clear();
+            let _ = self.reload_env_names();
+        }
+    }
+
     pub fn remove_cached_response(&mut self, file_path: &Path, request_id: &str) -> bool {
         self.cached_responses.remove(file_path, request_id)
     }
 
     pub fn clear_cached_responses(&mut self) {
         self.cached_responses.clear();
+    }
+
+    /// Clear all in-memory session state (`cached_responses` and `script_vars`) and
+    /// refresh known editor variable names.
+    pub fn clear_session_state(&mut self) {
+        self.cached_responses.clear();
+        self.script_vars.clear();
+        let _ = self.reload_env_names();
     }
 
     pub fn open(&mut self, path: &Path) -> Result<()> {
@@ -192,6 +274,7 @@ impl Workspace {
         self.environments = environments;
         self.selected_environment = None;
         self.cached_responses.clear();
+        self.script_vars.clear();
         self.reload_env_names()
     }
 
@@ -252,12 +335,13 @@ impl Workspace {
         self.save()?;
         if self.selected_environment != selected {
             self.cached_responses.clear();
+            self.script_vars.clear();
         }
         self.selected_environment = selected;
         self.reload_env_names()
     }
 
-    /// Disk and process names only. A failed load keeps the previous snapshot
+    /// Disk, process, and script-overlay names. A failed load keeps the previous snapshot
     /// marked unusable so the editor does not paint every placeholder red.
     fn reload_env_names(&mut self) -> Result<()> {
         self.env_names_revision = self.env_names_revision.wrapping_add(1);
@@ -267,7 +351,12 @@ impl Workspace {
             self.env_names_error = None;
             return Ok(());
         };
-        match env::known_names(root, self.selected_environment.as_deref(), "") {
+        match env::known_names_with_overlay(
+            root,
+            self.selected_environment.as_deref(),
+            "",
+            self.script_vars.keys(),
+        ) {
             Ok(names) => {
                 self.env_names = Arc::new(names);
                 self.env_names_ok = true;
@@ -339,6 +428,7 @@ impl Workspace {
             &buffer.path,
             &buffer.text,
             &self.cached_responses,
+            &self.script_vars,
             load_scripts,
             select,
         )
@@ -410,7 +500,7 @@ impl Workspace {
             self.selected_environment =
                 env::is_env_file_path(destination).then(|| destination.to_path_buf());
             if self.selected_environment.is_none() {
-                self.cached_responses.clear();
+                self.clear_session_state();
             }
         }
         Ok(self.refresh_warning("File renamed"))
@@ -438,7 +528,7 @@ impl Workspace {
         self.cached_responses.remove_file(&ticket.path);
         if self.selected_environment.as_deref() == Some(ticket.path.as_path()) {
             self.selected_environment = None;
-            self.cached_responses.clear();
+            self.clear_session_state();
         }
         Ok(self.refresh_warning("File deleted"))
     }
@@ -489,7 +579,7 @@ impl Workspace {
             let new_path = destination.join(rest);
             self.selected_environment = env::is_env_file_path(&new_path).then_some(new_path);
             if self.selected_environment.is_none() {
-                self.cached_responses.clear();
+                self.clear_session_state();
             }
         }
         Ok(self.refresh_warning("Folder renamed"))
@@ -521,7 +611,7 @@ impl Workspace {
             .is_some_and(|path| path.starts_with(&ticket.path))
         {
             self.selected_environment = None;
-            self.cached_responses.clear();
+            self.clear_session_state();
         }
         Ok(self.refresh_warning("Folder deleted"))
     }
@@ -1260,5 +1350,90 @@ paths:
                 .script
                 .is_none()
         );
+    }
+
+    #[test]
+    fn script_vars_apply_update_env_names_and_clear_with_session_state() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(dir.path().join("env/dev.env"), "baseUrl=http://dev\n").unwrap();
+        fs::write(dir.path().join("env/prod.env"), "baseUrl=http://prod\n").unwrap();
+        fs::write(
+            dir.path().join("users.http"),
+            "GET {{baseUrl}}/users\nAuthorization: Bearer {{token}}\n",
+        )
+        .unwrap();
+
+        let mut workspace = Workspace::default();
+        workspace.open(dir.path()).unwrap();
+        workspace
+            .set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
+        let root = workspace.root().unwrap().to_path_buf();
+
+        // Applying overlay updates env_names and resolves literally on subsequent sends.
+        assert!(!workspace.env_names().unwrap().contains("token"));
+        assert!(
+            workspace
+                .apply_script_overlay(
+                    &root,
+                    Some(Path::new("env/dev.env")),
+                    &[OverlayOp::Set {
+                        name: "token".into(),
+                        value: "{{literal_not_expanded}}".into(),
+                    }],
+                )
+                .unwrap()
+        );
+        assert!(workspace.env_names().unwrap().contains("token"));
+        workspace.select(Path::new("users.http")).unwrap();
+        let prepared = workspace.prepare_request().unwrap();
+        assert_eq!(
+            prepared.request.headers,
+            [(
+                "Authorization".into(),
+                "Bearer {{literal_not_expanded}}".into()
+            )]
+        );
+
+        // Stale snapshot (wrong env) is ignored.
+        assert!(
+            !workspace
+                .apply_script_overlay(
+                    &root,
+                    Some(Path::new("env/prod.env")),
+                    &[OverlayOp::Set {
+                        name: "leaked".into(),
+                        value: "nope".into(),
+                    }],
+                )
+                .unwrap()
+        );
+        assert!(!workspace.script_vars().contains_key("leaked"));
+
+        // Environment switch clears script_vars and removes them from env_names.
+        workspace
+            .set_environment(Some(PathBuf::from("env/prod.env")))
+            .unwrap();
+        assert!(workspace.script_vars().is_empty());
+        assert!(!workspace.env_names().unwrap().contains("token"));
+
+        // Deleting the selected environment file also clears script_vars.
+        workspace
+            .apply_script_overlay(
+                &root,
+                Some(Path::new("env/prod.env")),
+                &[OverlayOp::Set {
+                    name: "token".into(),
+                    value: "abc".into(),
+                }],
+            )
+            .unwrap();
+        let ticket = workspace
+            .prepare_file_action(Path::new("env/prod.env"))
+            .unwrap();
+        workspace.delete_file(&ticket).unwrap();
+        assert!(workspace.script_vars().is_empty());
+        assert!(!workspace.env_names().unwrap().contains("token"));
     }
 }

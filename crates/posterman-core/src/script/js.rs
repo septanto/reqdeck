@@ -183,6 +183,22 @@ pub fn map_caught_error(
                 )
                 .with_location(location);
             }
+            if name == "PostermanAbortError" {
+                let msg = if raw_message.is_empty() {
+                    "Request aborted by script".to_owned()
+                } else {
+                    raw_message
+                };
+                return ScriptError::new(ScriptErrorKind::Aborted, msg).with_location(location);
+            }
+            if name == "AssertionError" {
+                let msg = if raw_message.is_empty() {
+                    "Assertion failed".to_owned()
+                } else {
+                    raw_message
+                };
+                return ScriptError::new(ScriptErrorKind::Assertion, msg).with_location(location);
+            }
             if name == "SyntaxError" {
                 let msg = if raw_message.is_empty() {
                     "Syntax error in script".to_owned()
@@ -281,7 +297,10 @@ fn extract_location(
 
 /// Parse QuickJS stack frames such as `    at fn (api/users.http.js:12:5)` or
 /// `    at api/users.http.js:3:1`, preferring frames belonging to `preferred_file`.
-fn parse_stack_location(stack: &str, preferred_file: Option<&str>) -> Option<ScriptLocation> {
+pub(crate) fn parse_stack_location(
+    stack: &str,
+    preferred_file: Option<&str>,
+) -> Option<ScriptLocation> {
     let mut fallback: Option<ScriptLocation> = None;
     for raw_line in stack.lines() {
         let trimmed = raw_line.trim();

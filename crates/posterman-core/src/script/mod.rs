@@ -1,14 +1,24 @@
 //! Pre-request and post-response scripting support.
 //!
-//! Engine-neutral types live here unconditionally so `posterman-core` builds and tests
-//! its data model without a C toolchain. The QuickJS runtime backend (`js`) is gated
-//! behind `#[cfg(feature = "scripting")]`.
+//! Engine-neutral types, sidecar discovery, and session overlay storage live here
+//! unconditionally so `posterman-core` builds and tests its data model without a C
+//! toolchain. The QuickJS runtime backend (`js`, `api`, and `spawn`) is gated behind
+//! `#[cfg(feature = "scripting")]`.
 
+#[cfg(feature = "scripting")]
+pub mod api;
 pub mod discover;
 #[cfg(feature = "scripting")]
 pub mod js;
 
-use std::{fmt, path::PathBuf, time::Duration};
+use crate::{env, http::HttpResponse, response_ref::ResponseCache};
+use anyhow::{Result, bail};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt,
+    path::PathBuf,
+    time::Duration,
+};
 
 pub const DEFAULT_MEMORY_BYTES: usize = 64 * 1024 * 1024;
 pub const MIN_MEMORY_BYTES: usize = 8 * 1024 * 1024;
@@ -19,6 +29,17 @@ pub const DEFAULT_STACK_BYTES: usize = 256 * 1024;
 pub const DEFAULT_TIMEOUT_MS: u64 = 2_000;
 pub const MIN_TIMEOUT_MS: u64 = 50;
 pub const MAX_TIMEOUT_MS: u64 = DEFAULT_TIMEOUT_MS;
+
+/// Maximum number of entries stored in [`ScriptVars`].
+pub const MAX_SCRIPT_VARS_ENTRIES: usize = 64;
+/// Maximum total UTF-8 byte size (keys + values) stored in [`ScriptVars`] (1 MiB).
+pub const MAX_SCRIPT_VARS_BYTES: usize = 1024 * 1024;
+/// Maximum response body bytes exposed to a script via `res.text()` (8 MiB).
+pub const MAX_SCRIPT_BODY_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum log entries retained in a single [`HookReport`].
+pub const MAX_LOG_ENTRIES: usize = 256;
+/// Maximum total log bytes retained in a single [`HookReport`] (64 KiB).
+pub const MAX_LOG_BYTES: usize = 64 * 1024;
 
 /// Resource limits applied to each script runtime / hook invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,6 +75,17 @@ impl ScriptPlan {
     }
 }
 
+/// Send-time snapshot of variable, cache, and file metadata needed by the script worker.
+#[derive(Clone, Debug)]
+pub struct ScriptExecutionContext {
+    pub variables: env::Variables,
+    pub cached_responses: ResponseCache,
+    pub known_request_ids: BTreeSet<String>,
+    pub file_var_names: BTreeSet<String>,
+    pub accessed_process_vars: BTreeSet<String>,
+    pub environment_label: Option<String>,
+}
+
 /// Source location inside a workspace-relative script file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScriptLocation {
@@ -74,6 +106,8 @@ impl fmt::Display for ScriptLocation {
 pub enum ScriptErrorKind {
     Syntax,
     Runtime,
+    Assertion,
+    Aborted,
     /// Best-effort hook timeout. QuickJS invokes its interrupt handler every 10,000
     /// interpreter loop jumps (not every bytecode op), so a loop body calling an
     /// expensive native builtin such as `JSON.parse` on a large document delays the
@@ -118,3 +152,278 @@ impl fmt::Display for ScriptError {
 }
 
 impl std::error::Error for ScriptError {}
+
+/// Single committed mutation to the session script-variable overlay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OverlayOp {
+    Set { name: String, value: String },
+    Unset { name: String },
+}
+
+/// Bounded in-memory overlay of variables set by scripts (`vars.set` / `vars.unset`).
+/// Values are inserted literally during interpolation and cleared on workspace/environment switch.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ScriptVars {
+    entries: BTreeMap<String, String>,
+    total_bytes: usize,
+}
+
+impl ScriptVars {
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    pub fn get(&self, name: &str) -> Option<&str> {
+        self.entries.get(name).map(String::as_str)
+    }
+
+    pub fn contains_key(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries
+            .iter()
+            .map(|(key, value)| (key.as_str(), value.as_str()))
+    }
+
+    pub fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
+    pub fn as_values(&self) -> env::Values {
+        self.entries.clone()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.total_bytes = 0;
+    }
+
+    pub fn set(&mut self, name: String, value: String) -> Result<()> {
+        if !env::is_valid_name(&name) {
+            bail!("Invalid variable name: {name}");
+        }
+        if value.contains('\0') {
+            bail!("Variable value cannot contain NUL bytes");
+        }
+        let existing_bytes = self
+            .entries
+            .get(&name)
+            .map(|old| name.len() + old.len())
+            .unwrap_or(0);
+        if existing_bytes == 0 && self.entries.len() >= MAX_SCRIPT_VARS_ENTRIES {
+            bail!("Script variable limit ({MAX_SCRIPT_VARS_ENTRIES} entries) exceeded");
+        }
+        let new_bytes = name.len().saturating_add(value.len());
+        let next_total = self
+            .total_bytes
+            .saturating_sub(existing_bytes)
+            .saturating_add(new_bytes);
+        if next_total > MAX_SCRIPT_VARS_BYTES {
+            bail!("Script variable storage limit (1 MiB) exceeded");
+        }
+        self.total_bytes = next_total;
+        self.entries.insert(name, value);
+        Ok(())
+    }
+
+    pub fn unset(&mut self, name: &str) -> bool {
+        if let Some(old) = self.entries.remove(name) {
+            self.total_bytes = self.total_bytes.saturating_sub(name.len() + old.len());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn apply(&mut self, ops: &[OverlayOp]) -> Result<()> {
+        for op in ops {
+            match op {
+                OverlayOp::Set { name, value } => self.set(name.clone(), value.clone())?,
+                OverlayOp::Unset { name } => {
+                    self.unset(name);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookPhase {
+    Load,
+    FileBefore,
+    RequestBefore,
+    RequestAfter,
+    FileAfter,
+}
+
+impl HookPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Load => "load",
+            Self::FileBefore => "file before",
+            Self::RequestBefore => "request before",
+            Self::RequestAfter => "request after",
+            Self::FileAfter => "file after",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogLevel {
+    Log,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LogEntry {
+    pub level: LogLevel,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TestResult {
+    pub name: String,
+    pub passed: bool,
+    pub error: Option<String>,
+    pub location: Option<ScriptLocation>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookExecution {
+    pub phase: HookPhase,
+    pub elapsed: Duration,
+    pub error: Option<ScriptError>,
+}
+
+/// Complete report produced by running a sidecar script around a request.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HookReport {
+    pub script_path: Option<PathBuf>,
+    pub hooks: Vec<HookExecution>,
+    pub logs: Vec<LogEntry>,
+    pub logs_truncated: bool,
+    pub tests: Vec<TestResult>,
+    pub warnings: Vec<String>,
+    pub aborted: Option<String>,
+}
+
+impl HookReport {
+    pub fn passed_count(&self) -> usize {
+        self.tests.iter().filter(|test| test.passed).count()
+    }
+
+    pub fn failed_test_count(&self) -> usize {
+        self.tests.iter().filter(|test| !test.passed).count()
+    }
+
+    pub fn has_hook_error(&self) -> bool {
+        self.hooks.iter().any(|hook| hook.error.is_some())
+    }
+
+    pub fn has_failures(&self) -> bool {
+        self.failed_test_count() > 0 || self.has_hook_error() || self.aborted.is_some()
+    }
+
+    pub fn first_error(&self) -> Option<&ScriptError> {
+        self.hooks.iter().find_map(|hook| hook.error.as_ref())
+    }
+
+    pub fn approx_bytes(&self) -> usize {
+        let logs: usize = self.logs.iter().map(|entry| entry.message.len()).sum();
+        let tests: usize = self
+            .tests
+            .iter()
+            .map(|t| t.name.len() + t.error.as_ref().map_or(0, String::len))
+            .sum();
+        let warnings: usize = self.warnings.iter().map(String::len).sum();
+        let hooks: usize = self
+            .hooks
+            .iter()
+            .map(|h| h.error.as_ref().map_or(0, |e| e.message.len()))
+            .sum();
+        logs + tests + warnings + hooks + self.aborted.as_ref().map_or(0, String::len)
+    }
+
+    /// Plain-text summary used by the response pane's Copy action on the Scripts tab.
+    pub fn format_text(&self) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        if let Some(path) = &self.script_path {
+            let _ = writeln!(out, "Script: {}", crate::fs_safe::format_posix_path(path));
+        }
+        for hook in &self.hooks {
+            let status = match &hook.error {
+                Some(err) => format!("ERROR: {err}"),
+                None => "ok".to_owned(),
+            };
+            let _ = writeln!(
+                out,
+                "[{}] ({} ms) {status}",
+                hook.phase.label(),
+                hook.elapsed.as_millis()
+            );
+        }
+        if !self.warnings.is_empty() {
+            out.push_str("\nWarnings:\n");
+            for warning in &self.warnings {
+                let _ = writeln!(out, "- {warning}");
+            }
+        }
+        if !self.tests.is_empty() {
+            out.push_str("\nTests:\n");
+            for test in &self.tests {
+                if test.passed {
+                    let _ = writeln!(out, "PASS {}", test.name);
+                } else if let Some(err) = &test.error {
+                    if let Some(loc) = &test.location {
+                        let _ = writeln!(out, "FAIL {}: {err} ({loc})", test.name);
+                    } else {
+                        let _ = writeln!(out, "FAIL {}: {err}", test.name);
+                    }
+                } else {
+                    let _ = writeln!(out, "FAIL {}", test.name);
+                }
+            }
+        }
+        if !self.logs.is_empty() {
+            out.push_str("\nLogs:\n");
+            for entry in &self.logs {
+                let prefix = match entry.level {
+                    LogLevel::Log => "LOG",
+                    LogLevel::Warn => "WARN",
+                    LogLevel::Error => "ERROR",
+                };
+                let _ = writeln!(out, "[{prefix}] {}", entry.message);
+            }
+            if self.logs_truncated {
+                out.push_str("... (logs truncated)\n");
+            }
+        }
+        out
+    }
+}
+
+/// Complete outcome sent from the script/HTTP worker back to the caller.
+#[derive(Debug)]
+pub struct ScriptOutcome {
+    pub response: Result<HttpResponse>,
+    pub report: Option<HookReport>,
+    pub overlay: Vec<OverlayOp>,
+    pub effective_method: String,
+    pub effective_url: String,
+}
+
+#[cfg(feature = "scripting")]
+pub use api::spawn;
