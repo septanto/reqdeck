@@ -78,7 +78,14 @@ Residual risks, accepted explicitly:
 - **A stuck script blocks sending.** `start_request` refuses while a worker is in
   flight, so a runaway script blocks sending until cancelled. The UI offers **Cancel**
   immediately while a request is in flight: it sets the shared `AtomicBool` cancel flag
-  and drops the receiver so the user can send again right away.
+  and drops the receiver so the user can send again right away. A small `AtomicUsize` cap
+  (4) on detached cancelled workers prevents repeatedly cancelling a stuck `JSON.parse`
+  loop from accumulating unbounded background threads.
+- **Host-function & HTTP cancellation.** Every Rust host callback (`crypto.*`,
+  `base64.*`, `res.text()`, `log()`, etc.) checks the deadline and cancel flag at entry
+  so tight loops around expensive host calls stop promptly even before QuickJS hits
+  10,000 loop jumps. `http::execute_resolved` also checks the cancel flag between body
+  read chunks so cancelling a slow download exits immediately.
 - **C engine.** A memory-safety bug can crash the process. Process isolation is the later
   defense-in-depth if scripts ever become untrusted-by-default. The JSON-only host
   boundary creates a clean seam for moving execution into a child process later.
@@ -141,13 +148,14 @@ posterman.script({
     create_user: {
       before(req, ctx) {
         req.method = "POST";
-        req.setHeader("Content-Type", "application/json");
         req.setHeader("Authorization", `Bearer ${vars.require("token")}`);
-        req.setJson({ name: "Ada", role: "admin" });
+        req.setQuery("source", "posterman");
+        req.setJson({ name: "Ada", role: "admin" }); // sets Content-Type: application/json if unset
       },
       after(req, res, ctx) {
         test("returns created user", () => {
           expect(res.status).toBeOneOf([200, 201]);
+          expect(res.elapsedMs).toBeLessThan(2000);
           expect(res.json().id).toBeTruthy();
         });
         vars.set("last_user_id", res.json().id);
@@ -165,14 +173,15 @@ For one Send, on a dedicated worker thread:
 1. Resolve variables (existing `env::Variables` pipeline, including the session
    overlay). Scripts see **concrete, already-resolved** method/URL/headers/body.
 2. If no sidecar plan is attached (no sidecar file or **Scripts** toggle is off), run
-   `http::execute` directly without creating a QuickJS runtime.
+   `http::execute_resolved` directly without creating a QuickJS runtime.
 3. Otherwise, create a fresh `Runtime` + `Context`, apply limits, install the host API,
    and evaluate the sidecar once. `posterman.script({...})` registers the hook object.
 4. Run file `before`, then request `before`.
 5. If a hook failed, called `req.abort(msg)`, or the cancel flag is set → stop, return
    the report and error, no network call.
-6. Send HTTP (existing `http::execute`, unchanged). Note: `http::execute` keeps its
-   defense-in-depth guard against unresolved `{{` placeholders in final request fields.
+6. Send HTTP (`http::execute_resolved`, matching `http::spawn_resolved` so literal `{{`
+   from cached `# @name` responses, literal script variables, or `req.setBody` are
+   preserved; checks `cancel` between response body read chunks).
 7. If the cancel flag is set, skip `after` hooks and exit. Otherwise run request
    `after`, then file `after`. On HTTP error, `res` is `null` and `ctx.error` holds the
    message.
@@ -189,10 +198,14 @@ function is rejected with a clear error and promise jobs are not run.
 
 Semantics that matter:
 
-- **Variables are resolved before scripts.** `vars.set` in `before` is visible to later
-  hooks in the same send (once that hook finishes without error) and to subsequent sends,
-  not to the current request's already-expanded `{{...}}` placeholders. To change the
-  current request, mutate `req` directly.
+- **Variables are resolved before scripts.** `before` hooks need concrete, already-expanded
+  URLs, headers, and bodies (for example, to compute HMAC signatures over the real body).
+  `vars.set` in `before` is visible to later hooks in the same send (once that hook
+  finishes without error) and to subsequent sends, not to the current request's
+  already-expanded `{{...}}` placeholders. To change the current request, mutate `req`
+  directly. `vars.get` / `vars.require` expand variable values using the same snapshot
+  (including cached `# @name` response references) so file `@var` bindings referencing
+  prior responses resolve cleanly.
 - **Per-hook transactional staging for `vars`:** each hook writes into a hook-local
   staging buffer (so `vars.get` inside the same hook sees its own writes). If the hook
   finishes without throwing, its writes commit to the worker's working variable map and
@@ -203,16 +216,20 @@ Semantics that matter:
   Overlay values are inserted **literally** and never re-expanded for `{{...}}`
   placeholders (preventing template injection when storing API response strings). If a
   script sets a variable whose name is shadowed by a file `@var` in the active `.http`
-  file, the report / **Vars (N)** popover surfaces a hint so the shadowing is never
+  file, the report / **Session (N)** popover surfaces a hint so the shadowing is never
   silent.
 - **Overlay lifetime:** cleared in every place `cached_responses` is cleared (workspace
   open, environment switch, or file/folder rename/delete that invalidates the selected
   environment), and capped at 64 entries and 1 MiB. Applying or clearing overlay entries
   refreshes `Workspace::env_names` so editor placeholder highlighting stays accurate.
-- **`before` mutations:** may mutate method, URL, headers (including duplicates), and
-  body. `req.headers` is a frozen lowercase snapshot so accidental `req.headers["X"] = "Y"`
-  fails loudly instead of silently doing nothing; mutations go through `setHeader`,
-  `addHeader`, and `removeHeader`.
+- **`before` mutations:** may mutate method, URL (including query parameters via
+  `setQuery`/`removeQuery`), headers (including duplicates), and body. `req.method`,
+  `req.url`, and `req.body` all support direct assignment as well as explicit setters
+  (`setBody`/`setJson`, where `setJson` sets `Content-Type: application/json` if no
+  `Content-Type` header is already present). `req.headers` is a frozen lowercase snapshot
+  so accidental `req.headers["X"] = "Y"` fails loudly instead of silently doing nothing;
+  header mutations go through `setHeader`, `addHeader`, and `removeHeader`, and unknown
+  property writes on `req` fail loudly.
 - **`res` is read-only.** The displayed response, the raw bytes, and the `ResponseCache`
   entry are one thing; scripts cannot create a second version of it.
 - **Assertions and `test(name, fn)`:**
@@ -221,10 +238,12 @@ Semantics that matter:
   - `test(name, fn)` runs a named check, catches any `AssertionError` (or runtime error)
     for that check, records its pass/fail status under `name` in the hook report, and
     allows subsequent `test(...)` blocks in the same hook to keep running.
-- **Error visibility:** a `before` error aborts the send with no network call, while
-  keeping the **Scripts** tab accessible (showing any logs before the error and the
-  jumpable `file:line`). An `after` error never hides the HTTP response; it appears in
-  the **Scripts** tab with a failure indicator.
+- **Error visibility:** a `before` error aborts the send with no network call,
+  auto-selects the **Scripts** tab (showing any logs before the error and the jumpable
+  `file:line`), and is retained in `PanelResponseCache` (and while viewing the paired
+  `.http.js` sidecar) so clicking a jump link never wipes the error report. An `after`
+  error never hides the HTTP response; it stays on the active response tab and shows a
+  failure badge on **Scripts**.
 
 Later hooks (the format already allows them): file-level `setup`/`teardown`, `onError`
 with a bounded `{ retry: true, delayMs: 200 }` return, and `resolve(name)` for dynamic
@@ -234,23 +253,26 @@ variables.
 
 | Namespace | Surface |
 |---|---|
-| `req` | `method`, `url`, `headers` (frozen, lowercased), `body`, `json()`, `header(name)`, `allHeaders(name)`, `setHeader`, `addHeader`, `removeHeader`, `setBody`, `setJson`, `abort(msg)` |
+| `req` | `method`, `url`, `headers` (frozen, lowercased), `body`, `json()`, `header(name)`, `allHeaders(name)`, `setHeader`, `addHeader`, `removeHeader`, `query(name)`, `setQuery(name, value)`, `removeQuery(name)`, `setBody`, `setJson`, `abort(msg)` |
 | `res` | `status`, `reason`, `url`, `elapsedMs`, `headers` (frozen, lowercased), `header(name)`, `text()`, `json()`, `truncated` |
 | `vars` | `get`, `require` (throws if missing), `set` (session overlay), `unset` |
-| `test` / `expect` | `test(name, fn)`, `expect`: `toBe`, `toEqual`, `toContain`, `toMatch`, `toBeTruthy`, `toHaveKey`, `toBeOneOf`, `toBeType` |
+| `test` / `expect` | `test(name, fn)`, `expect` (with `.not`): `toBe`, `toEqual`, `toContain`, `toMatch`, `toBeTruthy`, `toHaveKey`, `toHaveLength`, `toBeOneOf`, `toBeType`, `toBeGreaterThan`, `toBeLessThan` |
 | helpers | `log`, `console` (`log`/`warn`/`error`), `fail`, `crypto.uuid`, `crypto.sha256`, `crypto.hmacSha256`, `base64.encode/decode`, `url.encode/decode`, `now` |
 | `ctx` | `run` (per-send scratch object), `file`, `requestId`, `requestName`, `env`, `error` |
 | `posterman` | `script(...)`, `version` |
 
-- JSON and RegExp are the language built-ins; no host `json` namespace.
-- `req.json()` / `res.json()` parse lazily and cache. `res.text()` is an accessor: a
-  16 MiB body is not copied into the JS heap unless the script reads it. The
-  script-visible body is capped at 8 MiB with a `res.truncated` flag so the runtime stays
-  inside its memory budget.
+- JSON and RegExp are the language built-ins; no host `json` namespace. QuickJS does not
+  include `URL`/`URLSearchParams`, so `req.query`/`setQuery`/`removeQuery` are backed by
+  Rust's `reqwest::Url`.
+- `req.json()` / `res.json()` parse lazily and cache. `req.setJson(val)` serializes JSON
+  and sets `Content-Type: application/json` if no `Content-Type` header is already set.
+  `res.text()` is an accessor: a 16 MiB body is not copied into the JS heap unless the
+  script reads it. The script-visible body is capped at 8 MiB with a `res.truncated` flag
+  so the runtime stays inside its memory budget.
 - Headers are lowercased for lookup; `addHeader`/`allHeaders` preserve duplicates
   (`Set-Cookie`).
-- Every host function validates its arguments; variable names go through
-  `env::is_valid_name`.
+- Every host function checks deadline/cancellation on entry and validates its arguments;
+  variable names go through `env::is_valid_name`.
 - Scripts cannot make network calls. If that is added later, cap it at 5 calls per hook,
   run it through the same limits, and require an opt-in directive.
 
@@ -280,21 +302,25 @@ Scripts are code execution, so treat them like it:
   (`Object.freeze(Object.prototype)`) as hardening, accepting that it breaks
   monkey-patching.
 - **Workspace trust:** scripts run only after an explicit one-time "Trust scripts in this
-  workspace?" prompt with three choices: **Trust scripts**, **Send without scripts**,
-  **Cancel**. Store the decision in the existing user-local `StateStore` (`state.json`),
-  as an optional field so existing files load unchanged, and never inside the workspace,
-  preserving the "zero hidden `.posterman` state" guarantee. Offer **Revoke script
-  trust** in the workspace menu so trust is reversible without editing `state.json`.
+  workspace?" prompt naming the workspace path and sidecar file, with a **View script**
+  action (so the user never trusts blind) and three choices: **Trust scripts**, **Send
+  without scripts**, **Cancel**. Store the decision in the existing user-local
+  `StateStore` (`state.json`), as an optional field so existing files load unchanged, and
+  never inside the workspace, preserving the "zero hidden `.posterman` state" guarantee.
+  Offer **Revoke script trust** in the workspace menu so trust is reversible without
+  editing `state.json`.
 - **Never on open:** scripts run only on Send. Never evaluate or parse JS when opening a
   file; indicate sidecar presence via a cheap file-existence check in the editor header,
-  with a toolbar **Scripts** checkbox and an immediate **Cancel** button for in-flight
+  with a compact **Scripts** toggle and an immediate **Cancel** button for in-flight
   workers.
 - **Secret masking is best-effort.** Log lines replace exact occurrences (longest-first,
   four characters or longer) on the Rust side for:
-  1. All values loaded from `.env.local`, and
+  1. All values loaded from `.env.local`,
   2. Process environment values that were actually accessed during variable resolution or
      `vars.get`/`vars.require`, or whose variable name matches secret patterns
-     (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`).
+     (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`), and
+  3. Script-set variables (`ScriptVars`) whose variable name matches those same secret
+     patterns (so `vars.set("token", ...)` does not leak unmasked in later `log()` calls).
   Avoiding blind masking of unrelated shell variables (`USER`, `TERM`, `LANG`, `true`,
   etc.) keeps ordinary log output readable. A script can still transform a value before
   logging it or send it out in a request.
@@ -304,28 +330,35 @@ Scripts are code execution, so treat them like it:
 
 ## Integration points
 
-New module in core, feature-gated so core still builds without a C toolchain:
+New module in core, split cleanly so pure-Rust types/discovery/overlay always compile
+and test without a C toolchain, while only the QuickJS runtime backend is feature-gated:
 
 ```text
 crates/posterman-core/src/script/
-  mod.rs       # ScriptPlan, HookReport, ScriptOutcome, execution pipeline
-  discover.rs  # sidecar resolution, limit directives
-  js.rs        # Runtime setup, limits, interrupt handler, error mapping
-  api.rs       # JSON boundary and host functions
+  mod.rs       # Engine-neutral types (ScriptPlan, ScriptLimits, HookReport, ScriptVars,
+               # OverlayOp) + #[cfg(feature = "scripting")] spawn / pipeline
+  discover.rs  # Pure-Rust sidecar resolution, limit directives (always compiled)
+  js.rs        # #[cfg(feature = "scripting")] Runtime setup, limits, interrupt, errors
+  api.rs       # #[cfg(feature = "scripting")] JSON boundary and host functions
   prelude.js   # console/test/expect/lazy accessors, embedded via include_str!
 ```
 
 - `posterman-core/Cargo.toml`: gate `rquickjs` (`version = "0.15"`, `default-features = false`,
-  `features = ["std"]`) **and** all script-only helper crates (`sha2`, `hmac`, `base64`,
-  `percent-encoding`, `uuid`) as optional dependencies behind `scripting = [...]`.
-  `posterman-egui` enables `scripting`.
-- Keep `http::spawn` intact and make `http::execute` `pub(crate)` so the script pipeline
-  can call it between hooks (and bypass QuickJS completely when no sidecar is attached).
+  `features = ["std"]`) **and** script-only helper crates (`sha2`, `hmac`, `base64`,
+  `percent-encoding`, `uuid` — matching existing major versions in `Cargo.lock`) as
+  optional dependencies behind `scripting = [...]`. `posterman-egui` enables `scripting`.
+  Keeping `ScriptPlan`, `HookReport`, `ScriptVars`, `discover`, and `ResponseTab::Scripts`
+  always compiled avoids `#[cfg]` sprawl in `workspace.rs`, `env.rs`, `response.rs`, and
+  `state.rs`.
+- Keep `http::spawn` / `http::spawn_resolved` intact and add `pub(crate) fn execute_resolved`
+  (accepting `&AtomicBool` cancel flag, `reject_placeholders = false`) so the script
+  pipeline can call it between hooks (and bypass QuickJS completely when no sidecar is
+  attached) without breaking literal `{{` from cached responses or script variables.
 - `workspace::prepare_request_with` stays the single place that resolves variables; it
   accepts whether to load scripts and attaches `ScriptPlan { source, path, limits }` to
   `PreparedRequest` when enabled. **The plan carries source text, not a live `Runtime`**
   — the runtime is `!Send` by default and must be created inside the worker. Sidecar path
-  checks reuse a read-only variant of `file_ops::checked_path`.
+  checks use a read-only no-symlink helper in `fs_safe.rs` (`resolve_regular_no_symlinks`).
 - In `app.rs`, use `script::spawn(prepared, cancel, …)`. It sends
   `ScriptOutcome { response, report, overlay, effective_method, effective_url }` over the
   channel; `InFlightRequest` stores the receiver and `cancel: Arc<AtomicBool>`.
@@ -338,14 +371,21 @@ crates/posterman-core/src/script/
 - UI:
   - A **Scripts** tab in the response pane (logs, named `test()` checks, assertions,
     duration, warnings, hook errors with click-to-jump via `pending_raw_jump`), remaining
-    accessible even when `response` is `None`.
+    accessible even when `response` is `None`, auto-selected on `before` errors/aborts,
+    preserved in `PanelResponseCache`, and kept visible while editing the paired
+    `.http.js` sidecar.
   - A 1-click `.http` ↔ `.http.js` switch pill in the editor header bar (shows sidecar
-    attachment on `.http` files without parsing or running JS, and jumps back from
-    `.http.js`).
-  - A **Vars (N)** popover next to **Cached (N)** (masked values, shadowing hint if a
-    file `@var` overrides a key, and a clear button).
-  - A toolbar **Scripts** checkbox, a **Revoke script trust** item in the workspace menu,
-    and an immediate **Cancel** button while a request is in flight.
+    attachment, trust/enabled state on `.http` files without parsing or running JS, and
+    jumps back from `.http.js`), plus a **Re-run `<request>`** (`Ctrl+Enter`) action while
+    editing `.http.js` that autosaves the script and re-runs the paired `.http` file's
+    last-active request in place.
+  - A unified **Session (N)** toolbar popover replacing **Cached (N)** with two sections
+    (**Script variables** and **Cached responses**) and a single **Clear all** button
+    (masking secret-named script vars by default, with click-to-reveal for non-secrets
+    and a shadowing hint when a file `@var` overrides a key).
+  - A compact **Scripts** toggle, a **Revoke script trust** item in the workspace menu,
+    an immediate **Cancel** button while a request is in flight, and a notice in
+    Rename/Delete dialogs when a `.http` file has a paired `.http.js` sidecar.
 
 ## Compatibility checklist
 
@@ -378,8 +418,10 @@ crates/posterman-core/src/script/
 2. Bounded runtime: limits, interrupt handler, cancellation flag, and error locations.
 3. Sidecar discovery and limit directives.
 4. Hook pipeline, host API, `test()`/`expect()`, and literal variable overlay.
-5. App integration: trust prompt + revocation, Scripts tab (including error states),
-   `.http` ↔ `.http.js` header pill, Vars popover, and Cancel.
+5. App integration: trust prompt (with script preview/view) + revocation, Scripts tab
+   (preserved in `PanelResponseCache` and while editing `.http.js`), `.http` ↔ `.http.js`
+   header pill + in-place re-run from `.http.js`, unified **Session (N)** popover, and
+   Cancel.
 6. Docs, example and polish.
 
 Test matrix (must pass before shipping):
@@ -388,12 +430,13 @@ Test matrix (must pass before shipping):
 - `new Array(1e9).fill(1)` fails with OOM, process stays alive.
 - Deep recursion hits the stack limit without crashing.
 - A pathological regex is interrupted.
-- Setting the cancel flag interrupts a running hook.
+- Setting the cancel flag interrupts a running hook, host-callback loop, or slow HTTP
+  body read, and detached workers are capped.
 - `typeof process`, `typeof require`, `typeof fetch`, `typeof os` are all `"undefined"`.
 - `vars` writes are applied only after a successful hook, never re-expanded for `{{...}}`,
   and ignored if workspace or environment changed while the request was in flight.
-- `.env.local` secrets and referenced/secret-named process env vars are masked in logs
-  without mangling ordinary shell values.
+- `.env.local` secrets, referenced/secret-named process env vars, and secret-named
+  script variables are masked in logs without mangling ordinary shell values.
 - Cross-build `x86_64-pc-windows-gnu` succeeds (C toolchain, bundled bindings).
 - A loop with a slow native call is recorded as a known limitation with a test that
   documents it.
