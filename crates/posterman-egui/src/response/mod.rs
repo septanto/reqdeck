@@ -9,10 +9,13 @@ use crate::{
 };
 use eframe::egui::{self, Margin, Stroke, Vec2};
 use posterman_core::{
+    csv_table::CsvTable,
     http::HttpResponse,
     json_tree::{JsonRow, JsonTree, contains_ascii_case_insensitive},
-    response::{ResponseState, ResponseTab},
+    markup::MarkupDocument,
+    response::{PreparedBody, ResponseState, ResponseTab},
     script::{HookReport, ScriptLocation},
+    sse::SseStream,
 };
 use std::{
     collections::HashSet,
@@ -45,14 +48,21 @@ pub enum ResponseAction {
 }
 
 /// Strategy enum selecting how the response body is rendered.
-/// Extensible for XML/HTML/YAML/CSV/SSE highlighted views and inline image previews.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[allow(dead_code)]
 pub enum BodyRenderer {
+    /// Foldable tree for JSON and YAML values.
     JsonTree,
+    /// Syntax-highlighted, foldable code (XML/HTML).
     HighlightedCode,
+    /// Inline image preview.
     Image,
+    /// Delimited table (CSV/TSV).
+    Table,
+    /// Server-Sent Events list.
+    Sse,
+    /// Hex dump of a binary body.
     Hex,
+    /// Unformatted text.
     Plain,
 }
 
@@ -78,6 +88,12 @@ pub struct ResponseView {
     pub(super) raw_lines: Vec<Range<usize>>,
     pub(super) max_raw_line_chars: usize,
     pub(super) raw_wrapped_heights: Option<WrappedHeightCache>,
+    /// Pretty-printed XML/HTML with fold regions.
+    pub(super) markup: Option<Arc<MarkupDocument>>,
+    /// CSV/TSV table.
+    pub(super) table: Option<Arc<CsvTable>>,
+    /// Parsed Server-Sent Events.
+    pub(super) events: Option<Arc<SseStream>>,
     pub word_wrap: bool,
     pub body_filter_open: bool,
     pub body_filter_query: String,
@@ -102,6 +118,9 @@ impl Default for ResponseView {
             raw_lines: Vec::new(),
             max_raw_line_chars: 0,
             raw_wrapped_heights: None,
+            markup: None,
+            table: None,
+            events: None,
             word_wrap: false,
             body_filter_open: false,
             body_filter_query: String::new(),
@@ -132,18 +151,46 @@ impl ResponseView {
         self.instance_id.with(salt)
     }
 
-    pub fn active_body_renderer(&self) -> BodyRenderer {
-        if self.json_tree.is_some() && !self.state.raw {
-            BodyRenderer::JsonTree
-        } else if self.state.binary {
-            BodyRenderer::Hex
-        } else {
-            BodyRenderer::Plain
+    /// Renderer for the formatted body, ignoring the raw toggle.
+    fn formatted_renderer(&self) -> BodyRenderer {
+        if self.json_tree.is_some() {
+            return BodyRenderer::JsonTree;
+        }
+        let Some(response) = self.state.response.as_ref() else {
+            return BodyRenderer::Plain;
+        };
+        match &response.prepared {
+            Some(PreparedBody::Markup(_)) => BodyRenderer::HighlightedCode,
+            Some(PreparedBody::Yaml { tree, .. }) if tree.is_some() => BodyRenderer::JsonTree,
+            Some(PreparedBody::Table(_)) => BodyRenderer::Table,
+            Some(PreparedBody::Events(_)) => BodyRenderer::Sse,
+            _ if response.format.is_image() => BodyRenderer::Image,
+            _ if self.state.binary => BodyRenderer::Hex,
+            _ => BodyRenderer::Plain,
         }
     }
 
+    pub fn active_body_renderer(&self) -> BodyRenderer {
+        if self.state.raw {
+            return if self.state.binary {
+                BodyRenderer::Hex
+            } else {
+                BodyRenderer::Plain
+            };
+        }
+        self.formatted_renderer()
+    }
+
+    /// Whether a formatted view exists that the raw toggle can switch away from.
+    fn has_formatted_view(&self) -> bool {
+        !matches!(
+            self.formatted_renderer(),
+            BodyRenderer::Plain | BodyRenderer::Hex
+        )
+    }
+
     /// Drop every cache derived from the current [`ResponseState`]: fold/collapse state,
-    /// measured heights, raw line index, JSON tree, and both inline filters.
+    /// measured heights, raw line index, JSON tree, prepared artifacts, and both inline filters.
     fn reset_derived_view(&mut self) {
         self.json_tree = None;
         self.collapsed.clear();
@@ -155,6 +202,9 @@ impl ResponseView {
         self.raw_lines.clear();
         self.max_raw_line_chars = 0;
         self.raw_wrapped_heights = None;
+        self.markup = None;
+        self.table = None;
+        self.events = None;
         self.body_filter_open = false;
         self.body_filter_query.clear();
         self.headers_filter_open = false;
@@ -163,13 +213,14 @@ impl ResponseView {
         self.copied_until = None;
     }
 
-    /// Rebuild the derived caches (raw line index, JSON tree, row dirty flag) from
-    /// [`ResponseState`].
+    /// Rebuild the derived caches (raw line index, JSON tree, prepared artifacts, row dirty
+    /// flag) from [`ResponseState`].
     fn derive_from_state(&mut self) {
         let (raw_lines, max_raw_line_chars) = raw::index_raw_lines(&self.state.body_text);
         self.raw_lines = raw_lines;
         self.max_raw_line_chars = max_raw_line_chars;
-        self.json_tree = self.state.response.as_ref().and_then(|resp| {
+        let response = self.state.response.as_ref();
+        self.json_tree = response.and_then(|resp| {
             resp.json_tree.clone().or_else(|| {
                 resp.pretty_json
                     .as_deref()
@@ -177,6 +228,19 @@ impl ResponseView {
                     .map(Arc::new)
             })
         });
+        self.markup = None;
+        self.table = None;
+        self.events = None;
+        if let Some(prepared) = response.and_then(|resp| resp.prepared.as_ref()) {
+            match prepared {
+                PreparedBody::Markup(document) => self.markup = Some(document.clone()),
+                PreparedBody::Yaml { tree, .. } => {
+                    self.json_tree = self.json_tree.take().or_else(|| tree.clone());
+                }
+                PreparedBody::Table(table) => self.table = Some(table.clone()),
+                PreparedBody::Events(events) => self.events = Some(events.clone()),
+            }
+        }
         self.rows_dirty = self.json_tree.is_some();
     }
 
@@ -352,7 +416,7 @@ impl ResponseView {
         // 5. Sub-toolbar: Body | Headers | Scripts tabs + Explorer-style icon actions.
         ui.add_space(4.0);
         let renderer = self.active_body_renderer();
-        let has_json = self.json_tree.is_some();
+        let has_formatted = self.has_formatted_view();
         let showing_foldable_json =
             self.state.tab == ResponseTab::Body && renderer == BodyRenderer::JsonTree;
         let can_filter = showing_foldable_json
@@ -363,7 +427,7 @@ impl ResponseView {
                     .as_ref()
                     .is_some_and(|r| !r.headers.is_empty()));
 
-        let copy_text = self.show_sub_toolbar(ui, &p, copied_recently, has_json, can_filter);
+        let copy_text = self.show_sub_toolbar(ui, &p, copied_recently, has_formatted, can_filter);
         if let Some(text) = copy_text {
             self.copy_to_clipboard(ui.ctx(), text, now);
         }
@@ -389,6 +453,8 @@ impl ResponseView {
                         BodyRenderer::JsonTree => self.show_json_body_card(ui, &p, now),
                         BodyRenderer::HighlightedCode
                         | BodyRenderer::Image
+                        | BodyRenderer::Table
+                        | BodyRenderer::Sse
                         | BodyRenderer::Hex
                         | BodyRenderer::Plain => self.show_raw_body_card(ui, &p),
                     }
@@ -699,11 +765,14 @@ impl ResponseView {
         ui: &mut egui::Ui,
         p: &Palette,
         copied_recently: bool,
-        has_json: bool,
+        has_formatted: bool,
         can_filter: bool,
     ) -> Option<String> {
         let mut copy_text = None;
         let header_count = self.state.response.as_ref().map_or(0, |r| r.headers.len());
+        let renderer = self.active_body_renderer();
+        let showing_json_tree = renderer == BodyRenderer::JsonTree && !self.state.raw;
+        let wrap_supported = !matches!(renderer, BodyRenderer::Table | BodyRenderer::Image);
 
         let has_foldables = self
             .json_tree
@@ -786,6 +855,18 @@ impl ResponseView {
                 );
             }
 
+            if self.state.tab == ResponseTab::Body && self.state.response.is_some() {
+                let label = self.state.format.label();
+                let tooltip = format!("Detected response format: {label}");
+                theme::pill(
+                    ui,
+                    label,
+                    p.weak,
+                    p.tint(p.text, if p.dark { 20 } else { 12 }),
+                )
+                .on_hover_text(tooltip);
+            }
+
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
 
@@ -820,9 +901,9 @@ impl ResponseView {
                 if self.state.tab == ResponseTab::Body && self.state.response.is_some() {
                     theme::vertical_hairline(ui, 14.0, p);
 
-                    if has_json {
+                    if has_formatted {
                         let raw_tip = if self.state.raw {
-                            "Show formatted foldable JSON"
+                            "Show formatted response"
                         } else {
                             "Show exact raw response text"
                         };
@@ -834,28 +915,30 @@ impl ResponseView {
                         }
                     }
 
-                    let wrap_tip = if self.word_wrap {
-                        "Disable word wrap"
-                    } else {
-                        "Wrap long lines to fit panel width"
-                    };
-                    if theme::icon_button(
-                        ui,
-                        icons::TEXT_WRAP,
-                        "Word wrap",
-                        self.word_wrap,
-                        true,
-                        p,
-                    )
-                    .on_hover_text(wrap_tip)
-                    .clicked()
-                    {
-                        self.word_wrap = !self.word_wrap;
-                        self.wrapped_heights = None;
-                        self.raw_wrapped_heights = None;
+                    if wrap_supported {
+                        let wrap_tip = if self.word_wrap {
+                            "Disable word wrap"
+                        } else {
+                            "Wrap long lines to fit panel width"
+                        };
+                        if theme::icon_button(
+                            ui,
+                            icons::TEXT_WRAP,
+                            "Word wrap",
+                            self.word_wrap,
+                            true,
+                            p,
+                        )
+                        .on_hover_text(wrap_tip)
+                        .clicked()
+                        {
+                            self.word_wrap = !self.word_wrap;
+                            self.wrapped_heights = None;
+                            self.raw_wrapped_heights = None;
+                        }
                     }
 
-                    if has_json && !self.state.raw {
+                    if showing_json_tree {
                         if has_foldables {
                             if theme::icon_button(
                                 ui,
@@ -1009,5 +1092,98 @@ impl ResponseView {
                 self.headers_filter_open = false;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use posterman_core::response::{prepare_body, prepare_json, resolve_format};
+    use posterman_core::response_format::{ResponseFormat, header_content_type};
+    use std::time::Duration;
+
+    fn view(headers: &[(&str, &str)], body: &[u8]) -> ResponseView {
+        let headers: Vec<(String, String)> = headers
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        let format = resolve_format(&headers, body, false);
+        let (pretty_json, json_tree) = if format == ResponseFormat::Json {
+            prepare_json(body)
+        } else {
+            (None, None)
+        };
+        let prepared = prepare_body(format, body, header_content_type(&headers));
+        let mut state = ResponseState::default();
+        state.begin("test".into());
+        state.finish(Ok(HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            url: "http://localhost".into(),
+            elapsed: Duration::ZERO,
+            headers,
+            body: body.to_vec(),
+            pretty_json,
+            json_tree,
+            format,
+            prepared,
+        }));
+        let mut view = ResponseView::default();
+        view.load_state(state);
+        view
+    }
+
+    #[test]
+    fn picks_a_renderer_per_detected_format_and_honors_the_raw_toggle() {
+        let json = view(&[("Content-Type", "application/json")], br#"{"a":1}"#);
+        assert_eq!(json.state.format, ResponseFormat::Json);
+        assert_eq!(json.active_body_renderer(), BodyRenderer::JsonTree);
+        assert!(json.has_formatted_view());
+
+        let xml = view(&[("Content-Type", "text/xml")], b"<root><a>1</a></root>");
+        assert_eq!(xml.active_body_renderer(), BodyRenderer::HighlightedCode);
+        assert!(xml.markup.is_some());
+
+        let yaml = view(&[("Content-Type", "application/yaml")], b"a: 1\n");
+        assert_eq!(yaml.active_body_renderer(), BodyRenderer::JsonTree);
+        assert!(yaml.json_tree.is_some());
+
+        let csv = view(&[("Content-Type", "text/csv")], b"a,b\n1,2\n");
+        assert_eq!(csv.active_body_renderer(), BodyRenderer::Table);
+        assert!(csv.table.is_some());
+
+        let sse = view(&[("Content-Type", "text/event-stream")], b"data: x\n\n");
+        assert_eq!(sse.active_body_renderer(), BodyRenderer::Sse);
+        assert!(sse.events.is_some());
+
+        let image = view(&[("Content-Type", "image/png")], b"\x89PNG\r\n\x1a\n\x00");
+        assert_eq!(image.active_body_renderer(), BodyRenderer::Image);
+        assert_eq!(image.state.format.label(), "PNG");
+
+        let plain = view(&[("Content-Type", "text/plain")], b"hello");
+        assert_eq!(plain.active_body_renderer(), BodyRenderer::Plain);
+        assert!(!plain.has_formatted_view());
+
+        // Raw view falls back to the exact body text (or a hex preview for binary).
+        let mut raw_xml = view(&[("Content-Type", "text/xml")], b"<root><a>1</a></root>");
+        raw_xml.state.raw = true;
+        assert_eq!(raw_xml.active_body_renderer(), BodyRenderer::Plain);
+        let mut raw_image = view(&[("Content-Type", "image/png")], b"\x89PNG\r\n\x1a\n\x00");
+        raw_image.state.raw = true;
+        assert_eq!(raw_image.active_body_renderer(), BodyRenderer::Hex);
+    }
+
+    #[test]
+    fn unparseable_bodies_fall_back_to_plain_or_hex() {
+        let broken_xml = view(&[("Content-Type", "text/xml")], b"<root><a></root>");
+        assert_eq!(broken_xml.active_body_renderer(), BodyRenderer::Plain);
+        assert!(broken_xml.markup.is_none());
+
+        let binary = view(
+            &[("Content-Type", "application/octet-stream")],
+            &[0, 255, 1],
+        );
+        assert_eq!(binary.active_body_renderer(), BodyRenderer::Hex);
+        assert!(!binary.has_formatted_view());
     }
 }
