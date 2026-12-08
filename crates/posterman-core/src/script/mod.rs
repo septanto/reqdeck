@@ -203,6 +203,11 @@ impl ScriptVars {
         self.entries.clone()
     }
 
+    /// Borrow the overlay as the `env::Values` map used by variable expansion.
+    pub fn as_values_ref(&self) -> &env::Values {
+        &self.entries
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.total_bytes = 0;
