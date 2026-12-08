@@ -7,6 +7,7 @@ pub mod fs_safe;
 pub mod highlight;
 pub mod http;
 pub mod json_tree;
+pub mod markup;
 pub mod openapi;
 pub mod parser;
 pub mod response;

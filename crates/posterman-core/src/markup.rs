@@ -1,0 +1,703 @@
+//! Display-only pretty printing for XML and HTML response bodies.
+//!
+//! The printer only inserts or removes whitespace *between* tags; text, comments,
+//! CDATA sections, processing instructions, doctypes, and the contents of HTML raw
+//! text elements (`script`, `style`, `pre`, `textarea`) are copied verbatim. The
+//! original response bytes always remain available through the raw view.
+//!
+//! XML must be well balanced; malformed XML returns `None` so the caller can fall
+//! back to the raw view. HTML is handled leniently: void elements never nest,
+//! unmatched end tags are kept as-is, and unclosed elements simply end.
+
+/// Upper bound on input size; larger bodies are left raw.
+pub const MAX_MARKUP_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound on nesting depth, guarding against pathological documents.
+pub const MAX_MARKUP_DEPTH: usize = 256;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MarkupFlavor {
+    Xml,
+    Html,
+}
+
+/// A collapsible region: the element opens on `open_line` and closes on
+/// `close_line`, both 0-based indexes into [`MarkupDocument::text`] lines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MarkupFold {
+    pub open_line: usize,
+    pub close_line: usize,
+}
+
+/// Pretty-printed markup plus the fold regions of its multi-line elements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MarkupDocument {
+    pub text: String,
+    pub folds: Vec<MarkupFold>,
+    pub element_count: usize,
+}
+
+impl MarkupDocument {
+    pub fn line_count(&self) -> usize {
+        if self.text.is_empty() {
+            0
+        } else {
+            self.text.lines().count()
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Element {
+    name: String,
+    open_tag: String,
+    /// Verbatim end tag when the source closed this element explicitly.
+    close_tag: Option<String>,
+    /// Void or self-closing: no children and no end tag.
+    leaf: bool,
+}
+
+#[derive(Debug)]
+enum NodeKind {
+    Element(Element),
+    Text(String),
+    /// Comment, CDATA, processing instruction, or doctype, kept verbatim.
+    Verbatim(String),
+}
+
+#[derive(Debug)]
+struct Node {
+    kind: NodeKind,
+    children: Vec<usize>,
+}
+
+fn is_html_void(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "param"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_html_raw_text(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "script" | "style" | "pre" | "textarea"
+    )
+}
+
+/// HTML elements whose end tag may be omitted when a sibling start tag follows.
+fn html_implies_close(open_name: &str, new_name: &str) -> bool {
+    let open = open_name.to_ascii_lowercase();
+    let new = new_name.to_ascii_lowercase();
+    match new.as_str() {
+        "li" => open == "li",
+        "dt" | "dd" => matches!(open.as_str(), "dt" | "dd"),
+        "option" | "optgroup" => matches!(open.as_str(), "option" | "optgroup"),
+        "tr" => matches!(open.as_str(), "tr" | "td" | "th"),
+        "td" | "th" => matches!(open.as_str(), "td" | "th"),
+        "p" => open == "p",
+        _ => false,
+    }
+}
+
+fn is_name_start(ch: char) -> bool {
+    ch.is_alphabetic() || ch == '_' || ch == ':'
+}
+
+/// End offset (exclusive) of a tag body starting at `start`, honoring quoted
+/// attribute values. `bytes[start]` is the first byte after `<`.
+fn find_tag_end(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'>' => return Some(i + 1),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+/// End offset (exclusive) of a `<!…>` declaration, skipping a `[…]` internal subset.
+fn find_declaration_end(source: &str, start: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut i = start;
+    while i < bytes.len() {
+        let byte = bytes[i];
+        match quote {
+            Some(open) if byte == open => quote = None,
+            Some(_) => {}
+            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'[' => depth += 1,
+            None if byte == b']' => depth = depth.saturating_sub(1),
+            None if byte == b'>' && depth == 0 => return Some(i + 1),
+            None => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_ci(source: &str, needle: &str, from: usize) -> Option<usize> {
+    let haystack = source.get(from..)?;
+    let lower_haystack = haystack.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    lower_haystack.find(&lower_needle).map(|idx| from + idx)
+}
+
+struct Parser<'a> {
+    source: &'a str,
+    flavor: MarkupFlavor,
+    nodes: Vec<Node>,
+    roots: Vec<usize>,
+    /// Stack of open element node ids.
+    open: Vec<usize>,
+    element_count: usize,
+}
+
+impl<'a> Parser<'a> {
+    fn new(source: &'a str, flavor: MarkupFlavor) -> Self {
+        Self {
+            source,
+            flavor,
+            nodes: Vec::new(),
+            roots: Vec::new(),
+            open: Vec::new(),
+            element_count: 0,
+        }
+    }
+
+    fn push(&mut self, kind: NodeKind) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            kind,
+            children: Vec::new(),
+        });
+        self.attach(id);
+        id
+    }
+
+    fn push_child_of(&mut self, parent: usize, kind: NodeKind) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(Node {
+            kind,
+            children: Vec::new(),
+        });
+        self.nodes[parent].children.push(id);
+        id
+    }
+
+    fn attach(&mut self, id: usize) {
+        match self.open.last() {
+            Some(&parent) => self.nodes[parent].children.push(id),
+            None => self.roots.push(id),
+        }
+    }
+
+    fn parse(mut self) -> Option<(Vec<Node>, Vec<usize>, usize)> {
+        let source = self.source;
+        let mut i = 0usize;
+        while i < source.len() {
+            let rest = &source[i..];
+            if rest.starts_with("<!--") {
+                let end = rest.find("-->")? + i + 3;
+                self.push(NodeKind::Verbatim(source[i..end].to_owned()));
+                i = end;
+            } else if rest.starts_with("<![CDATA[") {
+                let end = rest.find("]]>")? + i + 3;
+                self.push(NodeKind::Verbatim(source[i..end].to_owned()));
+                i = end;
+            } else if rest.starts_with("<?") {
+                let end = rest.find("?>")? + i + 2;
+                self.push(NodeKind::Verbatim(source[i..end].to_owned()));
+                i = end;
+            } else if rest.starts_with("<!") {
+                let end = find_declaration_end(source, i + 2)?;
+                self.push(NodeKind::Verbatim(source[i..end].to_owned()));
+                i = end;
+            } else if rest.starts_with("</") {
+                let end = find_tag_end(source, i + 2)?;
+                let raw = &source[i..end];
+                let name = raw[2..raw.len() - 1].trim();
+                self.close_element(name, raw)?;
+                i = end;
+            } else if rest.starts_with('<') && rest[1..].chars().next().is_some_and(is_name_start) {
+                let end = find_tag_end(source, i + 1)?;
+                let raw = &source[i..end];
+                let body = &raw[1..raw.len() - 1];
+                let name_len = body
+                    .find(|ch: char| ch.is_whitespace() || ch == '/')
+                    .unwrap_or(body.len());
+                let name = &body[..name_len];
+                let self_closing = body.trim_end().ends_with('/');
+                let leaf =
+                    self_closing || (self.flavor == MarkupFlavor::Html && is_html_void(name));
+                if !leaf && self.open.len() >= MAX_MARKUP_DEPTH {
+                    return None;
+                }
+                if self.flavor == MarkupFlavor::Html && !leaf {
+                    // `<li>a<li>b` closes the first `<li>` implicitly.
+                    while let Some(&top) = self.open.last() {
+                        let NodeKind::Element(element) = &self.nodes[top].kind else {
+                            break;
+                        };
+                        if html_implies_close(&element.name, name) {
+                            self.open.pop();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                let id = self.push(NodeKind::Element(Element {
+                    name: name.to_owned(),
+                    open_tag: raw.to_owned(),
+                    close_tag: None,
+                    leaf,
+                }));
+                self.element_count += 1;
+                if leaf {
+                    i = end;
+                    continue;
+                }
+                if self.flavor == MarkupFlavor::Html && is_html_raw_text(name) {
+                    // Copy the raw text content verbatim up to the matching end tag.
+                    let close_marker = format!("</{name}");
+                    match find_ci(source, &close_marker, end) {
+                        Some(close_start) => {
+                            if close_start > end {
+                                self.push_child_of(
+                                    id,
+                                    NodeKind::Text(source[end..close_start].to_owned()),
+                                );
+                            }
+                            let close_end = find_tag_end(source, close_start + 2)?;
+                            let close_raw = &source[close_start..close_end];
+                            if let NodeKind::Element(element) = &mut self.nodes[id].kind {
+                                element.close_tag = Some(close_raw.to_owned());
+                            }
+                            i = close_end;
+                        }
+                        None => {
+                            self.push_child_of(id, NodeKind::Text(source[end..].to_owned()));
+                            i = source.len();
+                        }
+                    }
+                    continue;
+                }
+                self.open.push(id);
+                i = end;
+            } else {
+                let next = rest.find('<').map_or(source.len(), |offset| i + offset);
+                self.push(NodeKind::Text(source[i..next].to_owned()));
+                i = next.max(i + 1).min(source.len());
+            }
+        }
+        if self.flavor == MarkupFlavor::Xml && !self.open.is_empty() {
+            return None;
+        }
+        if self.element_count == 0 {
+            return None;
+        }
+        Some((self.nodes, self.roots, self.element_count))
+    }
+
+    /// Close the innermost matching element, recording its verbatim end tag.
+    fn close_element(&mut self, name: &str, raw: &str) -> Option<()> {
+        let matches_name = |element: &Element| match self.flavor {
+            MarkupFlavor::Xml => element.name == name,
+            MarkupFlavor::Html => element.name.eq_ignore_ascii_case(name),
+        };
+        let position = self
+            .open
+            .iter()
+            .rposition(|&id| match &self.nodes[id].kind {
+                NodeKind::Element(element) => matches_name(element),
+                _ => false,
+            });
+        match position {
+            Some(position) => {
+                if self.flavor == MarkupFlavor::Xml && position + 1 != self.open.len() {
+                    // XML must nest strictly; anything else is malformed.
+                    return None;
+                }
+                let id = self.open[position];
+                if let NodeKind::Element(element) = &mut self.nodes[id].kind {
+                    element.close_tag = Some(raw.to_owned());
+                }
+                // HTML: elements left open above the match end implicitly.
+                self.open.truncate(position);
+                Some(())
+            }
+            None if self.flavor == MarkupFlavor::Xml => None,
+            None => {
+                self.push(NodeKind::Verbatim(raw.to_owned()));
+                Some(())
+            }
+        }
+    }
+}
+
+fn is_block_child(node: &Node) -> bool {
+    match &node.kind {
+        NodeKind::Element(_) => true,
+        NodeKind::Text(text) => !text.trim().is_empty(),
+        NodeKind::Verbatim(_) => true,
+    }
+}
+
+fn has_element_child(nodes: &[Node], children: &[usize]) -> bool {
+    children
+        .iter()
+        .any(|&id| matches!(nodes[id].kind, NodeKind::Element(_)))
+}
+
+fn has_meaningful_text(nodes: &[Node], children: &[usize]) -> bool {
+    children.iter().any(|&id| match &nodes[id].kind {
+        NodeKind::Text(text) => !text.trim().is_empty(),
+        NodeKind::Verbatim(_) | NodeKind::Element(_) => false,
+    })
+}
+
+fn contains_newline(nodes: &[Node], children: &[usize]) -> bool {
+    children.iter().any(|&id| match &nodes[id].kind {
+        NodeKind::Element(element) => element.open_tag.contains('\n'),
+        NodeKind::Text(text) => text.contains('\n'),
+        NodeKind::Verbatim(text) => text.contains('\n'),
+    })
+}
+
+/// Single-line rendering used for text-only and mixed-content elements.
+fn render_compact(nodes: &[Node], id: usize, out: &mut String) {
+    let node = &nodes[id];
+    match &node.kind {
+        NodeKind::Element(element) => {
+            out.push_str(&element.open_tag);
+            if !element.leaf {
+                for &child in &node.children {
+                    render_compact(nodes, child, out);
+                }
+                if let Some(close_tag) = &element.close_tag {
+                    out.push_str(close_tag);
+                }
+            }
+        }
+        NodeKind::Text(text) => out.push_str(text),
+        NodeKind::Verbatim(text) => out.push_str(text),
+    }
+}
+
+struct Renderer<'a> {
+    nodes: &'a [Node],
+    lines: Vec<String>,
+    folds: Vec<MarkupFold>,
+}
+
+impl Renderer<'_> {
+    fn indent(depth: usize) -> String {
+        "  ".repeat(depth)
+    }
+
+    fn push_verbatim(&mut self, text: &str, depth: usize) {
+        let mut lines = text.split('\n');
+        if let Some(first) = lines.next() {
+            let mut line = Self::indent(depth);
+            line.push_str(first.trim_end_matches('\r'));
+            self.lines.push(line);
+        }
+        for rest in lines {
+            // Multi-line verbatim content keeps its own indentation.
+            self.lines.push(rest.trim_end_matches('\r').to_owned());
+        }
+    }
+
+    fn render_block(&mut self, id: usize, depth: usize) {
+        let node = &self.nodes[id];
+        match &node.kind {
+            NodeKind::Element(element) => {
+                let open_line = self.lines.len();
+                if element.leaf {
+                    self.lines
+                        .push(format!("{}{}", Self::indent(depth), element.open_tag));
+                    return;
+                }
+                let block_children: Vec<usize> = node
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&child| is_block_child(&self.nodes[child]))
+                    .collect();
+                let inline = block_children.is_empty()
+                    || (!has_element_child(self.nodes, &node.children)
+                        && !contains_newline(self.nodes, &node.children))
+                    || (has_element_child(self.nodes, &node.children)
+                        && has_meaningful_text(self.nodes, &node.children));
+                if inline {
+                    let mut line = Self::indent(depth);
+                    line.push_str(&element.open_tag);
+                    for &child in &node.children {
+                        // Whitespace-only text between tags is dropped.
+                        if matches!(&self.nodes[child].kind, NodeKind::Text(text) if text.trim().is_empty())
+                        {
+                            continue;
+                        }
+                        render_compact(self.nodes, child, &mut line);
+                    }
+                    if let Some(close_tag) = &element.close_tag {
+                        line.push_str(close_tag);
+                    }
+                    self.lines.push(line);
+                    return;
+                }
+                self.lines
+                    .push(format!("{}{}", Self::indent(depth), element.open_tag));
+                for child in block_children {
+                    self.render_block(child, depth + 1);
+                }
+                let close_line = match &element.close_tag {
+                    Some(close_tag) => {
+                        let line = self.lines.len();
+                        self.lines
+                            .push(format!("{}{}", Self::indent(depth), close_tag));
+                        line
+                    }
+                    // Implicitly closed (HTML): fold down to the last rendered child line.
+                    None => self.lines.len().saturating_sub(1),
+                };
+                if close_line > open_line {
+                    self.folds.push(MarkupFold {
+                        open_line,
+                        close_line,
+                    });
+                }
+            }
+            NodeKind::Text(text) => self.push_verbatim(text.trim_end(), depth),
+            NodeKind::Verbatim(text) => self.push_verbatim(text, depth),
+        }
+    }
+}
+
+/// Pretty print `source` for inspection.
+///
+/// Returns `None` when the input is too large, too deep, has no elements, or (for
+/// [`MarkupFlavor::Xml`]) is not well balanced.
+pub fn pretty_print(source: &str, flavor: MarkupFlavor) -> Option<MarkupDocument> {
+    if source.len() > MAX_MARKUP_BYTES {
+        return None;
+    }
+    let text = source.trim_start_matches('\u{feff}');
+    let (nodes, roots, element_count) = Parser::new(text, flavor).parse()?;
+    let mut renderer = Renderer {
+        nodes: &nodes,
+        lines: Vec::new(),
+        folds: Vec::new(),
+    };
+    for root in roots {
+        match &nodes[root].kind {
+            NodeKind::Text(root_text) if root_text.trim().is_empty() => {}
+            _ => renderer.render_block(root, 0),
+        }
+    }
+    if renderer.lines.is_empty() {
+        return None;
+    }
+    let mut folds = renderer.folds;
+    folds.sort_by_key(|fold| (fold.open_line, fold.close_line));
+    Some(MarkupDocument {
+        text: renderer.lines.join("\n"),
+        folds,
+        element_count,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn xml(source: &str) -> MarkupDocument {
+        pretty_print(source, MarkupFlavor::Xml).expect("valid xml")
+    }
+
+    fn html(source: &str) -> MarkupDocument {
+        pretty_print(source, MarkupFlavor::Html).expect("parseable html")
+    }
+
+    #[test]
+    fn indents_nested_elements_and_records_fold_regions() {
+        let doc =
+            xml("<root><user id=\"1\"><name>Ada</name><tags><tag>a</tag></tags></user></root>");
+        assert_eq!(
+            doc.text,
+            concat!(
+                "<root>\n",
+                "  <user id=\"1\">\n",
+                "    <name>Ada</name>\n",
+                "    <tags>\n",
+                "      <tag>a</tag>\n",
+                "    </tags>\n",
+                "  </user>\n",
+                "</root>"
+            )
+        );
+        assert_eq!(doc.element_count, 5);
+        assert_eq!(doc.line_count(), 8);
+        assert_eq!(
+            doc.folds,
+            vec![
+                MarkupFold {
+                    open_line: 0,
+                    close_line: 7
+                },
+                MarkupFold {
+                    open_line: 1,
+                    close_line: 6
+                },
+                MarkupFold {
+                    open_line: 3,
+                    close_line: 5
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn keeps_declarations_comments_cdata_and_attributes_verbatim() {
+        let doc = xml(concat!(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>",
+            "<!-- note -->",
+            "<root attr=\"a > b\">",
+            "<![CDATA[  <raw> & text  ]]>",
+            "<empty/>",
+            "</root>"
+        ));
+        assert_eq!(
+            doc.text,
+            concat!(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n",
+                "<!-- note -->\n",
+                "<root attr=\"a > b\">\n",
+                "  <![CDATA[  <raw> & text  ]]>\n",
+                "  <empty/>\n",
+                "</root>"
+            )
+        );
+        assert_eq!(doc.folds.len(), 1);
+    }
+
+    #[test]
+    fn text_only_elements_stay_inline_and_whitespace_between_tags_is_normalized() {
+        let doc = xml("<a>\n  <b>  hello  </b>\n  <c>world</c>\n</a>");
+        assert_eq!(doc.text, "<a>\n  <b>  hello  </b>\n  <c>world</c>\n</a>");
+        assert_eq!(doc.folds.len(), 1);
+    }
+
+    #[test]
+    fn mixed_content_stays_on_one_line_to_preserve_inline_spacing() {
+        let doc = xml("<p>Hello <b>bold</b> world</p>");
+        assert_eq!(doc.text, "<p>Hello <b>bold</b> world</p>");
+        assert!(doc.folds.is_empty());
+
+        let nested = xml("<root><p>a <i>b</i> c</p><p>d</p></root>");
+        assert_eq!(
+            nested.text,
+            "<root>\n  <p>a <i>b</i> c</p>\n  <p>d</p>\n</root>"
+        );
+    }
+
+    #[test]
+    fn rejects_malformed_xml_but_accepts_lenient_html() {
+        assert!(pretty_print("<root><child></root>", MarkupFlavor::Xml).is_none());
+        assert!(pretty_print("<root>", MarkupFlavor::Xml).is_none());
+        assert!(pretty_print("</root>", MarkupFlavor::Xml).is_none());
+        assert!(pretty_print("just text", MarkupFlavor::Xml).is_none());
+        assert!(pretty_print("", MarkupFlavor::Xml).is_none());
+        assert!(pretty_print("<root><a></root>", MarkupFlavor::Html).is_some());
+    }
+
+    #[test]
+    fn html_void_elements_unclosed_tags_and_raw_text_are_handled() {
+        let doc = html(concat!(
+            "<!DOCTYPE html>",
+            "<html><head><meta charset=\"utf-8\"><title>T</title></head>",
+            "<body><p>one<br>two</p><ul><li>a<li>b</ul>",
+            "<script>if (a < b) { x(); }</script></body></html>"
+        ));
+        assert_eq!(
+            doc.text,
+            concat!(
+                "<!DOCTYPE html>\n",
+                "<html>\n",
+                "  <head>\n",
+                "    <meta charset=\"utf-8\">\n",
+                "    <title>T</title>\n",
+                "  </head>\n",
+                "  <body>\n",
+                "    <p>one<br>two</p>\n",
+                "    <ul>\n",
+                "      <li>a\n",
+                "      <li>b\n",
+                "    </ul>\n",
+                "    <script>if (a < b) { x(); }</script>\n",
+                "  </body>\n",
+                "</html>"
+            )
+        );
+        // Unmatched end tags are preserved instead of discarded.
+        let stray = html("<div>text</span></div>");
+        assert_eq!(stray.text, "<div>text</span></div>");
+        let stray_block = html("<div><b>x</b></div></span>");
+        assert_eq!(stray_block.text, "<div>\n  <b>x</b>\n</div>\n</span>");
+    }
+
+    #[test]
+    fn html_tag_matching_is_case_insensitive_and_script_content_is_verbatim() {
+        // End tags are copied verbatim, so the source casing is preserved.
+        let doc = html("<DIV><SCRIPT>const a = \"</div>\";</SCRIPT></div>");
+        assert_eq!(
+            doc.text,
+            "<DIV>\n  <SCRIPT>const a = \"</div>\";</SCRIPT>\n</div>"
+        );
+        let unterminated = html("<pre>keep <b>this");
+        assert_eq!(unterminated.text, "<pre>keep <b>this");
+    }
+
+    #[test]
+    fn guards_against_oversized_and_pathologically_deep_documents() {
+        let deep = format!(
+            "{}<a/>{}",
+            "<a>".repeat(MAX_MARKUP_DEPTH + 2),
+            "</a>".repeat(MAX_MARKUP_DEPTH + 2)
+        );
+        assert!(pretty_print(&deep, MarkupFlavor::Xml).is_none());
+        let huge = format!("<a>{}</a>", "x".repeat(MAX_MARKUP_BYTES));
+        assert!(pretty_print(&huge, MarkupFlavor::Xml).is_none());
+    }
+
+    #[test]
+    fn multiline_verbatim_content_keeps_its_own_lines() {
+        let doc = xml("<root><!-- first\nsecond --><child/></root>");
+        assert_eq!(
+            doc.text,
+            "<root>\n  <!-- first\nsecond -->\n  <child/>\n</root>"
+        );
+    }
+}
