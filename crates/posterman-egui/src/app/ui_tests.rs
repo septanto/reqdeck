@@ -3262,3 +3262,39 @@ fn response_panel_renders_xml_with_highlighting_folding_and_raw_toggle() {
     click(&mut h, "Raw body");
     assert!(h.query_by_label("<root>").is_some());
 }
+
+#[test]
+fn response_panel_renders_csv_as_a_table_with_headers_and_raw_toggle() {
+    let payload = "id,name,note\n1,Ada,\"says \"\"hi\"\"\"\n2,Grace,ops\n";
+    let server = TestServer::start(200, "text/csv", payload).unwrap();
+    let dir = workspace(&[(
+        "people.http",
+        &format!("### People\nGET {}/people\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "people.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    assert!(h.query_by_label("CSV").is_some());
+    // Header row from the first record plus row numbers and cells.
+    assert!(h.query_by_label("id").is_some());
+    assert!(h.query_by_label("name").is_some());
+    assert!(h.query_by_label("note").is_some());
+    assert!(h.query_by_label("Ada").is_some());
+    assert!(h.query_by_label("says \"hi\"").is_some());
+    assert!(h.query_by_label("Grace").is_some());
+    // Row numbers and id cells share the same text, so both must be present.
+    assert!(h.query_all_by_label("1").count() >= 2);
+    assert!(h.query_all_by_label("2").count() >= 2);
+
+    // The raw toggle shows the exact received CSV text, one label per line.
+    click(&mut h, "Raw body");
+    assert!(h.state().response.raw);
+    assert!(h.query_by_label("id,name,note").is_some());
+    assert!(h.query_by_label("1,Ada,\"says \"\"hi\"\"\"").is_some());
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label("Ada").is_some());
+}

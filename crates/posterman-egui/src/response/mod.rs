@@ -3,6 +3,7 @@ mod headers;
 mod json_view;
 mod raw;
 mod scripts;
+mod table_view;
 
 use crate::{
     icons,
@@ -479,8 +480,8 @@ impl ResponseView {
                     match renderer {
                         BodyRenderer::JsonTree => self.show_json_body_card(ui, &p, now),
                         BodyRenderer::HighlightedCode => self.show_code_body_card(ui, &p),
+                        BodyRenderer::Table => self.show_table_body_card(ui, &p, now),
                         BodyRenderer::Image
-                        | BodyRenderer::Table
                         | BodyRenderer::Sse
                         | BodyRenderer::Hex
                         | BodyRenderer::Plain => self.show_raw_body_card(ui, &p),
