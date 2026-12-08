@@ -1,6 +1,7 @@
 mod headers;
 mod json_view;
 mod raw;
+mod scripts;
 
 use crate::{
     icons,
@@ -11,6 +12,7 @@ use posterman_core::{
     http::HttpResponse,
     json_tree::{JsonRow, JsonTree, contains_ascii_case_insensitive},
     response::{ResponseState, ResponseTab},
+    script::{HookReport, ScriptLocation},
 };
 use std::{
     collections::HashSet,
@@ -34,6 +36,12 @@ pub enum SplitDirection {
     #[default]
     Horizontal,
     Vertical,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResponseAction {
+    Cancel,
+    JumpToScript(ScriptLocation),
 }
 
 /// Strategy enum selecting how the response body is rendered.
@@ -181,8 +189,12 @@ impl ResponseView {
         self.state.set_pre_send_error(origin, error);
     }
 
-    pub fn finish(&mut self, result: anyhow::Result<HttpResponse>) {
-        self.state.finish(result);
+    pub fn finish_with_script(
+        &mut self,
+        result: anyhow::Result<HttpResponse>,
+        report: Option<HookReport>,
+    ) {
+        self.state.finish_with_script(result, report);
         self.reset_derived_view();
         self.derive_from_state();
     }
@@ -194,12 +206,18 @@ impl ResponseView {
     }
 
     /// Show a state captured earlier for another request. Only the response itself is
-    /// restored: the Body/Headers tab, raw toggle, filters, folding, and selection all
-    /// return to their defaults.
+    /// restored: the Body/Headers/Scripts tab, raw toggle, filters, folding, and selection
+    /// return to their defaults (selecting Scripts automatically when only a script report
+    /// is present).
     pub fn load_state(&mut self, state: ResponseState) {
+        let scripts_only = state.response.is_none() && state.script_report.is_some();
         self.state = state;
         self.state.pending = false;
-        self.state.tab = ResponseTab::default();
+        self.state.tab = if scripts_only {
+            ResponseTab::Scripts
+        } else {
+            ResponseTab::default()
+        };
         self.state.raw = false;
         self.reset_derived_view();
         self.derive_from_state();
@@ -230,6 +248,7 @@ impl ResponseView {
                     self.focus_filter = true;
                 }
             }
+            ResponseTab::Scripts => {}
         }
     }
 
@@ -264,7 +283,11 @@ impl ResponseView {
         self.rows_dirty = false;
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, split: &mut SplitDirection) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        split: &mut SplitDirection,
+    ) -> Option<ResponseAction> {
         let p = Palette::of(ui.ctx());
         let now = ui.input(|i| i.time);
         let copied_recently = match self.copied_until {
@@ -300,26 +323,33 @@ impl ResponseView {
             });
         }
 
-        // 3. Full error card when there is no previous response to preserve.
-        if self.state.response.is_none()
+        let has_script_report = self.state.script_report.is_some();
+
+        // 3. Pending state (with immediate Cancel button).
+        if self.state.pending {
+            return self
+                .show_idle_card(ui, &p)
+                .then_some(ResponseAction::Cancel);
+        }
+
+        // 4. Full error card when there is neither a response nor a script report.
+        if self.state.response.is_none() && !has_script_report {
+            if let Some(error) = self.state.error.clone() {
+                self.show_full_error_card(ui, error, copied_recently, now, &p);
+            } else {
+                self.show_idle_card(ui, &p);
+            }
+            return None;
+        }
+
+        // 4b. Non-destructive pre-send error banner above a preserved response (only when a response exists).
+        if self.state.response.is_some()
             && let Some(error) = self.state.error.clone()
         {
-            self.show_full_error_card(ui, error, copied_recently, now, &p);
-            return;
-        }
-
-        // 4. Idle / pending state.
-        if self.state.response.is_none() {
-            self.show_idle_card(ui, &p);
-            return;
-        }
-
-        // 4b. Non-destructive pre-send error banner above the preserved previous response.
-        if let Some(error) = self.state.error.clone() {
             self.show_error_banner(ui, error, copied_recently, now, &p);
         }
 
-        // 5. Sub-toolbar: segmented Body | Headers toggle + Explorer-style icon actions.
+        // 5. Sub-toolbar: Body | Headers | Scripts tabs + Explorer-style icon actions.
         ui.add_space(4.0);
         let renderer = self.active_body_renderer();
         let has_json = self.json_tree.is_some();
@@ -342,6 +372,7 @@ impl ResponseView {
         let active_filter_open = match self.state.tab {
             ResponseTab::Body => self.body_filter_open,
             ResponseTab::Headers => self.headers_filter_open,
+            ResponseTab::Scripts => false,
         };
         if active_filter_open && can_filter {
             ui.add_space(4.0);
@@ -352,16 +383,35 @@ impl ResponseView {
 
         // 7. Main content card.
         match self.state.tab {
-            ResponseTab::Body => match renderer {
-                BodyRenderer::JsonTree => self.show_json_body_card(ui, &p, now),
-                BodyRenderer::HighlightedCode
-                | BodyRenderer::Image
-                | BodyRenderer::Hex
-                | BodyRenderer::Plain => self.show_raw_body_card(ui, &p),
-            },
-            ResponseTab::Headers => {
-                self.show_headers_card(ui, &p, now);
+            ResponseTab::Body => {
+                if self.state.response.is_some() {
+                    match renderer {
+                        BodyRenderer::JsonTree => self.show_json_body_card(ui, &p, now),
+                        BodyRenderer::HighlightedCode
+                        | BodyRenderer::Image
+                        | BodyRenderer::Hex
+                        | BodyRenderer::Plain => self.show_raw_body_card(ui, &p),
+                    }
+                } else if let Some(error) = self.state.error.clone() {
+                    self.show_full_error_card(ui, error, copied_recently, now, &p);
+                } else {
+                    self.show_idle_card(ui, &p);
+                }
+                None
             }
+            ResponseTab::Headers => {
+                if self.state.response.is_some() {
+                    self.show_headers_card(ui, &p, now);
+                } else if let Some(error) = self.state.error.clone() {
+                    self.show_full_error_card(ui, error, copied_recently, now, &p);
+                } else {
+                    self.show_idle_card(ui, &p);
+                }
+                None
+            }
+            ResponseTab::Scripts => self
+                .show_scripts_card(ui, &p)
+                .map(ResponseAction::JumpToScript),
         }
     }
 
@@ -437,7 +487,8 @@ impl ResponseView {
         }
     }
 
-    fn show_idle_card(&self, ui: &mut egui::Ui, p: &Palette) {
+    fn show_idle_card(&self, ui: &mut egui::Ui, p: &Palette) -> bool {
+        let mut cancel_clicked = false;
         ui.add_space(4.0);
         theme::response_card_frame(p).show(ui, |ui| {
             egui::ScrollArea::vertical()
@@ -456,6 +507,10 @@ impl ResponseView {
                                         .color(p.text),
                                 );
                                 ui.label(egui::RichText::new("30 s timeout").small().color(p.weak));
+                                ui.add_space(10.0);
+                                if ui.add(theme::danger(p, "Cancel")).clicked() {
+                                    cancel_clicked = true;
+                                }
                             });
                         } else {
                             let hint = format!(
@@ -474,6 +529,7 @@ impl ResponseView {
                     });
                 });
         });
+        cancel_clicked
     }
 
     fn show_error_banner(
@@ -681,6 +737,46 @@ impl ResponseView {
                 self.state.tab = ResponseTab::Headers;
             }
 
+            if let Some(report) = &self.state.script_report {
+                let has_failures = report.has_failures();
+                let passed = report.passed_count();
+                let failed = report.failed_test_count();
+                let scripts_resp = theme::labeled_icon_button(
+                    ui,
+                    icons::CODE,
+                    "Scripts",
+                    self.state.tab == ResponseTab::Scripts,
+                    true,
+                    p,
+                )
+                .on_hover_text("Script hooks, assertions, warnings, and logs");
+                if scripts_resp.clicked() {
+                    self.state.tab = ResponseTab::Scripts;
+                }
+                if has_failures {
+                    let badge = if failed > 0 {
+                        format!("{failed} failed")
+                    } else if report.aborted.is_some() {
+                        "Aborted".into()
+                    } else {
+                        "Error".into()
+                    };
+                    theme::pill(
+                        ui,
+                        badge,
+                        p.danger,
+                        p.tint(p.danger, if p.dark { 44 } else { 30 }),
+                    );
+                } else if passed > 0 {
+                    theme::pill(
+                        ui,
+                        format!("{passed} passed"),
+                        p.success,
+                        p.tint(p.success, if p.dark { 40 } else { 26 }),
+                    );
+                }
+            }
+
             if self.state.tab == ResponseTab::Headers && header_count > 0 {
                 theme::pill(
                     ui,
@@ -700,19 +796,28 @@ impl ResponseView {
                 };
                 let copy_tip = if copied_recently {
                     "Copied!"
-                } else if self.state.tab == ResponseTab::Body {
-                    "Copy response body"
                 } else {
-                    "Copy response headers"
+                    match self.state.tab {
+                        ResponseTab::Body => "Copy response body",
+                        ResponseTab::Headers => "Copy response headers",
+                        ResponseTab::Scripts => "Copy script report",
+                    }
                 };
-                if theme::icon_button(ui, copy_icon, "Copy", copied_recently, true, p)
-                    .on_hover_text(copy_tip)
-                    .clicked()
+                if theme::icon_button(
+                    ui,
+                    copy_icon,
+                    "Copy",
+                    copied_recently,
+                    self.state.copy_text().is_some(),
+                    p,
+                )
+                .on_hover_text(copy_tip)
+                .clicked()
                 {
                     copy_text = self.state.copy_text();
                 }
 
-                if self.state.tab == ResponseTab::Body {
+                if self.state.tab == ResponseTab::Body && self.state.response.is_some() {
                     theme::vertical_hairline(ui, 14.0, p);
 
                     if has_json {

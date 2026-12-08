@@ -7,7 +7,11 @@ use reqwest::{
 };
 use std::{
     io::Read,
-    sync::{Arc, OnceLock, mpsc},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -74,6 +78,7 @@ fn spawn_inner(
                 &request,
                 REQUEST_TIMEOUT,
                 reject_placeholders,
+                None,
             ));
             on_done();
         })
@@ -81,16 +86,32 @@ fn spawn_inner(
     Ok(receiver)
 }
 
+/// Execute an already-resolved HTTP request synchronously on the calling worker thread,
+/// allowing literal `{{` sequences from cached responses, literal script variables, or
+/// `req.setBody`, and checking `cancel` before sending and between response body chunks.
+#[cfg(any(test, feature = "scripting"))]
+pub(crate) fn execute_resolved(
+    request: &Request,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<HttpResponse> {
+    execute_inner(request, timeout, false, Some(cancel))
+}
+
 #[cfg(test)]
 fn execute(request: &Request, timeout: Duration) -> Result<HttpResponse> {
-    execute_inner(request, timeout, true)
+    execute_inner(request, timeout, true, None)
 }
 
 fn execute_inner(
     request: &Request,
     timeout: Duration,
     reject_placeholders: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<HttpResponse> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        bail!("Request cancelled");
+    }
     if reject_placeholders
         && (request.method.contains("{{")
             || request.url.contains("{{")
@@ -149,13 +170,21 @@ fn execute_inner(
         })
         .collect();
     let mut body = Vec::new();
-    response
-        .by_ref()
-        .take(MAX_RESPONSE_BYTES + 1)
-        .read_to_end(&mut body)
-        .context("Could not read response body")?;
-    if body.len() as u64 > MAX_RESPONSE_BYTES {
-        bail!("Response exceeds the 16 MiB limit");
+    let mut buf = [0u8; 8192];
+    loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            bail!("Request cancelled");
+        }
+        let read = response
+            .read(&mut buf)
+            .context("Could not read response body")?;
+        if read == 0 {
+            break;
+        }
+        if (body.len() + read) as u64 > MAX_RESPONSE_BYTES {
+            bail!("Response exceeds the 16 MiB limit");
+        }
+        body.extend_from_slice(&buf[..read]);
     }
     let elapsed = started.elapsed();
     // Parse JSON once on the HTTP worker for both pretty-print copy and foldable JsonTree.
@@ -440,5 +469,43 @@ mod tests {
         let captured = server.join().unwrap();
         assert!(captured.contains("x-token: {{literal}}\r\n"));
         assert!(captured.ends_with("\r\n\r\npayload {{kept}}"));
+    }
+
+    #[test]
+    fn execute_resolved_cancels_during_slow_body_download() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/slow", listener.local_addr().unwrap());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_server = Arc::clone(&cancel);
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                    break;
+                }
+            }
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 10000\r\nConnection: close\r\n\r\nfirst-chunk",
+            );
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(30));
+            cancel_server.store(true, Ordering::Relaxed);
+            // Drip another small chunk so read() wakes up and sees `cancel` before timeout.
+            let _ = stream.write_all(b"second-chunk");
+            let _ = stream.flush();
+            thread::sleep(Duration::from_millis(200));
+        });
+
+        let started = Instant::now();
+        let err = execute_resolved(&request(url), Duration::from_secs(5), &cancel).unwrap_err();
+        assert!(format!("{err:#}").contains("cancelled"), "err={err:#}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "expected prompt cancellation, took {:?}",
+            started.elapsed()
+        );
+        server.join().unwrap();
     }
 }

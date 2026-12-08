@@ -1,0 +1,391 @@
+# Scripting Guide
+
+Posterman lets you run sandboxed JavaScript before a request is sent and after a response arrives—without modifying your `.http` or `.env` files. Your `.http` files remain 100% compatible with VS Code REST Client and IntelliJ HTTP Client.
+
+## Quick start
+
+Every `.http` file can have a paired JavaScript **sidecar** in the same folder named `<file>.http.js`:
+
+```text
+api/users.http       # standard HTTP file (unchanged)
+api/users.http.js    # optional Posterman script
+```
+
+### 1. Name the requests you want to target
+
+Add `# @name <id>` above any request block you want per-request hooks for:
+
+```http
+### Login
+# @name login
+POST {{baseUrl}}/login
+Content-Type: application/json
+
+{ "email": "{{email}}", "password": "{{password}}" }
+
+### Create user
+# @name create_user
+POST {{baseUrl}}/users
+Content-Type: application/json
+
+{ "name": "Ada" }
+```
+
+### 2. Create the sidecar script
+
+Open `users.http` in Posterman and click **`+ Script`** in the editor header. Posterman creates `users.http.js` pre-populated with your `# @name` request IDs and opens it for editing.
+
+```js
+// api/users.http.js
+// @timeout 1500
+
+posterman.script({
+  // Runs before every request in users.http
+  before(req, ctx) {
+    req.setHeader("Accept", "application/json");
+    req.setHeader("X-Request-Id", crypto.uuid());
+  },
+
+  // Runs after every request in users.http
+  after(req, res, ctx) {
+    const status = res ? `${res.status} ${res.reason}` : ctx.error;
+    log(`${req.method} ${req.url} -> ${status}`);
+  },
+
+  // Per-request hooks matched by `# @name`
+  requests: {
+    login: {
+      after(req, res) {
+        if (!res) return;
+        test("returns access token", () => {
+          expect(res.status).toBe(200);
+          expect(res.json().access_token).toBeType("string");
+        });
+        vars.set("token", res.json().access_token);
+      },
+    },
+
+    create_user: {
+      before(req) {
+        req.setHeader("Authorization", `Bearer ${vars.require("token")}`);
+      },
+      after(req, res) {
+        if (!res) return;
+        test("creates user", () => {
+          expect(res.status).toBeOneOf([200, 201]);
+          expect(res.json()).toHaveKey("id");
+        });
+        vars.set("last_user_id", res.json().id);
+      },
+    },
+  },
+});
+```
+
+> **Tip:** If a `# @name` ID contains hyphens or other characters that aren't valid JS identifiers, quote the key: `"create-user": { ... }`.
+
+### 3. Send and trust
+
+Press **`Ctrl+Enter`** (or click **Send**):
+
+1. The first time you send a request with a sidecar in a workspace, Posterman asks **"Trust scripts in this workspace?"** with four options:
+   - **Trust scripts** — allow scripts in this workspace and run the request.
+   - **Send without scripts** — send once while ignoring the sidecar.
+   - **View script** — open the `.http.js` file to inspect it first.
+   - **Cancel** — abort without touching your previous response.
+2. Open the **Scripts** tab in the response pane to view hook timings, test pass/fail badges, warnings, and logs.
+
+---
+
+## Editing & running workflow
+
+- **1-click file switching:** In a `.http` file with a sidecar, click the `<file>.http.js` pill in the editor header to jump to the script. In a `.http.js` file, click `← <file>.http` to jump back.
+- **Re-run right from `.http.js`:** While editing a sidecar, press **`Ctrl+Enter`** or click **Re-run `<request>`** in the header. Posterman autosaves your script and re-runs the last active request from the paired `.http` file while keeping the **Scripts** tab visible.
+- **Click-to-jump on errors:** Any hook error or failed `test()` shows a clickable `file:line` badge in the **Scripts** tab. Clicking it opens the sidecar at that line without hiding the report.
+- **Turn scripts off temporarily:** Click the **`</>` (Scripts)** toggle button in the toolbar (or **Run scripts** in the main menu) to skip sidecars completely—even if a sidecar has syntax or validation errors.
+- **Cancel a slow script:** While a request or script is running, click **Cancel** in the response pane or status bar to stop it immediately and unblock sending.
+- **Revoke workspace trust:** Open the workspace menu (top-right chip) or the main menu and click **Revoke script trust**. Trust is stored only in your user-local `state.json`, never inside the workspace folder.
+
+---
+
+## Hook lifecycle
+
+When you send a request, Posterman runs these steps in order:
+
+1. **Resolve variables** (`{{var}}` and `# @name` response references) so `before` hooks see concrete URLs, headers, and bodies (ready for hashing/signing).
+2. **File `before(req, ctx)`**
+3. **Request `before(req, ctx)`** (if the request has a matching `# @name` entry under `requests`)
+4. **Send HTTP request** — skipped if a `before` hook throws, calls `req.abort()`, or you click **Cancel**.
+5. **Request `after(req, res, ctx)`**
+6. **File `after(req, res, ctx)`**
+
+Key behaviors to keep in mind:
+
+- **Hooks are synchronous.** `async` hook functions and returned Promises are rejected with an error.
+- **Network errors still run `after` hooks.** When the HTTP call fails (for example, connection refused or timeout), `res` is `null` and `ctx.error` contains the error message. Check `if (!res) return;` before reading `res.status` or `res.json()`.
+- **`after` errors never hide the HTTP response.** If an `after` hook throws or a `test()` fails, the response **Body** and **Headers** remain visible, and a red badge appears on the **Scripts** tab.
+- **`before` errors auto-open the Scripts tab.** If a `before` hook fails or calls `req.abort()`, no network request is sent and the **Scripts** tab opens automatically so you can read logs and jump to the failing line.
+- **Fresh runtime per send.** Each send runs in a brand-new JavaScript realm. Share data between `before` and `after` of the *same* send using `ctx.run`, and share values *across* requests using `vars.set()`.
+
+---
+
+## Session variables (`vars`)
+
+Use `vars` to read resolved variables and pass values from one request to another (such as an auth token or newly created ID).
+
+```js
+vars.get("token");             // string or undefined
+vars.require("token");         // string, or throws if not set
+vars.set("token", "abc123");   // accepts string, number, or boolean
+vars.unset("token");           // removes from the session overlay
+```
+
+### Variable precedence
+
+Highest priority first:
+
+1. **File `@var = value`** declarations in the `.http` file
+2. **Script variables** (`vars.set(...)`)
+3. **Selected environment** (`env/*.env`)
+4. **Local secrets** (`.env.local`)
+5. **Process environment** variables
+
+Important details:
+
+- **Per-hook transactions:** Within a hook, `vars.get()` immediately sees values written by `vars.set()` / `vars.unset()`. If the hook throws an error, its writes are rolled back instead of being committed.
+- **Variables resolve before `before`:** Calling `vars.set()` in `before` makes the value available to later hooks and future sends—not to `{{...}}` placeholders already expanded in the current request. To modify the current request, mutate `req` directly.
+- **Literal insertion:** Script-set values are never re-expanded for `{{...}}` placeholders, preventing accidental template injection when storing API response strings.
+- **Shadowing warnings:** If you call `vars.set("foo", ...)` while the open `.http` file defines `@foo = ...`, Posterman shows a warning in the **Scripts** tab and in the **Session (N)** popover so you know the file variable takes precedence.
+- **Inspecting & clearing:** Click **Session (N)** in the toolbar to view script variables alongside cached `# @name` responses, reveal non-secret values with **Show**, remove individual entries, or click **Clear all**. Session state lives in memory only and clears automatically when you switch workspaces or environments.
+
+---
+
+## API reference
+
+### `posterman`
+
+| Member | Description |
+|---|---|
+| `posterman.script(config)` | Registers `{ before, after, requests }`. Call once per sidecar file. |
+| `posterman.version` | Current Posterman version string. |
+
+### `req` (request object)
+
+Mutable in `before` hooks; read-only in `after` hooks. Writing unknown properties on `req` or directly mutating `req.headers` throws an error.
+
+| Member | Description |
+|---|---|
+| `req.method` | HTTP method string (get/set). |
+| `req.url` | Full URL string (get/set). |
+| `req.body` | Request body string or `null` (get/set). |
+| `req.headers` | Frozen object of lowercased header names to values (duplicate values joined with `", "`). |
+| `req.header(name)` | First header value matching `name` (case-insensitive), or `undefined`. |
+| `req.allHeaders(name)` | Array of all values for `name` (case-insensitive). |
+| `req.setHeader(name, value)` | Replaces all headers matching `name` (or adds if absent). |
+| `req.addHeader(name, value)` | Appends a header while preserving duplicates. |
+| `req.removeHeader(name)` | Removes all headers matching `name` (case-insensitive). |
+| `req.query(name)` | First query parameter value matching `name`, or `undefined`. |
+| `req.setQuery(name, value)` | Replaces (or appends) query parameter `name` on `req.url`. Accepts string, number, or boolean. |
+| `req.removeQuery(name)` | Removes all query parameters matching `name` from `req.url`. |
+| `req.json()` | Lazily parses `req.body` as JSON (cached until body changes). |
+| `req.setBody(text)` | Sets `req.body` to `text` (or `null` to clear). |
+| `req.setJson(value)` | Serializes `value` as JSON, sets `req.body`, and sets `Content-Type: application/json` if no `Content-Type` header is already present. |
+| `req.abort(message)` | Immediately stops the send before any network call and records the reason on the **Scripts** tab. |
+
+### `res` (response object, read-only)
+
+Passed to `after(req, res, ctx)`. Value is `null` if the HTTP request failed before receiving a response.
+
+| Member | Description |
+|---|---|
+| `res.status` | Numeric HTTP status code (e.g. `200`). |
+| `res.reason` | HTTP status reason phrase (e.g. `"OK"`). |
+| `res.url` | Final response URL string. |
+| `res.elapsedMs` | Request duration in milliseconds. |
+| `res.headers` | Frozen object of lowercased response header names to values. |
+| `res.truncated` | `true` if the response body exceeded the 8 MiB script-visible cap. |
+| `res.header(name)` | First response header matching `name` (case-insensitive), or `undefined`. |
+| `res.allHeaders(name)` | Array of all values for `name` (case-insensitive, useful for `Set-Cookie`). |
+| `res.text()` | Lazily decodes the response body as UTF-8 text (capped at 8 MiB). |
+| `res.json()` | Lazily parses `res.text()` as JSON and caches the result. |
+
+### `ctx` (context object)
+
+| Property | Description |
+|---|---|
+| `ctx.run` | Plain scratch object shared across all hooks of a single Send. |
+| `ctx.file` | Workspace-relative POSIX path of the `.http` file (e.g. `"api/users.http"`). |
+| `ctx.requestId` | The `# @name` ID of the request, or `null` if unnamed. |
+| `ctx.requestName` | The `###` title of the request block. |
+| `ctx.env` | Selected environment name (e.g. `"dev"`), or `null` when **None** is selected. |
+| `ctx.error` | `null` on HTTP success, or the network error string when `res` is `null`. |
+
+### Assertions & tests (`test`, `expect`, `fail`)
+
+Use `test(name, fn)` for named checks that keep running even if an earlier check fails. Use bare `expect(...)` when you want to fail fast and stop the rest of the hook.
+
+```js
+test("valid user response", () => {
+  expect(res.status).toBe(200);
+  expect(res.elapsedMs).toBeLessThan(1000);
+  expect(res.json().roles).toContain("admin");
+  expect(res.json().roles).toHaveLength(2);
+  expect(res.json().email).not.toBe("");
+});
+```
+
+All `expect(actual)` matchers also support `.not` (e.g. `expect(x).not.toContain("error")`):
+
+| Matcher | Passes when |
+|---|---|
+| `toBe(expected)` | Strict identity (`Object.is(actual, expected)`). |
+| `toEqual(expected)` | Deep structural equality for primitives, arrays, and plain objects. |
+| `toContain(item)` | String substring or array element match (deep-equal). |
+| `toMatch(pattern)` | String matches `RegExp` or regex pattern string. |
+| `toBeTruthy()` | `Boolean(actual)` is `true`. |
+| `toHaveKey(key)` | Object has own property `key`. |
+| `toHaveLength(n)` | String or array has `.length === n`. |
+| `toBeOneOf(array)` | `actual` matches an item in `array` (`Object.is`). |
+| `toBeType(type)` | Type matches `"string"`, `"number"`, `"boolean"`, `"object"`, `"array"`, `"null"`, `"undefined"`, or `"function"`. |
+| `toBeGreaterThan(n)` | Both are numbers and `actual > n`. |
+| `toBeLessThan(n)` | Both are numbers and `actual < n`. |
+| `fail(message)` | Immediately throws an `AssertionError`. |
+
+### Built-in helpers
+
+| Helper | Description |
+|---|---|
+| `log(...args)` | Writes a log line to the **Scripts** tab (objects are JSON-formatted). |
+| `console.log / warn / error` | Writes level-tagged log lines to the **Scripts** tab. |
+| `crypto.uuid()` | Random UUID v4 string. |
+| `crypto.sha256(text)` | Lowercase hex SHA-256 digest of UTF-8 `text`. |
+| `crypto.hmacSha256(key, text)` | Lowercase hex HMAC-SHA256 digest of UTF-8 `text` using `key`. |
+| `base64.encode(text)` / `base64.decode(text)` | Standard Base64 UTF-8 encode/decode. |
+| `url.encode(text)` / `url.decode(text)` | RFC 3986 percent-encoding/decoding. |
+| `now()` | Current UTC timestamp in milliseconds since Unix epoch. |
+
+---
+
+## Common recipes
+
+### HMAC request signing
+
+```js
+posterman.script({
+  before(req) {
+    const ts = String(Math.floor(now() / 1000));
+    const secret = vars.require("API_SIGNING_SECRET");
+    const payload = `${ts}.${req.method}.${req.body || ""}`;
+    req.setHeader("X-Timestamp", ts);
+    req.setHeader("X-Signature", crypto.hmacSha256(secret, payload));
+  },
+});
+```
+
+### Adding query parameters and JSON body
+
+```js
+posterman.script({
+  requests: {
+    search_items: {
+      before(req) {
+        req.setQuery("limit", 25);
+        req.setQuery("cursor", vars.get("next_cursor") || "");
+        if (!vars.get("next_cursor")) {
+          req.removeQuery("cursor");
+        }
+      },
+      after(req, res) {
+        if (!res) return;
+        const cursor = res.json().next_cursor;
+        if (cursor) {
+          vars.set("next_cursor", cursor);
+        } else {
+          vars.unset("next_cursor");
+        }
+      },
+    },
+  },
+});
+```
+
+### Guarding a dangerous request before sending
+
+```js
+posterman.script({
+  requests: {
+    delete_all: {
+      before(req, ctx) {
+        if (ctx.env === "prod") {
+          req.abort("Refusing to run delete_all against prod");
+        }
+      },
+    },
+  },
+});
+```
+
+### Tracking timing across `before` and `after`
+
+```js
+posterman.script({
+  before(req, ctx) {
+    ctx.run.requestId = crypto.uuid();
+    req.setHeader("X-Request-Id", ctx.run.requestId);
+  },
+  after(req, res, ctx) {
+    if (!res) {
+      console.error(`Request ${ctx.run.requestId} failed: ${ctx.error}`);
+      return;
+    }
+    log(`Request ${ctx.run.requestId} finished with ${res.status} in ${res.elapsedMs} ms`);
+  },
+});
+```
+
+---
+
+## Limits, directives & safety
+
+### Per-file directives
+
+You can place leading `// @timeout` and `// @memory` directives in comments at the top of a `.http.js` file. They can only **lower** the defaults:
+
+```js
+// @timeout 500
+// @memory 16
+posterman.script({ ... });
+```
+
+| Limit | Default | Allowed directive range |
+|---|---|---|
+| Per-hook timeout | `2000` ms | `50`–`2000` ms |
+| Runtime memory | `64` MiB | `8`–`64` MiB |
+| Script stack | `256` KiB | fixed |
+| Sidecar file size | `1` MiB (UTF-8, regular file, no symlinks) | fixed |
+| Script-visible response body | `8` MiB (`res.truncated` set if larger) | fixed |
+| Logs per send | `256` lines / `64` KiB | fixed |
+| Session script variables | `64` entries / `1` MiB total | fixed |
+
+### Secret masking in logs
+
+Log lines written via `log()` / `console.*` apply best-effort masking (replacing exact values of 4+ characters with `***`) for:
+
+1. All values from `.env.local`
+2. Process environment variables that were accessed or have secret-like names
+3. Script variables (`vars.set`) with secret-like names (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`)
+
+Secret-named script variables are also always masked in the **Session (N)** popover. Non-secret values can be toggled with **Show** / **Hide**.
+
+### What scripts cannot do
+
+- No filesystem access (`fs`, reading/writing files)
+- No network access (`fetch`, sockets, extra HTTP requests)
+- No module loading (`import`, `require`) or OS/process APIs (`process`, `os`, `std`)
+- No response mutation (`res` is strictly read-only)
+- No automatic execution on file open, save, or environment switch
+
+### Good to know
+
+- **Timeout granularity:** QuickJS checks its timeout every 10,000 loop jumps rather than inside long native calls (such as `JSON.parse` on very large inputs). Host callbacks and HTTP downloads also check cancellation, and you can always click **Cancel** immediately if a script hangs.
+- **Renaming or deleting a `.http` file:** Posterman does not automatically rename or delete the paired `.http.js` file, and shows a reminder in the Rename/Delete dialog so scripts aren't silently orphaned.

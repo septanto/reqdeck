@@ -1,4 +1,4 @@
-use crate::{http::HttpResponse, json_tree::JsonTree};
+use crate::{http::HttpResponse, json_tree::JsonTree, script::HookReport};
 use std::sync::Arc;
 
 #[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
@@ -6,6 +6,7 @@ pub enum ResponseTab {
     #[default]
     Body,
     Headers,
+    Scripts,
 }
 
 #[derive(Default)]
@@ -13,6 +14,7 @@ pub struct ResponseState {
     pub origin: String,
     pub pending: bool,
     pub response: Option<HttpResponse>,
+    pub script_report: Option<HookReport>,
     pub cached_as: Option<String>,
     pub error: Option<String>,
     pub body_text: String,
@@ -26,6 +28,7 @@ impl ResponseState {
         self.origin = origin;
         self.pending = true;
         self.response = None;
+        self.script_report = None;
         self.cached_as = None;
         self.error = None;
         self.body_text.clear();
@@ -36,7 +39,7 @@ impl ResponseState {
     /// or resetting the user's selected tab / raw-view preference.
     pub fn set_pre_send_error(&mut self, origin: String, error: String) {
         self.pending = false;
-        if self.response.is_none() {
+        if self.response.is_none() && self.script_report.is_none() {
             self.origin = origin;
         }
         self.error = Some(error);
@@ -47,6 +50,14 @@ impl ResponseState {
     }
 
     pub fn finish(&mut self, result: anyhow::Result<HttpResponse>) {
+        self.finish_with_script(result, None);
+    }
+
+    pub fn finish_with_script(
+        &mut self,
+        result: anyhow::Result<HttpResponse>,
+        report: Option<HookReport>,
+    ) {
         self.pending = false;
         match result {
             Ok(response) => {
@@ -58,7 +69,12 @@ impl ResponseState {
                     String::from_utf8_lossy(&response.body).into_owned()
                 };
                 self.response = Some(response);
+                // After-hook errors and failed tests stay in `script_report` without hiding the response.
                 self.error = None;
+                self.script_report = report;
+                if self.tab == ResponseTab::Scripts && self.script_report.is_none() {
+                    self.tab = ResponseTab::Body;
+                }
             }
             Err(error) => {
                 self.response = None;
@@ -66,11 +82,23 @@ impl ResponseState {
                 self.body_text.clear();
                 self.binary = false;
                 self.error = Some(format!("{error:#}"));
+                let auto_scripts_tab = report
+                    .as_ref()
+                    .is_some_and(|r| r.aborted.is_some() || r.has_hook_error());
+                self.script_report = report;
+                if auto_scripts_tab {
+                    self.tab = ResponseTab::Scripts;
+                } else if self.tab == ResponseTab::Scripts && self.script_report.is_none() {
+                    self.tab = ResponseTab::Body;
+                }
             }
         }
     }
 
     pub fn copy_text(&self) -> Option<String> {
+        if self.tab == ResponseTab::Scripts {
+            return self.script_report.as_ref().map(HookReport::format_text);
+        }
         let response = self.response.as_ref()?;
         Some(match self.tab {
             ResponseTab::Body => {
@@ -89,6 +117,7 @@ impl ResponseState {
                 .iter()
                 .map(|(name, value)| format!("{name}: {value}\n"))
                 .collect(),
+            ResponseTab::Scripts => unreachable!(),
         })
     }
 }
@@ -283,5 +312,34 @@ mod tests {
         assert_eq!(state.origin, "second");
         assert_eq!(state.tab, ResponseTab::Headers);
         assert!(state.raw);
+    }
+
+    #[test]
+    fn scripts_tab_auto_selects_on_before_error_and_copies_without_http_response() {
+        use crate::script::{
+            HookExecution, HookPhase, LogEntry, LogLevel, ScriptError, ScriptErrorKind,
+        };
+        use std::time::Duration;
+
+        let mut state = ResponseState::default();
+        state.begin("run".into());
+        let mut report = HookReport::default();
+        report.logs.push(LogEntry {
+            level: LogLevel::Log,
+            message: "before boom".into(),
+        });
+        report.hooks.push(HookExecution {
+            phase: HookPhase::FileBefore,
+            elapsed: Duration::from_millis(5),
+            error: Some(ScriptError::new(ScriptErrorKind::Runtime, "boom")),
+        });
+        state.finish_with_script(Err(anyhow::anyhow!("boom")), Some(report));
+        assert_eq!(state.tab, ResponseTab::Scripts);
+        assert!(state.response.is_none());
+        let copied = state
+            .copy_text()
+            .expect("Scripts tab should copy even without response");
+        assert!(copied.contains("before boom"));
+        assert!(copied.contains("ERROR: boom"));
     }
 }

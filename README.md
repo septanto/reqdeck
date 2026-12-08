@@ -333,9 +333,92 @@ Authorization: Bearer {{token}}
   32 entries / 32 MiB) when you run the named request—pinning your `get token`
   request in the Explorer sidebar gives one-click refresh from any file.
 - Cached responses clear automatically when switching workspaces or environments,
-  or via the **Cached (N)** toolbar popover, and are re-keyed or evicted on file
+  or via the **Session (N)** toolbar popover, and are re-keyed or evicted on file
   and folder renames/deletes. Extracted response values are inserted literally and
   are never re-expanded as variable templates.
+
+## Scripts (pre-request & post-response hooks)
+
+> See the full user guide in [`docs/scripting.md`](docs/scripting.md) for recipes, API details, and troubleshooting.
+
+Posterman supports sandboxed JavaScript hooks via optional `<file>.http.js` sidecar files
+(powered by QuickJS-NG via `rquickjs`), keeping `.http` and `.env` files untouched and
+fully compatible with VS Code REST Client and IntelliJ HTTP Client:
+
+```text
+examples/workspace/users.http      # unchanged .http file
+examples/workspace/users.http.js   # paired plain-JavaScript sidecar
+```
+
+```js
+// @timeout 1500
+posterman.script({
+  before(req, ctx) {
+    req.setHeader("X-Request-Id", crypto.uuid());
+  },
+  after(req, res, ctx) {
+    log(`${req.method} ${req.url} -> ${res ? res.status : ctx.error}`);
+  },
+  requests: {
+    get_user: {                      // matches `# @name get_user` in users.http
+      after(req, res) {
+        test("returns user record", () => {
+          expect(res.status).toBe(200);
+          expect(res.json()).toHaveKey("id");
+        });
+        vars.set("last_user_id", res.json().id);
+      },
+    },
+  },
+});
+```
+
+- **Hooks & assertions:** define file-level and per-request (`# @name`) synchronous
+  `before(req, ctx)` and `after(req, res, ctx)` hooks (`async` hooks are rejected).
+  - `req` supports `method`, `url`, `body`, `headers` (frozen lowercase snapshot),
+    `header` / `allHeaders` / `setHeader` / `addHeader` / `removeHeader`,
+    `query` / `setQuery` / `removeQuery`, `json()`, `setBody`, `setJson` (sets
+    `Content-Type: application/json` if absent), and `abort(msg)`.
+  - `res` is read-only (`status`, `reason`, `url`, `elapsedMs`, `headers`, `header`,
+    `allHeaders`, lazy `text()` / `json()` capped at 8 MiB with `res.truncated`), or
+    `null` on network error (with the message in `ctx.error`).
+  - `expect(actual)` (with `.not`) provides `toBe`, `toEqual`, `toContain`, `toMatch`,
+    `toBeTruthy`, `toHaveKey`, `toHaveLength`, `toBeOneOf`, `toBeType`,
+    `toBeGreaterThan`, and `toBeLessThan`. Bare `expect(...)` fails fast; `test(name, fn)`
+    records named pass/fail results without aborting later `test(...)` blocks.
+  - Helpers: `log`, `console.log/warn/error`, `fail`, `vars.get/require/set/unset`,
+    `crypto.uuid/sha256/hmacSha256`, `base64.encode/decode`, `url.encode/decode`, `now`.
+- **Session variables & precedence:** `vars.set` / `vars.unset` stage per hook and commit
+  only when the hook finishes without throwing. Precedence is
+  `file @var → script overlay (literal, never re-expanded for {{...}}) → env/*.env → .env.local → process`.
+  Script variables are bounded (64 entries / 1 MiB), live in memory only, and clear with
+  cached responses on workspace/environment switch or via the **Session (N)** toolbar popover.
+- **Navigation & edit-run workflow:** `.http` files show a 1-click `<file>.http.js` pill
+  (or `+ Script` to scaffold one pre-populated with `# @name` ids) using a cheap
+  file-existence check—JS is never parsed or executed on file open. While editing
+  `.http.js`, `Ctrl+Enter` or **Re-run** autosaves the script and re-runs the paired
+  `.http` request in place while keeping the **Scripts** tab visible; clicking any
+  `file:line` error jumps straight to that line.
+- **Trust & revocation:** the first Send with a sidecar in an untrusted workspace prompts
+  with **Trust scripts**, **Send without scripts**, **View script**, and **Cancel**. Trust
+  is stored in user-local `state.json` (never inside the workspace) and can be reversed
+  anytime via **Revoke script trust** in the workspace menu. Use the **Scripts** toolbar
+  toggle to bypass sidecars completely.
+- **Limits, masking & caveats:**
+  - Fresh QuickJS runtime per send: 64 MiB heap cap, 256 KiB script stack, 2 s per-hook
+    deadline (leading `// @timeout <ms>` and `// @memory <MiB>` directives may only lower
+    defaults: 50–2000 ms, 8–64 MiB), 1 MiB sidecar size cap, no symlinks, and logs capped
+    at 256 entries / 64 KiB.
+  - **What scripts cannot do:** no filesystem, network, subprocess, `import`/`require`,
+    or response mutation.
+  - **Best-effort secret masking:** log lines mask exact values (≥ 4 chars, longest-first)
+    from `.env.local`, accessed or secret-named process env vars, and secret-named script
+    variables (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`) without
+    mangling unrelated shell variables.
+  - **Best-effort timeout:** QuickJS checks its interrupt handler every 10,000 loop jumps
+    (not inside long native calls like `JSON.parse` on huge inputs). Every host callback
+    and HTTP body download chunk also checks cancellation, and the UI offers an immediate
+    **Cancel** button while a request is in flight.
 
 ## Editor and response polish
 

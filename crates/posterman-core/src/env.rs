@@ -20,6 +20,8 @@ const MAX_DEPTH: usize = 32;
 pub enum VarLayer {
     /// Declared with `@name = value` inside the active `.http` file.
     File,
+    /// Set by a script (`vars.set`) in the active session overlay. Inserted literally.
+    Script,
     /// Loaded from a selected `env/<name>.env` file.
     Environment(PathBuf),
     /// Loaded from the workspace-root `.env.local` secret file.
@@ -33,6 +35,15 @@ impl VarLayer {
     pub fn is_secret(&self) -> bool {
         matches!(self, Self::Local)
     }
+}
+
+/// Returns `true` when `name` matches common secret variable naming patterns
+/// (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`).
+pub fn is_secret_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["SECRET", "TOKEN", "KEY", "PASS", "AUTH", "CREDENTIAL"]
+        .iter()
+        .any(|needle| upper.contains(needle))
 }
 
 /// A resolved variable together with the layer that provided its winning value.
@@ -300,12 +311,27 @@ fn selected_values(root: &Path, selected: Option<&Path>) -> Result<Values> {
 /// [`Variables::load`]. An empty value still counts. File variables come from
 /// `source`; pass an empty source for the disk and process layers only.
 pub fn known_names(root: &Path, selected: Option<&Path>, source: &str) -> Result<BTreeSet<String>> {
+    known_names_with_overlay(root, selected, source, std::iter::empty())
+}
+
+/// Like [`known_names`], additionally including session script overlay keys.
+pub fn known_names_with_overlay<'a>(
+    root: &Path,
+    selected: Option<&Path>,
+    source: &str,
+    overlay_names: impl IntoIterator<Item = &'a str>,
+) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
     extend_process_names(&mut names);
     read_names(root, Path::new(".env.local"), true, &mut names)?;
     if let Some(selected) = selected {
         check_selected_path(selected)?;
         read_names(root, selected, false, &mut names)?;
+    }
+    for name in overlay_names {
+        if !names.contains(name) {
+            names.insert(name.to_owned());
+        }
     }
     scan_file_variables(source, true, |name, _value| {
         if !names.contains(name) {
@@ -315,14 +341,27 @@ pub fn known_names(root: &Path, selected: Option<&Path>, source: &str) -> Result
     Ok(names)
 }
 
+#[derive(Clone, Debug)]
 pub struct Variables {
     entries: BTreeMap<String, ResolvedVar>,
+    local_secrets: Vec<String>,
+    process_entries: Values,
 }
 
 impl Variables {
     pub fn load(root: &Path, selected: Option<&Path>, source: &str) -> Result<Self> {
-        Ok(Self::from_layers_with_env_path(
+        Self::load_with_overlay(root, selected, source, &Values::new())
+    }
+
+    pub fn load_with_overlay(
+        root: &Path,
+        selected: Option<&Path>,
+        source: &str,
+        overlay: &Values,
+    ) -> Result<Self> {
+        Ok(Self::from_layers_with_overlay(
             file_variables(source)?,
+            overlay.clone(),
             selected_values(root, selected)?,
             selected.map(Path::to_path_buf),
             read_values(root, Path::new(".env.local"), true)?,
@@ -345,8 +384,9 @@ impl Variables {
 
     #[cfg(test)]
     fn from_layers(file: Values, environment: Values, local: Values, process: Values) -> Self {
-        Self::from_layers_with_env_path(
+        Self::from_layers_with_overlay(
             file,
+            Values::new(),
             environment,
             Some(PathBuf::from("env/default.env")),
             local,
@@ -354,13 +394,18 @@ impl Variables {
         )
     }
 
-    fn from_layers_with_env_path(
+    /// Construct layered variables with explicit precedence:
+    /// `file @var → script overlay (literal) → env/*.env → .env.local → process`.
+    pub fn from_layers_with_overlay(
         file: Values,
+        script_overlay: Values,
         environment: Values,
         env_path: Option<PathBuf>,
         local: Values,
         process: Values,
     ) -> Self {
+        let local_secrets: Vec<String> = local.values().cloned().collect();
+        let process_entries = process.clone();
         let mut entries = BTreeMap::new();
         for (name, value) in process {
             entries.insert(
@@ -390,6 +435,15 @@ impl Variables {
                 },
             );
         }
+        for (name, value) in script_overlay {
+            entries.insert(
+                name,
+                ResolvedVar {
+                    value,
+                    layer: VarLayer::Script,
+                },
+            );
+        }
         for (name, value) in file {
             entries.insert(
                 name,
@@ -399,7 +453,50 @@ impl Variables {
                 },
             );
         }
-        Self { entries }
+        Self {
+            entries,
+            local_secrets,
+            process_entries,
+        }
+    }
+
+    /// Collect secret values (>= 4 chars, deduplicated, sorted longest-first) for
+    /// best-effort log masking:
+    /// - all values from `.env.local`,
+    /// - process env values whose key was accessed or matches [`is_secret_name`], and
+    /// - script overlay values (initial or newly set) whose key matches [`is_secret_name`].
+    pub fn secret_mask_values(
+        &self,
+        accessed_process_names: &BTreeSet<String>,
+        extra_script_vars: &BTreeMap<String, String>,
+    ) -> Vec<String> {
+        let mut secrets = BTreeSet::new();
+        let mut push = |value: &str| {
+            if value.chars().count() >= 4 {
+                secrets.insert(value.to_owned());
+            }
+        };
+        for value in &self.local_secrets {
+            push(value);
+        }
+        for (name, value) in &self.process_entries {
+            if accessed_process_names.contains(name) || is_secret_name(name) {
+                push(value);
+            }
+        }
+        for (name, resolved) in &self.entries {
+            if resolved.layer == VarLayer::Script && is_secret_name(name) {
+                push(&resolved.value);
+            }
+        }
+        for (name, value) in extra_script_vars {
+            if is_secret_name(name) {
+                push(value);
+            }
+        }
+        let mut list: Vec<String> = secrets.into_iter().collect();
+        list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        list
     }
 
     pub fn interpolate(&self, text: &str) -> Result<String> {
@@ -409,6 +506,7 @@ impl Variables {
             &mut Values::new(),
             None,
             &mut HashMap::new(),
+            None,
         )
     }
 
@@ -424,7 +522,45 @@ impl Variables {
             &mut Values::new(),
             Some((current_file, responses)),
             &mut HashMap::new(),
+            None,
         )
+    }
+
+    /// Resolve a single variable by name (expanding nested `{{...}}` and `# @name` response
+    /// references except for literal `VarLayer::Script` values). Returns `Ok(None)` when
+    /// undefined, or `Ok(Some((expanded_value, layer, accessed_process_vars)))`.
+    pub fn get_expanded_with_responses(
+        &self,
+        name: &str,
+        current_file: &Path,
+        responses: &ResponseCache,
+    ) -> Result<Option<(String, VarLayer, BTreeSet<String>)>> {
+        let Some(entry) = self.entries.get(name) else {
+            return Ok(None);
+        };
+        let mut accessed_process = BTreeSet::new();
+        if entry.layer == VarLayer::Process {
+            accessed_process.insert(name.to_owned());
+        }
+        if entry.layer == VarLayer::Script {
+            return Ok(Some((
+                entry.value.clone(),
+                entry.layer.clone(),
+                accessed_process,
+            )));
+        }
+        let mut stack = vec![name.to_owned()];
+        let mut cache = Values::new();
+        let mut json_cache = HashMap::new();
+        let expanded = self.expand(
+            &entry.value,
+            &mut stack,
+            &mut cache,
+            Some((current_file, responses)),
+            &mut json_cache,
+            Some(&mut accessed_process),
+        )?;
+        Ok(Some((expanded, entry.layer.clone(), accessed_process)))
     }
 
     fn expand(
@@ -434,6 +570,7 @@ impl Variables {
         cache: &mut Values,
         response_ctx: Option<(&Path, &ResponseCache)>,
         json_cache: &mut HashMap<(PathBuf, String), serde_json::Value>,
+        mut accessed_process: Option<&mut BTreeSet<String>>,
     ) -> Result<String> {
         let mut output = String::new();
         let mut rest = text;
@@ -478,14 +615,31 @@ impl Variables {
                 bail!("Variable nesting exceeds {MAX_DEPTH} levels");
             }
             if !cache.contains_key(name) {
-                let value = self
+                let entry = self
                     .entries
                     .get(name)
-                    .map(|entry| entry.value.as_str())
                     .with_context(|| format!("Undefined variable: {name}"))?;
-                stack.push(name.into());
-                let expanded = self.expand(value, stack, cache, response_ctx, json_cache)?;
-                stack.pop();
+                if entry.layer == VarLayer::Process
+                    && let Some(set) = accessed_process.as_deref_mut()
+                {
+                    set.insert(name.to_owned());
+                }
+                let expanded = if entry.layer == VarLayer::Script {
+                    // Script-set variables are inserted literally and never re-expanded.
+                    entry.value.clone()
+                } else {
+                    stack.push(name.into());
+                    let value = self.expand(
+                        &entry.value,
+                        stack,
+                        cache,
+                        response_ctx,
+                        json_cache,
+                        accessed_process.as_deref_mut(),
+                    )?;
+                    stack.pop();
+                    value
+                };
                 cache.insert(name.into(), expanded);
             }
             push_bounded(&mut output, &cache[name])?;
@@ -496,7 +650,7 @@ impl Variables {
     }
 
     pub fn resolve_request(&self, request: Request) -> Result<Request> {
-        self.resolve_request_inner(request, None)
+        Ok(self.resolve_request_inner(request, None)?.0)
     }
 
     pub fn resolve_request_with_responses(
@@ -505,6 +659,19 @@ impl Variables {
         current_file: &Path,
         responses: &ResponseCache,
     ) -> Result<Request> {
+        Ok(self
+            .resolve_request_inner(request, Some((current_file, responses)))?
+            .0)
+    }
+
+    /// Resolve a request and also return the set of process environment variable names
+    /// touched during resolution (for best-effort secret masking in script logs).
+    pub fn resolve_request_with_responses_tracking(
+        &self,
+        request: Request,
+        current_file: &Path,
+        responses: &ResponseCache,
+    ) -> Result<(Request, BTreeSet<String>)> {
         self.resolve_request_inner(request, Some((current_file, responses)))
     }
 
@@ -512,13 +679,21 @@ impl Variables {
         &self,
         request: Request,
         response_ctx: Option<(&Path, &ResponseCache)>,
-    ) -> Result<Request> {
+    ) -> Result<(Request, BTreeSet<String>)> {
         let mut stack = Vec::new();
         let mut cache = Values::new();
         let mut json_cache = HashMap::new();
+        let mut accessed_process = BTreeSet::new();
         let mut interpolate = |text: &str| {
             stack.clear();
-            self.expand(text, &mut stack, &mut cache, response_ctx, &mut json_cache)
+            self.expand(
+                text,
+                &mut stack,
+                &mut cache,
+                response_ctx,
+                &mut json_cache,
+                Some(&mut accessed_process),
+            )
         };
         let method = interpolate(&request.method).context("Could not resolve request method")?;
         let url = interpolate(&request.url).context("Could not resolve request URL")?;
@@ -533,13 +708,16 @@ impl Variables {
             .as_deref()
             .map(|body| interpolate(body).context("Could not resolve request body"))
             .transpose()?;
-        Ok(Request {
-            method,
-            url,
-            version: request.version,
-            headers,
-            body,
-        })
+        Ok((
+            Request {
+                method,
+                url,
+                version: request.version,
+                headers,
+                body,
+            },
+            accessed_process,
+        ))
     }
 }
 
@@ -871,5 +1049,52 @@ mod tests {
         assert_eq!(discovered, [PathBuf::from("env/STAGING.ENV")]);
         let loaded = Variables::load(dir.path(), Some(Path::new("env/STAGING.ENV")), "").unwrap();
         assert_eq!(loaded.interpolate("{{base}}").unwrap(), "https://staging");
+    }
+
+    #[test]
+    fn script_overlay_precedence_literal_non_expansion_and_secret_masking() {
+        let vars = Variables::from_layers_with_overlay(
+            values(&[("all", "file"), ("wrapped", "pre-{{scriptLiteral}}-post")]),
+            values(&[
+                ("all", "script"),
+                ("fromScript", "script"),
+                ("scriptLiteral", "{{localSecret}}"),
+                ("api_token", "tok-from-script-999"),
+                ("plain_id", "user-42"),
+            ]),
+            values(&[("all", "env"), ("fromScript", "env"), ("fromEnv", "env")]),
+            Some(PathBuf::from("env/dev.env")),
+            values(&[("localSecret", "super-local-secret"), ("tiny", "abc")]),
+            values(&[
+                ("PROC_KEY", "proc-secret-key"),
+                ("USER", "ordinary-user"),
+                ("USED_PROC", "accessed-proc-val"),
+            ]),
+        );
+
+        assert_eq!(vars.get("all").unwrap().layer, VarLayer::File);
+        assert_eq!(vars.get("fromScript").unwrap().layer, VarLayer::Script);
+        assert_eq!(
+            vars.interpolate("{{all}}/{{fromScript}}/{{fromEnv}}/{{wrapped}}")
+                .unwrap(),
+            "file/script/env/pre-{{localSecret}}-post"
+        );
+
+        let accessed = BTreeSet::from(["USED_PROC".to_owned()]);
+        let extra = BTreeMap::from([("NEW_AUTH".to_owned(), "fresh-auth-value".to_owned())]);
+        let secrets = vars.secret_mask_values(&accessed, &extra);
+        assert!(secrets.contains(&"super-local-secret".to_owned()));
+        assert!(secrets.contains(&"proc-secret-key".to_owned()));
+        assert!(secrets.contains(&"accessed-proc-val".to_owned()));
+        assert!(secrets.contains(&"tok-from-script-999".to_owned()));
+        assert!(secrets.contains(&"fresh-auth-value".to_owned()));
+        // Short (<4 chars), benign unaccessed process vars, and non-secret script vars are excluded.
+        assert!(!secrets.contains(&"abc".to_owned()));
+        assert!(!secrets.contains(&"ordinary-user".to_owned()));
+        assert!(!secrets.contains(&"user-42".to_owned()));
+        // Sorted longest-first.
+        for pair in secrets.windows(2) {
+            assert!(pair[0].len() >= pair[1].len());
+        }
     }
 }

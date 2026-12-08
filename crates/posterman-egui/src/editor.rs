@@ -182,6 +182,9 @@ impl HighlightCache {
             SliceSyntax::File(SyntaxKind::Env) => {
                 crate::highlight::env_layout_with_spans(content, font.clone(), dark, known)
             }
+            SliceSyntax::File(SyntaxKind::Js) => {
+                crate::highlight::js_layout_with_spans(content, font.clone(), dark)
+            }
             SliceSyntax::File(SyntaxKind::Plain) => (
                 crate::highlight::plain_layout(content, font.clone(), dark),
                 Vec::new(),

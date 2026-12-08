@@ -20,6 +20,7 @@ pub struct FileDialog {
     pub operation: FileOperation,
     pub path: String,
     pub error: Option<String>,
+    pub sidecar_notice: Option<String>,
     focus: bool,
 }
 
@@ -29,6 +30,7 @@ impl FileDialog {
             operation: FileOperation::Create,
             path: parent.join("new.http").display().to_string(),
             error: None,
+            sidecar_notice: None,
             focus: true,
         }
     }
@@ -38,6 +40,7 @@ impl FileDialog {
             operation: FileOperation::CreateDir,
             path: parent.join("new-folder").display().to_string(),
             error: None,
+            sidecar_notice: None,
             focus: true,
         }
     }
@@ -47,6 +50,7 @@ impl FileDialog {
             path: ticket.path.display().to_string(),
             operation: FileOperation::Rename(ticket),
             error: None,
+            sidecar_notice: None,
             focus: true,
         }
     }
@@ -56,6 +60,7 @@ impl FileDialog {
             path: ticket.path.display().to_string(),
             operation: FileOperation::Delete(ticket),
             error: None,
+            sidecar_notice: None,
             focus: true,
         }
     }
@@ -65,6 +70,7 @@ impl FileDialog {
             path: ticket.path.display().to_string(),
             operation: FileOperation::RenameDir(ticket),
             error: None,
+            sidecar_notice: None,
             focus: true,
         }
     }
@@ -74,8 +80,14 @@ impl FileDialog {
             path: ticket.path.display().to_string(),
             operation: FileOperation::DeleteDir(ticket),
             error: None,
+            sidecar_notice: None,
             focus: true,
         }
+    }
+
+    pub fn with_sidecar_notice(mut self, notice: Option<String>) -> Self {
+        self.sidecar_notice = notice;
+        self
     }
 
     pub fn is_delete(&self) -> bool {
@@ -166,6 +178,10 @@ impl FileDialog {
                             )));
                         output.state.store(ctx, output.response.id);
                     }
+                }
+                if let Some(notice) = &self.sidecar_notice {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(notice).small().color(p.warning));
                 }
                 if let Some(error) = &self.error {
                     ui.colored_label(p.danger, error);

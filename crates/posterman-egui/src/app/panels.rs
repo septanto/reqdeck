@@ -5,14 +5,15 @@ use crate::{
     explorer::{ExplorerContext, ExplorerUiAction},
     import_dialog::ImportDialog,
     pins,
-    response::SplitDirection,
+    response::{ResponseAction, SplitDirection},
     theme::{self, Palette},
-    toolbar::{self, ToolbarAction, ToolbarContext},
+    toolbar::{self, ScriptVarRow, ToolbarAction, ToolbarContext},
 };
 use eframe::egui;
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
-    parser,
+    env, fs_safe, parser,
+    script::discover,
     state::StateStore,
 };
 use std::{
@@ -36,17 +37,46 @@ impl PostermanApp {
             .iter()
             .map(|(path, id, response)| (path.to_path_buf(), id.to_owned(), response.status))
             .collect();
+        let open_file_vars = self
+            .workspace
+            .buffer()
+            .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
+            .map(|buffer| env::file_variable_names_lossy(&buffer.text))
+            .unwrap_or_default();
+        let script_vars: Vec<ScriptVarRow> = self
+            .workspace
+            .script_vars()
+            .iter()
+            .map(|(name, value)| ScriptVarRow {
+                name: name.to_owned(),
+                value: value.to_owned(),
+                is_secret: env::is_secret_name(name),
+                shadowed_by_file_var: open_file_vars.contains(name),
+            })
+            .collect();
+        let workspace_trusted = self
+            .workspace
+            .root()
+            .is_some_and(|root| self.state.is_workspace_trusted(root));
+        let paired_http = self.paired_http_for_open_sidecar();
         let can_send = self.http_worker.is_none()
-            && self
+            && (self
                 .workspace
                 .buffer()
-                .is_some_and(|buffer| buffer.syntax_kind() == SyntaxKind::Http);
+                .is_some_and(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
+                || paired_http.is_some());
         let send_shortcut = theme::shortcut_label("Enter");
-        let send_tooltip = if self.cards.mode == EditorViewMode::Cards
+        let send_tooltip = if let Some(http_path) = &paired_http {
+            format!(
+                "Save script & re-run request in {} · {send_shortcut}",
+                http_path.display()
+            )
+        } else if self.cards.mode == EditorViewMode::Cards
             && self.workspace.buffer().is_some_and(|buffer| {
                 buffer.syntax_kind() == SyntaxKind::Http
                     && !self.cards.is_raw_fallback(&buffer.path)
-            }) {
+            })
+        {
             format!("Send active request · {send_shortcut} · saves first")
         } else {
             format!("Send request under cursor · {send_shortcut} · saves first")
@@ -70,6 +100,9 @@ impl PostermanApp {
                     can_send,
                     send_tooltip: &send_tooltip,
                     cached_entries: &cached_entries,
+                    script_vars: &script_vars,
+                    scripts_enabled: self.scripts_enabled,
+                    workspace_trusted,
                     sidebar_open: self.sidebar_open,
                     dark: self.dark,
                     split: self.split,
@@ -101,13 +134,32 @@ impl PostermanApp {
                     theme::apply(ctx, self.dark);
                     self.persist_ui_preferences();
                 }
+                ToolbarAction::ToggleScripts => {
+                    self.scripts_enabled = !self.scripts_enabled;
+                    self.status = if self.scripts_enabled {
+                        "Scripts enabled".into()
+                    } else {
+                        "Scripts disabled · sidecar files will be skipped".into()
+                    };
+                    ctx.request_repaint();
+                }
+                ToolbarAction::RevokeScriptTrust => {
+                    if let Some(root) = self.workspace.root().map(Path::to_path_buf)
+                        && self.state.revoke_workspace_trust(&root)
+                    {
+                        self.flush_state();
+                        self.status = "Revoked script trust for this workspace".into();
+                        ctx.request_repaint();
+                    }
+                }
                 ToolbarAction::SetSplit(split) => {
                     self.split = split;
                     self.persist_ui_preferences();
                     ctx.request_repaint();
                 }
                 ToolbarAction::SelectEnvironment(selected_environment) => {
-                    let had_cache = !self.workspace.cached_responses().is_empty();
+                    let had_session = !self.workspace.cached_responses().is_empty()
+                        || !self.workspace.script_vars().is_empty();
                     let previous = self.workspace.selected_environment().map(Path::to_path_buf);
                     let result = self.workspace.set_environment(selected_environment);
                     if result.is_ok()
@@ -117,8 +169,8 @@ impl PostermanApp {
                     }
                     self.report(
                         result,
-                        if had_cache {
-                            "Environment selected · buffer saved · cached responses cleared"
+                        if had_session {
+                            "Environment selected · buffer saved · session state cleared"
                         } else {
                             "Environment selected · buffer saved"
                         },
@@ -129,9 +181,14 @@ impl PostermanApp {
                     self.status = format!("Removed cached @{id}");
                     ctx.request_repaint();
                 }
-                ToolbarAction::ClearAllCached => {
-                    self.workspace.clear_cached_responses();
-                    self.status = "Cached responses cleared".into();
+                ToolbarAction::RemoveScriptVar(name) => {
+                    self.workspace.remove_script_var(&name);
+                    self.status = format!("Removed script variable {name}");
+                    ctx.request_repaint();
+                }
+                ToolbarAction::ClearAllSession => {
+                    self.workspace.clear_session_state();
+                    self.status = "Session variables and cached responses cleared".into();
                     ctx.request_repaint();
                 }
                 ToolbarAction::Send => *send_requested = true,
@@ -181,11 +238,18 @@ impl PostermanApp {
                             );
                         }
                     }
+                    let mut cancel_clicked = false;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.http_worker.is_some() {
+                            if ui.small_button("Cancel").clicked() {
+                                cancel_clicked = true;
+                            }
                             theme::pill(ui, "Sending", p.accent, p.tint(p.accent, 40));
                         }
                     });
+                    if cancel_clicked {
+                        self.cancel_in_flight();
+                    }
                 });
             });
     }
@@ -253,6 +317,7 @@ impl PostermanApp {
 
     pub(super) fn show_response_panel(&mut self, ui: &mut egui::Ui, modal_open: bool, p: &Palette) {
         let split_before = self.split;
+        let mut response_action = None;
         match self.split {
             SplitDirection::Horizontal => {
                 let max_height = (ui.available_height() - 120.0).max(100.0);
@@ -267,7 +332,7 @@ impl PostermanApp {
                             ui.disable();
                         }
                         ui.set_min_height(ui.available_height());
-                        self.response.show(ui, &mut self.split);
+                        response_action = self.response.show(ui, &mut self.split);
                     });
             }
             SplitDirection::Vertical => {
@@ -283,12 +348,23 @@ impl PostermanApp {
                             ui.disable();
                         }
                         ui.set_min_size(ui.available_size());
-                        self.response.show(ui, &mut self.split);
+                        response_action = self.response.show(ui, &mut self.split);
                     });
             }
         }
         if self.split != split_before {
             self.persist_ui_preferences();
+        }
+        match response_action {
+            Some(ResponseAction::Cancel) => {
+                self.cancel_in_flight();
+                ui.ctx().request_repaint();
+            }
+            Some(ResponseAction::JumpToScript(loc)) => {
+                self.jump_to_script_location(loc);
+                ui.ctx().request_repaint();
+            }
+            None => {}
         }
     }
 
@@ -309,9 +385,25 @@ impl PostermanApp {
         let any_sending = self.http_worker.is_some();
         let sending_block_ref = self.sending_block.clone();
         let mut card_send_index: Option<usize> = None;
+        let mut header_action: Option<EditorHeaderAction> = None;
         let mut pin_toggled: Option<bool> = None;
         let mut pin_renamed = false;
         let mut mode_changed = false;
+        let workspace_trusted = root
+            .as_deref()
+            .is_some_and(|r| self.state.is_workspace_trusted(r));
+        let paired_rerun_label = self.paired_http_for_open_sidecar().map(|http_path| {
+            self.last_http_block
+                .get(&http_path)
+                .map(|(_, name)| name.clone())
+                .unwrap_or_else(|| {
+                    http_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned()
+                })
+        });
         let cached_doc = if self.cards.mode == EditorViewMode::Cards {
             self.ensure_reconciled_document()
         } else {
@@ -331,8 +423,9 @@ impl PostermanApp {
                 if let Some(buffer) = self.workspace.buffer_mut() {
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
                     let is_active_env = selected_env.as_deref() == Some(buffer.path.as_path());
-                    show_editor_header(
+                    header_action = show_editor_header(
                         ui,
+                        root.as_deref(),
                         buffer,
                         is_http,
                         is_active_env,
@@ -343,6 +436,10 @@ impl PostermanApp {
                         &mut self.state,
                         &mut mode_changed,
                         &mut pin_renamed,
+                        self.scripts_enabled,
+                        workspace_trusted,
+                        paired_rerun_label.as_deref(),
+                        any_sending,
                         p,
                     );
                     if let Some(error) = &env_names_error {
@@ -476,13 +573,65 @@ impl PostermanApp {
             ctx.request_repaint();
         }
 
+        match header_action {
+            Some(EditorHeaderAction::OpenFile(path)) => {
+                let res = self.open_file(&path);
+                self.report(res, "File opened · previous buffer saved");
+                ctx.request_repaint();
+            }
+            Some(EditorHeaderAction::CreateSidecar(http_path)) => {
+                let sidecar = discover::sidecar_path(&http_path);
+                let request_ids: Vec<String> = self
+                    .workspace
+                    .buffer()
+                    .filter(|buf| buf.path == http_path)
+                    .map(|buf| {
+                        parser::parse(&buf.text)
+                            .into_iter()
+                            .filter_map(|block| block.request_id)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let scaffold = discover::scaffold_sidecar(&http_path, &request_ids);
+                let preserved_identity = self.response_identity.clone();
+                self.reconcile_active_buffer();
+                match self
+                    .workspace
+                    .create_file_with_contents(&sidecar, &scaffold)
+                {
+                    Ok(warning) => {
+                        self.cards.on_file_opened(&sidecar);
+                        self.pending_raw_jump = None;
+                        self.focus_editor = true;
+                        self.response_identity = preserved_identity;
+                        self.status = format!("Created {}", sidecar.display());
+                        self.error = warning;
+                        self.flush_state();
+                    }
+                    Err(error) => self.error = Some(format!("{error:#}")),
+                }
+                ctx.request_repaint();
+            }
+            Some(EditorHeaderAction::RerunPaired) => {
+                self.start_request(ctx, None);
+            }
+            None => {}
+        }
+
         card_send_index
     }
+}
+
+enum EditorHeaderAction {
+    OpenFile(PathBuf),
+    CreateSidecar(PathBuf),
+    RerunPaired,
 }
 
 #[allow(clippy::too_many_arguments)]
 fn show_editor_header(
     ui: &mut egui::Ui,
+    root: Option<&Path>,
     buffer: &mut EditorBuffer,
     is_http: bool,
     is_active_env: bool,
@@ -493,8 +642,13 @@ fn show_editor_header(
     state: &mut StateStore,
     mode_changed: &mut bool,
     pin_renamed: &mut bool,
+    scripts_enabled: bool,
+    workspace_trusted: bool,
+    paired_rerun_label: Option<&str>,
+    any_sending: bool,
     p: &Palette,
-) {
+) -> Option<EditorHeaderAction> {
+    let mut header_action = None;
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if is_http {
@@ -552,6 +706,25 @@ fn show_editor_header(
                     );
                 }
             } else {
+                if let Some(rerun_name) = paired_rerun_label {
+                    let label = format!("Re-run {rerun_name}");
+                    if theme::accent_labeled_icon_button(
+                        ui,
+                        crate::icons::SEND,
+                        &label,
+                        !any_sending,
+                        p,
+                    )
+                    .on_hover_text(format!(
+                        "Save script & re-run request ({})",
+                        theme::shortcut_label("Enter")
+                    ))
+                    .clicked()
+                    {
+                        header_action = Some(EditorHeaderAction::RerunPaired);
+                    }
+                    ui.add_space(4.0);
+                }
                 ui.label(
                     egui::RichText::new(format!(
                         "line {}",
@@ -606,9 +779,85 @@ fn show_editor_header(
                     )
                     .on_hover_text("Saves when switching files or closing the window");
                 }
+                // 1-click `.http` <-> `.http.js` sidecar switch pill (cheap lstat only),
+                // or `+ Script` to create a starter sidecar pre-populated with `# @name` ids.
+                if is_http && let Some(ws_root) = root {
+                    if discover::has_sidecar(ws_root, &buffer.path) {
+                        let sidecar = discover::sidecar_path(&buffer.path);
+                        let pill_name = sidecar
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned();
+                        let (fg, tip) = if !scripts_enabled {
+                            (
+                                p.weak,
+                                format!("Open {pill_name} (scripts currently disabled)"),
+                            )
+                        } else if workspace_trusted {
+                            (p.accent, format!("Open paired script {pill_name}"))
+                        } else {
+                            (
+                                p.warning,
+                                format!("Open paired script {pill_name} (not yet trusted)"),
+                            )
+                        };
+                        if theme::clickable_pill(
+                            ui,
+                            &pill_name,
+                            fg,
+                            p.tint(fg, if p.dark { 40 } else { 26 }),
+                        )
+                        .on_hover_text(tip)
+                        .clicked()
+                        {
+                            header_action = Some(EditorHeaderAction::OpenFile(sidecar));
+                        }
+                    } else if theme::clickable_pill(
+                        ui,
+                        "+ Script",
+                        p.weak,
+                        p.tint(p.text, if p.dark { 22 } else { 14 }),
+                    )
+                    .on_hover_text(format!(
+                        "Create paired script {}",
+                        discover::sidecar_path(&buffer.path).display()
+                    ))
+                    .clicked()
+                    {
+                        header_action =
+                            Some(EditorHeaderAction::CreateSidecar(buffer.path.clone()));
+                    }
+                } else if !is_http
+                    && let Some(ws_root) = root
+                    && let Some(http_path) = discover::http_path_for_sidecar(&buffer.path)
+                    && matches!(
+                        fs_safe::resolve_regular_no_symlinks(ws_root, &http_path),
+                        Ok(Some(_))
+                    )
+                {
+                    let http_name = http_path
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let pill_label = format!("← {http_name}");
+                    if theme::clickable_pill(
+                        ui,
+                        &pill_label,
+                        p.accent,
+                        p.tint(p.accent, if p.dark { 40 } else { 26 }),
+                    )
+                    .on_hover_text(format!("Switch back to {}", http_path.display()))
+                    .clicked()
+                    {
+                        header_action = Some(EditorHeaderAction::OpenFile(http_path));
+                    }
+                }
             });
         });
     });
+    header_action
 }
 
 fn show_welcome_state(ui: &mut egui::Ui, p: &Palette) {
