@@ -13,6 +13,7 @@ mod pins;
 mod response;
 mod theme;
 mod toolbar;
+mod variable_tooltip;
 
 fn main() -> eframe::Result {
     let workspace = std::env::args_os().nth(1).map(std::path::PathBuf::from);

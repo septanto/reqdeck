@@ -3,9 +3,12 @@ use crate::{
     editor::{self, EditBuffer, HighlightCache, SliceConfig, SliceSyntax},
     icons,
     theme::{self, Palette},
+    variable_tooltip::{self, VariableTooltip},
 };
 use eframe::egui;
-use posterman_core::{editor::SyntaxKind, highlight::ResponseHighlightContext, parser::Preamble};
+use posterman_core::{
+    editor::SyntaxKind, env::Variables, highlight::ResponseHighlightContext, parser::Preamble,
+};
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
@@ -18,6 +21,7 @@ pub(super) struct PreambleParams<'a> {
     pub preamble: &'a Preamble,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: u64,
+    pub variables: Option<&'a Variables>,
     pub response_highlight: ResponseHighlightContext<'a>,
     pub responses_rev: u64,
     pub current_frame: u64,
@@ -35,6 +39,7 @@ pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: Preambl
         preamble,
         known,
         known_rev,
+        variables,
         response_highlight,
         responses_rev,
         current_frame,
@@ -207,6 +212,19 @@ pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: Preambl
                                 .inner
                         })
                         .inner;
+                    if let Some(vars) = variables {
+                        variable_tooltip::show(
+                            ui,
+                            &output,
+                            cache,
+                            initial_slice,
+                            VariableTooltip {
+                                variables: vars,
+                                current_file: buffer_path,
+                                cached_responses: response_highlight.cached_responses,
+                            },
+                        );
+                    }
                     if (output.response.has_focus()
                         || output.response.gained_focus()
                         || output.response.clicked())

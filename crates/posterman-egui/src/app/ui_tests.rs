@@ -3174,3 +3174,44 @@ fn plus_script_button_scaffolds_and_opens_sidecar_with_request_ids() {
     assert!(ws.path().join("orders.http.js").is_file());
     assert!(h.query_by_label("← orders.http").is_some());
 }
+
+#[test]
+fn hovering_variable_placeholders_shows_provenance_and_masks_local_secrets() {
+    let dir = workspace(&[
+        (".env.local", "secret=super-secret\n"),
+        (
+            "api.http",
+            "### Get users\n@base = https://api.test\nGET {{base}}/users\nAuthorization: Bearer {{secret}}\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+
+    // The URL field is the second text input after the preamble editor, whose `{{base}}`
+    // starts at the left.
+    let mut inputs: Vec<_> = h
+        .get_all_by_role(Role::TextInput)
+        .map(|node| node.rect())
+        .collect();
+    inputs.sort_by(|a, b| {
+        a.min
+            .y
+            .total_cmp(&b.min.y)
+            .then_with(|| a.min.x.total_cmp(&b.min.x))
+    });
+    let url_rect = inputs[1];
+    h.hover_at(egui::pos2(url_rect.min.x + 10.0, url_rect.center().y));
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("File variable · @var in this .http file")
+            .is_some()
+    );
+
+    // The header value (`Bearer {{secret}}`) is the fourth input: preamble, URL, name, value.
+    let value_rect = inputs[3];
+    h.hover_at(egui::pos2(value_rect.min.x + 80.0, value_rect.center().y));
+    h.run_steps(3);
+    assert!(h.query_by_label("Local secrets · .env.local").is_some());
+    assert!(h.query_by_label("••••••  masked").is_some());
+    assert!(h.query_by_label("super-secret").is_none());
+}

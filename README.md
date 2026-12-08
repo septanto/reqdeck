@@ -285,6 +285,9 @@ is no automatic URL encoding or JSON escaping. Missing variables, malformed
 declarations, cycles, and excessive expansion produce an error before any HTTP
 worker starts. Environment files and expanded values are bounded to 8 MiB, and
 recursive references to 32 levels. Errors name variables/lines, not secret values.
+Hover a `{{var}}` placeholder in Raw or Cards view to see its winning layer and
+resolved value. Values from `.env.local` (and secret-named process/script values)
+stay masked in the preview.
 
 The selector lists direct `env/*.env` files even when gitignored. Each workspace
 starts with **None** selected; `.env.local` and process fallback still apply.
@@ -512,7 +515,8 @@ Parser and local-server HTTP tests cover block selection, methods/headers/bodies
 timeouts, redirects, error statuses, binary/empty responses, and response limits.
 Tests also cover variable precedence, recursion/error cases, fresh environment
 loading, secret-safe autosave, environment switching, UTF-8-safe syntax coloring,
-unwrapped line-number alignment, and pretty/raw JSON fidelity.
+unwrapped line-number alignment, hover provenance, secret-masked previews, and
+pretty/raw JSON fidelity.
 Milestone-5 tests live alongside the implementation in `crates/posterman-core/src/`
 and `crates/posterman-egui/src/` (`finder.rs`, `file_dialog.rs`, `file_ops.rs`,
 `explorer.rs`, `workspace.rs`, and `app.rs`). They

@@ -3,10 +3,12 @@ use crate::{
     editor::{self, EditBuffer, HighlightCache, SliceConfig, SliceSyntax, VariableFieldConfig},
     icons,
     theme::{self, Palette},
+    variable_tooltip::{self, VariableTooltip},
 };
 use eframe::egui;
 use posterman_core::{
     editor::SyntaxKind,
+    env::Variables,
     highlight::{ResponseHighlightContext, TokenKind, headers_json_content_type},
     parser::{self, Request, RequestBlock},
 };
@@ -103,6 +105,7 @@ pub(super) struct StructuredCardParams<'a> {
     pub is_active: bool,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: u64,
+    pub variables: Option<&'a Variables>,
     pub response_highlight: ResponseHighlightContext<'a>,
     pub responses_rev: u64,
     pub current_frame: u64,
@@ -131,6 +134,7 @@ pub(super) fn show_structured_card_body(
         is_active,
         known,
         known_rev,
+        variables,
         response_highlight,
         responses_rev,
         current_frame,
@@ -207,13 +211,14 @@ pub(super) fn show_structured_card_body(
         let url_cache_entry = caches.entry(url_id).or_default();
         url_cache_entry.0 = current_frame;
         let url_cache = &mut url_cache_entry.1;
+        let initial_url = file_state
+            .drafts
+            .get(&block_id)
+            .and_then(|d| d.url.as_deref())
+            .unwrap_or(req.url.as_str())
+            .to_owned();
         let (url_output, url_changed) = {
-            let initial_url = file_state
-                .drafts
-                .get(&block_id)
-                .and_then(|d| d.url.as_deref())
-                .unwrap_or(req.url.as_str());
-            let mut url_buf = EditBuffer::new(initial_url);
+            let mut url_buf = EditBuffer::new(&initial_url);
             let output =
                 theme::inline_input_frame_state(p, url_focused, url_error_before.is_some())
                     .show(ui, |ui| {
@@ -237,6 +242,20 @@ pub(super) fn show_structured_card_body(
                     .inner;
             (output, url_buf.into_changed())
         };
+
+        if let Some(vars) = variables {
+            variable_tooltip::show(
+                ui,
+                &url_output,
+                url_cache,
+                &initial_url,
+                VariableTooltip {
+                    variables: vars,
+                    current_file: buffer_path,
+                    cached_responses: response_highlight.cached_responses,
+                },
+            );
+        }
 
         let url_resp = if let Some(err) = url_error_before {
             url_output
@@ -319,6 +338,7 @@ pub(super) fn show_structured_card_body(
         req,
         known,
         known_rev,
+        variables,
         response_highlight,
         responses_rev,
         current_frame,
@@ -395,6 +415,20 @@ pub(super) fn show_structured_card_body(
             })
             .inner;
 
+        if let Some(vars) = variables {
+            variable_tooltip::show(
+                ui,
+                &output,
+                cache,
+                initial_body,
+                VariableTooltip {
+                    variables: vars,
+                    current_file: buffer_path,
+                    cached_responses: response_highlight.cached_responses,
+                },
+            );
+        }
+
         if file_state
             .drafts
             .get_mut(&block_id)
@@ -455,6 +489,7 @@ fn show_headers_table(
     req: &Request,
     known: Option<&BTreeSet<String>>,
     known_rev: u64,
+    variables: Option<&Variables>,
     response_highlight: ResponseHighlightContext<'_>,
     responses_rev: u64,
     current_frame: u64,
@@ -595,6 +630,19 @@ fn show_headers_table(
                                 frame: false,
                             },
                         );
+                        if let Some(vars) = variables {
+                            variable_tooltip::show(
+                                ui,
+                                &val_output,
+                                val_cache,
+                                initial_val,
+                                VariableTooltip {
+                                    variables: vars,
+                                    current_file: buffer_path,
+                                    cached_responses: response_highlight.cached_responses,
+                                },
+                            );
+                        }
 
                         let remove_clicked = theme::danger_icon_button(
                             ui,
@@ -795,6 +843,19 @@ fn show_headers_table(
                             frame: false,
                         },
                     );
+                    if let Some(vars) = variables {
+                        variable_tooltip::show(
+                            ui,
+                            &val_output,
+                            val_cache,
+                            &p_val,
+                            VariableTooltip {
+                                variables: vars,
+                                current_file: buffer_path,
+                                cached_responses: response_highlight.cached_responses,
+                            },
+                        );
+                    }
 
                     let cancel_clicked = theme::danger_icon_button(
                         ui,
@@ -909,6 +970,7 @@ pub(super) struct MalformedCardParams<'a> {
     pub is_active: bool,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: u64,
+    pub variables: Option<&'a Variables>,
     pub response_highlight: ResponseHighlightContext<'a>,
     pub responses_rev: u64,
     pub current_frame: u64,
@@ -937,6 +999,7 @@ pub(super) fn show_malformed_card_body(
         is_active,
         known,
         known_rev,
+        variables,
         response_highlight,
         responses_rev,
         current_frame,
@@ -998,6 +1061,20 @@ pub(super) fn show_malformed_card_body(
                 .inner
         })
         .inner;
+
+    if let Some(vars) = variables {
+        variable_tooltip::show(
+            ui,
+            &output,
+            cache,
+            initial_slice,
+            VariableTooltip {
+                variables: vars,
+                current_file: buffer_path,
+                cached_responses: response_highlight.cached_responses,
+            },
+        );
+    }
 
     if output.response.has_focus() || output.response.gained_focus() || output.response.clicked() {
         file_state.set_active_id(Some(block_id));

@@ -8,6 +8,7 @@ use crate::{
     response::{ResponseAction, SplitDirection},
     theme::{self, Palette},
     toolbar::{self, ScriptVarRow, ToolbarAction, ToolbarContext},
+    variable_tooltip::{self, VariableTooltip},
 };
 use eframe::egui;
 use posterman_core::{
@@ -378,6 +379,7 @@ impl PostermanApp {
         let root = self.workspace.root().map(Path::to_path_buf);
         let selected_env = self.workspace.selected_environment().map(Path::to_path_buf);
         let (known_vars, known_rev) = self.cached_known_variables();
+        let variable_inspector = self.cached_variables();
         let cached_keys = self.workspace.cached_responses().keys_arc();
         let responses_rev = self.workspace.cached_responses().revision();
         let env_names_error = self.workspace.env_names_error().map(str::to_owned);
@@ -465,6 +467,7 @@ impl PostermanApp {
                                 raw_cache: &mut self.highlight,
                                 known: known_vars.as_deref(),
                                 known_rev,
+                                variables: variable_inspector.as_deref(),
                                 cached_responses: &cached_keys,
                                 responses_rev,
                                 cursor_index: &mut cursor_index,
@@ -529,6 +532,19 @@ impl PostermanApp {
                                     Some(&cached_keys),
                                     Some(responses_rev),
                                 );
+                                if let Some(variables) = variable_inspector.as_deref() {
+                                    variable_tooltip::show(
+                                        ui,
+                                        &output,
+                                        &self.highlight,
+                                        &buffer.text,
+                                        VariableTooltip {
+                                            variables,
+                                            current_file: &buffer.path,
+                                            cached_responses: &cached_keys,
+                                        },
+                                    );
+                                }
                                 if let Some((jump_char, jump_line)) = raw_jump {
                                     output.response.request_focus();
                                     cursor_index = jump_char;

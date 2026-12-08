@@ -17,7 +17,7 @@ use eframe::egui;
 use modals::{ActiveModal, PendingTrustRequest};
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
-    explorer, fs_safe, parser,
+    env, explorer, fs_safe, parser,
     response::{ResponseState, ResponseTab},
     script::{self, ScriptLocation, ScriptOutcome, discover},
     state::{EditorModePreference, SplitPreference, StateStore, UiPreferences},
@@ -47,6 +47,13 @@ struct CachedKnownVars {
     env_revision: u64,
     known: Option<Arc<BTreeSet<String>>>,
     revision: u64,
+}
+
+struct CachedVariables {
+    path: PathBuf,
+    buffer_revision: u64,
+    env_revision: u64,
+    variables: Option<Arc<env::Variables>>,
 }
 
 struct RawJump {
@@ -99,6 +106,7 @@ pub struct PostermanApp {
     doc_cache: Option<CachedDocument>,
     known_vars_cache: Option<CachedKnownVars>,
     known_vars_seq: u64,
+    variables_cache: Option<CachedVariables>,
 }
 
 impl PostermanApp {
@@ -154,6 +162,7 @@ impl PostermanApp {
             doc_cache: None,
             known_vars_cache: None,
             known_vars_seq: 0,
+            variables_cache: None,
         };
         if let Some(path) = initial_workspace {
             let result = app.open_workspace(&path);
@@ -353,6 +362,41 @@ impl PostermanApp {
             revision: rev,
         });
         (known, rev)
+    }
+
+    /// Load the layered variable values used by hover inspection. Cached per buffer
+    /// revision, environment/overlay revision, and file path so typing only re-reads
+    /// env files when a value may have changed.
+    fn cached_variables(&mut self) -> Option<Arc<env::Variables>> {
+        let root = self.workspace.root()?.to_path_buf();
+        let buffer = self
+            .workspace
+            .buffer()
+            .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)?;
+        let buffer_rev = buffer.revision();
+        let env_rev = self.workspace.env_names_revision();
+        if let Some(cached) = &self.variables_cache
+            && cached.buffer_revision == buffer_rev
+            && cached.env_revision == env_rev
+            && cached.path == buffer.path
+        {
+            return cached.variables.clone();
+        }
+        let variables = env::Variables::load_with_overlay(
+            &root,
+            self.workspace.selected_environment(),
+            &buffer.text,
+            self.workspace.script_vars().as_values_ref(),
+        )
+        .ok()
+        .map(Arc::new);
+        self.variables_cache = Some(CachedVariables {
+            path: buffer.path.clone(),
+            buffer_revision: buffer_rev,
+            env_revision: env_rev,
+            variables: variables.clone(),
+        });
+        variables
     }
 
     fn reconcile_active_buffer(&mut self) {
@@ -631,6 +675,7 @@ impl PostermanApp {
         self.last_http_block.clear();
         self.doc_cache = None;
         self.known_vars_cache = None;
+        self.variables_cache = None;
         self.pending_raw_jump = None;
         self.sending_block = None;
         self.reset_response_panel();
