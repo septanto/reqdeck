@@ -95,6 +95,8 @@ Press **`Ctrl+Enter`** (or click **Send**):
    - **Cancel** — abort without touching your previous response.
 2. Open the **Scripts** tab in the response pane to view hook timings, test pass/fail badges, warnings, and logs.
 
+> **Trust scope and data access:** trust applies to the whole workspace, so a `.http.js` sidecar added later (including via `git pull`) runs without a new prompt. Scripts are sandboxed from filesystem, module, and direct network APIs, but they can read every variable available to the workspace — including `.env.local` secrets, process environment variables, and cached response values — and can send those values anywhere by changing the request URL, headers, or body. Only trust sidecars you have reviewed.
+
 ---
 
 ## Editing & running workflow
@@ -385,6 +387,8 @@ Secret-named script variables are also always masked in the **Session (N)** popo
 - No module loading (`import`, `require`) or OS/process APIs (`process`, `os`, `std`)
 - No response mutation (`res` is strictly read-only)
 - No automatic execution on file open, save, or environment switch
+
+**Scripts are sandboxed, not a data boundary.** They can read all variables available to the workspace (`.env.local`, selected environment files, process environment variables, script variables, and cached `# @name` response values) and can transmit those values by changing the request URL, headers, or body. Workspace trust also applies to sidecars added later (for example by `git pull`), so only trust workspaces and sidecars you have reviewed.
 
 ### Good to know
 

@@ -315,7 +315,15 @@ impl PostermanApp {
                         ui.add_space(6.0);
                         ui.label(
                             egui::RichText::new(
-                                "Scripts run in a sandboxed JS runtime (no filesystem or network access), can read/modify the request and session variables, and only run when you send a request. Trust is saved in user-local state.json and can be revoked anytime from the Workspace menu.",
+                                "Scripts run in a sandboxed JS runtime, but scripts are not a data boundary. They can read every variable available to this workspace, including .env.local secrets, process environment variables, and cached response values, and they can modify the outgoing request's URL, headers, and body.",
+                            )
+                            .small()
+                            .color(p.warning),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Trust applies to any .http.js sidecar added to this workspace later, including via git pull. Scripts only run when you send a request. Trust is saved in user-local state.json and can be revoked anytime from the Workspace menu.",
                             )
                             .small()
                             .color(p.weak),
