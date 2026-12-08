@@ -153,6 +153,7 @@ Highest priority first:
 Important details:
 
 - **Per-hook transactions:** Within a hook, `vars.get()` immediately sees values written by `vars.set()` / `vars.unset()`. If the hook throws an error, its writes are rolled back instead of being committed.
+- **Module-scope writes:** `vars.set()` / `vars.unset()` may also be called while the sidecar is being evaluated (outside a hook). Those writes are committed once the file loads successfully; if evaluation fails, they are discarded.
 - **Variables resolve before `before`:** Calling `vars.set()` in `before` makes the value available to later hooks and future sends—not to `{{...}}` placeholders already expanded in the current request. To modify the current request, mutate `req` directly.
 - **Literal insertion:** Script-set values are never re-expanded for `{{...}}` placeholders, preventing accidental template injection when storing API response strings.
 - **Shadowing warnings:** If you call `vars.set("foo", ...)` while the open `.http` file defines `@foo = ...`, Posterman shows a warning in the **Scripts** tab and in the **Session (N)** popover so you know the file variable takes precedence.
