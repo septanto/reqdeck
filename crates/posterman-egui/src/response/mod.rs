@@ -100,6 +100,8 @@ pub struct ResponseView {
     pub(super) events: Option<Arc<SseStream>>,
     /// Measured heights of the visible event blocks.
     pub(super) events_heights: Option<WrappedHeightCache>,
+    /// Filter query the cached event heights were measured for.
+    pub(super) events_heights_query: String,
     /// Decoded image preview for the current response.
     pub(super) image: Option<image_view::ImageState>,
     /// Scale the image preview to the panel width instead of showing native pixels.
@@ -143,6 +145,7 @@ impl Default for ResponseView {
             table: None,
             events: None,
             events_heights: None,
+            events_heights_query: String::new(),
             image: None,
             image_fit: true,
             code_lines: Vec::new(),
@@ -237,6 +240,7 @@ impl ResponseView {
         self.table = None;
         self.events = None;
         self.events_heights = None;
+        self.events_heights_query.clear();
         self.image = None;
         self.code_lines.clear();
         self.code_rows.clear();
@@ -336,6 +340,7 @@ impl ResponseView {
                     if !self.body_filter_query.is_empty() {
                         self.body_filter_query.clear();
                         self.rows_dirty = true;
+                        self.code_rows_dirty = true;
                     }
                     self.focus_filter = false;
                 } else {
@@ -458,15 +463,27 @@ impl ResponseView {
         ui.add_space(4.0);
         let renderer = self.active_body_renderer();
         let has_formatted = self.has_formatted_view();
-        let showing_foldable_json =
-            self.state.tab == ResponseTab::Body && renderer == BodyRenderer::JsonTree;
-        let can_filter = showing_foldable_json
-            || (self.state.tab == ResponseTab::Headers
-                && self
+        let filter_target = match self.state.tab {
+            ResponseTab::Body if !self.state.raw => match renderer {
+                BodyRenderer::JsonTree => Some(FilterTarget::JsonTree),
+                BodyRenderer::HighlightedCode => Some(FilterTarget::Code),
+                BodyRenderer::Table => Some(FilterTarget::Table),
+                BodyRenderer::Sse => Some(FilterTarget::Events),
+                BodyRenderer::Image | BodyRenderer::Hex | BodyRenderer::Plain => None,
+            },
+            ResponseTab::Body => None,
+            ResponseTab::Headers
+                if self
                     .state
                     .response
                     .as_ref()
-                    .is_some_and(|r| !r.headers.is_empty()));
+                    .is_some_and(|response| !response.headers.is_empty()) =>
+            {
+                Some(FilterTarget::Headers)
+            }
+            ResponseTab::Headers | ResponseTab::Scripts => None,
+        };
+        let can_filter = filter_target.is_some();
 
         let copy_text = self.show_sub_toolbar(ui, &p, copied_recently, has_formatted, can_filter);
         if let Some(text) = copy_text {
@@ -479,9 +496,9 @@ impl ResponseView {
             ResponseTab::Headers => self.headers_filter_open,
             ResponseTab::Scripts => false,
         };
-        if active_filter_open && can_filter {
+        if active_filter_open && let Some(target) = filter_target {
             ui.add_space(4.0);
-            self.show_filter_bar(ui, &p, showing_foldable_json);
+            self.show_filter_bar(ui, &p, target);
         }
 
         ui.add_space(4.0);
@@ -1051,7 +1068,7 @@ impl ResponseView {
                         }
                     }
 
-                    if showing_json_tree {
+                    if can_filter {
                         let filter_active =
                             self.body_filter_open || !self.body_filter_query.trim().is_empty();
                         if theme::icon_button(
@@ -1062,7 +1079,12 @@ impl ResponseView {
                             can_filter,
                             p,
                         )
-                        .on_hover_text("Filter JSON keys and values")
+                        .on_hover_text(match renderer {
+                            BodyRenderer::HighlightedCode => "Filter response lines",
+                            BodyRenderer::Table => "Filter response rows",
+                            BodyRenderer::Sse => "Filter response events",
+                            _ => "Filter JSON keys and values",
+                        })
                         .clicked()
                         {
                             self.toggle_filter();
@@ -1092,32 +1114,65 @@ impl ResponseView {
         copy_text
     }
 
-    fn show_filter_bar(&mut self, ui: &mut egui::Ui, p: &Palette, filtering_json: bool) {
-        let input_id = self.scoped_id(("response_filter_input", filtering_json));
-
-        let match_count = if filtering_json {
-            let trimmed = self.body_filter_query.trim();
-            if !trimmed.is_empty() {
-                self.ensure_visible_rows();
-                Some(self.visible_rows.iter().filter(|r| r.matched).count())
-            } else {
-                None
-            }
+    fn show_filter_bar(&mut self, ui: &mut egui::Ui, p: &Palette, kind: FilterTarget) {
+        let input_id = self.scoped_id(("response_filter_input", kind.is_body()));
+        let body = kind.is_body();
+        let trimmed_query = if body {
+            self.body_filter_query.trim().to_owned()
         } else {
-            let trimmed = self.headers_filter_query.trim();
-            if !trimmed.is_empty() {
-                self.state.response.as_ref().map(|r| {
-                    r.headers
+            self.headers_filter_query.trim().to_owned()
+        };
+
+        let match_count = if trimmed_query.is_empty() {
+            None
+        } else {
+            let count = match kind {
+                FilterTarget::JsonTree => {
+                    self.ensure_visible_rows();
+                    self.visible_rows.iter().filter(|row| row.matched).count()
+                }
+                FilterTarget::Code => {
+                    self.ensure_code_rows();
+                    self.code_rows.len()
+                }
+                FilterTarget::Table => self
+                    .table
+                    .as_ref()
+                    .map(|table| {
+                        table
+                            .rows
+                            .iter()
+                            .filter(|row| {
+                                row.iter().any(|cell| {
+                                    contains_ascii_case_insensitive(cell, &trimmed_query)
+                                })
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0),
+                FilterTarget::Events => self
+                    .events
+                    .as_ref()
+                    .map(|stream| {
+                        stream
+                            .events
+                            .iter()
+                            .filter(|event| event_matches(event, &trimmed_query))
+                            .count()
+                    })
+                    .unwrap_or(0),
+                FilterTarget::Headers => self.state.response.as_ref().map_or(0, |response| {
+                    response
+                        .headers
                         .iter()
-                        .filter(|(k, v)| {
-                            contains_ascii_case_insensitive(k, trimmed)
-                                || contains_ascii_case_insensitive(v, trimmed)
+                        .filter(|(name, value)| {
+                            contains_ascii_case_insensitive(name, &trimmed_query)
+                                || contains_ascii_case_insensitive(value, &trimmed_query)
                         })
                         .count()
-                })
-            } else {
-                None
-            }
+                }),
+            };
+            Some(count)
         };
 
         let badge_label = match_count.map(|count| {
@@ -1138,13 +1193,15 @@ impl ResponseView {
                 (label, fg, bg)
             });
 
-        let hint = if filtering_json {
-            "Filter JSON keys or values…"
-        } else {
-            "Filter headers…"
+        let hint = match kind {
+            FilterTarget::JsonTree => "Filter JSON keys or values…",
+            FilterTarget::Code => "Filter lines…",
+            FilterTarget::Table => "Filter rows…",
+            FilterTarget::Events => "Filter events…",
+            FilterTarget::Headers => "Filter headers…",
         };
         let request_focus = std::mem::take(&mut self.focus_filter);
-        let query = if filtering_json {
+        let query = if body {
             &mut self.body_filter_query
         } else {
             &mut self.headers_filter_query
@@ -1159,18 +1216,53 @@ impl ResponseView {
             request_focus,
             p,
         );
-        if res.changed && filtering_json {
+        if res.changed && body {
             self.rows_dirty = true;
+            self.code_rows_dirty = true;
         }
         if res.dismissed {
-            if filtering_json {
+            if body {
                 self.body_filter_open = false;
                 self.rows_dirty = true;
+                self.code_rows_dirty = true;
             } else {
                 self.headers_filter_open = false;
             }
         }
     }
+}
+
+/// Which response view the inline filter bar currently targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FilterTarget {
+    JsonTree,
+    Code,
+    Table,
+    Events,
+    Headers,
+}
+
+impl FilterTarget {
+    fn is_body(self) -> bool {
+        !matches!(self, FilterTarget::Headers)
+    }
+}
+
+/// Whether an SSE event contains `query` in any of its fields.
+pub(super) fn event_matches(event: &posterman_core::sse::SseEvent, query: &str) -> bool {
+    contains_ascii_case_insensitive(event.data.as_str(), query)
+        || event
+            .event
+            .as_deref()
+            .is_some_and(|name| contains_ascii_case_insensitive(name, query))
+        || event
+            .id
+            .as_deref()
+            .is_some_and(|id| contains_ascii_case_insensitive(id, query))
+        || event
+            .comments
+            .iter()
+            .any(|comment| contains_ascii_case_insensitive(comment, query))
 }
 
 #[cfg(test)]

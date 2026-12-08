@@ -206,7 +206,7 @@ impl ResponseView {
         !self.code_collapsed.is_empty()
     }
 
-    fn ensure_code_rows(&mut self) {
+    pub(super) fn ensure_code_rows(&mut self) {
         if !self.code_rows_dirty {
             return;
         }
@@ -221,11 +221,31 @@ impl ResponseView {
         let (lines, max_chars) = super::raw::index_raw_lines(&document.text);
         self.code_lines = lines;
         self.code_max_line_chars = max_chars;
-        self.code_rows = visible_code_rows(
-            &self.code_folds(),
-            self.code_lines.len(),
-            &self.code_collapsed,
-        );
+        let query = self.body_filter_query.trim();
+        self.code_rows = if query.is_empty() {
+            visible_code_rows(
+                &self.code_folds(),
+                self.code_lines.len(),
+                &self.code_collapsed,
+            )
+        } else {
+            // Filtering ignores folding so matches inside collapsed elements stay visible.
+            self.code_lines
+                .iter()
+                .enumerate()
+                .filter(|(_, range)| {
+                    posterman_core::json_tree::contains_ascii_case_insensitive(
+                        &document.text[range.start..range.end],
+                        query,
+                    )
+                })
+                .map(|(line, _)| CodeRow {
+                    line,
+                    fold: None,
+                    collapsed: false,
+                })
+                .collect()
+        };
         self.code_wrapped_heights = None;
     }
 
@@ -256,7 +276,9 @@ impl ResponseView {
         let word_wrap = self.word_wrap;
         let rows = self.code_rows.clone();
         let lines = self.code_lines.clone();
+        let filtering = !self.body_filter_query.trim().is_empty();
         let mut action: Option<CodeAction> = None;
+        let mut clear_filter_clicked = false;
 
         theme::response_card_frame(p).show(ui, |ui| {
             if rows.is_empty() {
@@ -265,10 +287,25 @@ impl ResponseView {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         theme::response_content_frame().show(ui, |ui| {
-                            ui.vertical_centered(|ui| {
-                                ui.add_space(20.0);
-                                ui.label(egui::RichText::new("Empty body").small().color(p.weak));
-                            });
+                            if filtering {
+                                if theme::empty_state(
+                                    ui,
+                                    Some(icons::SEARCH),
+                                    "No matching lines",
+                                    Some("Try a different line query."),
+                                    Some("Clear filter"),
+                                    p,
+                                ) {
+                                    clear_filter_clicked = true;
+                                }
+                            } else {
+                                ui.vertical_centered(|ui| {
+                                    ui.add_space(20.0);
+                                    ui.label(
+                                        egui::RichText::new("Empty body").small().color(p.weak),
+                                    );
+                                });
+                            }
                         });
                     });
                 return;
@@ -421,6 +458,11 @@ impl ResponseView {
             if !self.code_collapsed.remove(&line) {
                 self.code_collapsed.insert(line);
             }
+            self.code_rows_dirty = true;
+        }
+        if clear_filter_clicked {
+            self.body_filter_query.clear();
+            self.focus_filter = true;
             self.code_rows_dirty = true;
         }
     }

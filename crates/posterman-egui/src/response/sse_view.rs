@@ -113,10 +113,23 @@ impl ResponseView {
             return;
         };
         let mut copy_text: Option<String> = None;
+        let mut clear_filter_clicked = false;
         let scroll_id = self.scoped_id("response_events");
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
         let line_h = ui.ctx().fonts_mut(|f| f.row_height(&mono_font)).max(16.0);
-        let total = stream.events.len();
+        let query = self.body_filter_query.trim().to_owned();
+        let visible: Vec<usize> = if query.is_empty() {
+            (0..stream.events.len()).collect()
+        } else {
+            stream
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| super::event_matches(event, &query))
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let total = visible.len();
         let word_wrap = self.word_wrap;
 
         theme::response_card_frame(p).show(ui, |ui| {
@@ -148,6 +161,20 @@ impl ResponseView {
                         });
                         ui.add_space(6.0);
 
+                        if total == 0 {
+                            if theme::empty_state(
+                                ui,
+                                Some(icons::SEARCH),
+                                "No matching events",
+                                Some("Try a different event query."),
+                                Some("Clear filter"),
+                                p,
+                            ) {
+                                clear_filter_clicked = true;
+                            }
+                            return;
+                        }
+
                         let row_width = ui.available_width().max(120.0);
                         let text_width = (row_width - 12.0).max(60.0);
                         let ctx = EventCtx {
@@ -164,12 +191,15 @@ impl ResponseView {
                             cache.width_px != width_px
                                 || cache.font_bits != font_bits
                                 || cache.prefix_y.len() != total + 1
-                        });
+                        }) || self.events_heights_query != query;
                         if needs_rebuild {
                             let mut prefix_y = Vec::with_capacity(total + 1);
                             prefix_y.push(0.0);
                             let mut y = 0.0_f32;
-                            for event in &stream.events {
+                            for &index in &visible {
+                                let Some(event) = stream.events.get(index) else {
+                                    continue;
+                                };
                                 y += measure_event(ui, event, &ctx);
                                 prefix_y.push(y);
                             }
@@ -179,6 +209,7 @@ impl ResponseView {
                                 exact: true,
                                 prefix_y,
                             });
+                            self.events_heights_query = query.clone();
                         }
                         let prefix_y = self
                             .events_heights
@@ -204,11 +235,15 @@ impl ResponseView {
                         if top_space > 0.0 {
                             ui.allocate_exact_size(Vec2::new(row_width, top_space), Sense::hover());
                         }
-                        for index in first..last {
+                        for visible_index in first..last {
+                            let Some(&index) = visible.get(visible_index) else {
+                                continue;
+                            };
                             let Some(event) = stream.events.get(index) else {
                                 continue;
                             };
-                            let height = (prefix_y[index + 1] - prefix_y[index]).max(HEADER_HEIGHT);
+                            let height = (prefix_y[visible_index + 1] - prefix_y[visible_index])
+                                .max(HEADER_HEIGHT);
                             let (rect, _) = ui
                                 .allocate_exact_size(Vec2::new(row_width, height), Sense::hover());
                             ui.scope_builder(
@@ -241,6 +276,10 @@ impl ResponseView {
 
         if let Some(text) = copy_text {
             self.copy_to_clipboard(ui.ctx(), text, now);
+        }
+        if clear_filter_clicked {
+            self.body_filter_query.clear();
+            self.focus_filter = true;
         }
     }
 }

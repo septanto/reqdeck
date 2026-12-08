@@ -1,7 +1,10 @@
 use super::ResponseView;
 use crate::theme::{self, Palette};
 use eframe::egui::{self, CornerRadius, Sense, Vec2};
-use posterman_core::csv_table::{CsvDelimiter, CsvTable};
+use posterman_core::{
+    csv_table::{CsvDelimiter, CsvTable},
+    json_tree::contains_ascii_case_insensitive,
+};
 
 const ROW_HEIGHT: f32 = 22.0;
 const CELL_PADDING: f32 = 12.0;
@@ -62,6 +65,7 @@ impl ResponseView {
             return;
         };
         let mut copy_text: Option<String> = None;
+        let mut clear_filter_clicked = false;
         let scroll_id = self.scoped_id("response_table");
         let row_salt = self.scoped_id("response_table_row");
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
@@ -72,7 +76,22 @@ impl ResponseView {
         let row_num_w = ROW_NUMBER_CHARS as f32 * char_w + CELL_PADDING;
         let total_w: f32 = row_num_w + widths.iter().sum::<f32>() + 2.0;
         let labels = column_labels(&table);
-        let total_rows = table.rows.len();
+        let query = self.body_filter_query.trim().to_owned();
+        let visible_rows: Vec<usize> = if query.is_empty() {
+            (0..table.rows.len()).collect()
+        } else {
+            table
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| {
+                    row.iter()
+                        .any(|cell| contains_ascii_case_insensitive(cell, &query))
+                })
+                .map(|(index, _)| index)
+                .collect()
+        };
+        let total_rows = visible_rows.len();
         let key_color = crate::highlight::json_colors(p.dark).key;
 
         theme::response_card_frame(p).show(ui, |ui| {
@@ -144,12 +163,25 @@ impl ResponseView {
                             });
 
                             if total_rows == 0 {
-                                ui.vertical_centered(|ui| {
-                                    ui.add_space(16.0);
-                                    ui.label(
-                                        egui::RichText::new("No data rows").small().color(p.weak),
-                                    );
-                                });
+                                if query.is_empty() {
+                                    ui.vertical_centered(|ui| {
+                                        ui.add_space(16.0);
+                                        ui.label(
+                                            egui::RichText::new("No data rows")
+                                                .small()
+                                                .color(p.weak),
+                                        );
+                                    });
+                                } else if theme::empty_state(
+                                    ui,
+                                    Some(crate::icons::SEARCH),
+                                    "No matching rows",
+                                    Some("Try a different row query."),
+                                    Some("Clear filter"),
+                                    p,
+                                ) {
+                                    clear_filter_clicked = true;
+                                }
                                 return;
                             }
 
@@ -171,7 +203,10 @@ impl ResponseView {
                                     Sense::hover(),
                                 );
                             }
-                            for row_index in first_row..last_row {
+                            for visible_index in first_row..last_row {
+                                let Some(&row_index) = visible_rows.get(visible_index) else {
+                                    continue;
+                                };
                                 let Some(row) = table.rows.get(row_index) else {
                                     continue;
                                 };
@@ -277,6 +312,10 @@ impl ResponseView {
 
         if let Some(text) = copy_text {
             self.copy_to_clipboard(ui.ctx(), text, now);
+        }
+        if clear_filter_clicked {
+            self.body_filter_query.clear();
+            self.focus_filter = true;
         }
     }
 }

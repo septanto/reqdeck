@@ -3402,3 +3402,74 @@ fn response_panel_previews_png_and_svg_images_and_falls_back_to_hex() {
     click(&mut h, "Raw body");
     assert!(h.query_by_label(svg).is_some());
 }
+
+#[test]
+fn response_filters_apply_to_markup_tables_and_events() {
+    let xml = "<root><user><name>Ada</name></user><user><name>Grace</name></user></root>";
+    let csv = "id,name\n1,Ada\n2,Grace\n";
+    let sse = "event: update\ndata: alpha\n\ndata: beta\n\n";
+
+    let xml_server = TestServer::start(200, "text/xml", xml).unwrap();
+    let csv_server = TestServer::start(200, "text/csv", csv).unwrap();
+    let sse_server = TestServer::start(200, "text/event-stream", sse).unwrap();
+    let dir = workspace(&[
+        (
+            "catalog.http",
+            &format!("### Catalog\nGET {}/catalog\n", xml_server.url),
+        ),
+        (
+            "people.http",
+            &format!("### People\nGET {}/people\n", csv_server.url),
+        ),
+        (
+            "stream.http",
+            &format!("### Stream\nGET {}/stream\n", sse_server.url),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Markup: filtering shows only matching lines and ignores folding.
+    click(&mut h, "catalog.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = xml_server.received();
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("grace".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("<name>Grace</name>").is_some());
+    assert!(h.query_by_label("<name>Ada</name>").is_none());
+    assert!(h.query_by_label("1 match").is_some());
+
+    // Table: only rows with a matching cell stay visible, keeping original row numbers.
+    click(&mut h, "people.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = csv_server.received();
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("grace".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("Grace").is_some());
+    assert!(h.query_by_label("Ada").is_none());
+    assert!(h.query_by_label("1 match").is_some());
+
+    // Events: only events whose fields match stay visible.
+    click(&mut h, "stream.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = sse_server.received();
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("beta".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("1 event").is_some());
+    assert!(h.query_by_label("beta").is_some());
+    assert!(h.query_by_label("alpha").is_none());
+
+    // Escape closes the filter bar and restores every event.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("2 events").is_some());
+    assert!(h.query_by_label("alpha").is_some());
+}
