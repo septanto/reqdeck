@@ -1,3 +1,4 @@
+pub mod csv_table;
 pub mod editor;
 pub mod env;
 pub mod explorer;
