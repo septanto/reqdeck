@@ -26,7 +26,7 @@ impl ImageFormat {
 }
 
 /// Format of a response body, used to pick a renderer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum ResponseFormat {
     Json,
     Xml,
@@ -35,6 +35,7 @@ pub enum ResponseFormat {
     Csv,
     Sse,
     Image(ImageFormat),
+    #[default]
     Plain,
 }
 

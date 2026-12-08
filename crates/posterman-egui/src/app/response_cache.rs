@@ -216,6 +216,8 @@ mod tests {
             body: body.as_bytes().to_vec(),
             pretty_json: None,
             json_tree: None,
+            format: posterman_core::response_format::ResponseFormat::Plain,
+            prepared: None,
         }));
         state
     }

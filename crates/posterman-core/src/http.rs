@@ -1,4 +1,9 @@
-use crate::{json_tree::JsonTree, parser::Request};
+use crate::{
+    json_tree::JsonTree,
+    parser::Request,
+    response::PreparedBody,
+    response_format::{ResponseFormat, header_content_type, header_format},
+};
 use anyhow::{Context, Result, bail};
 use reqwest::{
     Method, Url, Version,
@@ -46,6 +51,10 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
     pub pretty_json: Option<String>,
     pub json_tree: Option<Arc<JsonTree>>,
+    /// Detected body format, used to pick the response renderer.
+    pub format: ResponseFormat,
+    /// Prepared inspection artifacts for non-JSON formats (markup, YAML, CSV, SSE).
+    pub prepared: Option<PreparedBody>,
 }
 
 /// Run HTTP work off the caller thread and invoke `on_done` once the channel is ready.
@@ -159,7 +168,7 @@ fn execute_inner(
     let mut response = builder.send().context("Request failed")?;
     let status = response.status();
     let url = response.url().to_string();
-    let headers = response
+    let headers: Vec<(String, String)> = response
         .headers()
         .iter()
         .map(|(name, value)| {
@@ -187,8 +196,15 @@ fn execute_inner(
         body.extend_from_slice(&buf[..read]);
     }
     let elapsed = started.elapsed();
-    // Parse JSON once on the HTTP worker for both pretty-print copy and foldable JsonTree.
-    let (pretty_json, json_tree) = crate::response::prepare_json(&body);
+    // Prepare inspection artifacts once on the HTTP worker: JSON is parsed for both
+    // pretty-print copy and the foldable tree, other formats get their own renderers.
+    let declared = header_format(&headers);
+    let (pretty_json, json_tree) = match declared {
+        None | Some(ResponseFormat::Json) => crate::response::prepare_json(&body),
+        Some(_) => (None, None),
+    };
+    let format = crate::response::resolve_format(&headers, &body, json_tree.is_some());
+    let prepared = crate::response::prepare_body(format, &body, header_content_type(&headers));
     Ok(HttpResponse {
         status: status.as_u16(),
         reason: status.canonical_reason().unwrap_or("").into(),
@@ -198,6 +214,8 @@ fn execute_inner(
         body,
         pretty_json,
         json_tree,
+        format,
+        prepared,
     })
 }
 
@@ -444,6 +462,52 @@ mod tests {
         );
         assert!(response.json_tree.is_some());
         assert_eq!(response.json_tree.as_ref().unwrap().total_lines(), 4);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn worker_prepares_non_json_formats_and_reports_the_detected_format() {
+        let body = b"<root><a>1</a></root>";
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(body);
+        let (url, server) = serve(reply, Duration::ZERO);
+        let response = spawn(request(url), || {})
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.format, ResponseFormat::Xml);
+        assert_eq!(response.body, body);
+        assert!(response.json_tree.is_none());
+        let Some(crate::response::PreparedBody::Markup(document)) = &response.prepared else {
+            panic!("expected prepared markup, got {:?}", response.prepared);
+        };
+        assert_eq!(document.text, "<root>\n  <a>1</a>\n</root>");
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn worker_keeps_json_preparation_for_undeclared_json_bodies() {
+        let body = br#"{"a":1}"#;
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            body.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(body);
+        let (url, server) = serve(reply, Duration::ZERO);
+        let response = spawn(request(url), || {})
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap()
+            .unwrap();
+        assert_eq!(response.format, ResponseFormat::Json);
+        assert!(response.json_tree.is_some());
+        assert!(response.prepared.is_none());
         server.join().unwrap();
     }
 

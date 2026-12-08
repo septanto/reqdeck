@@ -1799,6 +1799,8 @@ posterman.script({
                 body: br#"{"access_token":"jwt-from-cache"}"#.to_vec(),
                 pretty_json: None,
                 json_tree: None,
+                format: crate::response_format::ResponseFormat::Plain,
+                prepared: None,
             },
         );
         ws.select(Path::new("flow.http")).unwrap();
