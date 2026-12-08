@@ -1,3 +1,4 @@
+mod code_view;
 mod headers;
 mod json_view;
 mod raw;
@@ -94,6 +95,17 @@ pub struct ResponseView {
     pub(super) table: Option<Arc<CsvTable>>,
     /// Parsed Server-Sent Events.
     pub(super) events: Option<Arc<SseStream>>,
+    /// Line ranges of the prepared code document.
+    pub(super) code_lines: Vec<Range<usize>>,
+    pub(super) code_max_line_chars: usize,
+    /// Visible rows after folding.
+    pub(super) code_rows: Vec<code_view::CodeRow>,
+    pub(super) code_rows_dirty: bool,
+    /// Opening lines of collapsed folds.
+    pub(super) code_collapsed: HashSet<usize>,
+    /// Cached syntax spans for the prepared code document.
+    pub(super) code_spans: Option<Arc<Vec<posterman_core::highlight::Span>>>,
+    pub(super) code_wrapped_heights: Option<WrappedHeightCache>,
     pub word_wrap: bool,
     pub body_filter_open: bool,
     pub body_filter_query: String,
@@ -121,6 +133,13 @@ impl Default for ResponseView {
             markup: None,
             table: None,
             events: None,
+            code_lines: Vec::new(),
+            code_max_line_chars: 0,
+            code_rows: Vec::new(),
+            code_rows_dirty: false,
+            code_collapsed: HashSet::new(),
+            code_spans: None,
+            code_wrapped_heights: None,
             word_wrap: false,
             body_filter_open: false,
             body_filter_query: String::new(),
@@ -205,6 +224,13 @@ impl ResponseView {
         self.markup = None;
         self.table = None;
         self.events = None;
+        self.code_lines.clear();
+        self.code_rows.clear();
+        self.code_max_line_chars = 0;
+        self.code_rows_dirty = false;
+        self.code_collapsed.clear();
+        self.code_spans = None;
+        self.code_wrapped_heights = None;
         self.body_filter_open = false;
         self.body_filter_query.clear();
         self.headers_filter_open = false;
@@ -241,6 +267,7 @@ impl ResponseView {
                 PreparedBody::Events(events) => self.events = Some(events.clone()),
             }
         }
+        self.code_rows_dirty = self.markup.is_some();
         self.rows_dirty = self.json_tree.is_some();
     }
 
@@ -451,8 +478,8 @@ impl ResponseView {
                 if self.state.response.is_some() {
                     match renderer {
                         BodyRenderer::JsonTree => self.show_json_body_card(ui, &p, now),
-                        BodyRenderer::HighlightedCode
-                        | BodyRenderer::Image
+                        BodyRenderer::HighlightedCode => self.show_code_body_card(ui, &p),
+                        BodyRenderer::Image
                         | BodyRenderer::Table
                         | BodyRenderer::Sse
                         | BodyRenderer::Hex
@@ -772,17 +799,28 @@ impl ResponseView {
         let header_count = self.state.response.as_ref().map_or(0, |r| r.headers.len());
         let renderer = self.active_body_renderer();
         let showing_json_tree = renderer == BodyRenderer::JsonTree && !self.state.raw;
+        let showing_code = renderer == BodyRenderer::HighlightedCode && !self.state.raw;
         let wrap_supported = !matches!(renderer, BodyRenderer::Table | BodyRenderer::Image);
 
-        let has_foldables = self
-            .json_tree
-            .as_deref()
-            .is_some_and(JsonTree::has_foldable_nodes);
-        let can_collapse = self
-            .json_tree
-            .as_ref()
-            .is_some_and(|tree| tree.can_collapse_all(&self.collapsed));
-        let can_expand = !self.collapsed.is_empty();
+        let (has_foldables, can_collapse, can_expand) = if showing_json_tree {
+            (
+                self.json_tree
+                    .as_deref()
+                    .is_some_and(JsonTree::has_foldable_nodes),
+                self.json_tree
+                    .as_ref()
+                    .is_some_and(|tree| tree.can_collapse_all(&self.collapsed)),
+                !self.collapsed.is_empty(),
+            )
+        } else if showing_code {
+            (
+                self.has_code_folds(),
+                self.can_collapse_code(),
+                self.can_expand_code(),
+            )
+        } else {
+            (false, false, false)
+        };
 
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
@@ -938,42 +976,69 @@ impl ResponseView {
                         }
                     }
 
-                    if showing_json_tree {
-                        if has_foldables {
-                            if theme::icon_button(
-                                ui,
-                                icons::CHEVRONS_DOWN_UP,
-                                "Collapse JSON",
-                                false,
-                                can_collapse,
-                                p,
-                            )
-                            .on_hover_text("Collapse JSON nodes")
-                            .clicked()
-                                && let Some(tree) = &self.json_tree
-                            {
+                    if (showing_json_tree || showing_code) && has_foldables {
+                        let (collapse_label, collapse_tip, expand_label, expand_tip) =
+                            if showing_code {
+                                (
+                                    "Collapse markup",
+                                    "Collapse nested elements",
+                                    "Expand markup",
+                                    "Expand all elements",
+                                )
+                            } else {
+                                (
+                                    "Collapse JSON",
+                                    "Collapse JSON nodes",
+                                    "Expand JSON",
+                                    "Expand all JSON nodes",
+                                )
+                            };
+                        if theme::icon_button(
+                            ui,
+                            icons::CHEVRONS_DOWN_UP,
+                            collapse_label,
+                            false,
+                            can_collapse,
+                            p,
+                        )
+                        .on_hover_text(collapse_tip)
+                        .clicked()
+                        {
+                            if showing_code {
+                                for open in self.code_collapse_targets() {
+                                    self.code_collapsed.insert(open);
+                                }
+                                self.code_rows_dirty = true;
+                            } else if let Some(tree) = &self.json_tree {
                                 for id in tree.collapse_all_targets() {
                                     self.collapsed.insert(id);
                                 }
                                 self.rows_dirty = true;
                             }
+                        }
 
-                            if theme::icon_button(
-                                ui,
-                                icons::CHEVRONS_UP_DOWN,
-                                "Expand JSON",
-                                false,
-                                can_expand,
-                                p,
-                            )
-                            .on_hover_text("Expand all JSON nodes")
-                            .clicked()
-                            {
+                        if theme::icon_button(
+                            ui,
+                            icons::CHEVRONS_UP_DOWN,
+                            expand_label,
+                            false,
+                            can_expand,
+                            p,
+                        )
+                        .on_hover_text(expand_tip)
+                        .clicked()
+                        {
+                            if showing_code {
+                                self.code_collapsed.clear();
+                                self.code_rows_dirty = true;
+                            } else {
                                 self.collapsed.clear();
                                 self.rows_dirty = true;
                             }
                         }
+                    }
 
+                    if showing_json_tree {
                         let filter_active =
                             self.body_filter_open || !self.body_filter_query.trim().is_empty();
                         if theme::icon_button(

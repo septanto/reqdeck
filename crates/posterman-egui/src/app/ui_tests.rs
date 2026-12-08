@@ -3215,3 +3215,50 @@ fn hovering_variable_placeholders_shows_provenance_and_masks_local_secrets() {
     assert!(h.query_by_label("••••••  masked").is_some());
     assert!(h.query_by_label("super-secret").is_none());
 }
+
+#[test]
+fn response_panel_renders_xml_with_highlighting_folding_and_raw_toggle() {
+    let payload = "<root><user id=\"1\"><name>Ada</name></user><tags><tag>rust</tag></tags></root>";
+    let server = TestServer::start(200, "text/xml", payload).unwrap();
+    let dir = workspace(&[(
+        "catalog.http",
+        &format!("### Catalog\nGET {}/catalog\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "catalog.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    // Detected format pill and pretty-printed, indented markup.
+    assert!(h.query_by_label("XML").is_some());
+    assert!(h.query_by_label("<root>").is_some());
+    assert!(h.query_by_label("<user id=\"1\">").is_some());
+    assert!(h.query_by_label("<name>Ada</name>").is_some());
+    assert!(h.query_by_label("</root>").is_some());
+
+    // Folding a nested element hides its interior and shows a line-count badge.
+    click(&mut h, "Fold line 2");
+    assert!(h.query_by_label("<name>Ada</name>").is_none());
+    assert!(h.query_by_label("</user>").is_none());
+    assert!(h.query_by_label("<tags>").is_some());
+    assert!(h.query_by_label("Fold line 2").is_some());
+    click(&mut h, "Fold line 2");
+    assert!(h.query_by_label("<name>Ada</name>").is_some());
+
+    // Collapse/expand all keeps the top-level element visible.
+    click(&mut h, "Collapse markup");
+    assert!(h.query_by_label("<root>").is_some());
+    assert!(h.query_by_label("<user id=\"1\">").is_none());
+    click(&mut h, "Expand markup");
+    assert!(h.query_by_label("<name>Ada</name>").is_some());
+
+    // The raw toggle shows the exact received text without fold controls.
+    click(&mut h, "Raw body");
+    assert!(h.state().response.raw);
+    assert!(h.query_by_label(payload).is_some());
+    assert!(h.query_by_label("Collapse markup").is_none());
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label("<root>").is_some());
+}
