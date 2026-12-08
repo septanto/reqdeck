@@ -6,6 +6,13 @@ use crate::{
 use eframe::egui;
 use std::path::{Path, PathBuf};
 
+pub struct ScriptVarRow {
+    pub name: String,
+    pub value: String,
+    pub is_secret: bool,
+    pub shadowed_by_file_var: bool,
+}
+
 pub struct ToolbarContext<'a> {
     pub workspace_root: Option<&'a Path>,
     pub environments: &'a [PathBuf],
@@ -17,6 +24,9 @@ pub struct ToolbarContext<'a> {
     pub can_send: bool,
     pub send_tooltip: &'a str,
     pub cached_entries: &'a [(PathBuf, String, u16)],
+    pub script_vars: &'a [ScriptVarRow],
+    pub scripts_enabled: bool,
+    pub workspace_trusted: bool,
     pub sidebar_open: bool,
     pub dark: bool,
     pub split: SplitDirection,
@@ -30,10 +40,13 @@ pub enum ToolbarAction {
     Import,
     ToggleSidebar,
     ToggleTheme,
+    ToggleScripts,
+    RevokeScriptTrust,
     SetSplit(SplitDirection),
     SelectEnvironment(Option<PathBuf>),
     RemoveCached(PathBuf, String),
-    ClearAllCached,
+    RemoveScriptVar(String),
+    ClearAllSession,
     Send,
     CopyWorkspacePath(PathBuf),
 }
@@ -114,6 +127,37 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                 .clicked()
                 {
                     action = Some(ToolbarAction::Import);
+                    ui.close();
+                }
+                if theme::dropdown_check_item(
+                    ui,
+                    Some(icons::CODE),
+                    None,
+                    "Run scripts",
+                    ctx.scripts_enabled,
+                    &p,
+                )
+                .on_hover_text("Execute paired .http.js sidecar scripts on Send")
+                .clicked()
+                {
+                    action = Some(ToolbarAction::ToggleScripts);
+                    ui.close();
+                }
+                if has_workspace
+                    && ctx.workspace_trusted
+                    && theme::dropdown_item(
+                        ui,
+                        icons::ALERT_CIRCLE,
+                        "Revoke script trust",
+                        None,
+                        true,
+                        Some(p.warning),
+                        &p,
+                    )
+                    .on_hover_text("Require confirmation again before running scripts in this workspace")
+                    .clicked()
+                {
+                    action = Some(ToolbarAction::RevokeScriptTrust);
                     ui.close();
                 }
 
@@ -345,115 +389,236 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                 }
             });
 
-        let cached_popup_id = ui.make_persistent_id("toolbar_cached_menu");
-        if !ctx.cached_entries.is_empty() {
-            let count = ctx.cached_entries.len();
-            let accessible_label = format!("Cached ({count})");
+        let scripts_tip = if ctx.scripts_enabled {
+            "Scripts enabled · click to bypass .http.js sidecars"
+        } else {
+            "Scripts disabled · click to enable .http.js sidecars"
+        };
+        if theme::toolbar_icon_button(
+            ui,
+            icons::CODE,
+            "Scripts",
+            ctx.scripts_enabled,
+            has_workspace,
+            None,
+            &p,
+        )
+        .on_hover_text(scripts_tip)
+        .clicked()
+        {
+            action = Some(ToolbarAction::ToggleScripts);
+        }
+
+        let session_popup_id = ui.make_persistent_id("toolbar_session_menu");
+        let total_session = ctx.cached_entries.len() + ctx.script_vars.len();
+        if total_session > 0 {
+            let accessible_label = format!("Session ({total_session})");
             let display_text = if compact_cached {
-                count.to_string()
+                total_session.to_string()
             } else {
                 accessible_label.clone()
             };
-            let cached_open = egui::Popup::is_id_open(ui.ctx(), cached_popup_id);
-            let cached_btn = theme::labeled_icon_button_accessible(
+            let session_open = egui::Popup::is_id_open(ui.ctx(), session_popup_id);
+            let session_btn = theme::labeled_icon_button_accessible(
                 ui,
                 icons::DATABASE,
                 &display_text,
                 &accessible_label,
-                cached_open,
+                session_open,
                 true,
                 &p,
             )
             .on_hover_text(format!(
-                "{accessible_label} · in-memory responses from # @name requests · cleared on env or workspace switch"
+                "{accessible_label} · in-memory script variables and # @name responses · cleared on env or workspace switch"
             ));
-            egui::Popup::menu(&cached_btn)
-                .id(cached_popup_id)
+            egui::Popup::menu(&session_btn)
+                .id(session_popup_id)
                 .align(egui::RectAlign::BOTTOM_START)
                 .gap(6.0)
-                .width(300.0)
+                .width(320.0)
                 .frame(theme::dropdown_frame(&p))
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                    theme::dropdown_section(ui, "Cached responses", &p);
-                    egui::Frame::new()
-                        .inner_margin(egui::Margin::symmetric(8, 2))
-                        .show(ui, |ui| {
-                            ui.label(
-                                egui::RichText::new(
-                                    "In-memory responses from # @name requests (never saved to disk).",
-                                )
-                                .small()
-                                .color(p.weak),
-                            );
-                        });
-                    theme::dropdown_divider(ui, &p);
                     egui::ScrollArea::vertical()
-                        .id_salt("cached_responses_list")
-                        .max_height(220.0)
+                        .id_salt("session_items_list")
+                        .max_height(280.0)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
-                            for (path, id, status) in ctx.cached_entries {
-                                egui::Frame::new()
-                                    .inner_margin(egui::Margin::symmetric(6, 2))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            let color = theme::status_color(*status, &p);
-                                            theme::pill(
-                                                ui,
-                                                status.to_string(),
-                                                color,
-                                                p.tint(color, if p.dark { 44 } else { 30 }),
-                                            );
-                                            let label = format!(
-                                                "{}#{id}",
-                                                posterman_core::response_ref::display_posix_path(
-                                                    path
-                                                )
-                                            );
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if theme::danger_icon_button(
-                                                        ui,
-                                                        icons::X,
-                                                        "×",
-                                                        egui::Vec2::splat(20.0),
-                                                        &p,
-                                                    )
-                                                    .on_hover_text(format!("Remove cached @{id}"))
-                                                    .clicked()
-                                                    {
-                                                        action = Some(ToolbarAction::RemoveCached(
-                                                            path.clone(),
-                                                            id.clone(),
-                                                        ));
-                                                        if count == 1 {
-                                                            ui.close();
+                            if !ctx.script_vars.is_empty() {
+                                theme::dropdown_section(ui, "Script variables", &p);
+                                for row in ctx.script_vars {
+                                    let reveal_id =
+                                        ui.make_persistent_id(("reveal_script_var", &row.name));
+                                    let revealed = !row.is_secret
+                                        && ui.ctx().data(|d| {
+                                            d.get_temp::<bool>(reveal_id).unwrap_or(false)
+                                        });
+                                    egui::Frame::new()
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if theme::danger_icon_button(
+                                                            ui,
+                                                            icons::X,
+                                                            "×",
+                                                            egui::Vec2::splat(20.0),
+                                                            &p,
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "Remove variable {}",
+                                                            row.name
+                                                        ))
+                                                        .clicked()
+                                                        {
+                                                            action = Some(
+                                                                ToolbarAction::RemoveScriptVar(
+                                                                    row.name.clone(),
+                                                                ),
+                                                            );
+                                                            if total_session == 1 {
+                                                                ui.close();
+                                                            }
                                                         }
-                                                    }
-                                                    ui.with_layout(
-                                                        egui::Layout::left_to_right(
-                                                            egui::Align::Center,
-                                                        ),
-                                                        |ui| {
-                                                            ui.add(
-                                                                egui::Label::new(
-                                                                    egui::RichText::new(&label)
+                                                        if !row.is_secret
+                                                            && ui
+                                                                .small_button(if revealed {
+                                                                    "Hide"
+                                                                } else {
+                                                                    "Show"
+                                                                })
+                                                                .on_hover_text(
+                                                                    "Reveal or mask value",
+                                                                )
+                                                                .clicked()
+                                                        {
+                                                            ui.ctx().data_mut(|d| {
+                                                                d.insert_temp(reveal_id, !revealed);
+                                                            });
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.label(
+                                                                    egui::RichText::new(&row.name)
                                                                         .monospace()
                                                                         .small()
+                                                                        .strong()
                                                                         .color(p.text),
-                                                                )
-                                                                .truncate(),
-                                                            )
-                                                            .on_hover_text(&label);
-                                                        },
-                                                    );
-                                                },
-                                            );
+                                                                );
+                                                                let shown_val = if revealed {
+                                                                    row.value.as_str()
+                                                                } else {
+                                                                    "••••••"
+                                                                };
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(
+                                                                            shown_val,
+                                                                        )
+                                                                        .monospace()
+                                                                        .small()
+                                                                        .color(p.weak),
+                                                                    )
+                                                                    .truncate(),
+                                                                );
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            if row.shadowed_by_file_var {
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "Shadowed by @{} in open file",
+                                                        row.name
+                                                    ))
+                                                    .small()
+                                                    .color(p.warning),
+                                                );
+                                            }
                                         });
-                                    });
+                                }
+                                if !ctx.cached_entries.is_empty() {
+                                    theme::dropdown_divider(ui, &p);
+                                }
+                            }
+
+                            if !ctx.cached_entries.is_empty() {
+                                theme::dropdown_section(ui, "Cached responses", &p);
+                                for (path, id, status) in ctx.cached_entries {
+                                    egui::Frame::new()
+                                        .inner_margin(egui::Margin::symmetric(6, 2))
+                                        .show(ui, |ui| {
+                                            ui.horizontal(|ui| {
+                                                let color = theme::status_color(*status, &p);
+                                                theme::pill(
+                                                    ui,
+                                                    status.to_string(),
+                                                    color,
+                                                    p.tint(color, if p.dark { 44 } else { 30 }),
+                                                );
+                                                let label = format!(
+                                                    "{}#{id}",
+                                                    posterman_core::response_ref::display_posix_path(
+                                                        path
+                                                    )
+                                                );
+                                                ui.with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if theme::danger_icon_button(
+                                                            ui,
+                                                            icons::X,
+                                                            "×",
+                                                            egui::Vec2::splat(20.0),
+                                                            &p,
+                                                        )
+                                                        .on_hover_text(format!(
+                                                            "Remove cached @{id}"
+                                                        ))
+                                                        .clicked()
+                                                        {
+                                                            action =
+                                                                Some(ToolbarAction::RemoveCached(
+                                                                    path.clone(),
+                                                                    id.clone(),
+                                                                ));
+                                                            if total_session == 1 {
+                                                                ui.close();
+                                                            }
+                                                        }
+                                                        ui.with_layout(
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        egui::RichText::new(&label)
+                                                                            .monospace()
+                                                                            .small()
+                                                                            .color(p.text),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                                .on_hover_text(&label);
+                                                            },
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                        });
+                                }
                             }
                         });
                     theme::dropdown_divider(ui, &p);
@@ -462,7 +627,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 if ui.add(theme::danger(&p, "Clear all")).clicked() {
-                                    action = Some(ToolbarAction::ClearAllCached);
+                                    action = Some(ToolbarAction::ClearAllSession);
                                     ui.close();
                                 }
                                 ui.with_layout(
@@ -476,8 +641,8 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                             });
                         });
                 });
-        } else if egui::Popup::is_id_open(ui.ctx(), cached_popup_id) {
-            egui::Popup::close_id(ui.ctx(), cached_popup_id);
+        } else if egui::Popup::is_id_open(ui.ctx(), session_popup_id) {
+            egui::Popup::close_id(ui.ctx(), session_popup_id);
         }
 
         if theme::toolbar_send_button(ui, ctx.can_send, &p)
@@ -541,6 +706,24 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                         .clicked()
                     {
                         action = Some(ToolbarAction::CopyWorkspacePath(root.to_path_buf()));
+                        ui.close();
+                    }
+                    if ctx.workspace_trusted
+                        && theme::dropdown_item(
+                            ui,
+                            icons::ALERT_CIRCLE,
+                            "Revoke script trust",
+                            None,
+                            true,
+                            Some(p.warning),
+                            &p,
+                        )
+                        .on_hover_text(
+                            "Require confirmation again before running scripts in this workspace",
+                        )
+                        .clicked()
+                    {
+                        action = Some(ToolbarAction::RevokeScriptTrust);
                         ui.close();
                     }
                     if theme::dropdown_item(

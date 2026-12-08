@@ -57,6 +57,10 @@ impl PanelResponseCache {
             + state.response.as_ref().map_or(0, |response| {
                 response.body.len() + response.pretty_json.as_ref().map_or(0, String::len)
             })
+            + state
+                .script_report
+                .as_ref()
+                .map_or(0, |report| report.approx_bytes())
     }
 
     fn detach(&mut self, key: &ResponseKey) -> Option<Entry> {

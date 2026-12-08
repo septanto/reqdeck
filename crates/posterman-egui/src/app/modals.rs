@@ -1,4 +1,4 @@
-use super::PostermanApp;
+use super::{PostermanApp, response_cache::RequestIdentity};
 use crate::{
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FileFinder, FinderAction},
@@ -6,12 +6,23 @@ use crate::{
     theme,
 };
 use eframe::egui;
+use posterman_core::workspace::PreparedRequest;
 use std::path::{Path, PathBuf};
+
+pub(super) struct PendingTrustRequest {
+    pub prepared: PreparedRequest,
+    pub identity: Option<RequestIdentity>,
+    pub origin_prefix: String,
+    pub environment_label: String,
+    pub block_index: Option<usize>,
+    pub buffer_path: Option<PathBuf>,
+}
 
 pub(super) enum ActiveModal {
     Finder(Box<FileFinder>),
     FileDialog(FileDialog),
     Import(Box<ImportDialog>),
+    TrustScripts(Box<PendingTrustRequest>),
     OpenPath(String),
     CloseFailed,
 }
@@ -41,6 +52,9 @@ impl PostermanApp {
                 {
                     jump.path = dest.to_path_buf();
                 }
+                if let Some(entry) = self.last_http_block.remove(&ticket.path) {
+                    self.last_http_block.insert(dest.to_path_buf(), entry);
+                }
             }
             FileOperation::RenameDir(ticket) => {
                 self.cards.on_dir_renamed(&ticket.path, dest);
@@ -63,12 +77,26 @@ impl PostermanApp {
                 {
                     jump.path = dest.join(rest);
                 }
+                let old_keys: Vec<PathBuf> = self
+                    .last_http_block
+                    .keys()
+                    .filter(|p| p.starts_with(&ticket.path))
+                    .cloned()
+                    .collect();
+                for old_path in old_keys {
+                    if let Some(entry) = self.last_http_block.remove(&old_path)
+                        && let Ok(rest) = old_path.strip_prefix(&ticket.path)
+                    {
+                        self.last_http_block.insert(dest.join(rest), entry);
+                    }
+                }
             }
             FileOperation::Delete(ticket) => {
                 self.cards.on_file_deleted(&ticket.path);
                 self.state.on_file_deleted(&ticket.path);
                 self.panel_cache.remove_file(&ticket.path);
                 self.forget_response_path(&ticket.path, false);
+                self.last_http_block.remove(&ticket.path);
                 if self
                     .sending_block
                     .as_ref()
@@ -90,6 +118,8 @@ impl PostermanApp {
                 self.explorer_ui.on_dir_deleted(&ticket.path);
                 self.panel_cache.remove_dir(&ticket.path);
                 self.forget_response_path(&ticket.path, true);
+                self.last_http_block
+                    .retain(|path, _| !path.starts_with(&ticket.path));
                 if self
                     .sending_block
                     .as_ref()
@@ -238,6 +268,103 @@ impl PostermanApp {
                 Some(ImportAction::Cancel) => self.focus_editor = true,
                 None => self.modal = Some(ActiveModal::Import(dialog)),
             },
+            ActiveModal::TrustScripts(mut pending) => {
+                enum TrustChoice {
+                    Trust,
+                    SendWithout,
+                    ViewScript,
+                    Cancel,
+                }
+                let mut choice = None;
+                let escape = ctx
+                    .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+                let ws_display = pending.prepared.workspace_root.display().to_string();
+                let sidecar_display = pending
+                    .prepared
+                    .script
+                    .as_ref()
+                    .map(|plan| plan.posix_path())
+                    .unwrap_or_default();
+                let (_, should_close) = theme::show_modal(
+                    ctx,
+                    "trust_workspace_scripts",
+                    500.0,
+                    240.0,
+                    "Trust scripts in this workspace?",
+                    false,
+                    |ui, p| {
+                        ui.label(
+                            egui::RichText::new(
+                                "This request has a JavaScript sidecar that will run before and after sending:",
+                            )
+                            .color(p.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(&sidecar_display)
+                                .monospace()
+                                .strong()
+                                .color(p.accent),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!("Workspace: {ws_display}"))
+                                .small()
+                                .monospace()
+                                .color(p.weak),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(
+                                "Scripts run in a sandboxed JS runtime (no filesystem or network access), can read/modify the request and session variables, and only run when you send a request. Trust is saved in user-local state.json and can be revoked anytime from the Workspace menu.",
+                            )
+                            .small()
+                            .color(p.weak),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal_wrapped(|ui| {
+                            if ui.add(theme::primary(p, "Trust scripts")).clicked() {
+                                choice = Some(TrustChoice::Trust);
+                            }
+                            if ui.button("Send without scripts").clicked() {
+                                choice = Some(TrustChoice::SendWithout);
+                            }
+                            if ui.button("View script").clicked() {
+                                choice = Some(TrustChoice::ViewScript);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                choice = Some(TrustChoice::Cancel);
+                            }
+                        });
+                    },
+                );
+                if choice.is_none() && (escape || should_close) {
+                    choice = Some(TrustChoice::Cancel);
+                }
+                match choice {
+                    Some(TrustChoice::Trust) => {
+                        self.state.trust_workspace(&pending.prepared.workspace_root);
+                        self.flush_state();
+                        self.launch_prepared_request(ctx, *pending);
+                    }
+                    Some(TrustChoice::SendWithout) => {
+                        pending.prepared.script = None;
+                        pending.prepared.script_context = None;
+                        self.launch_prepared_request(ctx, *pending);
+                    }
+                    Some(TrustChoice::ViewScript) => {
+                        if let Some(plan) = pending.prepared.script {
+                            let res = self.open_file(&plan.path);
+                            self.report(res, "Opened sidecar script");
+                        }
+                    }
+                    Some(TrustChoice::Cancel) => {
+                        self.status = "Request cancelled · workspace scripts not trusted".into();
+                    }
+                    None => {
+                        self.modal = Some(ActiveModal::TrustScripts(pending));
+                    }
+                }
+            }
             ActiveModal::OpenPath(mut path) => {
                 let mut open = false;
                 let mut cancel = ctx

@@ -167,9 +167,11 @@ struct DiskState {
     last_workspace: Option<PathBuf>,
     ui: UiPreferences,
     workspaces: BTreeMap<String, Vec<PinnedRequest>>,
+    trusted_workspaces: BTreeSet<String>,
 }
 
-/// User-local persistent state: last opened workspace, UI preferences, and per-workspace pins.
+/// User-local persistent state: last opened workspace, UI preferences, per-workspace pins,
+/// and trusted-workspace script permissions.
 #[derive(Default)]
 pub struct StateStore {
     storage_path: Option<PathBuf>,
@@ -177,6 +179,8 @@ pub struct StateStore {
     ui: UiPreferences,
     workspace_root: Option<PathBuf>,
     pins: Vec<PinnedRequest>,
+    trusted_workspaces: BTreeSet<String>,
+    pending_trust_changes: BTreeMap<String, bool>,
     last_workspace_dirty: bool,
     ui_dirty: bool,
     pins_dirty: bool,
@@ -198,6 +202,7 @@ impl StateStore {
                 Ok(LoadOutcome::Loaded(disk)) => {
                     store.last_workspace = disk.last_workspace.clone();
                     store.ui = disk.ui;
+                    store.trusted_workspaces = disk.trusted_workspaces.clone();
                     store.initial_disk = Some(disk);
                 }
                 Ok(LoadOutcome::Missing) => {
@@ -243,6 +248,31 @@ impl StateStore {
         }
     }
 
+    pub fn is_workspace_trusted(&self, root: &Path) -> bool {
+        let key = workspace_key(root);
+        self.trusted_workspaces.contains(&key)
+    }
+
+    pub fn trust_workspace(&mut self, root: &Path) -> bool {
+        let key = workspace_key(root);
+        if self.trusted_workspaces.insert(key.clone()) {
+            self.pending_trust_changes.insert(key, true);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn revoke_workspace_trust(&mut self, root: &Path) -> bool {
+        let key = workspace_key(root);
+        if self.trusted_workspaces.remove(&key) {
+            self.pending_trust_changes.insert(key, false);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn pins(&self) -> &[PinnedRequest] {
         &self.pins
     }
@@ -276,6 +306,16 @@ impl StateStore {
             .and_then(|disk| disk.workspaces.get(&key))
             .cloned()
             .unwrap_or_default();
+        if let Some(disk) = &preloaded {
+            self.trusted_workspaces = disk.trusted_workspaces.clone();
+            for (k, &trusted) in &self.pending_trust_changes {
+                if trusted {
+                    self.trusted_workspaces.insert(k.clone());
+                } else {
+                    self.trusted_workspaces.remove(k);
+                }
+            }
+        }
         self.workspace_root = Some(canonical.clone());
         self.pins = loaded_pins;
         self.pins_dirty = false;
@@ -519,13 +559,18 @@ impl StateStore {
     }
 
     fn flush_with_disk(&mut self, preloaded: Option<DiskState>) -> Result<()> {
-        if !self.last_workspace_dirty && !self.ui_dirty && !self.pins_dirty {
+        if !self.last_workspace_dirty
+            && !self.ui_dirty
+            && !self.pins_dirty
+            && self.pending_trust_changes.is_empty()
+        {
             return Ok(());
         }
         let Some(storage) = &self.storage_path else {
             self.last_workspace_dirty = false;
             self.ui_dirty = false;
             self.pins_dirty = false;
+            self.pending_trust_changes.clear();
             return Ok(());
         };
         let mut disk = match preloaded {
@@ -551,10 +596,18 @@ impl StateStore {
                 disk.workspaces.insert(key, self.pins.clone());
             }
         }
+        for (key, &trusted) in &self.pending_trust_changes {
+            if trusted {
+                disk.trusted_workspaces.insert(key.clone());
+            } else {
+                disk.trusted_workspaces.remove(key);
+            }
+        }
         save_disk_state(storage, &disk)?;
         self.last_workspace_dirty = false;
         self.ui_dirty = false;
         self.pins_dirty = false;
+        self.pending_trust_changes.clear();
         Ok(())
     }
 }
@@ -624,6 +677,8 @@ struct StateFileV1 {
     ui: UiPreferences,
     #[serde(default)]
     workspaces: BTreeMap<String, WorkspacePinsV1>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    trusted_workspaces: BTreeSet<String>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -741,10 +796,17 @@ fn load_disk_state(path: &Path) -> Result<LoadOutcome> {
         }
     }
 
+    let trusted_workspaces: BTreeSet<String> = raw
+        .trusted_workspaces
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect();
+
     Ok(LoadOutcome::Loaded(DiskState {
         last_workspace,
         ui: raw.ui,
         workspaces,
+        trusted_workspaces,
     }))
 }
 
@@ -770,6 +832,7 @@ fn save_disk_state(path: &Path, state: &DiskState) -> Result<()> {
             .map(|p| p.to_string_lossy().into_owned()),
         ui: state.ui,
         workspaces,
+        trusted_workspaces: state.trusted_workspaces.clone(),
     };
 
     let bytes = serde_json::to_vec_pretty(&file).context("Could not serialize state JSON")?;
@@ -1110,5 +1173,33 @@ mod tests {
         assert!(reloaded.reconcile_file(path, &original));
         assert_eq!(reloaded.pins()[0].block_index, 0);
         assert_eq!(reloaded.pins()[1].block_index, 1);
+    }
+
+    #[test]
+    fn round_trips_trusted_workspaces_and_defaults_empty_for_legacy_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("state.json");
+        let ws_a = Path::new("/tmp/ws-a");
+        let ws_b = Path::new("/tmp/ws-b");
+
+        // Legacy state.json without `trusted_workspaces` loads with an empty set.
+        fs::write(&storage, r#"{"version":1,"workspaces":{}}"#).unwrap();
+        let mut store = StateStore::with_storage_path(Some(storage.clone()));
+        assert!(!store.is_workspace_trusted(ws_a));
+        assert!(store.trust_workspace(ws_a));
+        assert!(!store.trust_workspace(ws_a));
+        assert!(store.trust_workspace(ws_b));
+        store.flush().unwrap();
+
+        let mut reloaded = StateStore::with_storage_path(Some(storage.clone()));
+        assert!(reloaded.is_workspace_trusted(ws_a));
+        assert!(reloaded.is_workspace_trusted(ws_b));
+        assert!(reloaded.revoke_workspace_trust(ws_a));
+        assert!(!reloaded.revoke_workspace_trust(ws_a));
+        reloaded.flush().unwrap();
+
+        let final_store = StateStore::with_storage_path(Some(storage));
+        assert!(!final_store.is_workspace_trusted(ws_a));
+        assert!(final_store.is_workspace_trusted(ws_b));
     }
 }
