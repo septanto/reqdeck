@@ -3298,3 +3298,45 @@ fn response_panel_renders_csv_as_a_table_with_headers_and_raw_toggle() {
     click(&mut h, "Raw body");
     assert!(h.query_by_label("Ada").is_some());
 }
+
+#[test]
+fn response_panel_renders_server_sent_events_as_a_list() {
+    let payload = concat!(
+        ": keep-alive\n",
+        "event: update\n",
+        "id: 42\n",
+        "retry: 1500\n",
+        "data: {\"value\": 1}\n",
+        "\n",
+        "data: plain text\n",
+        "\n",
+    );
+    let server = TestServer::start(200, "text/event-stream", payload).unwrap();
+    let dir = workspace(&[(
+        "stream.http",
+        &format!("### Stream\nGET {}/stream\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "stream.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    assert!(h.query_by_label("SSE").is_some());
+    assert!(h.query_by_label("2 events").is_some());
+    // Event metadata pills, the keep-alive comment, and both payloads.
+    assert!(h.query_by_label("update").is_some());
+    assert!(h.query_by_label("message").is_some());
+    assert!(h.query_by_label("id 42").is_some());
+    assert!(h.query_by_label("retry 1500 ms").is_some());
+    assert!(h.query_by_label(": keep-alive").is_some());
+    assert!(h.query_by_label("{\"value\": 1}").is_some());
+    assert!(h.query_by_label("plain text").is_some());
+
+    // The raw toggle shows the exact event-stream text.
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label("event: update").is_some());
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label("2 events").is_some());
+}
