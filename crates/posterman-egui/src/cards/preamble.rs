@@ -1,9 +1,11 @@
-use super::{FileCardState, PendingEdit};
+use super::{
+    FileCardState, PendingEdit,
+    structured::{CardMultilineField, show_card_multiline_field, trim_trailing_block_newline},
+};
 use crate::{
-    editor::{self, EditBuffer, HighlightCache, SliceConfig, SliceSyntax},
+    editor::{HighlightCache, SliceSyntax},
     icons,
     theme::{self, Palette},
-    variable_tooltip::{self, VariableTooltip},
 };
 use eframe::egui;
 use posterman_core::{
@@ -165,66 +167,30 @@ pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: Preambl
                     ui.add_space(3.0);
                     theme::hairline(ui, p);
                     ui.add_space(4.0);
-                    let has_following = preamble.bytes.end < source.len();
-                    let raw_slice = &source[preamble.bytes.clone()];
-                    let (initial_slice, trimmed_nl) = if has_following {
-                        match raw_slice.strip_suffix('\n') {
-                            Some(stripped) => (stripped, true),
-                            None => (raw_slice, false),
-                        }
-                    } else {
-                        (raw_slice, false)
-                    };
-                    let mut edit_buf = EditBuffer::new(initial_slice);
-                    let line_count = initial_slice.bytes().filter(|&b| b == b'\n').count() + 1;
-                    let editor_id = egui::Id::new(("preamble_editor", root, buffer_path));
-                    let editor_focused = ui.ctx().memory(|mem| mem.has_focus(editor_id));
-                    let entry = caches.entry(editor_id).or_default();
-                    entry.0 = current_frame;
-                    let cache = &mut entry.1;
-                    let output = theme::card_field_frame_focused(p, editor_focused)
-                        .show(ui, |ui| {
-                            egui::ScrollArea::horizontal()
-                                .id_salt(("preamble_hscroll", root, buffer_path))
-                                .max_width(ui.available_width())
-                                .auto_shrink([false, true])
-                                .show(ui, |ui| {
-                                    editor::show_slice(
-                                        ui,
-                                        &mut edit_buf,
-                                        cache,
-                                        SliceConfig {
-                                            syntax: SliceSyntax::File(SyntaxKind::Http),
-                                            id: editor_id,
-                                            known,
-                                            known_rev: Some(known_rev),
-                                            responses: Some(response_highlight),
-                                            responses_rev: Some(responses_rev),
-                                            first_line_number: 1,
-                                            desired_rows: line_count.max(2),
-                                            min_gutter_digits: 1,
-                                            show_line_numbers: false,
-                                            hint_text: None,
-                                            frame: false,
-                                        },
-                                    )
-                                })
-                                .inner
-                        })
-                        .inner;
-                    if let Some(vars) = variables {
-                        variable_tooltip::show(
-                            ui,
-                            &output,
-                            cache,
-                            edit_buf.as_str(),
-                            VariableTooltip {
-                                variables: vars,
-                                current_file: buffer_path,
-                                cached_responses: response_highlight.cached_responses,
-                            },
-                        );
-                    }
+                    let (initial_slice, trimmed_nl) =
+                        trim_trailing_block_newline(source, preamble.bytes.clone());
+                    let field_out = show_card_multiline_field(
+                        ui,
+                        p,
+                        caches,
+                        CardMultilineField {
+                            editor_id: egui::Id::new(("preamble_editor", root, buffer_path)),
+                            hscroll_id: egui::Id::new(("preamble_hscroll", root, buffer_path)),
+                            syntax: SliceSyntax::File(SyntaxKind::Http),
+                            initial: initial_slice,
+                            first_line_number: 1,
+                            min_rows: 2,
+                            hint_text: None,
+                            buffer_path,
+                            known,
+                            known_rev,
+                            variables,
+                            response_highlight,
+                            responses_rev,
+                            current_frame,
+                        },
+                    );
+                    let output = field_out.text_edit;
                     if (output.response.has_focus()
                         || output.response.gained_focus()
                         || output.response.clicked())
@@ -232,7 +198,7 @@ pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: Preambl
                     {
                         *cursor_index = range.primary.index.0;
                     }
-                    if let Some(mut edit_text) = edit_buf.into_changed() {
+                    if let Some(mut edit_text) = field_out.changed {
                         if trimmed_nl {
                             edit_text.push('\n');
                         }
