@@ -988,7 +988,7 @@ impl ResponseView {
                     copy_icon,
                     "Copy",
                     copied_recently,
-                    self.state.copy_text().is_some(),
+                    self.state.can_copy(),
                     p,
                 )
                 .on_hover_text(copy_tip)

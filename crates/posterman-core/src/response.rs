@@ -220,6 +220,14 @@ impl ResponseState {
         }
     }
 
+    /// Whether the active tab has copyable content, without allocating or cloning it.
+    pub fn can_copy(&self) -> bool {
+        match self.tab {
+            ResponseTab::Scripts => self.script_report.is_some(),
+            ResponseTab::Body | ResponseTab::Headers => self.response.is_some(),
+        }
+    }
+
     pub fn copy_text(&self) -> Option<String> {
         if self.tab == ResponseTab::Scripts {
             return self.script_report.as_ref().map(HookReport::format_text);
@@ -608,5 +616,51 @@ mod tests {
             .expect("Scripts tab should copy even without response");
         assert!(copied.contains("before boom"));
         assert!(copied.contains("ERROR: boom"));
+    }
+
+    #[test]
+    fn can_copy_matches_copy_text_availability_across_tabs() {
+        let mut state = ResponseState::default();
+        for tab in [
+            ResponseTab::Body,
+            ResponseTab::Headers,
+            ResponseTab::Scripts,
+        ] {
+            state.tab = tab;
+            assert!(!state.can_copy());
+            assert!(state.copy_text().is_none());
+        }
+
+        // Script report only (no HTTP response): only Scripts tab can copy.
+        state.finish_with_script(Err(anyhow::anyhow!("aborted")), Some(HookReport::default()));
+        for tab in [
+            ResponseTab::Body,
+            ResponseTab::Headers,
+            ResponseTab::Scripts,
+        ] {
+            state.tab = tab;
+            assert_eq!(state.can_copy(), state.copy_text().is_some());
+        }
+        state.tab = ResponseTab::Scripts;
+        assert!(state.can_copy());
+        state.tab = ResponseTab::Body;
+        assert!(!state.can_copy());
+
+        // HTTP response only (no script report): Body and Headers can copy, Scripts cannot.
+        state.finish(Ok(response(vec![], br#"{"ok":true}"#)));
+        for tab in [
+            ResponseTab::Body,
+            ResponseTab::Headers,
+            ResponseTab::Scripts,
+        ] {
+            state.tab = tab;
+            assert_eq!(state.can_copy(), state.copy_text().is_some());
+        }
+        state.tab = ResponseTab::Body;
+        assert!(state.can_copy());
+        state.tab = ResponseTab::Headers;
+        assert!(state.can_copy());
+        state.tab = ResponseTab::Scripts;
+        assert!(!state.can_copy());
     }
 }
