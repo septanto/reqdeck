@@ -18,7 +18,7 @@ Requires Rust 1.100.1 or newer and a graphical session (Wayland or X11).
 On Ubuntu / Debian:
 
 ```sh
-sudo apt install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libgl1-mesa-dri
+sudo apt install build-essential pkg-config libxkbcommon-dev libxkbcommon-x11-0 libwayland-dev libx11-dev libvulkan1 mesa-vulkan-drivers libgl1-mesa-dri
 cargo run
 # Or open a workspace directly:
 cargo run -- examples/workspace
@@ -39,8 +39,9 @@ env -u WAYLAND_DISPLAY cargo run -- examples/workspace
 ```
 
 On Arch Linux, install `base-devel`, `libxkbcommon`, `libxkbcommon-x11`,
-`wayland`, `libx11`, and `mesa`. The X11 fallback specifically needs the
-`libxkbcommon-x11` runtime library.
+`wayland`, `libx11`, `vulkan-icd-loader`, and `mesa` (plus your GPU's Vulkan
+driver). The X11 fallback specifically needs the `libxkbcommon-x11` runtime
+library.
 
 ## Build and run on Windows
 
@@ -505,7 +506,7 @@ Click **Import…** in the toolbar to import a local OpenAPI 3.0 or 3.1 file
 ## Nix development shell
 
 A flake is provided for a reproducible toolchain (latest stable Rust, `rust-analyzer`,
-`clippy`, `rustfmt`, plus the X11/Wayland libraries `eframe` needs):
+`clippy`, `rustfmt`, plus the Vulkan/X11/Wayland libraries `eframe` needs):
 
 ```sh
 nix develop          # or `direnv allow` if you use direnv + nix-direnv
