@@ -3,6 +3,7 @@ use crate::{
     env,
     explorer::{self, Entry},
     file_ops::{self, DirTicket, FileTicket},
+    fs_safe,
     http::HttpResponse,
     openapi::{ImportPlan, ImportSummary},
     parser,
@@ -259,10 +260,12 @@ impl Workspace {
     }
 
     pub fn open(&mut self, path: &Path) -> Result<()> {
+        fs_safe::check_root_safe(path)?;
         let root = path.canonicalize().context("Could not open workspace")?;
         if !root.is_dir() {
             bail!("Workspace must be a folder");
         }
+        fs_safe::check_root_safe(&root)?;
         let tree = explorer::scan(&root)?;
         let environments = env::discover(&root)?;
         self.save()?;
