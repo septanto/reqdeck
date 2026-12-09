@@ -6,11 +6,11 @@ use crate::{
     editor::{self, HighlightCache},
     icons,
     theme::{self, Palette},
+    variable_tooltip::LazyVariables,
 };
 use eframe::egui;
 use posterman_core::{
     editor::EditorBuffer,
-    env::Variables,
     highlight::ResponseHighlightContext,
     json_tree::contains_ascii_case_insensitive,
     parser::{self, Document, RequestBlock},
@@ -261,7 +261,7 @@ pub struct CardShowContext<'a> {
     pub raw_cache: &'a mut HighlightCache,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: u64,
-    pub variables: Option<&'a Variables>,
+    pub variables: Option<&'a LazyVariables>,
     pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
     pub responses_rev: u64,
     pub cursor_index: &'a mut usize,

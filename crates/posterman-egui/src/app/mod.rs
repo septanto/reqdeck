@@ -1,3 +1,4 @@
+mod editor_caches;
 mod modals;
 mod panels;
 mod request_session;
@@ -5,7 +6,7 @@ mod response_cache;
 
 use crate::{
     cards::{CardViewState, EditorViewMode},
-    editor::{self, HighlightCache},
+    editor::HighlightCache,
     explorer::{self as explorer_ui, ExplorerState},
     file_dialog::FileDialog,
     finder::FileFinder,
@@ -14,11 +15,12 @@ use crate::{
     theme::{self, Palette},
 };
 use anyhow::{Context, Result};
+use editor_caches::EditorCaches;
 use eframe::egui;
 use modals::{ActiveModal, PendingTrustRequest};
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
-    env, explorer, fs_safe, parser,
+    explorer, parser,
     response::{ResponseState, ResponseTab},
     script::{self, ScriptLocation, ScriptOutcome, discover},
     state::{EditorModePreference, SplitPreference, StateStore, UiPreferences},
@@ -27,32 +29,9 @@ use posterman_core::{
 use request_session::{InFlightRequest, RequestSession};
 use response_cache::{BlockKey, RequestIdentity, ResponseKey};
 use std::{
-    collections::BTreeSet,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool, mpsc},
 };
-
-struct CachedDocument {
-    path: PathBuf,
-    buffer_revision: u64,
-    doc: Arc<parser::Document>,
-    reconciled: bool,
-}
-
-struct CachedKnownVars {
-    path: PathBuf,
-    buffer_revision: u64,
-    env_revision: u64,
-    known: Option<Arc<BTreeSet<String>>>,
-    revision: u64,
-}
-
-struct CachedVariables {
-    path: PathBuf,
-    buffer_revision: u64,
-    env_revision: u64,
-    variables: Option<Arc<env::Variables>>,
-}
 
 struct RawJump {
     path: PathBuf,
@@ -76,13 +55,10 @@ pub struct PostermanApp {
     focus_editor: bool,
     pending_raw_jump: Option<RawJump>,
     session: RequestSession,
+    caches: EditorCaches,
     dark: bool,
     styled: bool,
     split: SplitDirection,
-    doc_cache: Option<CachedDocument>,
-    known_vars_cache: Option<CachedKnownVars>,
-    known_vars_seq: u64,
-    variables_cache: Option<CachedVariables>,
 }
 
 impl PostermanApp {
@@ -126,13 +102,10 @@ impl PostermanApp {
             focus_editor: false,
             pending_raw_jump: None,
             session: RequestSession::default(),
+            caches: EditorCaches::default(),
             dark: prefs.dark,
             styled: false,
             split,
-            doc_cache: None,
-            known_vars_cache: None,
-            known_vars_seq: 0,
-            variables_cache: None,
         };
         if let Some(path) = initial_workspace {
             let result = app.open_workspace(&path);
@@ -189,15 +162,8 @@ impl PostermanApp {
 
     /// Returns the paired `.http` path when the open buffer is a `.http.js` sidecar whose
     /// paired `.http` file exists inside the workspace.
-    pub(super) fn paired_http_for_open_sidecar(&self) -> Option<PathBuf> {
-        let root = self.workspace.root()?;
-        let buffer = self.workspace.buffer()?;
-        let http_path = discover::http_path_for_sidecar(buffer.path())?;
-        matches!(
-            fs_safe::resolve_regular_no_symlinks(root, &http_path),
-            Ok(Some(_))
-        )
-        .then_some(http_path)
+    pub(super) fn paired_http_for_open_sidecar(&mut self) -> Option<PathBuf> {
+        self.caches.paired_http_for_open_sidecar(&self.workspace)
     }
 
     pub(super) fn cancel_in_flight(&mut self) {
@@ -270,98 +236,12 @@ impl PostermanApp {
     }
 
     fn cached_document(&mut self) -> Option<Arc<parser::Document>> {
-        let buffer = self.workspace.buffer()?;
-        if buffer.syntax_kind() != SyntaxKind::Http {
-            return None;
-        }
-        let rev = buffer.revision();
-        if let Some(cached) = &self.doc_cache
-            && cached.buffer_revision == rev
-            && cached.path.as_path() == buffer.path()
-        {
-            return Some(Arc::clone(&cached.doc));
-        }
-        let doc = Arc::new(parser::parse_document(buffer.text()));
-        self.doc_cache = Some(CachedDocument {
-            path: buffer.path().to_path_buf(),
-            buffer_revision: rev,
-            doc: Arc::clone(&doc),
-            reconciled: false,
-        });
-        Some(doc)
+        self.caches.cached_document(&self.workspace)
     }
 
     fn ensure_reconciled_document(&mut self) -> Option<Arc<parser::Document>> {
-        let doc = self.cached_document()?;
-        if let Some(cached) = &mut self.doc_cache
-            && !cached.reconciled
-        {
-            self.state.reconcile_file(&cached.path, &doc);
-            cached.reconciled = true;
-        }
-        Some(doc)
-    }
-
-    fn cached_known_variables(&mut self) -> (Option<Arc<BTreeSet<String>>>, u64) {
-        let Some(buffer) = self.workspace.buffer() else {
-            return (None, 0);
-        };
-        let buffer_rev = buffer.revision();
-        let env_rev = self.workspace.env_names_revision();
-        if let Some(cached) = &self.known_vars_cache
-            && cached.buffer_revision == buffer_rev
-            && cached.env_revision == env_rev
-            && cached.path.as_path() == buffer.path()
-        {
-            return (cached.known.clone(), cached.revision);
-        }
-        let known =
-            editor::known_variables(buffer.text(), self.workspace.env_names()).map(Arc::new);
-        self.known_vars_seq = self.known_vars_seq.wrapping_add(1);
-        let rev = self.known_vars_seq;
-        self.known_vars_cache = Some(CachedKnownVars {
-            path: buffer.path().to_path_buf(),
-            buffer_revision: buffer_rev,
-            env_revision: env_rev,
-            known: known.clone(),
-            revision: rev,
-        });
-        (known, rev)
-    }
-
-    /// Load the layered variable values used by hover inspection. Cached per buffer
-    /// revision, environment/overlay revision, and file path so typing only re-reads
-    /// env files when a value may have changed.
-    fn cached_variables(&mut self) -> Option<Arc<env::Variables>> {
-        let root = self.workspace.root()?.to_path_buf();
-        let buffer = self
-            .workspace
-            .buffer()
-            .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)?;
-        let buffer_rev = buffer.revision();
-        let env_rev = self.workspace.env_names_revision();
-        if let Some(cached) = &self.variables_cache
-            && cached.buffer_revision == buffer_rev
-            && cached.env_revision == env_rev
-            && cached.path.as_path() == buffer.path()
-        {
-            return cached.variables.clone();
-        }
-        let variables = env::Variables::load_with_overlay(
-            &root,
-            self.workspace.selected_environment(),
-            buffer.text(),
-            self.workspace.script_vars().as_values_ref(),
-        )
-        .ok()
-        .map(Arc::new);
-        self.variables_cache = Some(CachedVariables {
-            path: buffer.path().to_path_buf(),
-            buffer_revision: buffer_rev,
-            env_revision: env_rev,
-            variables: variables.clone(),
-        });
-        variables
+        self.caches
+            .ensure_reconciled_document(&self.workspace, &mut self.state)
     }
 
     fn reconcile_active_buffer(&mut self) {
@@ -383,12 +263,7 @@ impl PostermanApp {
             {
                 self.state.on_block_renamed(&path, index, block);
             }
-            if let Some(cached) = &mut self.doc_cache
-                && !cached.reconciled
-            {
-                self.state.reconcile_file(&cached.path, &doc);
-                cached.reconciled = true;
-            }
+            self.caches.reconcile_cached_if_needed(&mut self.state);
         }
     }
 
@@ -534,9 +409,7 @@ impl PostermanApp {
         self.workspace.open(path)?;
         self.cards.clear();
         self.explorer_ui.reset();
-        self.doc_cache = None;
-        self.known_vars_cache = None;
-        self.variables_cache = None;
+        self.caches.clear();
         self.pending_raw_jump = None;
         self.session.reset_for_session_change(true);
         self.modal = None;
