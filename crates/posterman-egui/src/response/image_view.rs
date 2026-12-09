@@ -69,7 +69,9 @@ fn unpremultiply(data: &[u8]) -> Vec<u8> {
 /// Rasterize an SVG body at `scale`, returning unmultiplied RGBA pixels.
 fn rasterize_svg(body: &[u8], scale: f32) -> Result<(Vec<u8>, u32, u32), String> {
     let options = resvg::usvg::Options::default();
-    let resolvers = resvg::usvg::Resolvers::default();
+    let mut resolvers = resvg::usvg::Resolvers::default();
+    // Never read local files or network/UNC paths referenced by untrusted HTTP SVG responses.
+    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
     let tree = resvg::usvg::Tree::from_data(body, &options, &resolvers)
         .map_err(|error| format!("Could not parse SVG: {error}"))?;
     let size = tree.size();
@@ -317,5 +319,28 @@ mod tests {
             decode_image(&ctx, ImageFormat::Png, b"nope", "test-image"),
             ImageState::Failed(_)
         ));
+    }
+
+    #[test]
+    fn svg_rasterization_does_not_load_local_image_hrefs() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let local_svg = dir.path().join("secret.svg");
+        std::fs::write(
+            &local_svg,
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><rect width="10" height="10" fill="#ff0000"/></svg>"##,
+        )
+        .expect("write local svg");
+
+        let href = local_svg.to_string_lossy();
+        let outer = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="{href}" width="10" height="10"/></svg>"##
+        );
+        let (pixels, width, height) = rasterize_svg(outer.as_bytes(), 1.0).expect("rasterize svg");
+        assert_eq!((width, height), (10, 10));
+        // If `resolve_string` had loaded `secret.svg`, the pixels would be opaque red.
+        assert!(
+            pixels.iter().all(|&byte| byte == 0),
+            "SVG <image href> must not read local files from disk"
+        );
     }
 }
