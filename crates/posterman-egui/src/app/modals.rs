@@ -35,75 +35,28 @@ impl PostermanApp {
             FileOperation::Rename(ticket) => {
                 self.cards.on_file_renamed(&ticket.path, dest);
                 self.state.on_file_renamed(&ticket.path, dest);
-                self.panel_cache.rename_file(&ticket.path, dest);
-                self.retarget_response_path(&ticket.path, dest);
-                if let Some((sending_path, _)) = &mut self.sending_block
-                    && *sending_path == ticket.path
-                {
-                    *sending_path = dest.to_path_buf();
-                }
-                if let Some(worker) = &mut self.http_worker
-                    && worker.file_path == ticket.path
-                {
-                    worker.file_path = dest.to_path_buf();
-                }
+                self.session.on_file_renamed(&ticket.path, dest);
                 if let Some(jump) = &mut self.pending_raw_jump
                     && jump.path == ticket.path
                 {
                     jump.path = dest.to_path_buf();
-                }
-                if let Some(entry) = self.last_http_block.remove(&ticket.path) {
-                    self.last_http_block.insert(dest.to_path_buf(), entry);
                 }
             }
             FileOperation::RenameDir(ticket) => {
                 self.cards.on_dir_renamed(&ticket.path, dest);
                 self.state.on_dir_renamed(&ticket.path, dest);
                 self.explorer_ui.on_dir_renamed(&ticket.path, dest);
-                self.panel_cache.rename_dir(&ticket.path, dest);
-                self.retarget_response_dir(&ticket.path, dest);
-                if let Some((sending_path, _)) = &mut self.sending_block
-                    && let Ok(rest) = sending_path.strip_prefix(&ticket.path)
-                {
-                    *sending_path = dest.join(rest);
-                }
-                if let Some(worker) = &mut self.http_worker
-                    && let Ok(rest) = worker.file_path.strip_prefix(&ticket.path)
-                {
-                    worker.file_path = dest.join(rest);
-                }
+                self.session.on_dir_renamed(&ticket.path, dest);
                 if let Some(jump) = &mut self.pending_raw_jump
                     && let Ok(rest) = jump.path.strip_prefix(&ticket.path)
                 {
                     jump.path = dest.join(rest);
                 }
-                let old_keys: Vec<PathBuf> = self
-                    .last_http_block
-                    .keys()
-                    .filter(|p| p.starts_with(&ticket.path))
-                    .cloned()
-                    .collect();
-                for old_path in old_keys {
-                    if let Some(entry) = self.last_http_block.remove(&old_path)
-                        && let Ok(rest) = old_path.strip_prefix(&ticket.path)
-                    {
-                        self.last_http_block.insert(dest.join(rest), entry);
-                    }
-                }
             }
             FileOperation::Delete(ticket) => {
                 self.cards.on_file_deleted(&ticket.path);
                 self.state.on_file_deleted(&ticket.path);
-                self.panel_cache.remove_file(&ticket.path);
-                self.forget_response_path(&ticket.path, false);
-                self.last_http_block.remove(&ticket.path);
-                if self
-                    .sending_block
-                    .as_ref()
-                    .is_some_and(|(path, _)| *path == ticket.path)
-                {
-                    self.sending_block = None;
-                }
+                self.session.on_file_deleted(&ticket.path);
                 if self
                     .pending_raw_jump
                     .as_ref()
@@ -116,17 +69,7 @@ impl PostermanApp {
                 self.cards.on_dir_deleted(&ticket.path);
                 self.state.on_dir_deleted(&ticket.path);
                 self.explorer_ui.on_dir_deleted(&ticket.path);
-                self.panel_cache.remove_dir(&ticket.path);
-                self.forget_response_path(&ticket.path, true);
-                self.last_http_block
-                    .retain(|path, _| !path.starts_with(&ticket.path));
-                if self
-                    .sending_block
-                    .as_ref()
-                    .is_some_and(|(path, _)| path.starts_with(&ticket.path))
-                {
-                    self.sending_block = None;
-                }
+                self.session.on_dir_deleted(&ticket.path);
                 if self
                     .pending_raw_jump
                     .as_ref()
@@ -171,6 +114,7 @@ impl PostermanApp {
                             .is_some_and(|buffer| buffer.path.starts_with(&ticket.path)),
                         _ => false,
                     };
+                    let session_gen_before = self.workspace.session_generation();
                     let (result, message) = match &dialog.operation {
                         FileOperation::Create => {
                             (self.workspace.create_file(&path), "File created")
@@ -194,6 +138,9 @@ impl PostermanApp {
                     match result {
                         Ok(warning) => {
                             self.sync_file_operation_state(&dialog.operation, &path);
+                            if self.workspace.session_generation() != session_gen_before {
+                                self.session.reset_for_session_change(false);
+                            }
                             self.flush_state();
                             if renaming_active
                                 && let Some(old_id) = old_id
@@ -222,8 +169,12 @@ impl PostermanApp {
             ActiveModal::Import(mut dialog) => match dialog.show(ctx, &self.workspace) {
                 Some(ImportAction::Import(plan)) => {
                     let target_folder = dialog.target_folder.trim().to_owned();
+                    let session_gen_before = self.workspace.session_generation();
                     match self.workspace.import_openapi(&plan) {
                         Ok(summary) => {
+                            if self.workspace.session_generation() != session_gen_before {
+                                self.session.reset_for_session_change(false);
+                            }
                             let ep_noun = if summary.endpoint_count == 1 {
                                 "endpoint"
                             } else {

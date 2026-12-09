@@ -9,6 +9,7 @@ use egui_kittest::kittest::Queryable;
 use posterman_core::test_support::TestServer;
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 fn write_file(root: &Path, relative: &str, text: &str) {
@@ -87,7 +88,7 @@ fn wait_for_import_load(h: &mut Harness<'_, PostermanApp>) {
 
 fn wait_for_response(h: &mut Harness<'_, PostermanApp>) {
     for _ in 0..600 {
-        if h.state().http_worker.is_none() {
+        if h.state().session.http_worker.is_none() {
             h.run_steps(2);
             return;
         }
@@ -205,8 +206,12 @@ fn unresolved_placeholders_are_never_sent() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(4);
     let state = h.state();
-    assert!(state.http_worker.is_none(), "must not spawn a worker");
+    assert!(
+        state.session.http_worker.is_none(),
+        "must not spawn a worker"
+    );
     let error_message = state
+        .session
         .response
         .error
         .as_deref()
@@ -1164,7 +1169,13 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
     click(&mut h, "bad.http");
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(4);
-    let err_text = h.state().response.error.clone().expect("response error");
+    let err_text = h
+        .state()
+        .session
+        .response
+        .error
+        .clone()
+        .expect("response error");
     let header_rect = h.get_by_label("RESPONSE").rect();
     let err_rect = h
         .get_all_by_label(&err_text)
@@ -1206,7 +1217,10 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
 
         click(&mut h, "Headers");
         let headers_tab_rect = h.get_by_label("Headers").rect();
-        let url_label = format!("URL: {}", h.state().response.response.as_ref().unwrap().url);
+        let url_label = format!(
+            "URL: {}",
+            h.state().session.response.response.as_ref().unwrap().url
+        );
         let url_rect = h.get_by_label(&url_label).rect();
         assert!(
             url_rect.min.x >= header_rect.min.x + 12.0,
@@ -1818,8 +1832,8 @@ fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
     // Escape clears and closes the response filter bar.
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(!h.state().response.body_filter_open);
-    assert!(h.state().response.body_filter_query.is_empty());
+    assert!(!h.state().session.response.body_filter_open);
+    assert!(h.state().session.response.body_filter_query.is_empty());
 
     // Expand JSON unfolds everything back.
     click(&mut h, "Expand JSON");
@@ -1828,13 +1842,13 @@ fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
 
     // Toggling Raw body switches to the exact received text and hides fold controls.
     click(&mut h, "Raw body");
-    assert!(h.state().response.raw);
+    assert!(h.state().session.response.raw);
     assert!(h.query_by_label(payload).is_some());
     assert!(h.query_by_label("Collapse JSON").is_none());
 
     // Switching back restores foldable JSON.
     click(&mut h, "Raw body");
-    assert!(!h.state().response.raw);
+    assert!(!h.state().session.response.raw);
     assert!(h.query_by_label("\"user\": {").is_some());
 
     // Headers tab renders the polished table and supports Explorer-style filtering.
@@ -1869,7 +1883,7 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     let _ = server.received();
 
     let row_label = format!("\"token\": \"{long_token}\"");
-    assert!(!h.state().response.word_wrap);
+    assert!(!h.state().session.response.word_wrap);
     let unwrapped_rect = h.get_by_label(&row_label).rect();
     assert!(
         unwrapped_rect.height() <= 22.0,
@@ -1878,7 +1892,7 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
 
     // Enable Word wrap: long JSON string wraps onto multiple lines inside the panel width.
     click(&mut h, "Word wrap");
-    assert!(h.state().response.word_wrap);
+    assert!(h.state().session.response.word_wrap);
     let wrapped_rect = h.get_by_label(&row_label).rect();
     assert!(
         wrapped_rect.height() > unwrapped_rect.height() * 2.0,
@@ -1900,7 +1914,7 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     // Disabling Word wrap restores single-line JSON rows.
     click(&mut h, "Raw body");
     click(&mut h, "Word wrap");
-    assert!(!h.state().response.word_wrap);
+    assert!(!h.state().session.response.word_wrap);
     let restored_rect = h.get_by_label(&row_label).rect();
     assert!(
         restored_rect.height() <= 22.0,
@@ -2261,28 +2275,28 @@ fn pre_send_error_preserves_same_request_response_and_rerun_keeps_tab_and_raw() 
     let _ = server1.received();
 
     click(&mut h, "Raw body");
-    assert!(h.state().response.raw);
+    assert!(h.state().session.response.raw);
     click(&mut h, "Headers");
     assert_eq!(
-        h.state().response.tab,
+        h.state().session.response.tab,
         posterman_core::response::ResponseTab::Headers
     );
 
     // Moving to another request shows that request's own (still empty) panel.
     click(&mut h, "Bad");
-    assert!(h.state().response.response.is_none());
-    assert!(h.state().response.error.is_none());
+    assert!(h.state().session.response.response.is_none());
+    assert!(h.state().session.response.error.is_none());
 
     // A local pre-send error is shown for the request it belongs to.
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(4);
-    assert!(h.state().response.response.is_none());
-    assert!(h.state().response.error.is_some());
+    assert!(h.state().session.response.response.is_none());
+    assert!(h.state().session.response.error.is_some());
 
     // Returning to Ok1 restores its response; view preferences reset with the swap.
     click(&mut h, "Ok1");
-    assert!(h.state().response.response.is_some());
-    assert!(h.state().response.error.is_none());
+    assert!(h.state().session.response.response.is_some());
+    assert!(h.state().session.response.error.is_none());
 
     click(&mut h, "Raw body");
     click(&mut h, "Headers");
@@ -2292,19 +2306,19 @@ fn pre_send_error_preserves_same_request_response_and_rerun_keeps_tab_and_raw() 
     h.run_steps(2);
     wait_for_response(&mut h);
     assert_eq!(
-        h.state().response.tab,
+        h.state().session.response.tab,
         posterman_core::response::ResponseTab::Headers
     );
-    assert!(h.state().response.raw);
+    assert!(h.state().session.response.raw);
 
     // Ok2 has never been sent, so it starts empty and receives its own response.
     click(&mut h, "Ok2");
-    assert!(h.state().response.response.is_none());
+    assert!(h.state().session.response.response.is_none());
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server2.received();
-    assert!(h.state().response.response.is_some());
+    assert!(h.state().session.response.response.is_some());
 }
 
 #[test]
@@ -2332,37 +2346,53 @@ fn response_panel_restores_each_request_response_and_starts_empty_after_restart(
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server_a.received();
-    let response_a = h.state().response.response.as_ref().unwrap().url.clone();
+    let response_a = h
+        .state()
+        .session
+        .response
+        .response
+        .as_ref()
+        .unwrap()
+        .url
+        .clone();
     assert!(response_a.ends_with("/a"));
 
     // Navigate to request B: the panel follows the active request and starts empty.
     click(&mut h, "B");
-    assert!(h.state().response.response.is_none());
+    assert!(h.state().session.response.response.is_none());
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server_b.received();
-    let response_b = h.state().response.response.as_ref().unwrap().url.clone();
+    let response_b = h
+        .state()
+        .session
+        .response
+        .response
+        .as_ref()
+        .unwrap()
+        .url
+        .clone();
     assert!(response_b.ends_with("/b"));
 
     // Back to request A: its own response is still there.
     click(&mut h, "A");
     assert_eq!(
-        h.state().response.response.as_ref().unwrap().url,
+        h.state().session.response.response.as_ref().unwrap().url,
         response_a
     );
 
     // Switching files caches too: other.http has no response yet, api.http keeps its own.
     click(&mut h, "other.http");
-    assert!(h.state().response.response.is_none());
+    assert!(h.state().session.response.response.is_none());
     click(&mut h, "api.http");
     assert_eq!(
-        h.state().response.response.as_ref().unwrap().url,
+        h.state().session.response.response.as_ref().unwrap().url,
         response_a
     );
     click(&mut h, "B");
     assert_eq!(
-        h.state().response.response.as_ref().unwrap().url,
+        h.state().session.response.response.as_ref().unwrap().url,
         response_b
     );
 
@@ -2371,7 +2401,7 @@ fn response_panel_restores_each_request_response_and_starts_empty_after_restart(
     let mut h = harness(dir.path());
     click(&mut h, "api.http");
     click(&mut h, "A");
-    assert!(h.state().response.response.is_none());
+    assert!(h.state().session.response.response.is_none());
 }
 
 #[test]
@@ -2395,18 +2425,18 @@ fn response_of_a_request_left_mid_flight_is_kept_for_when_you_come_back() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     assert!(
-        h.state().http_worker.is_some(),
+        h.state().session.http_worker.is_some(),
         "request should be in flight"
     );
 
     // Navigate to another request while the slow one is still pending.
     click(&mut h, "Other");
-    assert!(h.state().response.response.is_none());
+    assert!(h.state().session.response.response.is_none());
 
     wait_for_response(&mut h);
     server.join().unwrap();
     assert!(
-        h.state().response.response.is_none(),
+        h.state().session.response.response.is_none(),
         "the finished response belongs to the request the user left"
     );
 
@@ -2414,6 +2444,7 @@ fn response_of_a_request_left_mid_flight_is_kept_for_when_you_come_back() {
     click(&mut h, "Slow");
     let response = h
         .state()
+        .session
         .response
         .response
         .as_ref()
@@ -2442,26 +2473,27 @@ fn revisiting_an_in_flight_request_keeps_other_cached_responses() {
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = fast.received();
-    assert!(h.state().response.response.is_some());
+    assert!(h.state().session.response.response.is_some());
 
     // Moving to A caches B's response; then start the slow request.
     click(&mut h, "A");
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     assert!(
-        h.state().http_worker.is_some(),
+        h.state().session.http_worker.is_some(),
         "request should be in flight"
     );
 
     // Visit B (which lifts its cached response into the panel) while A is pending,
     // then come back to A: B's response must still be cached afterwards.
     click(&mut h, "B");
-    assert!(h.state().response.response.is_some());
+    assert!(h.state().session.response.response.is_some());
     click(&mut h, "A");
-    assert!(h.state().response.pending);
+    assert!(h.state().session.response.pending);
     click(&mut h, "B");
     let response = h
         .state()
+        .session
         .response
         .response
         .as_ref()
@@ -2486,7 +2518,7 @@ fn environment_switch_during_an_in_flight_request_leaves_the_panel_idle() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     assert!(
-        h.state().http_worker.is_some(),
+        h.state().session.http_worker.is_some(),
         "request should be in flight"
     );
 
@@ -2497,9 +2529,12 @@ fn environment_switch_during_an_in_flight_request_leaves_the_panel_idle() {
     wait_for_response(&mut h);
     server.join().unwrap();
     h.run_steps(3);
-    assert!(!h.state().response.pending, "panel must not stay pending");
-    assert!(h.state().response.response.is_none());
-    assert!(h.state().response.error.is_none());
+    assert!(
+        !h.state().session.response.pending,
+        "panel must not stay pending"
+    );
+    assert!(h.state().session.response.response.is_none());
+    assert!(h.state().session.response.error.is_none());
 }
 
 #[test]
@@ -2520,7 +2555,7 @@ fn sending_a_card_keeps_the_previous_cards_response() {
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server_a.received();
-    assert!(h.state().response.response.is_some());
+    assert!(h.state().session.response.response.is_some());
 
     // Send B from its own card button while A's response is displayed. The card buttons
     // follow the toolbar Send, so the last one belongs to B.
@@ -2536,6 +2571,7 @@ fn sending_a_card_keeps_the_previous_cards_response() {
     click(&mut h, "A");
     let response = h
         .state()
+        .session
         .response
         .response
         .as_ref()
@@ -2560,7 +2596,7 @@ fn pre_send_error_is_shown_on_the_request_it_belongs_to() {
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server.received();
-    assert!(h.state().response.response.is_some());
+    assert!(h.state().session.response.response.is_some());
 
     // Sending the still-collapsed broken card from its inline button must report the
     // error for that card, not attach it to A's displayed response.
@@ -2568,13 +2604,13 @@ fn pre_send_error_is_shown_on_the_request_it_belongs_to() {
     send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
     send_buttons[2].click();
     h.run_steps(4);
-    assert!(h.state().response.response.is_none());
-    assert!(h.state().response.error.is_some());
+    assert!(h.state().session.response.response.is_none());
+    assert!(h.state().session.response.error.is_some());
 
     // A's response is cached and error-free when returning to it.
     click(&mut h, "A");
-    assert!(h.state().response.error.is_none());
-    assert!(h.state().response.response.is_some());
+    assert!(h.state().session.response.error.is_none());
+    assert!(h.state().session.response.response.is_some());
 }
 
 #[test]
@@ -2592,12 +2628,12 @@ fn response_panel_cache_is_cleared_when_the_environment_changes() {
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server.received();
-    assert!(h.state().response.response.is_some());
+    assert!(h.state().session.response.response.is_some());
 
     click(&mut h, "Environment");
     click(&mut h, "dev");
     assert!(
-        h.state().response.response.is_none(),
+        h.state().session.response.response.is_none(),
         "switching environment must drop cached panel responses"
     );
 }
@@ -2618,13 +2654,13 @@ fn response_body_and_headers_filters_are_independent() {
     click(&mut h, "Filter response");
     h.event(egui::Event::Text("egui".into()));
     h.run_steps(3);
-    assert_eq!(h.state().response.body_filter_query, "egui");
+    assert_eq!(h.state().session.response.body_filter_query, "egui");
     assert!(h.query_by_label("\"tag\": \"egui\"").is_some());
     assert!(h.query_by_label("\"user\": \"Ada\",").is_none());
 
     // Switch to Headers tab: Body filter must NOT apply to headers!
     click(&mut h, "Headers");
-    assert!(h.state().response.headers_filter_query.is_empty());
+    assert!(h.state().session.response.headers_filter_query.is_empty());
     assert!(h.query_by_label("content-type").is_some());
     assert!(h.query_by_label("x-test").is_some());
 
@@ -2632,13 +2668,13 @@ fn response_body_and_headers_filters_are_independent() {
     click(&mut h, "Filter response");
     h.event(egui::Event::Text("x-test".into()));
     h.run_steps(3);
-    assert_eq!(h.state().response.headers_filter_query, "x-test");
+    assert_eq!(h.state().session.response.headers_filter_query, "x-test");
     assert!(h.query_by_label("x-test").is_some());
     assert!(h.query_by_label("content-type").is_none());
 
     // Switch back to Body: Body's "egui" filter is still active.
     click(&mut h, "Body");
-    assert_eq!(h.state().response.body_filter_query, "egui");
+    assert_eq!(h.state().session.response.body_filter_query, "egui");
     assert!(h.query_by_label("\"tag\": \"egui\"").is_some());
     assert!(h.query_by_label("\"user\": \"Ada\",").is_none());
 }
@@ -2799,7 +2835,7 @@ fn response_pretty_mode_allows_selecting_and_copying_text() {
 
     // Dragging across `"user": {` must select text without collapsing the object.
     assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
-    assert!(h.state().response.json_selection.has_selection());
+    assert!(h.state().session.response.json_selection.has_selection());
 
     // Pressing Copy copies the selected text.
     h.input_mut().events.push(egui::Event::Copy);
@@ -2825,7 +2861,7 @@ fn response_pretty_mode_allows_selecting_and_copying_text() {
     // Escape clears the selection.
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
-    assert!(!h.state().response.json_selection.has_selection());
+    assert!(!h.state().session.response.json_selection.has_selection());
 }
 
 #[test]
@@ -2858,7 +2894,10 @@ fn script_trust_dialog_cancel_preserves_response_and_send_without_scripts_works(
         h.query_by_label("Trust scripts in this workspace?")
             .is_none()
     );
-    assert_eq!(h.state().response.response.as_ref().unwrap().status, 200);
+    assert_eq!(
+        h.state().session.response.response.as_ref().unwrap().status,
+        200
+    );
 
     // 2. Sending scripted.http shows trust modal with sidecar name & View script.
     click(&mut h, "scripted.http");
@@ -2877,7 +2916,10 @@ fn script_trust_dialog_cancel_preserves_response_and_send_without_scripts_works(
     wait_for_response(&mut h);
     let received = server2.received();
     assert_eq!(received.header("x-from-script"), None);
-    assert_eq!(h.state().response.response.as_ref().unwrap().status, 200);
+    assert_eq!(
+        h.state().session.response.response.as_ref().unwrap().status,
+        200
+    );
 
     // 3. Re-sending prompts again (still untrusted); Cancel preserves the existing response!
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
@@ -2892,7 +2934,7 @@ fn script_trust_dialog_cancel_preserves_response_and_send_without_scripts_works(
             .is_none()
     );
     assert_eq!(
-        h.state().response.response.as_ref().unwrap().status,
+        h.state().session.response.response.as_ref().unwrap().status,
         200,
         "Cancel must preserve the previous response"
     );
@@ -2915,7 +2957,10 @@ fn script_trust_dialog_cancel_preserves_response_and_send_without_scripts_works(
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server3.received();
-    assert_eq!(h.state().response.response.as_ref().unwrap().status, 200);
+    assert_eq!(
+        h.state().session.response.response.as_ref().unwrap().status,
+        200
+    );
 }
 
 #[test]
@@ -3004,8 +3049,8 @@ fn cancel_button_cancels_in_flight_script_and_allows_immediate_resend() {
     click(&mut h, "slow.http");
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(3);
-    assert!(h.state().http_worker.is_some());
-    let cancel_flag = Arc::clone(&h.state().http_worker.as_ref().unwrap().cancel);
+    assert!(h.state().session.http_worker.is_some());
+    let cancel_flag = Arc::clone(&h.state().session.http_worker.as_ref().unwrap().cancel);
 
     // Click Cancel (response pane or status bar) -> sets flag and clears worker immediately!
     let cancel_node = h
@@ -3015,7 +3060,7 @@ fn cancel_button_cancels_in_flight_script_and_allows_immediate_resend() {
     cancel_node.click();
     h.run_steps(3);
     assert!(cancel_flag.load(Ordering::Relaxed));
-    assert!(h.state().http_worker.is_none());
+    assert!(h.state().session.http_worker.is_none());
 
     // Immediately sending another request works right away.
     click(&mut h, "fast.http");
@@ -3023,7 +3068,10 @@ fn cancel_button_cancels_in_flight_script_and_allows_immediate_resend() {
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server.received();
-    assert_eq!(h.state().response.response.as_ref().unwrap().status, 200);
+    assert_eq!(
+        h.state().session.response.response.as_ref().unwrap().status,
+        200
+    );
 }
 
 #[test]
@@ -3068,7 +3116,7 @@ fn env_switch_mid_flight_prevents_script_overlay_from_leaking() {
     click(&mut h, "login.http");
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(3);
-    assert!(h.state().http_worker.is_some());
+    assert!(h.state().session.http_worker.is_some());
 
     // Switch environment while the request is in flight!
     click(&mut h, "Environment");
@@ -3109,7 +3157,7 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
-    assert_eq!(h.state().response.tab, ResponseTab::Scripts);
+    assert_eq!(h.state().session.response.tab, ResponseTab::Scripts);
     assert!(h.query_by_label("users.http.js:3").is_some());
 
     // 2. Click `users.http.js:3` -> opens sidecar at line 3 AND keeps Scripts report visible!
@@ -3118,8 +3166,8 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
         h.state().workspace.buffer().unwrap().path,
         Path::new("users.http.js")
     );
-    assert_eq!(h.state().response.tab, ResponseTab::Scripts);
-    assert!(h.state().response.script_report.is_some());
+    assert_eq!(h.state().session.response.tab, ResponseTab::Scripts);
+    assert!(h.state().session.response.script_report.is_some());
     assert!(h.query_by_label("← users.http").is_some());
 
     // 3. Fix the script right inside the open `.http.js` buffer and press Ctrl+Enter directly!
@@ -3136,7 +3184,10 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
 
     // Autosaved sidecar ran, response succeeded (cached as @getUser), and Session (3) shows
     // the 2 script vars + 1 cached response!
-    assert_eq!(h.state().response.response.as_ref().unwrap().status, 200);
+    assert_eq!(
+        h.state().session.response.response.as_ref().unwrap().status,
+        200
+    );
     assert_eq!(
         h.state().workspace.script_vars().get("token"),
         Some("sec_1234")
@@ -3354,7 +3405,7 @@ fn response_panel_renders_xml_with_highlighting_folding_and_raw_toggle() {
 
     // The raw toggle shows the exact received text without fold controls.
     click(&mut h, "Raw body");
-    assert!(h.state().response.raw);
+    assert!(h.state().session.response.raw);
     assert!(h.query_by_label(payload).is_some());
     assert!(h.query_by_label("Collapse markup").is_none());
     click(&mut h, "Raw body");
@@ -3390,7 +3441,7 @@ fn response_panel_renders_csv_as_a_table_with_headers_and_raw_toggle() {
 
     // The raw toggle shows the exact received CSV text, one label per line.
     click(&mut h, "Raw body");
-    assert!(h.state().response.raw);
+    assert!(h.state().session.response.raw);
     assert!(h.query_by_label("id,name,note").is_some());
     assert!(h.query_by_label("1,Ada,\"says \"\"hi\"\"\"").is_some());
     click(&mut h, "Raw body");
@@ -3480,7 +3531,7 @@ fn response_panel_previews_png_and_svg_images_and_falls_back_to_hex() {
 
     // Raw view shows the hex preview of the binary body.
     click(&mut h, "Raw body");
-    assert!(h.state().response.raw);
+    assert!(h.state().session.response.raw);
     assert!(
         h.query_by_label("Binary/non-UTF-8 body · hex preview (first 4096 bytes)")
             .is_some()
@@ -3653,6 +3704,7 @@ fn sse_word_wrap_recomputes_event_heights_and_yaml_response_refs_chain_end_to_en
     let _ = sse_server.received();
     let unwrapped_total = h
         .state()
+        .session
         .response
         .events_heights
         .as_ref()
@@ -3662,6 +3714,7 @@ fn sse_word_wrap_recomputes_event_heights_and_yaml_response_refs_chain_end_to_en
     h.run_steps(2);
     let wrapped_total = h
         .state()
+        .session
         .response
         .events_heights
         .as_ref()
@@ -3725,4 +3778,69 @@ fn multiline_xml_tags_fold_aligned_lines_and_multiline_csv_cells_stay_single_lin
     let _ = csv_server.received();
     assert!(h.query_by_label("first⏎second").is_some());
     assert!(h.query_by_label("plain").is_some());
+}
+
+#[test]
+fn switching_environment_cancels_in_flight_worker_and_allows_immediate_resend() {
+    let (slow_url, slow_thread) = slow_server(Duration::from_millis(600), "text/plain", "slow");
+    let fast_server = TestServer::start(200, "text/plain", "fast-prod").unwrap();
+    let dir = workspace(&[
+        ("api.http", "### Call\nGET {{base}}/ping\n"),
+        ("env/dev.env", &format!("base={slow_url}\n")),
+        ("env/prod.env", &format!("base={}\n", fast_server.url)),
+    ]);
+    let mut h = harness(dir.path());
+
+    click(&mut h, "Environment");
+    click(&mut h, "dev");
+    click(&mut h, "api.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.state().session.http_worker.is_some());
+    let cancel_flag = Arc::clone(&h.state().session.http_worker.as_ref().unwrap().cancel);
+
+    // Switching environment cancels & detaches the in-flight worker immediately.
+    click(&mut h, "Environment");
+    click(&mut h, "prod");
+    assert!(cancel_flag.load(Ordering::Relaxed));
+    assert!(h.state().session.http_worker.is_none());
+    assert!(h.state().session.sending_block.is_none());
+
+    // Sending on the new environment succeeds right away without waiting for the slow server.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = fast_server.received();
+    assert_eq!(h.state().session.response.body_text, "fast-prod");
+    slow_thread.join().unwrap();
+}
+
+#[test]
+fn deleting_selected_env_file_resets_response_panel_cache() {
+    let server = TestServer::start(200, "text/plain", "dev-body").unwrap();
+    let dir = workspace(&[
+        ("api.http", "### Call\nGET {{base}}/ping\n"),
+        ("env/dev.env", &format!("base={}\n", server.url)),
+    ]);
+    let mut h = harness(dir.path());
+
+    click(&mut h, "Environment");
+    click(&mut h, "dev");
+    click(&mut h, "api.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+    assert_eq!(h.state().session.response.body_text, "dev-body");
+
+    // Delete `env/dev.env` via explorer context menu -> clears selected_environment and resets panel.
+    h.get_by_label("dev.env").click_secondary();
+    h.run_steps(2);
+    click(&mut h, "Delete…");
+    click(&mut h, "Delete permanently");
+    h.run_steps(3);
+
+    assert!(h.state().workspace.selected_environment().is_none());
+    assert!(h.state().session.response.response.is_none());
+    assert!(h.state().session.response.body_text.is_empty());
 }
