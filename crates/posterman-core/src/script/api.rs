@@ -270,12 +270,21 @@ impl HostState {
         self.refresh_secret_mask();
     }
 
+    fn mask(&self, text: &str) -> String {
+        mask_secrets(text, &self.secret_mask_cache)
+    }
+
+    fn mask_error(&self, mut err: ScriptError) -> ScriptError {
+        err.message = self.mask(&err.message);
+        err
+    }
+
     fn push_log(&mut self, level: LogLevel, raw_message: &str) {
         if self.report.logs.len() >= MAX_LOG_ENTRIES {
             self.report.logs_truncated = true;
             return;
         }
-        let masked = mask_secrets(raw_message, &self.secret_mask_cache);
+        let masked = self.mask(raw_message);
         if self.log_bytes.saturating_add(masked.len()) > MAX_LOG_BYTES {
             self.report.logs_truncated = true;
             return;
@@ -290,22 +299,6 @@ impl HostState {
     fn var_get(&mut self, name: &str) -> Result<Option<String>> {
         if !env::is_valid_name(name) {
             bail!("Invalid variable name: {name}");
-        }
-        // Precedence: file @var -> script overlay (literal) -> env/*.env -> .env.local -> process.
-        if let Some(resolved) = self.variables.get(name)
-            && resolved.layer == VarLayer::File
-        {
-            return self.expand_from_variables(name);
-        }
-        if let Some(value) = self.active_overlay().get(name) {
-            return Ok(Some(value.to_owned()));
-        }
-        // If a script overlay entry existed at send start and was later unset in this send,
-        // do not return the stale VarLayer::Script value from `self.variables`.
-        if let Some(resolved) = self.variables.get(name)
-            && resolved.layer == VarLayer::Script
-        {
-            return Ok(None);
         }
         self.expand_from_variables(name)
     }
@@ -374,11 +367,10 @@ impl HostState {
             .stack
             .as_deref()
             .and_then(|stack| js::parse_stack_location(stack, Some(&self.script_filename)));
-        let error = parsed
-            .error
-            .map(|msg| mask_secrets(&msg, &self.secret_mask_cache));
+        let name = self.mask(&parsed.name);
+        let error = parsed.error.map(|msg| self.mask(&msg));
         self.report.tests.push(TestResult {
-            name: parsed.name,
+            name,
             passed: parsed.passed,
             error,
             location,
@@ -500,6 +492,7 @@ fn execute_with_script(
             js::eval_with_filename::<()>(&ctx, &plan.source, &script_filename, &interrupt)
         {
             let mut state = host_state.borrow_mut();
+            let err = state.mask_error(err);
             state.report.hooks.push(HookExecution {
                 phase: HookPhase::Load,
                 elapsed: load_started.elapsed(),
@@ -526,6 +519,7 @@ fn execute_with_script(
         }
 
         // 2. Inspect registered hooks and emit diagnostics.
+        interrupt.reset_deadline(plan.limits.timeout);
         let request_id_json =
             serde_json::to_string(&request_id).unwrap_or_else(|_| "null".to_owned());
         let inspect: InspectPayload = match call_bridge_json(
@@ -539,6 +533,7 @@ fn execute_with_script(
             Ok(parsed) => parsed,
             Err(err) => {
                 let mut state = host_state.borrow_mut();
+                let err = state.mask_error(err);
                 state.report.hooks.push(HookExecution {
                     phase: HookPhase::Load,
                     elapsed: std::time::Duration::ZERO,
@@ -568,6 +563,7 @@ fn execute_with_script(
         }
 
         // 3. Initialize `req` and `ctx` from JSON snapshots.
+        interrupt.reset_deadline(plan.limits.timeout);
         let ctx_json = serde_json::to_string(&CtxPayload {
             file: fs_safe::format_posix_path(&file_path),
             request_id: request_id.as_deref(),
@@ -592,6 +588,7 @@ fn execute_with_script(
             &interrupt,
         ) {
             let mut state = host_state.borrow_mut();
+            let err = state.mask_error(err);
             state.report.hooks.push(HookExecution {
                 phase: HookPhase::Load,
                 elapsed: std::time::Duration::ZERO,
@@ -660,6 +657,8 @@ fn execute_with_script(
                 }
                 Err(err) => {
                     let mut state = host_state.borrow_mut();
+                    // Mask before rollback so secrets staged during the failing hook are masked too.
+                    let err = state.mask_error(err);
                     state.rollback_hook();
                     if err.kind == ScriptErrorKind::Aborted {
                         state.report.aborted = Some(err.message.clone());
@@ -692,6 +691,7 @@ fn execute_with_script(
         }
 
         // 5. Read final mutated request back as JSON and execute HTTP.
+        interrupt.reset_deadline(plan.limits.timeout);
         let final_payload: RequestPayload = match call_bridge_json(
             &ctx,
             &bridge,
@@ -703,6 +703,12 @@ fn execute_with_script(
             Ok(parsed) => parsed,
             Err(err) => {
                 let mut state = host_state.borrow_mut();
+                let err = state.mask_error(err);
+                state.report.hooks.push(HookExecution {
+                    phase: HookPhase::RequestBefore,
+                    elapsed: std::time::Duration::ZERO,
+                    error: Some(err.clone()),
+                });
                 return ScriptOutcome {
                     response: Err(anyhow!("{err}")),
                     report: Some(std::mem::take(&mut state.report)),
@@ -764,6 +770,7 @@ fn execute_with_script(
             }
         };
 
+        interrupt.reset_deadline(plan.limits.timeout);
         if let Err(err) = call_bridge_void(
             &ctx,
             &bridge,
@@ -773,6 +780,7 @@ fn execute_with_script(
             &interrupt,
         ) {
             let mut state = host_state.borrow_mut();
+            let err = state.mask_error(err);
             state.report.hooks.push(HookExecution {
                 phase: HookPhase::RequestAfter,
                 elapsed: std::time::Duration::ZERO,
@@ -824,6 +832,7 @@ fn execute_with_script(
                 Err(err) => {
                     // An `after` error is recorded in `HookReport` and never hides `http_result`.
                     let mut state = host_state.borrow_mut();
+                    let err = state.mask_error(err);
                     state.rollback_hook();
                     state.report.hooks.push(HookExecution {
                         phase,
@@ -2172,5 +2181,220 @@ posterman.script({
         let decoded = decode_script_body(&bytes);
         assert_eq!(decoded.len(), MAX_SCRIPT_BODY_BYTES - 1);
         assert!(!decoded.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn slow_http_exceeding_script_timeout_does_not_timeout_set_response_or_after() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                // Exceed the 50 ms script hook timeout during HTTP I/O.
+                std::thread::sleep(Duration::from_millis(120));
+                let mut resp =
+                    String::from("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n");
+                for i in 0..40 {
+                    resp.push_str(&format!("X-H-{i}: value-{i}\r\n"));
+                }
+                let body = r#"{"ok":true}"#;
+                resp.push_str(&format!("Content-Length: {}\r\n\r\n{body}", body.len()));
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("slow.http"),
+            format!("### Slow\n# @name slow\nGET http://{addr}/slow\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("slow.http.js"),
+            r#"// @timeout 50
+posterman.script({
+  before(req) {
+    // Burn some JS jumps right before HTTP so the interrupt counter is near a check.
+    let n = 0;
+    for (let i = 0; i < 9500; i++) n += i;
+    req.setHeader("X-N", String(n));
+  },
+  after(req, res) {
+    test("ran after slow http", () => {
+      expect(res.status).toBe(200);
+      expect(res.json().ok).toBe(true);
+    });
+  },
+});
+"#,
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("slow.http")).unwrap();
+        let outcome = run_outcome(
+            ws.prepare_request_by_index(0).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        server.join().unwrap();
+
+        assert_eq!(outcome.response.unwrap().status, 200);
+        let report = outcome.report.unwrap();
+        assert!(!report.has_hook_error(), "hooks: {:?}", report.hooks);
+        assert_eq!(report.passed_count(), 1);
+    }
+
+    #[test]
+    fn secret_masking_covers_test_names_hook_errors_aborts_and_pre_send_errors() {
+        let server = TestServer::start(200, "application/json", r#"{"ok":true}"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".env.local"),
+            "api_secret=top-secret-9999\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("mask.http"),
+            format!(
+                "### Abort\n# @name abort_req\nGET {}/a\n\n### AfterErr\n# @name after_err\nGET {}/b\n",
+                server.url, server.url
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("mask.http.js"),
+            r#"
+posterman.script({
+  requests: {
+    abort_req: {
+      before(req) {
+        vars.set("staged_token", "staged-secret-7777");
+        req.abort("leak " + vars.require("api_secret") + " and " + vars.require("staged_token"));
+      },
+    },
+    after_err: {
+      after(req, res) {
+        const s = vars.require("api_secret");
+        test("check " + s, () => {
+          expect(s).toBe("other");
+        });
+        expect(s).toBe("nope");
+      },
+    },
+  },
+});
+"#,
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("mask.http")).unwrap();
+
+        // 1. Aborted before-hook masks both .env.local and staged secret in abort, hook error, and outcome err.
+        let abort_outcome = run_outcome(
+            ws.prepare_request_by_index(0).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let err_text = format!("{:#}", abort_outcome.response.unwrap_err());
+        assert!(!err_text.contains("top-secret-9999"), "{err_text}");
+        assert!(!err_text.contains("staged-secret-7777"), "{err_text}");
+        let abort_report = abort_outcome.report.unwrap();
+        let aborted = abort_report.aborted.as_deref().unwrap_or("");
+        assert!(!aborted.contains("top-secret-9999"), "{aborted}");
+        assert!(!aborted.contains("staged-secret-7777"), "{aborted}");
+        let formatted_abort = abort_report.format_text();
+        assert!(
+            !formatted_abort.contains("top-secret-9999"),
+            "{formatted_abort}"
+        );
+        assert!(
+            !formatted_abort.contains("staged-secret-7777"),
+            "{formatted_abort}"
+        );
+
+        // 2. Test name, test error, and bare expect hook error all mask secrets.
+        let after_outcome = run_outcome(
+            ws.prepare_request_by_index(1).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(after_outcome.response.unwrap().status, 200);
+        let after_report = after_outcome.report.unwrap();
+        assert_eq!(after_report.tests.len(), 1);
+        assert!(
+            !after_report.tests[0].name.contains("top-secret-9999"),
+            "{}",
+            after_report.tests[0].name
+        );
+        let formatted_after = after_report.format_text();
+        assert!(
+            !formatted_after.contains("top-secret-9999"),
+            "{formatted_after}"
+        );
+        assert!(formatted_after.contains("***"), "{formatted_after}");
+    }
+
+    #[test]
+    fn script_vars_unset_falls_back_to_env_value_within_same_send() {
+        let server = TestServer::start(200, "application/json", r#"{"ok":true}"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(dir.path().join("env/dev.env"), "token=from-env\n").unwrap();
+        fs::write(
+            dir.path().join("unset.http"),
+            format!(
+                "@wrapped = W:{{{{token}}}}\n### Run\n# @name run\nGET {}/u\n",
+                server.url
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("unset.http.js"),
+            r#"
+posterman.script({
+  before(req) {
+    const beforeUnset = vars.get("token");
+    vars.unset("token");
+    const afterUnset = vars.get("token");
+    const wrapped = vars.get("wrapped");
+    req.setHeader("X-Before", String(beforeUnset));
+    req.setHeader("X-After", String(afterUnset));
+    req.setHeader("X-Wrapped", String(wrapped));
+  },
+});
+"#,
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
+        let root = ws.root().unwrap().to_path_buf();
+        ws.apply_script_overlay(
+            &root,
+            Some(Path::new("env/dev.env")),
+            &[OverlayOp::Set {
+                name: "token".into(),
+                value: "from-script".into(),
+            }],
+        )
+        .unwrap();
+        ws.select(Path::new("unset.http")).unwrap();
+
+        let outcome = run_outcome(
+            ws.prepare_request_by_index(0).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(outcome.response.unwrap().status, 200);
+        let received = server.received();
+        assert_eq!(received.header("x-before"), Some("from-script"));
+        assert_eq!(received.header("x-after"), Some("from-env"));
+        assert_eq!(received.header("x-wrapped"), Some("W:from-env"));
     }
 }

@@ -367,6 +367,9 @@ pub fn known_names_with_overlay<'a>(
 #[derive(Clone, Debug)]
 pub struct Variables {
     entries: BTreeMap<String, ResolvedVar>,
+    /// Non-script layers (`file @var → env/*.env → .env.local → process`) kept separately so
+    /// unsetting a script overlay variable during a send falls back to underlying values.
+    base_entries: BTreeMap<String, ResolvedVar>,
     local_secrets: Vec<String>,
     process_entries: Values,
 }
@@ -429,9 +432,9 @@ impl Variables {
     ) -> Self {
         let local_secrets: Vec<String> = local.values().cloned().collect();
         let process_entries = process.clone();
-        let mut entries = BTreeMap::new();
+        let mut base_entries = BTreeMap::new();
         for (name, value) in process {
-            entries.insert(
+            base_entries.insert(
                 name,
                 ResolvedVar {
                     value,
@@ -440,7 +443,7 @@ impl Variables {
             );
         }
         for (name, value) in local {
-            entries.insert(
+            base_entries.insert(
                 name,
                 ResolvedVar {
                     value,
@@ -450,7 +453,7 @@ impl Variables {
         }
         let env_layer = VarLayer::Environment(env_path.unwrap_or_default());
         for (name, value) in environment {
-            entries.insert(
+            base_entries.insert(
                 name,
                 ResolvedVar {
                     value,
@@ -458,6 +461,7 @@ impl Variables {
                 },
             );
         }
+        let mut entries = base_entries.clone();
         for (name, value) in script_overlay {
             entries.insert(
                 name,
@@ -468,19 +472,48 @@ impl Variables {
             );
         }
         for (name, value) in file {
-            entries.insert(
-                name,
-                ResolvedVar {
-                    value,
-                    layer: VarLayer::File,
-                },
-            );
+            let resolved = ResolvedVar {
+                value,
+                layer: VarLayer::File,
+            };
+            base_entries.insert(name.clone(), resolved.clone());
+            entries.insert(name, resolved);
         }
         Self {
             entries,
+            base_entries,
             local_secrets,
             process_entries,
         }
+    }
+
+    /// Resolve the winning raw value and layer for `name`, honoring precedence:
+    /// `file @var → script overlay (literal) → env/*.env → .env.local → process`.
+    ///
+    /// When `script_overlay` is `Some(overlay)`, it is authoritative for `VarLayer::Script`:
+    /// keys removed from `overlay` fall back to any underlying `env/*.env`, `.env.local`, or
+    /// process entry in `base_entries`.
+    fn resolve_raw_layer<'a>(
+        &'a self,
+        name: &str,
+        script_overlay: Option<&'a Values>,
+    ) -> Option<(&'a str, VarLayer)> {
+        let Some(overlay) = script_overlay else {
+            return self
+                .entries
+                .get(name)
+                .map(|entry| (entry.value.as_str(), entry.layer.clone()));
+        };
+        let base = self.base_entries.get(name);
+        if let Some(entry) = base
+            && entry.layer == VarLayer::File
+        {
+            return Some((entry.value.as_str(), VarLayer::File));
+        }
+        if let Some(value) = overlay.get(name) {
+            return Some((value.as_str(), VarLayer::Script));
+        }
+        base.map(|entry| (entry.value.as_str(), entry.layer.clone()))
     }
 
     /// Collect secret values (>= 4 chars, deduplicated, sorted longest-first) for
@@ -631,38 +664,21 @@ impl Variables {
         responses: &ResponseCache,
         script_overlay: Option<&Values>,
     ) -> Result<Option<(String, VarLayer, BTreeSet<String>)>> {
-        let overlay_value = script_overlay.and_then(|overlay| overlay.get(name));
-        let Some(entry) = self.entries.get(name) else {
-            return Ok(
-                overlay_value.map(|value| (value.clone(), VarLayer::Script, BTreeSet::new()))
-            );
+        let Some((raw_value, layer)) = self.resolve_raw_layer(name, script_overlay) else {
+            return Ok(None);
         };
         let mut accessed_process = BTreeSet::new();
-        if entry.layer == VarLayer::Process {
+        if layer == VarLayer::Process {
             accessed_process.insert(name.to_owned());
         }
-        if let Some(value) = overlay_value
-            && entry.layer != VarLayer::File
-        {
-            return Ok(Some((value.clone(), VarLayer::Script, accessed_process)));
-        }
-        if entry.layer == VarLayer::Script {
-            if script_overlay.is_some() {
-                // The entry came from the send-start overlay but is absent from the live one,
-                // so the script unset it during this send.
-                return Ok(None);
-            }
-            return Ok(Some((
-                entry.value.clone(),
-                entry.layer.clone(),
-                accessed_process,
-            )));
+        if layer == VarLayer::Script {
+            return Ok(Some((raw_value.to_owned(), layer, accessed_process)));
         }
         let mut stack = vec![name.to_owned()];
         let mut cache = Values::new();
         let mut json_cache = HashMap::new();
         let expanded = self.expand(
-            &entry.value,
+            raw_value,
             &mut stack,
             &mut cache,
             Some((current_file, responses)),
@@ -671,7 +687,7 @@ impl Variables {
             script_overlay,
             None,
         )?;
-        Ok(Some((expanded, entry.layer.clone(), accessed_process)))
+        Ok(Some((expanded, layer, accessed_process)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -729,24 +745,7 @@ impl Variables {
                 bail!("Variable nesting exceeds {MAX_DEPTH} levels");
             }
             if !cache.contains_key(name) {
-                let overlay_value = script_overlay.and_then(|overlay| overlay.get(name));
-                let entry = self.entries.get(name);
-                let (raw_value, layer) = if let Some(entry) = entry {
-                    if entry.layer == VarLayer::File {
-                        // File @var declarations keep the highest precedence.
-                        (entry.value.as_str(), entry.layer.clone())
-                    } else if let Some(value) = overlay_value {
-                        (value.as_str(), VarLayer::Script)
-                    } else if entry.layer == VarLayer::Script && script_overlay.is_some() {
-                        // The live overlay is authoritative for script entries, so a missing
-                        // one was unset during this send.
-                        bail!("Undefined variable: {name}");
-                    } else {
-                        (entry.value.as_str(), entry.layer.clone())
-                    }
-                } else if let Some(value) = overlay_value {
-                    (value.as_str(), VarLayer::Script)
-                } else {
+                let Some((raw_value, layer)) = self.resolve_raw_layer(name, script_overlay) else {
                     bail!("Undefined variable: {name}");
                 };
                 if layer == VarLayer::Process
@@ -1309,5 +1308,64 @@ mod tests {
             assert!(info.masked, "{name} should be transitively masked");
             assert!(info.value.is_none(), "{name} must not expose value");
         }
+    }
+
+    #[test]
+    fn unsetting_script_overlay_falls_back_to_underlying_layers_without_false_process_access() {
+        let vars = Variables::from_layers_with_overlay(
+            values(&[("file_ref", "token={{token}} user={{USER}}")]),
+            values(&[("token", "script-tok"), ("USER", "script-user")]),
+            values(&[("token", "env-tok")]),
+            Some(PathBuf::from("env/dev.env")),
+            values(&[("local_only", "local-val")]),
+            values(&[("USER", "os-user")]),
+        );
+        let responses = ResponseCache::default();
+
+        // While USER is overridden in the live script overlay, reading USER must NOT mark
+        // the underlying OS process variable as accessed.
+        let active_overlay = values(&[("token", "script-tok"), ("USER", "script-user")]);
+        let (val, layer, accessed) = vars
+            .get_expanded_with_responses_and_overlay(
+                "USER",
+                Path::new("api.http"),
+                &responses,
+                Some(&active_overlay),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(val, "script-user");
+        assert_eq!(layer, VarLayer::Script);
+        assert!(accessed.is_empty());
+
+        // After unsetting `token` and `USER` from the live overlay, both fall back to the
+        // underlying environment and process layers immediately within the same send.
+        let empty_overlay = Values::new();
+        let (tok_val, tok_layer, _) = vars
+            .get_expanded_with_responses_and_overlay(
+                "token",
+                Path::new("api.http"),
+                &responses,
+                Some(&empty_overlay),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(tok_val, "env-tok");
+        assert_eq!(
+            tok_layer,
+            VarLayer::Environment(PathBuf::from("env/dev.env"))
+        );
+
+        let (expanded, _, accessed) = vars
+            .get_expanded_with_responses_and_overlay(
+                "file_ref",
+                Path::new("api.http"),
+                &responses,
+                Some(&empty_overlay),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(expanded, "token=env-tok user=os-user");
+        assert!(accessed.contains("USER"));
     }
 }
