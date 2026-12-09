@@ -76,7 +76,7 @@ where
     )?;
     let (resolved, accessed_process_vars) =
         variables.resolve_request_with_responses_tracking(request, file_path, cached_responses)?;
-    let script = if load_scripts {
+    let script = if cfg!(feature = "scripting") && load_scripts {
         script::discover::load(root, file_path)?
     } else {
         None
@@ -434,7 +434,7 @@ impl Workspace {
         if self
             .buffer
             .as_ref()
-            .is_some_and(|buffer| buffer.path == path)
+            .is_some_and(|buffer| buffer.path() == path)
         {
             return Ok(());
         }
@@ -453,8 +453,8 @@ impl Workspace {
         };
         if saved
             && self.buffer.as_ref().is_some_and(|buffer| {
-                buffer.path.as_os_str().eq_ignore_ascii_case(".env.local")
-                    || self.session.selected_environment.as_deref() == Some(buffer.path.as_path())
+                buffer.path().as_os_str().eq_ignore_ascii_case(".env.local")
+                    || self.session.selected_environment.as_deref() == Some(buffer.path())
             })
         {
             // Keep syntax-highlight env names in sync when saving active env files.
@@ -578,14 +578,83 @@ impl Workspace {
             SourceRequestContext {
                 root,
                 selected_environment: self.session.selected_environment.as_deref(),
-                file_path: &buffer.path,
-                source: &buffer.text,
+                file_path: buffer.path(),
+                source: buffer.text(),
                 cached_responses: &self.session.cached_responses,
                 script_vars: &self.session.script_vars,
                 load_scripts,
             },
             select,
         )
+    }
+
+    /// Autosave the open buffer and prepare a request from another `.http` file in the
+    /// workspace (used when re-running a paired `.http` request from an open `.http.js`
+    /// sidecar). Selects `target_index` when present, falling back to block `0`, and
+    /// invokes `on_selected` with the chosen `(index, block)` before resolving variables.
+    pub fn prepare_request_in_file(
+        &mut self,
+        http_path: &Path,
+        target_index: usize,
+        load_scripts: bool,
+        on_selected: impl FnOnce(usize, &parser::RequestBlock),
+    ) -> Result<(PreparedRequest, usize)> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        self.save()?;
+        let full_http = fs_safe::resolve_regular_no_symlinks(&root, http_path)?
+            .with_context(|| format!("Paired file {} does not exist", http_path.display()))?;
+        let source = fs_safe::read_utf8_bounded(
+            &full_http,
+            fs_safe::MAX_TEXT_FILE_BYTES,
+            &http_path.display().to_string(),
+            "8 MiB editable text file limit",
+        )?;
+        let mut chosen_index = 0usize;
+        let prepared = prepare_request_from_source(
+            SourceRequestContext {
+                root: &root,
+                selected_environment: self.session.selected_environment.as_deref(),
+                file_path: http_path,
+                source: &source,
+                cached_responses: &self.session.cached_responses,
+                script_vars: &self.session.script_vars,
+                load_scripts,
+            },
+            |_text, blocks| {
+                let (idx, block) = blocks
+                    .get(target_index)
+                    .map(|b| (target_index, b))
+                    .or_else(|| blocks.first().map(|b| (0, b)))
+                    .context("No request found in paired .http file")?;
+                chosen_index = idx;
+                on_selected(idx, block);
+                Ok(block)
+            },
+        )?;
+        Ok((prepared, chosen_index))
+    }
+
+    /// Scaffold and create a `<http_path>.js` sidecar pre-populated with any `# @name`
+    /// request IDs found in the open buffer for `http_path`, then open the new sidecar.
+    pub fn create_sidecar_for_http(
+        &mut self,
+        http_path: &Path,
+    ) -> Result<(PathBuf, Option<String>)> {
+        let sidecar = script::discover::sidecar_path(http_path);
+        let request_ids: Vec<String> = self
+            .buffer
+            .as_ref()
+            .filter(|buf| buf.path() == http_path)
+            .map(|buf| {
+                parser::parse(buf.text())
+                    .into_iter()
+                    .filter_map(|block| block.request_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let scaffold = script::discover::scaffold_sidecar(http_path, &request_ids);
+        let warning = self.create_file_with_contents(&sidecar, &scaffold)?;
+        Ok((sidecar, warning))
     }
 
     /// Save before taking a confirmation snapshot; a failed save never opens a
@@ -595,7 +664,7 @@ impl Workspace {
         file_ops::ticket(&root, path)?;
         self.save()?;
         if let Some(buffer) = &self.buffer
-            && buffer.path == path
+            && buffer.path() == path
         {
             buffer.ensure_unchanged(&root)?;
         }
@@ -650,7 +719,7 @@ impl Workspace {
         let active = self
             .buffer
             .as_ref()
-            .is_some_and(|buffer| buffer.path == ticket.path);
+            .is_some_and(|buffer| buffer.path() == ticket.path);
         let current_ticket = if active {
             self.buffer.as_ref().unwrap().ensure_unchanged(&root)?;
             file_ops::ticket(&root, &ticket.path)?
@@ -659,7 +728,10 @@ impl Workspace {
         };
         file_ops::rename(&root, &current_ticket, destination)?;
         if active {
-            self.buffer.as_mut().unwrap().path = destination.to_path_buf();
+            self.buffer
+                .as_mut()
+                .unwrap()
+                .set_path(destination.to_path_buf());
         }
         if self.session.on_file_renamed(&ticket.path, destination) {
             let _ = self.reload_env_names();
@@ -674,7 +746,7 @@ impl Workspace {
         let active = self
             .buffer
             .as_ref()
-            .is_some_and(|buffer| buffer.path == ticket.path);
+            .is_some_and(|buffer| buffer.path() == ticket.path);
         let current_ticket = if active {
             self.buffer.as_ref().unwrap().ensure_unchanged(&root)?;
             file_ops::ticket(&root, &ticket.path)?
@@ -697,7 +769,7 @@ impl Workspace {
         file_ops::dir_ticket(&root, path)?;
         self.save()?;
         if let Some(buffer) = &self.buffer
-            && buffer.path.starts_with(path)
+            && buffer.path().starts_with(path)
         {
             buffer.ensure_unchanged(&root)?;
         }
@@ -720,16 +792,17 @@ impl Workspace {
         file_ops::check_dir_ticket(&root, ticket)?;
         self.save()?;
         if let Some(buffer) = &self.buffer
-            && buffer.path.starts_with(&ticket.path)
+            && buffer.path().starts_with(&ticket.path)
         {
             buffer.ensure_unchanged(&root)?;
         }
         let current = file_ops::dir_ticket(&root, &ticket.path)?;
         file_ops::rename_dir(&root, &current, destination)?;
         if let Some(buffer) = &mut self.buffer
-            && let Ok(rest) = buffer.path.strip_prefix(&ticket.path)
+            && let Ok(rest) = buffer.path().strip_prefix(&ticket.path)
         {
-            buffer.path = destination.join(rest);
+            let next_path = destination.join(rest);
+            buffer.set_path(next_path);
         }
         if self.session.on_dir_renamed(&ticket.path, destination) {
             let _ = self.reload_env_names();
@@ -742,7 +815,7 @@ impl Workspace {
         file_ops::check_dir_ticket(&root, ticket)?;
         self.save()?;
         if let Some(buffer) = &self.buffer
-            && buffer.path.starts_with(&ticket.path)
+            && buffer.path().starts_with(&ticket.path)
         {
             buffer.ensure_unchanged(&root)?;
         }
@@ -751,7 +824,7 @@ impl Workspace {
         if self
             .buffer
             .as_ref()
-            .is_some_and(|buffer| buffer.path.starts_with(&ticket.path))
+            .is_some_and(|buffer| buffer.path().starts_with(&ticket.path))
         {
             self.buffer = None;
             self.cursor_index = 0;
@@ -857,20 +930,28 @@ mod tests {
     #[test]
     fn switching_files_saves_the_previous_buffer() {
         let (dir, mut workspace) = workspace();
-        workspace.buffer.as_mut().unwrap().text = "POST /changed\n".into();
+        workspace
+            .buffer
+            .as_mut()
+            .unwrap()
+            .set_text("POST /changed\n");
         workspace.select(Path::new("b.http")).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("a.http")).unwrap(),
             "POST /changed\n"
         );
-        assert_eq!(workspace.buffer.as_ref().unwrap().text, "GET /b\n");
+        assert_eq!(workspace.buffer.as_ref().unwrap().text(), "GET /b\n");
     }
 
     #[test]
     fn switching_workspaces_saves_and_clears_the_buffer() {
         let (dir, mut workspace) = workspace();
         let next = tempfile::tempdir().unwrap();
-        workspace.buffer.as_mut().unwrap().text = "POST /changed\n".into();
+        workspace
+            .buffer
+            .as_mut()
+            .unwrap()
+            .set_text("POST /changed\n");
         workspace.open(next.path()).unwrap();
         assert!(workspace.buffer.is_none());
         assert_eq!(
@@ -887,7 +968,7 @@ mod tests {
     fn failed_save_blocks_file_and_workspace_switches() {
         let (dir, mut workspace) = workspace();
         let next = tempfile::tempdir().unwrap();
-        workspace.buffer.as_mut().unwrap().text = "POST /mine\n".into();
+        workspace.buffer.as_mut().unwrap().set_text("POST /mine\n");
         fs::write(dir.path().join("a.http"), "GET /external\n").unwrap();
         assert!(workspace.select(Path::new("b.http")).is_err());
         assert!(workspace.open(next.path()).is_err());
@@ -895,16 +976,19 @@ mod tests {
             workspace.root.as_deref(),
             Some(dir.path().canonicalize().unwrap().as_path())
         );
-        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("a.http"));
-        assert_eq!(workspace.buffer.as_ref().unwrap().text, "POST /mine\n");
+        assert_eq!(
+            workspace.buffer.as_ref().unwrap().path(),
+            Path::new("a.http")
+        );
+        assert_eq!(workspace.buffer.as_ref().unwrap().text(), "POST /mine\n");
     }
 
     #[test]
     fn failed_load_preserves_the_current_buffer() {
         let (_dir, mut workspace) = workspace();
-        workspace.buffer.as_mut().unwrap().text = "POST /mine\n".into();
+        workspace.buffer.as_mut().unwrap().set_text("POST /mine\n");
         assert!(workspace.select(Path::new("missing.http")).is_err());
-        assert_eq!(workspace.buffer.as_ref().unwrap().text, "POST /mine\n");
+        assert_eq!(workspace.buffer.as_ref().unwrap().text(), "POST /mine\n");
         assert!(workspace.buffer.as_ref().unwrap().is_dirty());
     }
 
@@ -912,7 +996,7 @@ mod tests {
     fn preparing_request_saves_and_selects_the_block_under_cursor() {
         let (dir, mut workspace) = workspace();
         let text = "### First\nGET http://localhost/first\n\n### Second\nPOST http://localhost/second\nContent-Type: text/plain\n\nhello\n";
-        workspace.buffer.as_mut().unwrap().text = text.into();
+        workspace.buffer.as_mut().unwrap().set_text(text);
         workspace.cursor_index = text.find("POST").unwrap();
         let prepared = workspace.prepare_request().unwrap();
         assert_eq!(prepared.request.method, "POST");
@@ -929,8 +1013,11 @@ mod tests {
         workspace.select(Path::new("notes.txt")).unwrap();
         assert!(workspace.prepare_request().is_err());
         workspace.select(Path::new("a.http")).unwrap();
-        workspace.buffer.as_mut().unwrap().text =
-            "# preamble\n### request\nGET http://localhost".into();
+        workspace
+            .buffer
+            .as_mut()
+            .unwrap()
+            .set_text("# preamble\n### request\nGET http://localhost");
         assert!(workspace.prepare_request().is_err());
         workspace.cursor_index = "# preamble\n".len();
         assert!(workspace.prepare_request().is_ok());
@@ -957,7 +1044,7 @@ mod tests {
         .unwrap();
         workspace.refresh().unwrap();
         let source = "@value = file\n### Test\nPOST {{baseUrl}}/users\nAuthorization: Bearer {{token}}\nContent-Type: text/plain\n\n{{value}}\n";
-        workspace.buffer.as_mut().unwrap().text = source.into();
+        workspace.buffer.as_mut().unwrap().set_text(source);
         workspace.cursor_index = source.find("POST").unwrap();
         workspace
             .set_environment(Some(PathBuf::from("env/dev.env")))
@@ -970,7 +1057,7 @@ mod tests {
             fs::read_to_string(dir.path().join("a.http")).unwrap(),
             source
         );
-        assert_eq!(workspace.buffer.as_ref().unwrap().text, source);
+        assert_eq!(workspace.buffer.as_ref().unwrap().text(), source);
         workspace
             .set_environment(Some(PathBuf::from("env/prod.env")))
             .unwrap();
@@ -994,7 +1081,11 @@ mod tests {
         fs::create_dir(dir.path().join("env")).unwrap();
         fs::write(dir.path().join("env/dev.env"), "baseUrl=http://dev").unwrap();
         workspace.refresh().unwrap();
-        workspace.buffer.as_mut().unwrap().text = "GET http://mine".into();
+        workspace
+            .buffer
+            .as_mut()
+            .unwrap()
+            .set_text("GET http://mine");
         fs::write(dir.path().join("a.http"), "external").unwrap();
         assert!(
             workspace
@@ -1008,11 +1099,11 @@ mod tests {
     fn create_autosaves_and_opens_empty_file_and_refreshes_tree() {
         let (dir, mut workspace) = workspace();
         fs::create_dir(dir.path().join("auth")).unwrap();
-        workspace.buffer.as_mut().unwrap().text = "POST /saved\n".into();
+        workspace.buffer.as_mut().unwrap().set_text("POST /saved\n");
         workspace.create_file(Path::new("auth/new.http")).unwrap();
         let buffer = workspace.buffer.as_ref().unwrap();
-        assert_eq!(buffer.path, Path::new("auth/new.http"));
-        assert!(buffer.text.is_empty());
+        assert_eq!(buffer.path(), Path::new("auth/new.http"));
+        assert!(buffer.text().is_empty());
         assert!(!buffer.is_dirty());
         assert_eq!(workspace.cursor_index, 0);
         assert_eq!(
@@ -1025,7 +1116,7 @@ mod tests {
     #[test]
     fn create_conflict_and_save_failure_do_not_create_or_switch() {
         let (dir, mut workspace) = workspace();
-        workspace.buffer.as_mut().unwrap().text = "POST /mine\n".into();
+        workspace.buffer.as_mut().unwrap().set_text("POST /mine\n");
         assert!(workspace.create_file(Path::new("b.http")).is_err());
         assert_eq!(
             fs::read_to_string(dir.path().join("a.http")).unwrap(),
@@ -1034,8 +1125,11 @@ mod tests {
         fs::write(dir.path().join("a.http"), "external").unwrap();
         assert!(workspace.create_file(Path::new("new.http")).is_err());
         assert!(!dir.path().join("new.http").exists());
-        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("a.http"));
-        assert_eq!(workspace.buffer.as_ref().unwrap().text, "POST /mine\n");
+        assert_eq!(
+            workspace.buffer.as_ref().unwrap().path(),
+            Path::new("a.http")
+        );
+        assert_eq!(workspace.buffer.as_ref().unwrap().text(), "POST /mine\n");
     }
 
     #[test]
@@ -1043,7 +1137,11 @@ mod tests {
         let (dir, mut workspace) = workspace();
         fs::write(dir.path().join("a.http"), "GET /a\r\n").unwrap();
         workspace.buffer = Some(EditorBuffer::load(dir.path(), Path::new("a.http")).unwrap());
-        workspace.buffer.as_mut().unwrap().text = "POST /changed\n".into();
+        workspace
+            .buffer
+            .as_mut()
+            .unwrap()
+            .set_text("POST /changed\n");
         workspace.cursor_index = 5;
         fs::create_dir(dir.path().join("auth")).unwrap();
         let ticket = workspace.prepare_file_action(Path::new("a.http")).unwrap();
@@ -1052,16 +1150,16 @@ mod tests {
             .unwrap();
         assert!(!dir.path().join("a.http").exists());
         assert_eq!(
-            workspace.buffer.as_ref().unwrap().path,
+            workspace.buffer.as_ref().unwrap().path(),
             Path::new("auth/renamed.http")
         );
-        assert_eq!(workspace.buffer.as_ref().unwrap().text, "POST /changed\n");
+        assert_eq!(workspace.buffer.as_ref().unwrap().text(), "POST /changed\n");
         assert_eq!(workspace.cursor_index, 5);
         assert_eq!(
             fs::read_to_string(dir.path().join("auth/renamed.http")).unwrap(),
             "POST /changed\r\n"
         );
-        workspace.buffer.as_mut().unwrap().text = "GET /again\n".into();
+        workspace.buffer.as_mut().unwrap().set_text("GET /again\n");
         workspace.save().unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("auth/renamed.http")).unwrap(),
@@ -1077,7 +1175,10 @@ mod tests {
         workspace
             .rename_file(&ticket, Path::new("renamed.http"))
             .unwrap();
-        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("a.http"));
+        assert_eq!(
+            workspace.buffer.as_ref().unwrap().path(),
+            Path::new("a.http")
+        );
         assert_eq!(
             fs::read_to_string(dir.path().join("renamed.http")).unwrap(),
             "GET /b\n"
@@ -1093,7 +1194,10 @@ mod tests {
         let (dir, mut workspace) = workspace();
         let other = workspace.prepare_file_action(Path::new("b.http")).unwrap();
         workspace.delete_file(&other).unwrap();
-        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("a.http"));
+        assert_eq!(
+            workspace.buffer.as_ref().unwrap().path(),
+            Path::new("a.http")
+        );
         let active = workspace.prepare_file_action(Path::new("a.http")).unwrap();
         workspace.delete_file(&active).unwrap();
         assert!(workspace.buffer.is_none());
@@ -1142,7 +1246,7 @@ mod tests {
                 .contains("File created, but explorer refresh failed")
         );
         assert!(dir.path().join("env").is_file());
-        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("env"));
+        assert_eq!(workspace.buffer.as_ref().unwrap().path(), Path::new("env"));
     }
 
     #[test]
@@ -1155,16 +1259,20 @@ mod tests {
         workspace
             .set_environment(Some(PathBuf::from("env/dev.env")))
             .unwrap();
-        workspace.buffer.as_mut().unwrap().text = "baseUrl=http://edited\n".into();
+        workspace
+            .buffer
+            .as_mut()
+            .unwrap()
+            .set_text("baseUrl=http://edited\n");
         let ticket = workspace.prepare_dir_action(Path::new("env")).unwrap();
         workspace.rename_dir(&ticket, Path::new("config")).unwrap();
         assert!(workspace.selected_environment().is_none());
         assert_eq!(
-            workspace.buffer.as_ref().unwrap().path,
+            workspace.buffer.as_ref().unwrap().path(),
             Path::new("config/dev.env")
         );
         assert_eq!(
-            workspace.buffer.as_ref().unwrap().text,
+            workspace.buffer.as_ref().unwrap().text(),
             "baseUrl=http://edited\n"
         );
         assert_eq!(
@@ -1196,7 +1304,11 @@ mod tests {
     #[test]
     fn import_openapi_autosaves_creates_files_opens_first_and_auto_selects_env_only_when_none() {
         let (dir, mut workspace) = workspace();
-        workspace.buffer.as_mut().unwrap().text = "POST /saved-before-import\n".into();
+        workspace
+            .buffer
+            .as_mut()
+            .unwrap()
+            .set_text("POST /saved-before-import\n");
 
         let yaml = r#"
 openapi: 3.0.3
@@ -1238,7 +1350,7 @@ paths:
         );
         // First generated .http file is now open.
         assert_eq!(
-            workspace.buffer.as_ref().unwrap().path,
+            workspace.buffer.as_ref().unwrap().path(),
             Path::new("petstore/pets.http")
         );
         // env/ was created and auto-selected because selection was None.
@@ -1265,7 +1377,7 @@ paths:
     #[test]
     fn import_openapi_blocks_on_failed_autosave_and_existing_file_collision() {
         let (dir, mut workspace) = workspace();
-        workspace.buffer.as_mut().unwrap().text = "POST /mine\n".into();
+        workspace.buffer.as_mut().unwrap().set_text("POST /mine\n");
         fs::write(dir.path().join("a.http"), "external").unwrap();
 
         let yaml = "openapi: 3.0.3\ninfo:\n  title: Demo\n  version: 1.0\npaths:\n  /x:\n    get:\n      responses:\n        '200':\n          description: ok\n";
@@ -1276,7 +1388,10 @@ paths:
         assert!(workspace.import_openapi(&plan).is_err());
         assert!(!dir.path().join("demo").exists());
         assert!(!dir.path().join("env").exists());
-        assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("a.http"));
+        assert_eq!(
+            workspace.buffer.as_ref().unwrap().path(),
+            Path::new("a.http")
+        );
 
         // Now fix buffer and create a collision on the target file.
         workspace.buffer = None;
@@ -1302,7 +1417,7 @@ paths:
             .unwrap();
 
         let source = "@id = 42\n\n### Broken\nGET\n\n### Target\nPOST {{baseUrl}}/items/{{id}}\nX-Test: yes\n\nhello\n";
-        workspace.buffer.as_mut().unwrap().text = source.into();
+        workspace.buffer.as_mut().unwrap().set_text(source);
         // Cursor sits in the preamble (outside any request block).
         workspace.cursor_index = 0;
 
@@ -1457,7 +1572,10 @@ paths:
         assert!(!workspace.env_names().unwrap().contains("newKey"));
 
         workspace.select(Path::new("env/dev.env")).unwrap();
-        workspace.buffer_mut().unwrap().text = "baseUrl=http://dev\nnewKey=hello\n".into();
+        workspace
+            .buffer_mut()
+            .unwrap()
+            .set_text("baseUrl=http://dev\nnewKey=hello\n");
         assert!(workspace.save().unwrap());
         assert!(workspace.env_names().unwrap().contains("newKey"));
     }
@@ -1489,20 +1607,29 @@ paths:
 
         workspace.select(Path::new("users.http")).unwrap();
         let with_script = workspace.prepare_request().unwrap();
-        let plan = with_script.script.expect("sidecar plan should attach");
-        assert_eq!(plan.path, PathBuf::from("users.http.js"));
-        assert_eq!(plan.limits.timeout, std::time::Duration::from_millis(750));
+        #[cfg(feature = "scripting")]
+        {
+            let plan = with_script.script.expect("sidecar plan should attach");
+            assert_eq!(plan.path, PathBuf::from("users.http.js"));
+            assert_eq!(plan.limits.timeout, std::time::Duration::from_millis(750));
 
-        // Disabling scripts bypasses sidecar loading and validation even for invalid sidecars.
-        fs::write(dir.path().join("users.http.js"), [0xff, 0xfe]).unwrap();
-        assert!(workspace.prepare_request().is_err());
-        assert!(
-            workspace
-                .prepare_request_with_scripts(false)
-                .unwrap()
-                .script
-                .is_none()
-        );
+            // Disabling scripts bypasses sidecar loading and validation even for invalid sidecars.
+            fs::write(dir.path().join("users.http.js"), [0xff, 0xfe]).unwrap();
+            assert!(workspace.prepare_request().is_err());
+            assert!(
+                workspace
+                    .prepare_request_with_scripts(false)
+                    .unwrap()
+                    .script
+                    .is_none()
+            );
+        }
+        #[cfg(not(feature = "scripting"))]
+        {
+            assert!(with_script.script.is_none());
+            fs::write(dir.path().join("users.http.js"), [0xff, 0xfe]).unwrap();
+            assert!(workspace.prepare_request().unwrap().script.is_none());
+        }
     }
 
     #[test]

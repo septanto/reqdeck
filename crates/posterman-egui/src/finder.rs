@@ -1,9 +1,15 @@
 use eframe::egui;
-pub use posterman_core::finder::{FinderAction, MAX_RESULTS};
+pub use posterman_core::finder::MAX_RESULTS;
 use std::{
     ops::{Deref, DerefMut},
     path::PathBuf,
 };
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FinderAction {
+    Open(PathBuf),
+    Cancel,
+}
 
 pub struct FileFinder {
     inner: posterman_core::finder::FileFinder,

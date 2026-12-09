@@ -11,12 +11,18 @@ pub mod discover;
 #[cfg(feature = "scripting")]
 pub mod js;
 
-use crate::{env, http::HttpResponse, response_ref::ResponseCache};
-use anyhow::{Result, bail};
+use crate::{
+    env,
+    http::{self, HttpResponse},
+    response_ref::ResponseCache,
+    workspace::PreparedRequest,
+};
+use anyhow::{Context as _, Result, bail};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt,
     path::PathBuf,
+    sync::{Arc, atomic::AtomicBool, mpsc},
     time::Duration,
 };
 
@@ -434,8 +440,50 @@ pub struct ScriptOutcome {
     pub effective_url: String,
 }
 
-#[cfg(feature = "scripting")]
-pub use api::spawn;
+/// Spawn the request worker thread and invoke `on_done` once the [`ScriptOutcome`] has
+/// been sent over the channel.
+///
+/// Non-script requests run on a lightweight `"posterman-http"` thread with the default
+/// OS stack size. Scripted requests delegate to the QuickJS worker (`"posterman-script"`,
+/// 8 MiB stack) when the `scripting` feature is enabled.
+pub fn spawn(
+    prepared: PreparedRequest,
+    cancel: Arc<AtomicBool>,
+    on_done: impl FnOnce() + Send + 'static,
+) -> Result<mpsc::Receiver<ScriptOutcome>> {
+    if prepared.script.is_none() {
+        let (sender, receiver) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("posterman-http".into())
+            .spawn(move || {
+                let effective_method = prepared.request.method.clone();
+                let effective_url = prepared.request.url.clone();
+                let response =
+                    http::execute_resolved(&prepared.request, http::REQUEST_TIMEOUT, &cancel);
+                let _ = sender.send(ScriptOutcome {
+                    response,
+                    report: None,
+                    overlay: Vec::new(),
+                    effective_method,
+                    effective_url,
+                });
+                on_done();
+            })
+            .context("Could not start HTTP worker")?;
+        return Ok(receiver);
+    }
+
+    #[cfg(feature = "scripting")]
+    {
+        api::spawn_scripted(prepared, cancel, on_done)
+    }
+
+    #[cfg(not(feature = "scripting"))]
+    {
+        let _ = (cancel, on_done);
+        bail!("Scripting support is not enabled in this build")
+    }
+}
 
 #[cfg(test)]
 mod tests {

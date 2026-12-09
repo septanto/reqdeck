@@ -1,6 +1,6 @@
 use eframe::egui;
 use posterman_core::{
-    openapi::{self, ImportOptions, ImportPlan, OpenApiSpec, PlannedFile},
+    openapi::{self, ImportOptions, ImportPlan, OpenApiSpec},
     workspace::Workspace,
 };
 use std::{
@@ -37,12 +37,9 @@ pub struct ImportDialog {
     pub generate_env: bool,
     pub env_path: String,
     spec: Option<OpenApiSpec>,
-    /// Pre-rendered `.http` files (`(file_name, PlannedFile)`) so changing `target_folder`
-    /// or `env_path` only retargets paths instead of re-resolving `$ref`s and re-rendering.
-    base_http_files: Vec<(String, PlannedFile)>,
-    base_env_file: Option<PlannedFile>,
-    base_warnings: Vec<String>,
-    base_endpoint_count: usize,
+    /// Initial rendered plan so changing `target_folder` or `env_path` only retargets
+    /// paths instead of re-resolving `$ref`s and re-rendering.
+    base_plan: Option<ImportPlan>,
     plan: Option<ImportPlan>,
     path_errors: HashMap<PathBuf, String>,
     general_errors: Vec<String>,
@@ -61,10 +58,7 @@ impl ImportDialog {
             generate_env: true,
             env_path: String::new(),
             spec: None,
-            base_http_files: Vec::new(),
-            base_env_file: None,
-            base_warnings: Vec::new(),
-            base_endpoint_count: 0,
+            base_plan: None,
             plan: None,
             path_errors: HashMap::new(),
             general_errors: Vec::new(),
@@ -110,22 +104,7 @@ impl ImportDialog {
         self.target_folder = defaults.target_folder.display().to_string();
         self.generate_env = defaults.generate_env;
         self.env_path = defaults.env_path.display().to_string();
-        self.base_http_files.clear();
-        self.base_env_file = None;
-        for file in &plan.files {
-            if file.is_env {
-                self.base_env_file = Some(file.clone());
-            } else {
-                let file_name = file
-                    .path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "default.http".into());
-                self.base_http_files.push((file_name, file.clone()));
-            }
-        }
-        self.base_warnings = plan.warnings.clone();
-        self.base_endpoint_count = plan.endpoint_count;
+        self.base_plan = Some(plan.clone());
         self.spec = Some(spec);
         self.error = None;
         self.plan = Some(plan);
@@ -135,10 +114,7 @@ impl ImportDialog {
 
     fn clear_loaded_state(&mut self, error: String) {
         self.spec = None;
-        self.base_http_files.clear();
-        self.base_env_file = None;
-        self.base_warnings.clear();
-        self.base_endpoint_count = 0;
+        self.base_plan = None;
         self.plan = None;
         self.path_errors.clear();
         self.general_errors.clear();
@@ -205,53 +181,28 @@ impl ImportDialog {
     /// Retarget planned file paths from the already-rendered `.http` files without
     /// re-resolving `$ref`s or re-rendering endpoints.
     fn retarget_plan_paths(&mut self) -> bool {
-        let Some(spec) = &self.spec else {
+        let Some(base_plan) = &self.base_plan else {
             self.plan = None;
             self.path_errors.clear();
             self.general_errors.clear();
             return false;
         };
         let target_folder = PathBuf::from(self.target_folder.trim());
-        if target_folder.as_os_str().is_empty() {
-            self.plan = None;
-            self.path_errors.clear();
-            self.general_errors.clear();
-            self.error = Some("Enter a target folder path".into());
-            return false;
-        }
         let env_path = PathBuf::from(self.env_path.trim());
-        if self.generate_env && env_path.as_os_str().is_empty() {
-            self.plan = None;
-            self.path_errors.clear();
-            self.general_errors.clear();
-            self.error = Some("Enter an environment file path".into());
-            return false;
+        match base_plan.retarget(&target_folder, self.generate_env, &env_path) {
+            Ok(plan) => {
+                self.error = None;
+                self.plan = Some(plan);
+                true
+            }
+            Err(err) => {
+                self.plan = None;
+                self.path_errors.clear();
+                self.general_errors.clear();
+                self.error = Some(err.to_string());
+                false
+            }
         }
-
-        let mut files =
-            Vec::with_capacity(self.base_http_files.len() + usize::from(self.generate_env));
-        for (file_name, base_file) in &self.base_http_files {
-            let mut file = base_file.clone();
-            file.path = target_folder.join(file_name);
-            files.push(file);
-        }
-        if self.generate_env
-            && let Some(base_env) = &self.base_env_file
-        {
-            let mut env_file = base_env.clone();
-            env_file.path = env_path;
-            files.push(env_file);
-        }
-
-        self.error = None;
-        self.plan = Some(ImportPlan {
-            title: spec.title.clone(),
-            version: spec.version.clone(),
-            endpoint_count: self.base_endpoint_count,
-            files,
-            warnings: self.base_warnings.clone(),
-        });
-        true
     }
 
     fn revalidate_collisions(&mut self, workspace: &Workspace) {

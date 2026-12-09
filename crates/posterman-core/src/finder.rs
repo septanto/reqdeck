@@ -3,12 +3,6 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_RESULTS: usize = 200;
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum FinderAction {
-    Open(PathBuf),
-    Cancel,
-}
-
 /// An item searchable by [`Finder`]. Implement this trait for workspace files,
 /// `###` requests, or any other fuzzy-searchable entry.
 pub trait SearchableItem {

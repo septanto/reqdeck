@@ -12,15 +12,67 @@ use posterman_core::{
     response_ref::ResponseRef,
 };
 use std::{
+    cell::OnceCell,
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 const MAX_VALUE_CHARS: usize = 320;
 
+/// On-demand loader for layered [`Variables`] used by hover tooltips.
+///
+/// Avoids synchronous disk + OS environment reads on every keystroke; only loads
+/// when the pointer actually hovers a `{{variable}}` placeholder.
+pub struct LazyVariables {
+    cell: OnceCell<Option<Arc<Variables>>>,
+    deferred: Option<(PathBuf, Option<PathBuf>, env::Values)>,
+}
+
+impl LazyVariables {
+    pub fn cached(variables: Option<Arc<Variables>>) -> Self {
+        let cell = OnceCell::new();
+        let _ = cell.set(variables);
+        Self {
+            cell,
+            deferred: None,
+        }
+    }
+
+    pub fn deferred(root: PathBuf, selected_env: Option<PathBuf>, overlay: env::Values) -> Self {
+        Self {
+            cell: OnceCell::new(),
+            deferred: Some((root, selected_env, overlay)),
+        }
+    }
+
+    pub fn get(&self, file_source: &str) -> Option<&Variables> {
+        self.cell
+            .get_or_init(|| {
+                let (root, selected_env, overlay) = self.deferred.as_ref()?;
+                Variables::load_with_overlay_lossy(
+                    root,
+                    selected_env.as_deref(),
+                    file_source,
+                    overlay,
+                )
+                .ok()
+                .map(Arc::new)
+            })
+            .as_deref()
+    }
+
+    /// Returns `Some(result)` if a deferred load executed during this frame.
+    pub fn into_newly_loaded(self) -> Option<Option<Arc<Variables>>> {
+        self.deferred?;
+        self.cell.into_inner()
+    }
+}
+
 /// Everything needed to explain a placeholder under the pointer.
 pub struct VariableTooltip<'a> {
-    pub variables: &'a Variables,
+    pub variables: &'a LazyVariables,
+    pub file_source: &'a str,
     pub current_file: &'a Path,
     pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
 }
@@ -183,12 +235,15 @@ pub fn show(
                 });
         }
         Ok(None) => {
+            let Some(variables) = ctx.variables.get(ctx.file_source) else {
+                return;
+            };
             let _ = output
                 .response
                 .response
                 .clone()
                 .on_hover_ui_at_pointer(|ui| {
-                    show_variable(ui, name, &ctx);
+                    show_variable(ui, name, variables);
                 });
         }
     }
@@ -212,10 +267,10 @@ fn tooltip_frame(ui: &mut egui::Ui, open: &str, name: &str, close: &str) {
     ui.add_space(2.0);
 }
 
-fn show_variable(ui: &mut egui::Ui, name: &str, ctx: &VariableTooltip<'_>) {
+fn show_variable(ui: &mut egui::Ui, name: &str, variables: &Variables) {
     let p = Palette::of(ui.ctx());
     tooltip_frame(ui, "{{", name, "}}");
-    let Some(info) = ctx.variables.inspect(name) else {
+    let Some(info) = variables.inspect(name) else {
         ui.label(
             egui::RichText::new("Undefined variable")
                 .small()

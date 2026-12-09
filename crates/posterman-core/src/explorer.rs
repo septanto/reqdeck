@@ -12,17 +12,6 @@ pub struct Entry {
     pub children: Vec<Entry>,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Action {
-    Open(PathBuf),
-    Create(PathBuf),
-    CreateDir(PathBuf),
-    Rename(PathBuf),
-    RenameDir(PathBuf),
-    Delete(PathBuf),
-    DeleteDir(PathBuf),
-}
-
 pub fn file_paths(entries: &[Entry]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     collect_file_paths(entries, &mut paths);

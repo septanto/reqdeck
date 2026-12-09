@@ -304,35 +304,36 @@ pub fn show(
     highlight: EditorHighlightContext<'_>,
 ) -> egui::text_edit::TextEditOutput {
     let kind = buffer.syntax_kind();
-    let responses = highlight
-        .cached_responses
-        .map(|cached_responses| ResponseHighlightContext {
-            current_file: &buffer.path,
-            cached_responses,
-        });
-    let output = show_slice(
-        ui,
-        &mut buffer.text,
-        cache,
-        SliceConfig {
-            syntax: SliceSyntax::File(kind),
-            id,
-            known: highlight.known,
-            known_rev: highlight.known_rev,
-            responses,
-            responses_rev: highlight.responses_rev,
-            first_line_number: 1,
-            desired_rows: 30,
-            min_gutter_digits: 1,
-            show_line_numbers: true,
-            hint_text: None,
-            frame: true,
-        },
-    );
-    if output.response.changed() {
-        buffer.mark_modified();
-    }
-    output
+    buffer.edit_text_if_changed(|path, text| {
+        let responses =
+            highlight
+                .cached_responses
+                .map(|cached_responses| ResponseHighlightContext {
+                    current_file: path,
+                    cached_responses,
+                });
+        let output = show_slice(
+            ui,
+            text,
+            cache,
+            SliceConfig {
+                syntax: SliceSyntax::File(kind),
+                id,
+                known: highlight.known,
+                known_rev: highlight.known_rev,
+                responses,
+                responses_rev: highlight.responses_rev,
+                first_line_number: 1,
+                desired_rows: 30,
+                min_gutter_digits: 1,
+                show_line_numbers: true,
+                hint_text: None,
+                frame: true,
+            },
+        );
+        let changed = output.response.changed();
+        (output, changed)
+    })
 }
 
 /// Render a syntax-highlighted `TextEdit` over an arbitrary `TextBuffer`, optionally with
@@ -506,7 +507,7 @@ mod tests {
         )
         .textures_delta
         .clear();
-        assert_eq!(buffer.text, text);
+        assert_eq!(buffer.text(), text);
         assert!(!buffer.is_dirty());
     }
 

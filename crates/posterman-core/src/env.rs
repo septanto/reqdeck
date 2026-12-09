@@ -260,6 +260,17 @@ pub fn file_variables(source: &str) -> Result<Values> {
     Ok(values)
 }
 
+/// Best-effort collection of valid file-level `@var = value` declarations for
+/// editor hover inspection. Incomplete or malformed `@...` lines are skipped
+/// instead of dropping all valid declarations in the file while typing.
+pub fn file_variables_lossy(source: &str) -> Values {
+    let mut values = Values::new();
+    let _ = scan_file_variables(source, false, |name, value| {
+        values.insert(name.into(), value.into());
+    });
+    values
+}
+
 /// Best-effort collection of valid file-level `@var = value` variable names for
 /// editor syntax highlighting. Incomplete or malformed `@...` lines are skipped
 /// instead of dropping all valid declarations in the file while typing.
@@ -380,6 +391,25 @@ impl Variables {
     ) -> Result<Self> {
         Ok(Self::from_layers_with_overlay(
             file_variables(source)?,
+            overlay.clone(),
+            selected_values(root, selected)?,
+            selected.map(Path::to_path_buf),
+            read_values(root, Path::new(".env.local"), true)?,
+            process_values(),
+        ))
+    }
+
+    /// Best-effort variant of [`Self::load_with_overlay`] for editor hover inspection:
+    /// skips incomplete `@var` declarations in `source` so typing doesn't break tooltips
+    /// for all other valid variables.
+    pub fn load_with_overlay_lossy(
+        root: &Path,
+        selected: Option<&Path>,
+        source: &str,
+        overlay: &Values,
+    ) -> Result<Self> {
+        Ok(Self::from_layers_with_overlay(
+            file_variables_lossy(source),
             overlay.clone(),
             selected_values(root, selected)?,
             selected.map(Path::to_path_buf),

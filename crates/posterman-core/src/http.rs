@@ -98,7 +98,6 @@ fn spawn_inner(
 /// Execute an already-resolved HTTP request synchronously on the calling worker thread,
 /// allowing literal `{{` sequences from cached responses, literal script variables, or
 /// `req.setBody`, and checking `cancel` before sending and between response body chunks.
-#[cfg(any(test, feature = "scripting"))]
 pub(crate) fn execute_resolved(
     request: &Request,
     timeout: Duration,

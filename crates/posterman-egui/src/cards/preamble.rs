@@ -6,11 +6,10 @@ use crate::{
     editor::{HighlightCache, SliceSyntax},
     icons,
     theme::{self, Palette},
+    variable_tooltip::LazyVariables,
 };
 use eframe::egui;
-use posterman_core::{
-    editor::SyntaxKind, env::Variables, highlight::ResponseHighlightContext, parser::Preamble,
-};
+use posterman_core::{editor::SyntaxKind, highlight::ResponseHighlightContext, parser::Preamble};
 use std::{
     collections::{BTreeSet, HashMap},
     path::Path,
@@ -23,7 +22,7 @@ pub(super) struct PreambleParams<'a> {
     pub preamble: &'a Preamble,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: u64,
-    pub variables: Option<&'a Variables>,
+    pub variables: Option<&'a LazyVariables>,
     pub response_highlight: ResponseHighlightContext<'a>,
     pub responses_rev: u64,
     pub current_frame: u64,
@@ -177,6 +176,7 @@ pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: Preambl
                             min_rows: 2,
                             hint_text: None,
                             buffer_path,
+                            file_source: source,
                             known,
                             known_rev,
                             variables,

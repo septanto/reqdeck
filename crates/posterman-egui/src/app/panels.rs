@@ -13,7 +13,7 @@ use crate::{
 use eframe::egui;
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
-    env, fs_safe, parser,
+    env, parser,
     script::discover,
     state::StateStore,
 };
@@ -42,7 +42,7 @@ impl PostermanApp {
             .workspace
             .buffer()
             .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
-            .map(|buffer| env::file_variable_names_lossy(&buffer.text))
+            .map(|buffer| env::file_variable_names_lossy(buffer.text()))
             .unwrap_or_default();
         let script_vars: Vec<ScriptVarRow> = self
             .workspace
@@ -75,7 +75,7 @@ impl PostermanApp {
         } else if self.cards.mode == EditorViewMode::Cards
             && self.workspace.buffer().is_some_and(|buffer| {
                 buffer.syntax_kind() == SyntaxKind::Http
-                    && !self.cards.is_raw_fallback(&buffer.path)
+                    && !self.cards.is_raw_fallback(buffer.path())
             })
         {
             format!("Send active request · {send_shortcut} · saves first")
@@ -287,7 +287,7 @@ impl PostermanApp {
                         has_workspace: self.workspace.root().is_some(),
                         entries: self.workspace.tree(),
                         tree_revision: self.workspace.tree_revision(),
-                        selected: self.workspace.buffer().map(|buffer| buffer.path.as_path()),
+                        selected: self.workspace.buffer().map(EditorBuffer::path),
                         selected_dirty: buffer_dirty,
                         selected_env: self.workspace.selected_environment(),
                     };
@@ -376,8 +376,9 @@ impl PostermanApp {
     ) -> Option<usize> {
         let root = self.workspace.root().map(Path::to_path_buf);
         let selected_env = self.workspace.selected_environment().map(Path::to_path_buf);
-        let (known_vars, known_rev) = self.cached_known_variables();
-        let variable_inspector = self.cached_variables();
+        let (known_vars, known_rev) = self.caches.cached_known_variables(&self.workspace);
+        let mut prepared_variables = self.caches.prepare_variables(&self.workspace);
+        let (has_sidecar, paired_http) = self.caches.sidecar_status(&self.workspace);
         let cached_keys = self.workspace.cached_responses().keys_arc();
         let responses_rev = self.workspace.cached_responses().revision();
         let env_names_error = self.workspace.env_names_error().map(str::to_owned);
@@ -392,10 +393,10 @@ impl PostermanApp {
         let workspace_trusted = root
             .as_deref()
             .is_some_and(|r| self.state.is_workspace_trusted(r));
-        let paired_rerun_label = self.paired_http_for_open_sidecar().map(|http_path| {
+        let paired_rerun_label = paired_http.as_ref().map(|http_path| {
             self.session
                 .last_http_block
-                .get(&http_path)
+                .get(http_path)
                 .map(|(_, name)| name.clone())
                 .unwrap_or_else(|| {
                     http_path
@@ -414,6 +415,7 @@ impl PostermanApp {
             .workspace
             .buffer()
             .is_some_and(EditorBuffer::is_dirty_cached);
+        let variable_inspector = prepared_variables.as_ref().map(|(_, lazy)| lazy);
 
         egui::CentralPanel::default()
             .frame(theme::editor_frame(p))
@@ -423,11 +425,10 @@ impl PostermanApp {
                 }
                 if let Some(buffer) = self.workspace.buffer_mut() {
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
-                    let is_active_env = selected_env.as_deref() == Some(buffer.path.as_path());
+                    let is_active_env = selected_env.as_deref() == Some(buffer.path());
                     let header_out = show_editor_header(
                         ui,
                         EditorHeaderCtx {
-                            root: root.as_deref(),
                             is_http,
                             is_active_env,
                             buffer_dirty,
@@ -435,6 +436,8 @@ impl PostermanApp {
                             cached_doc: cached_doc.as_deref(),
                             scripts_enabled: self.scripts_enabled,
                             workspace_trusted,
+                            has_sidecar,
+                            paired_http: paired_http.as_deref(),
                             paired_rerun_label: paired_rerun_label.as_deref(),
                             any_sending,
                         },
@@ -454,11 +457,11 @@ impl PostermanApp {
                     ui.add_space(4.0);
                     if is_http && self.cards.mode == EditorViewMode::Cards {
                         let doc = cached_doc
-                            .unwrap_or_else(|| Arc::new(parser::parse_document(&buffer.text)));
-                        let pinned_blocks = self.state.pinned_indices_for_file(&buffer.path);
+                            .unwrap_or_else(|| Arc::new(parser::parse_document(buffer.text())));
+                        let pinned_blocks = self.state.pinned_indices_for_file(buffer.path());
                         let sending_block = sending_block_ref
                             .as_ref()
-                            .filter(|(path, _)| path == &buffer.path)
+                            .filter(|(path, _)| path.as_path() == buffer.path())
                             .map(|(_, idx)| *idx);
                         let card_output = self.cards.show(
                             ui,
@@ -469,7 +472,7 @@ impl PostermanApp {
                                 raw_cache: &mut self.highlight,
                                 known: known_vars.as_deref(),
                                 known_rev,
-                                variables: variable_inspector.as_deref(),
+                                variables: variable_inspector,
                                 cached_responses: &cached_keys,
                                 responses_rev,
                                 cursor_index: &mut cursor_index,
@@ -481,12 +484,12 @@ impl PostermanApp {
                         );
                         if let Some((after_index, delta)) = card_output.blocks_inserted {
                             self.state
-                                .on_blocks_inserted(&buffer.path, after_index, delta);
+                                .on_blocks_inserted(buffer.path(), after_index, delta);
                         }
                         if let Some(index) = card_output.renamed_block {
-                            let updated_doc = parser::parse_document(&buffer.text);
+                            let updated_doc = parser::parse_document(buffer.text());
                             if let Some(block) = updated_doc.blocks.get(index)
-                                && self.state.on_block_renamed(&buffer.path, index, block)
+                                && self.state.on_block_renamed(buffer.path(), index, block)
                             {
                                 pin_renamed = true;
                             }
@@ -497,7 +500,7 @@ impl PostermanApp {
                             }
                             Some(CardAction::TogglePin(index)) => {
                                 if let Some(block) = doc.blocks.get(index) {
-                                    let pinned = self.state.toggle(&buffer.path, index, block);
+                                    let pinned = self.state.toggle(buffer.path(), index, block);
                                     pin_toggled = Some(pinned);
                                 }
                             }
@@ -505,14 +508,14 @@ impl PostermanApp {
                         }
                     } else {
                         egui::ScrollArea::both()
-                            .id_salt((&root, &buffer.path))
+                            .id_salt((&root, buffer.path()))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let id = egui::Id::new((&root, &buffer.path));
+                                let id = egui::Id::new((&root, buffer.path()));
                                 let raw_jump = self
                                     .pending_raw_jump
                                     .as_ref()
-                                    .filter(|jump| jump.path == buffer.path)
+                                    .filter(|jump| jump.path.as_path() == buffer.path())
                                     .map(|jump| (jump.char_index, jump.line));
                                 if let Some((jump_char, _)) = raw_jump {
                                     let mut state =
@@ -536,15 +539,16 @@ impl PostermanApp {
                                         responses_rev: Some(responses_rev),
                                     },
                                 );
-                                if let Some(variables) = variable_inspector.as_deref() {
+                                if let Some(variables) = variable_inspector {
                                     variable_tooltip::show(
                                         ui,
                                         &output,
                                         &self.highlight,
-                                        &buffer.text,
+                                        buffer.text(),
                                         VariableTooltip {
                                             variables,
-                                            current_file: &buffer.path,
+                                            file_source: buffer.text(),
+                                            current_file: buffer.path(),
                                             cached_responses: &cached_keys,
                                         },
                                     );
@@ -575,6 +579,9 @@ impl PostermanApp {
                 }
             });
 
+        if let Some((key, lazy)) = prepared_variables.take() {
+            self.caches.finish_variables(key, lazy);
+        }
         self.workspace.set_cursor_index(cursor_index);
         if mode_changed {
             self.persist_ui_preferences();
@@ -600,26 +607,10 @@ impl PostermanApp {
                 ctx.request_repaint();
             }
             Some(EditorHeaderAction::CreateSidecar(http_path)) => {
-                let sidecar = discover::sidecar_path(&http_path);
-                let request_ids: Vec<String> = self
-                    .workspace
-                    .buffer()
-                    .filter(|buf| buf.path == http_path)
-                    .map(|buf| {
-                        parser::parse(&buf.text)
-                            .into_iter()
-                            .filter_map(|block| block.request_id)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let scaffold = discover::scaffold_sidecar(&http_path, &request_ids);
                 let preserved_identity = self.session.response_identity.clone();
                 self.reconcile_active_buffer();
-                match self
-                    .workspace
-                    .create_file_with_contents(&sidecar, &scaffold)
-                {
-                    Ok(warning) => {
+                match self.workspace.create_sidecar_for_http(&http_path) {
+                    Ok((sidecar, warning)) => {
                         self.cards.on_file_opened(&sidecar);
                         self.pending_raw_jump = None;
                         self.focus_editor = true;
@@ -649,7 +640,6 @@ enum EditorHeaderAction {
 }
 
 struct EditorHeaderCtx<'a> {
-    root: Option<&'a Path>,
     is_http: bool,
     is_active_env: bool,
     buffer_dirty: bool,
@@ -657,6 +647,8 @@ struct EditorHeaderCtx<'a> {
     cached_doc: Option<&'a parser::Document>,
     scripts_enabled: bool,
     workspace_trusted: bool,
+    has_sidecar: bool,
+    paired_http: Option<&'a Path>,
     paired_rerun_label: Option<&'a str>,
     any_sending: bool,
 }
@@ -677,7 +669,6 @@ fn show_editor_header(
     p: &Palette,
 ) -> EditorHeaderOutput {
     let EditorHeaderCtx {
-        root,
         is_http,
         is_active_env,
         buffer_dirty,
@@ -685,6 +676,8 @@ fn show_editor_header(
         cached_doc,
         scripts_enabled,
         workspace_trusted,
+        has_sidecar,
+        paired_http,
         paired_rerun_label,
         any_sending,
     } = ctx;
@@ -714,20 +707,22 @@ fn show_editor_header(
                     .clicked();
                 if cards_clicked {
                     cards.mode = EditorViewMode::Cards;
-                    cards.exit_raw_fallback(&buffer.path);
+                    cards.exit_raw_fallback(buffer.path());
                 } else if raw_clicked {
                     cards.mode = EditorViewMode::Raw;
                 }
                 if (raw_clicked || cards_clicked) && cards.mode != prev_mode {
                     *mode_changed = true;
                     if cards.mode == EditorViewMode::Raw
-                        && let Some(index) =
-                            cards.commit_active_rename(&buffer.path, &mut buffer.text)
+                        && let Some(index) = buffer.edit_text_if_changed(|path, text| {
+                            let renamed = cards.commit_active_rename(path, text);
+                            let changed = renamed.is_some();
+                            (renamed, changed)
+                        })
                     {
-                        buffer.mark_modified();
-                        let updated_doc = parser::parse_document(&buffer.text);
+                        let updated_doc = parser::parse_document(buffer.text());
                         if let Some(block) = updated_doc.blocks.get(index)
-                            && state.on_block_renamed(&buffer.path, index, block)
+                            && state.on_block_renamed(buffer.path(), index, block)
                         {
                             *pin_renamed = true;
                         }
@@ -735,14 +730,14 @@ fn show_editor_header(
                     ui.ctx().request_repaint();
                 }
                 ui.add_space(4.0);
-                let summary = cached_doc.and_then(|doc| cards.header_summary(&buffer.path, doc));
+                let summary = cached_doc.and_then(|doc| cards.header_summary(buffer.path(), doc));
                 if let Some(summary) = summary {
                     ui.label(egui::RichText::new(summary).small().color(p.weak));
                 } else {
                     ui.label(
                         egui::RichText::new(format!(
                             "line {}",
-                            parser::cursor_line(&buffer.text, cursor_index) + 1
+                            parser::cursor_line(buffer.text(), cursor_index) + 1
                         ))
                         .small()
                         .color(p.weak),
@@ -771,7 +766,7 @@ fn show_editor_header(
                 ui.label(
                     egui::RichText::new(format!(
                         "line {}",
-                        parser::cursor_line(&buffer.text, cursor_index) + 1
+                        parser::cursor_line(buffer.text(), cursor_index) + 1
                     ))
                     .small()
                     .color(p.weak),
@@ -779,20 +774,20 @@ fn show_editor_header(
             }
 
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let (file_glyph, file_color) = theme::file_icon(&buffer.path, is_active_env, p);
+                let (file_glyph, file_color) = theme::file_icon(buffer.path(), is_active_env, p);
                 ui.label(
                     crate::icons::rich(ui.ctx(), file_glyph)
                         .size(14.0)
                         .color(file_color),
                 );
-                let full_display = buffer.path.display().to_string();
+                let full_display = buffer.path().display().to_string();
                 let mut path_job = egui::text::LayoutJob::default();
                 let body_font = egui::TextStyle::Body.resolve(ui.style());
                 if let Some(parent) = buffer
-                    .path
+                    .path()
                     .parent()
                     .filter(|parent| !parent.as_os_str().is_empty())
-                    && let Some(file_name) = buffer.path.file_name()
+                    && let Some(file_name) = buffer.path().file_name()
                 {
                     path_job.append(
                         &format!("{}/", parent.display()),
@@ -817,11 +812,11 @@ fn show_editor_header(
                     theme::pill(ui, "Modified", p.warning, p.pill_bg(p.warning))
                         .on_hover_text("Saves when switching files or closing the window");
                 }
-                // 1-click `.http` <-> `.http.js` sidecar switch pill (cheap lstat only),
+                // 1-click `.http` <-> `.http.js` sidecar switch pill (cached per tree_revision),
                 // or `+ Script` to create a starter sidecar pre-populated with `# @name` ids.
-                if is_http && let Some(ws_root) = root {
-                    if discover::has_sidecar(ws_root, &buffer.path) {
-                        let sidecar = discover::sidecar_path(&buffer.path);
+                if is_http {
+                    if has_sidecar {
+                        let sidecar = discover::sidecar_path(buffer.path());
                         let pill_name = sidecar
                             .file_name()
                             .unwrap_or_default()
@@ -849,21 +844,15 @@ fn show_editor_header(
                     } else if theme::clickable_pill(ui, "+ Script", p.weak, p.surface_hover())
                         .on_hover_text(format!(
                             "Create paired script {}",
-                            discover::sidecar_path(&buffer.path).display()
+                            discover::sidecar_path(buffer.path()).display()
                         ))
                         .clicked()
                     {
-                        header_action =
-                            Some(EditorHeaderAction::CreateSidecar(buffer.path.clone()));
+                        header_action = Some(EditorHeaderAction::CreateSidecar(
+                            buffer.path().to_path_buf(),
+                        ));
                     }
-                } else if !is_http
-                    && let Some(ws_root) = root
-                    && let Some(http_path) = discover::http_path_for_sidecar(&buffer.path)
-                    && matches!(
-                        fs_safe::resolve_regular_no_symlinks(ws_root, &http_path),
-                        Ok(Some(_))
-                    )
-                {
+                } else if let Some(http_path) = paired_http {
                     let http_name = http_path
                         .file_name()
                         .unwrap_or_default()
@@ -874,7 +863,7 @@ fn show_editor_header(
                         .on_hover_text(format!("Switch back to {}", http_path.display()))
                         .clicked()
                     {
-                        header_action = Some(EditorHeaderAction::OpenFile(http_path));
+                        header_action = Some(EditorHeaderAction::OpenFile(http_path.to_path_buf()));
                     }
                 }
             });
