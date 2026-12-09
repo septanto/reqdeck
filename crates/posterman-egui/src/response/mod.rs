@@ -637,26 +637,14 @@ impl ResponseView {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let copy_icon = if copied_recently {
-                                        icons::CHECK
-                                    } else {
-                                        icons::COPY
-                                    };
-                                    if theme::icon_button(
+                                    if copy_icon_button(
                                         ui,
-                                        copy_icon,
                                         "Copy error",
+                                        "Copy error message",
                                         copied_recently,
                                         true,
                                         p,
-                                    )
-                                    .on_hover_text(if copied_recently {
-                                        "Copied!"
-                                    } else {
-                                        "Copy error message"
-                                    })
-                                    .clicked()
-                                    {
+                                    ) {
                                         copy_err = true;
                                     }
                                 },
@@ -759,19 +747,14 @@ impl ResponseView {
                         {
                             dismiss = true;
                         }
-                        let copy_icon = if copied_recently {
-                            icons::CHECK
-                        } else {
-                            icons::COPY
-                        };
-                        if theme::icon_button(ui, copy_icon, "Copy error", copied_recently, true, p)
-                            .on_hover_text(if copied_recently {
-                                "Copied!"
-                            } else {
-                                "Copy error message"
-                            })
-                            .clicked()
-                        {
+                        if copy_icon_button(
+                            ui,
+                            "Copy error",
+                            "Copy error message",
+                            copied_recently,
+                            true,
+                            p,
+                        ) {
                             copy_err = true;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1006,31 +989,19 @@ impl ResponseView {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
 
-                let copy_icon = if copied_recently {
-                    icons::CHECK
-                } else {
-                    icons::COPY
+                let copy_tip = match self.state.tab {
+                    ResponseTab::Body => "Copy response body",
+                    ResponseTab::Headers => "Copy response headers",
+                    ResponseTab::Scripts => "Copy script report",
                 };
-                let copy_tip = if copied_recently {
-                    "Copied!"
-                } else {
-                    match self.state.tab {
-                        ResponseTab::Body => "Copy response body",
-                        ResponseTab::Headers => "Copy response headers",
-                        ResponseTab::Scripts => "Copy script report",
-                    }
-                };
-                if theme::icon_button(
+                if copy_icon_button(
                     ui,
-                    copy_icon,
                     "Copy",
+                    copy_tip,
                     copied_recently,
                     self.state.can_copy(),
                     p,
-                )
-                .on_hover_text(copy_tip)
-                .clicked()
-                {
+                ) {
                     copy_text = self.state.copy_text();
                 }
 
@@ -1284,6 +1255,25 @@ impl ResponseView {
             }
         }
     }
+}
+
+fn copy_icon_button(
+    ui: &mut egui::Ui,
+    accessible_label: &str,
+    tooltip: &str,
+    copied_recently: bool,
+    enabled: bool,
+    p: &Palette,
+) -> bool {
+    let icon = if copied_recently {
+        icons::CHECK
+    } else {
+        icons::COPY
+    };
+    let tip = if copied_recently { "Copied!" } else { tooltip };
+    theme::icon_button(ui, icon, accessible_label, copied_recently, enabled, p)
+        .on_hover_text(tip)
+        .clicked()
 }
 
 /// Which response view the inline filter bar currently targets.

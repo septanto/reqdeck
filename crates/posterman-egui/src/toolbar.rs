@@ -85,35 +85,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                 ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
 
                 theme::dropdown_section(ui, "Workspace", &p);
-                if theme::dropdown_item(
-                    ui,
-                    icons::FOLDER_OPEN,
-                    "Open folder…",
-                    Some(&shortcut_o),
-                    !ctx.folder_picker_busy,
-                    None,
-                    &p,
-                )
-                .clicked()
-                {
-                    action = Some(ToolbarAction::OpenFolder);
-                    ui.close();
-                }
-                if theme::dropdown_item(
-                    ui,
-                    icons::FOLDER_INPUT,
-                    "Open path…",
-                    None,
-                    true,
-                    None,
-                    &p,
-                )
-                .on_hover_text("Open a folder without a desktop portal")
-                .clicked()
-                {
-                    action = Some(ToolbarAction::OpenPath);
-                    ui.close();
-                }
+                show_open_workspace_items(ui, ctx, &shortcut_o, &p, &mut action);
                 if theme::dropdown_item(
                     ui,
                     icons::IMPORT,
@@ -143,22 +115,8 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                     action = Some(ToolbarAction::ToggleScripts);
                     ui.close();
                 }
-                if has_workspace
-                    && ctx.workspace_trusted
-                    && theme::dropdown_item(
-                        ui,
-                        icons::ALERT_CIRCLE,
-                        "Revoke script trust",
-                        None,
-                        true,
-                        Some(p.warning),
-                        &p,
-                    )
-                    .on_hover_text("Require confirmation again before running scripts in this workspace")
-                    .clicked()
-                {
-                    action = Some(ToolbarAction::RevokeScriptTrust);
-                    ui.close();
+                if has_workspace {
+                    show_revoke_script_trust_item(ui, ctx, &p, &mut action);
                 }
 
                 theme::dropdown_divider(ui, &p);
@@ -708,56 +666,65 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                         action = Some(ToolbarAction::CopyWorkspacePath(root.to_path_buf()));
                         ui.close();
                     }
-                    if ctx.workspace_trusted
-                        && theme::dropdown_item(
-                            ui,
-                            icons::ALERT_CIRCLE,
-                            "Revoke script trust",
-                            None,
-                            true,
-                            Some(p.warning),
-                            &p,
-                        )
-                        .on_hover_text(
-                            "Require confirmation again before running scripts in this workspace",
-                        )
-                        .clicked()
-                    {
-                        action = Some(ToolbarAction::RevokeScriptTrust);
-                        ui.close();
-                    }
-                    if theme::dropdown_item(
-                        ui,
-                        icons::FOLDER_OPEN,
-                        "Open folder…",
-                        Some(&shortcut_o),
-                        !ctx.folder_picker_busy,
-                        None,
-                        &p,
-                    )
-                    .clicked()
-                    {
-                        action = Some(ToolbarAction::OpenFolder);
-                        ui.close();
-                    }
-                    if theme::dropdown_item(
-                        ui,
-                        icons::FOLDER_INPUT,
-                        "Open path…",
-                        None,
-                        true,
-                        None,
-                        &p,
-                    )
-                    .on_hover_text("Open a folder without a desktop portal")
-                    .clicked()
-                    {
-                        action = Some(ToolbarAction::OpenPath);
-                        ui.close();
-                    }
+                    show_revoke_script_trust_item(ui, ctx, &p, &mut action);
+                    show_open_workspace_items(ui, ctx, &shortcut_o, &p, &mut action);
                 });
         });
     });
 
     action
+}
+
+fn show_open_workspace_items(
+    ui: &mut egui::Ui,
+    ctx: &ToolbarContext<'_>,
+    shortcut_o: &str,
+    p: &Palette,
+    action: &mut Option<ToolbarAction>,
+) {
+    if theme::dropdown_item(
+        ui,
+        icons::FOLDER_OPEN,
+        "Open folder…",
+        Some(shortcut_o),
+        !ctx.folder_picker_busy,
+        None,
+        p,
+    )
+    .clicked()
+    {
+        *action = Some(ToolbarAction::OpenFolder);
+        ui.close();
+    }
+    if theme::dropdown_item(ui, icons::FOLDER_INPUT, "Open path…", None, true, None, p)
+        .on_hover_text("Open a folder without a desktop portal")
+        .clicked()
+    {
+        *action = Some(ToolbarAction::OpenPath);
+        ui.close();
+    }
+}
+
+fn show_revoke_script_trust_item(
+    ui: &mut egui::Ui,
+    ctx: &ToolbarContext<'_>,
+    p: &Palette,
+    action: &mut Option<ToolbarAction>,
+) {
+    if ctx.workspace_trusted
+        && theme::dropdown_item(
+            ui,
+            icons::ALERT_CIRCLE,
+            "Revoke script trust",
+            None,
+            true,
+            Some(p.warning),
+            p,
+        )
+        .on_hover_text("Require confirmation again before running scripts in this workspace")
+        .clicked()
+    {
+        *action = Some(ToolbarAction::RevokeScriptTrust);
+        ui.close();
+    }
 }

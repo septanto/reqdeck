@@ -11,7 +11,7 @@ use eframe::egui::{
     text::{LayoutJob, TextWrapping},
 };
 use posterman_core::{
-    highlight::{Span, TokenKind, markup_spans, plain_spans, sse_spans, yaml_spans},
+    highlight::{Span, markup_spans, plain_spans, sse_spans, yaml_spans},
     markup::MarkupDocument,
     response_format::ResponseFormat,
 };
@@ -119,7 +119,6 @@ struct CodeRowCtx<'a> {
     text: &'a str,
     spans: &'a [Span],
     palette: &'a SyntaxPalette,
-    dark: bool,
     mono_font: &'a FontId,
     gutter: GutterMetrics,
     char_w: f32,
@@ -149,42 +148,15 @@ fn line_job(
     if wrap_width.is_finite() {
         job.wrap = TextWrapping::wrap_at_width(wrap_width);
     }
-    let mut cursor = range.start;
-    let start_index = ctx
-        .spans
-        .partition_point(|span| span.range.end <= range.start);
-    for span in &ctx.spans[start_index..] {
-        if span.range.start >= range.end {
-            break;
-        }
-        let start = span.range.start.max(range.start);
-        let end = span.range.end.min(range.end);
-        if start > cursor {
-            job.append(
-                &ctx.text[cursor..start],
-                0.0,
-                TextFormat::simple(ctx.mono_font.clone(), ctx.palette.plain),
-            );
-        }
-        if start < end {
-            let mut format = TextFormat::simple(
-                ctx.mono_font.clone(),
-                highlight::token_color(ctx.dark, span.kind),
-            );
-            if span.kind == TokenKind::Comment {
-                format.italics = true;
-            }
-            job.append(&ctx.text[start..end], 0.0, format);
-        }
-        cursor = end;
-    }
-    if cursor < range.end {
-        job.append(
-            &ctx.text[cursor..range.end],
-            0.0,
-            TextFormat::simple(ctx.mono_font.clone(), ctx.palette.plain),
-        );
-    }
+    highlight::append_spans(
+        &mut job,
+        ctx.text,
+        ctx.spans,
+        range,
+        ctx.mono_font,
+        ctx.palette,
+        true,
+    );
     if let Some(badge) = badge {
         job.append(
             &format!("  {badge}"),
@@ -321,7 +293,6 @@ impl ResponseView {
                 text: &text,
                 spans: &spans,
                 palette: &palette,
-                dark: p.dark,
                 mono_font: &mono_font,
                 gutter,
                 char_w,
@@ -567,6 +538,7 @@ fn show_code_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use posterman_core::highlight::TokenKind;
 
     fn folds(pairs: &[(usize, usize)]) -> HashMap<usize, usize> {
         pairs.iter().copied().collect()
@@ -621,7 +593,6 @@ mod tests {
             text,
             spans: &spans,
             palette: &palette,
-            dark: true,
             mono_font: &font,
             gutter: GutterMetrics::new(3, &font, 7.8),
             char_w: 7.8,

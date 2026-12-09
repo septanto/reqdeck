@@ -46,32 +46,15 @@ fn data_job(event: &SseEvent, ctx: &EventCtx<'_>) -> LayoutJob {
     }
     if event.json_data().is_some() {
         let spans = json_spans(data);
-        let mut cursor = 0usize;
-        for span in spans {
-            if span.range.start > cursor {
-                job.append(
-                    &data[cursor..span.range.start],
-                    0.0,
-                    egui::TextFormat::simple(ctx.mono_font.clone(), ctx.p.syntax.plain),
-                );
-            }
-            let mut format = egui::TextFormat::simple(
-                ctx.mono_font.clone(),
-                highlight::token_color(ctx.p.dark, span.kind),
-            );
-            if span.kind == posterman_core::highlight::TokenKind::Comment {
-                format.italics = true;
-            }
-            job.append(&data[span.range.clone()], 0.0, format);
-            cursor = span.range.end;
-        }
-        if cursor < data.len() {
-            job.append(
-                &data[cursor..],
-                0.0,
-                egui::TextFormat::simple(ctx.mono_font.clone(), ctx.p.syntax.plain),
-            );
-        }
+        highlight::append_spans(
+            &mut job,
+            data,
+            &spans,
+            0..data.len(),
+            ctx.mono_font,
+            &ctx.p.syntax,
+            true,
+        );
     } else {
         job.append(
             data,
