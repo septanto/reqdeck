@@ -123,7 +123,7 @@ pub struct ResponseView {
     /// Precomputed collapse-all target lines for the current markup document.
     pub(super) code_collapse_targets: Vec<usize>,
     /// Visible rows after folding.
-    pub(super) code_rows: Vec<code_view::CodeRow>,
+    pub(super) code_rows: Vec<posterman_core::markup::CodeRow>,
     pub(super) code_rows_dirty: bool,
     /// Opening lines of collapsed folds.
     pub(super) code_collapsed: HashSet<usize>,
@@ -324,7 +324,7 @@ impl ResponseView {
                 PreparedBody::Markup(document) => {
                     self.markup = Some(document.clone());
                     self.code_text = Some(Arc::from(document.text.as_str()));
-                    let (folds, targets) = code_view::precompute_folds(document);
+                    let (folds, targets) = posterman_core::markup::precompute_folds(document);
                     self.code_folds = folds;
                     self.code_collapse_targets = targets;
                 }

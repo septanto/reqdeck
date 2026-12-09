@@ -588,6 +588,75 @@ impl Workspace {
         )
     }
 
+    /// Autosave the open buffer and prepare a request from another `.http` file in the
+    /// workspace (used when re-running a paired `.http` request from an open `.http.js`
+    /// sidecar). Selects `target_index` when present, falling back to block `0`, and
+    /// invokes `on_selected` with the chosen `(index, block)` before resolving variables.
+    pub fn prepare_request_in_file(
+        &mut self,
+        http_path: &Path,
+        target_index: usize,
+        load_scripts: bool,
+        on_selected: impl FnOnce(usize, &parser::RequestBlock),
+    ) -> Result<(PreparedRequest, usize)> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        self.save()?;
+        let full_http = fs_safe::resolve_regular_no_symlinks(&root, http_path)?
+            .with_context(|| format!("Paired file {} does not exist", http_path.display()))?;
+        let source = fs_safe::read_utf8_bounded(
+            &full_http,
+            fs_safe::MAX_TEXT_FILE_BYTES,
+            &http_path.display().to_string(),
+            "8 MiB editable text file limit",
+        )?;
+        let mut chosen_index = 0usize;
+        let prepared = prepare_request_from_source(
+            SourceRequestContext {
+                root: &root,
+                selected_environment: self.session.selected_environment.as_deref(),
+                file_path: http_path,
+                source: &source,
+                cached_responses: &self.session.cached_responses,
+                script_vars: &self.session.script_vars,
+                load_scripts,
+            },
+            |_text, blocks| {
+                let (idx, block) = blocks
+                    .get(target_index)
+                    .map(|b| (target_index, b))
+                    .or_else(|| blocks.first().map(|b| (0, b)))
+                    .context("No request found in paired .http file")?;
+                chosen_index = idx;
+                on_selected(idx, block);
+                Ok(block)
+            },
+        )?;
+        Ok((prepared, chosen_index))
+    }
+
+    /// Scaffold and create a `<http_path>.js` sidecar pre-populated with any `# @name`
+    /// request IDs found in the open buffer for `http_path`, then open the new sidecar.
+    pub fn create_sidecar_for_http(
+        &mut self,
+        http_path: &Path,
+    ) -> Result<(PathBuf, Option<String>)> {
+        let sidecar = script::discover::sidecar_path(http_path);
+        let request_ids: Vec<String> = self
+            .buffer
+            .as_ref()
+            .filter(|buf| buf.path() == http_path)
+            .map(|buf| {
+                parser::parse(buf.text())
+                    .into_iter()
+                    .filter_map(|block| block.request_id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let scaffold = script::discover::scaffold_sidecar(http_path, &request_ids);
+        let warning = self.create_file_with_contents(&sidecar, &scaffold)?;
+        Ok((sidecar, warning))
+    }
+
     /// Save before taking a confirmation snapshot; a failed save never opens a
     /// destructive dialog, and clean but externally changed buffers are protected.
     pub fn prepare_file_action(&mut self, path: &Path) -> Result<FileTicket> {

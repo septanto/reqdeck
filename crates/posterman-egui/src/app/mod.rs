@@ -6,7 +6,7 @@ mod response_cache;
 use crate::{
     cards::{CardViewState, EditorViewMode},
     editor::{self, HighlightCache},
-    explorer::ExplorerState,
+    explorer::{self as explorer_ui, ExplorerState},
     file_dialog::FileDialog,
     finder::FileFinder,
     pins::PinSidebarAction,
@@ -22,7 +22,7 @@ use posterman_core::{
     response::{ResponseState, ResponseTab},
     script::{self, ScriptLocation, ScriptOutcome, discover},
     state::{EditorModePreference, SplitPreference, StateStore, UiPreferences},
-    workspace::{self, Workspace},
+    workspace::Workspace,
 };
 use request_session::{InFlightRequest, RequestSession};
 use response_cache::{BlockKey, RequestIdentity, ResponseKey};
@@ -638,26 +638,26 @@ impl PostermanApp {
         }
     }
 
-    fn explorer_action(&mut self, action: explorer::Action) {
+    fn explorer_action(&mut self, action: explorer_ui::Action) {
         let deleting = matches!(
             &action,
-            explorer::Action::Delete(_) | explorer::Action::DeleteDir(_)
+            explorer_ui::Action::Delete(_) | explorer_ui::Action::DeleteDir(_)
         );
         match action {
-            explorer::Action::Open(path) => {
+            explorer_ui::Action::Open(path) => {
                 let result = self.open_file(&path);
                 if result.is_err() {
                     self.focus_editor = false;
                 }
                 self.report(result, "File opened · previous buffer saved");
             }
-            explorer::Action::Create(parent) => {
+            explorer_ui::Action::Create(parent) => {
                 self.modal = Some(ActiveModal::FileDialog(FileDialog::create(&parent)));
             }
-            explorer::Action::CreateDir(parent) => {
+            explorer_ui::Action::CreateDir(parent) => {
                 self.modal = Some(ActiveModal::FileDialog(FileDialog::create_dir(&parent)));
             }
-            explorer::Action::Rename(path) | explorer::Action::Delete(path) => {
+            explorer_ui::Action::Rename(path) | explorer_ui::Action::Delete(path) => {
                 match self.workspace.prepare_file_action(&path) {
                     Ok(ticket) => {
                         let sidecar_notice = self
@@ -686,7 +686,7 @@ impl PostermanApp {
                     Err(error) => self.error = Some(format!("{error:#}")),
                 }
             }
-            explorer::Action::RenameDir(path) | explorer::Action::DeleteDir(path) => {
+            explorer_ui::Action::RenameDir(path) | explorer_ui::Action::DeleteDir(path) => {
                 match self.workspace.prepare_dir_action(&path) {
                     Ok(ticket) => {
                         let dialog = if deleting {
@@ -892,48 +892,24 @@ impl PostermanApp {
             .map(|(idx, _)| *idx)
             .unwrap_or(0);
 
-        let mut chosen_index = 0usize;
         let mut chosen_identity = None;
-        let prepared_result = (|| -> Result<workspace::PreparedRequest> {
-            // Autosave the edited `.http.js` sidecar before loading it for execution.
-            self.workspace.save()?;
-            let full_http = fs_safe::resolve_existing_in_workspace(&root, &http_path)?;
-            let source = fs_safe::read_utf8_bounded(
-                &full_http,
-                fs_safe::MAX_TEXT_FILE_BYTES,
-                &http_path.display().to_string(),
-                "8 MiB editable text file limit",
-            )?;
-            workspace::prepare_request_from_source(
-                workspace::SourceRequestContext {
-                    root: &root,
-                    selected_environment: self.workspace.selected_environment(),
-                    file_path: &http_path,
-                    source: &source,
-                    cached_responses: self.workspace.cached_responses(),
-                    script_vars: self.workspace.script_vars(),
-                    load_scripts: self.scripts_enabled,
-                },
-                |_text, blocks| {
-                    let (idx, block) = blocks
-                        .get(target_index)
-                        .map(|b| (target_index, b))
-                        .or_else(|| blocks.first().map(|b| (0, b)))
-                        .context("No request found in paired .http file")?;
-                    chosen_index = idx;
-                    chosen_identity = Some(Self::build_request_identity(
-                        &mut self.cards,
-                        http_path.clone(),
-                        idx,
-                        block,
-                    ));
-                    Ok(block)
-                },
-            )
-        })();
+        let cards = &mut self.cards;
+        let prepared_result = self.workspace.prepare_request_in_file(
+            &http_path,
+            target_index,
+            self.scripts_enabled,
+            |idx, block| {
+                chosen_identity = Some(Self::build_request_identity(
+                    cards,
+                    http_path.clone(),
+                    idx,
+                    block,
+                ));
+            },
+        );
 
         match prepared_result {
-            Ok(prepared) => {
+            Ok((prepared, chosen_index)) => {
                 self.session
                     .last_http_block
                     .insert(http_path.clone(), (chosen_index, prepared.name.clone()));
@@ -1391,7 +1367,7 @@ mod tests {
             .buffer_mut()
             .unwrap()
             .set_text("POST /saved-before-confirm\n");
-        app.explorer_action(explorer::Action::Delete(PathBuf::from("a.http")));
+        app.explorer_action(explorer_ui::Action::Delete(PathBuf::from("a.http")));
         assert!(app.file_dialog().is_some());
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1419,8 +1395,8 @@ mod tests {
         app.workspace = workspace;
         fs::write(dir.path().join("a.http"), "external").unwrap();
         for action in [
-            explorer::Action::Rename(PathBuf::from("a.http")),
-            explorer::Action::Delete(PathBuf::from("a.http")),
+            explorer_ui::Action::Rename(PathBuf::from("a.http")),
+            explorer_ui::Action::Delete(PathBuf::from("a.http")),
         ] {
             app.explorer_action(action);
             assert!(app.file_dialog().is_none());
@@ -1439,7 +1415,7 @@ mod tests {
         app.workspace = workspace;
         app.workspace.buffer_mut().unwrap().set_text("POST /mine");
         fs::write(dir.path().join("a.http"), "external").unwrap();
-        app.explorer_action(explorer::Action::Delete(PathBuf::from("b.http")));
+        app.explorer_action(explorer_ui::Action::Delete(PathBuf::from("b.http")));
         assert!(app.file_dialog().is_none());
         assert!(dir.path().join("b.http").exists());
         assert!(app.workspace.buffer().unwrap().is_dirty());

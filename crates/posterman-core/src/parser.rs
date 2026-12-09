@@ -505,6 +505,34 @@ pub fn replace_block_body(source: &mut String, block: &RequestBlock, new_body: &
     replace_block_body_edit(source, block, new_body).apply(source);
 }
 
+/// Validate an edited request URL draft before writing it back into `.http` source.
+pub fn validate_request_url(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Some("URL cannot be empty")
+    } else if trimmed.chars().any(char::is_whitespace) {
+        Some("URL cannot contain spaces")
+    } else {
+        None
+    }
+}
+
+/// Validate an edited HTTP header name before writing it back into `.http` source.
+pub fn validate_header_name(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        Some("Header name cannot be empty")
+    } else if trimmed.contains(':') {
+        Some("Header name cannot contain ':'")
+    } else if trimmed.starts_with('#') || trimmed.starts_with("//") {
+        Some("Header name cannot start with '#' or '//'")
+    } else if trimmed.starts_with(['?', '&']) {
+        Some("Header name cannot start with '?' or '&'")
+    } else {
+        None
+    }
+}
+
 fn detect_eol(source: &str) -> &'static str {
     if source.contains("\r\n") {
         "\r\n"

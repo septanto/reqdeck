@@ -3,11 +3,22 @@ use crate::{
     theme::{self, Palette},
 };
 use eframe::egui::{self, Color32, CornerRadius, FontId, Sense, Stroke, Vec2};
-use posterman_core::explorer::{self, Action, Entry};
+use posterman_core::explorer::{self, Entry};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
 };
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Action {
+    Open(PathBuf),
+    Create(PathBuf),
+    CreateDir(PathBuf),
+    Rename(PathBuf),
+    RenameDir(PathBuf),
+    Delete(PathBuf),
+    DeleteDir(PathBuf),
+}
 
 const ROW_HEIGHT: f32 = 24.0;
 const ROW_GAP: f32 = 1.5;

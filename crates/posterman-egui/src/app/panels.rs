@@ -600,26 +600,10 @@ impl PostermanApp {
                 ctx.request_repaint();
             }
             Some(EditorHeaderAction::CreateSidecar(http_path)) => {
-                let sidecar = discover::sidecar_path(&http_path);
-                let request_ids: Vec<String> = self
-                    .workspace
-                    .buffer()
-                    .filter(|buf| buf.path() == http_path)
-                    .map(|buf| {
-                        parser::parse(buf.text())
-                            .into_iter()
-                            .filter_map(|block| block.request_id)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                let scaffold = discover::scaffold_sidecar(&http_path, &request_ids);
                 let preserved_identity = self.session.response_identity.clone();
                 self.reconcile_active_buffer();
-                match self
-                    .workspace
-                    .create_file_with_contents(&sidecar, &scaffold)
-                {
-                    Ok(warning) => {
+                match self.workspace.create_sidecar_for_http(&http_path) {
+                    Ok((sidecar, warning)) => {
                         self.cards.on_file_opened(&sidecar);
                         self.pending_raw_jump = None;
                         self.focus_editor = true;

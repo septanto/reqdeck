@@ -27,29 +27,11 @@ fn is_write_method(method: &str) -> bool {
 }
 
 pub(super) fn validate_url_draft(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        Some("URL cannot be empty")
-    } else if trimmed.chars().any(char::is_whitespace) {
-        Some("URL cannot contain spaces")
-    } else {
-        None
-    }
+    posterman_core::parser::validate_request_url(raw)
 }
 
 pub(super) fn validate_header_name(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        Some("Header name cannot be empty")
-    } else if trimmed.contains(':') {
-        Some("Header name cannot contain ':'")
-    } else if trimmed.starts_with('#') || trimmed.starts_with("//") {
-        Some("Header name cannot start with '#' or '//'")
-    } else if trimmed.starts_with(['?', '&']) {
-        Some("Header name cannot start with '?' or '&'")
-    } else {
-        None
-    }
+    posterman_core::parser::validate_header_name(raw)
 }
 
 #[derive(Default)]
