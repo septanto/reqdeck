@@ -60,7 +60,7 @@ impl PostermanApp {
             .root()
             .is_some_and(|root| self.state.is_workspace_trusted(root));
         let paired_http = self.paired_http_for_open_sidecar();
-        let can_send = self.http_worker.is_none()
+        let can_send = !self.session.is_sending()
             && (self
                 .workspace
                 .buffer()
@@ -161,12 +161,10 @@ impl PostermanApp {
                 ToolbarAction::SelectEnvironment(selected_environment) => {
                     let had_session = !self.workspace.cached_responses().is_empty()
                         || !self.workspace.script_vars().is_empty();
-                    let previous = self.workspace.selected_environment().map(Path::to_path_buf);
+                    let session_gen_before = self.workspace.session_generation();
                     let result = self.workspace.set_environment(selected_environment);
-                    if result.is_ok()
-                        && previous != self.workspace.selected_environment().map(Path::to_path_buf)
-                    {
-                        self.reset_response_panel();
+                    if result.is_ok() && self.workspace.session_generation() != session_gen_before {
+                        self.session.reset_for_session_change(false);
                     }
                     self.report(
                         result,
@@ -223,7 +221,7 @@ impl PostermanApp {
                     } else {
                         theme::status_dot(
                             ui,
-                            if self.http_worker.is_some() {
+                            if self.session.is_sending() {
                                 p.accent
                             } else {
                                 p.success
@@ -241,7 +239,7 @@ impl PostermanApp {
                     }
                     let mut cancel_clicked = false;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.http_worker.is_some() {
+                        if self.session.is_sending() {
                             if ui.small_button("Cancel").clicked() {
                                 cancel_clicked = true;
                             }
@@ -333,7 +331,7 @@ impl PostermanApp {
                             ui.disable();
                         }
                         ui.set_min_height(ui.available_height());
-                        response_action = self.response.show(ui, &mut self.split);
+                        response_action = self.session.response.show(ui, &mut self.split);
                     });
             }
             SplitDirection::Vertical => {
@@ -349,7 +347,7 @@ impl PostermanApp {
                             ui.disable();
                         }
                         ui.set_min_size(ui.available_size());
-                        response_action = self.response.show(ui, &mut self.split);
+                        response_action = self.session.response.show(ui, &mut self.split);
                     });
             }
         }
@@ -384,8 +382,8 @@ impl PostermanApp {
         let responses_rev = self.workspace.cached_responses().revision();
         let env_names_error = self.workspace.env_names_error().map(str::to_owned);
         let mut cursor_index = self.workspace.cursor_index();
-        let any_sending = self.http_worker.is_some();
-        let sending_block_ref = self.sending_block.clone();
+        let any_sending = self.session.is_sending();
+        let sending_block_ref = self.session.sending_block.clone();
         let mut card_send_index: Option<usize> = None;
         let mut header_action: Option<EditorHeaderAction> = None;
         let mut pin_toggled: Option<bool> = None;
@@ -395,7 +393,8 @@ impl PostermanApp {
             .as_deref()
             .is_some_and(|r| self.state.is_workspace_trusted(r));
         let paired_rerun_label = self.paired_http_for_open_sidecar().map(|http_path| {
-            self.last_http_block
+            self.session
+                .last_http_block
                 .get(&http_path)
                 .map(|(_, name)| name.clone())
                 .unwrap_or_else(|| {
@@ -609,7 +608,7 @@ impl PostermanApp {
                     })
                     .unwrap_or_default();
                 let scaffold = discover::scaffold_sidecar(&http_path, &request_ids);
-                let preserved_identity = self.response_identity.clone();
+                let preserved_identity = self.session.response_identity.clone();
                 self.reconcile_active_buffer();
                 match self
                     .workspace
@@ -619,7 +618,7 @@ impl PostermanApp {
                         self.cards.on_file_opened(&sidecar);
                         self.pending_raw_jump = None;
                         self.focus_editor = true;
-                        self.response_identity = preserved_identity;
+                        self.session.response_identity = preserved_identity;
                         self.status = format!("Created {}", sidecar.display());
                         self.error = warning;
                         self.flush_state();

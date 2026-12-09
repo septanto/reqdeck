@@ -1,5 +1,6 @@
 mod modals;
 mod panels;
+mod request_session;
 mod response_cache;
 
 use crate::{
@@ -9,7 +10,7 @@ use crate::{
     file_dialog::FileDialog,
     finder::FileFinder,
     pins::PinSidebarAction,
-    response::{ResponseView, SplitDirection},
+    response::SplitDirection,
     theme::{self, Palette},
 };
 use anyhow::{Context, Result};
@@ -23,15 +24,12 @@ use posterman_core::{
     state::{EditorModePreference, SplitPreference, StateStore, UiPreferences},
     workspace::{self, Workspace},
 };
-use response_cache::{BlockKey, PanelResponseCache, RequestIdentity, ResponseKey};
+use request_session::{InFlightRequest, RequestSession};
+use response_cache::{BlockKey, RequestIdentity, ResponseKey};
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, atomic::AtomicBool, mpsc},
 };
 
 struct CachedDocument {
@@ -62,22 +60,6 @@ struct RawJump {
     line: usize,
 }
 
-struct InFlightRequest {
-    receiver: mpsc::Receiver<ScriptOutcome>,
-    cancel: Arc<AtomicBool>,
-    workspace_root: PathBuf,
-    selected_environment: Option<PathBuf>,
-    file_path: PathBuf,
-    request_id: Option<String>,
-    origin_prefix: String,
-    request_name: String,
-    environment_label: String,
-    origin: String,
-    identity: Option<RequestIdentity>,
-    generation: u64,
-    discarded: bool,
-}
-
 pub struct PostermanApp {
     workspace: Workspace,
     state: StateStore,
@@ -86,7 +68,6 @@ pub struct PostermanApp {
     explorer_ui: ExplorerState,
     sidebar_open: bool,
     scripts_enabled: bool,
-    last_http_block: HashMap<PathBuf, (usize, String)>,
     error: Option<String>,
     status: String,
     folder_picker: Option<mpsc::Receiver<Option<PathBuf>>>,
@@ -94,12 +75,7 @@ pub struct PostermanApp {
     discard_on_exit: bool,
     focus_editor: bool,
     pending_raw_jump: Option<RawJump>,
-    http_worker: Option<InFlightRequest>,
-    sending_block: Option<(PathBuf, usize)>,
-    response: ResponseView,
-    response_identity: Option<RequestIdentity>,
-    panel_cache: PanelResponseCache,
-    panel_generation: u64,
+    session: RequestSession,
     dark: bool,
     styled: bool,
     split: SplitDirection,
@@ -142,7 +118,6 @@ impl PostermanApp {
             explorer_ui: ExplorerState::default(),
             sidebar_open: prefs.sidebar_open,
             scripts_enabled: true,
-            last_http_block: HashMap::new(),
             error: None,
             status: "Open a workspace to get started".into(),
             folder_picker: None,
@@ -150,12 +125,7 @@ impl PostermanApp {
             discard_on_exit: false,
             focus_editor: false,
             pending_raw_jump: None,
-            http_worker: None,
-            sending_block: None,
-            response: ResponseView::default(),
-            response_identity: None,
-            panel_cache: PanelResponseCache::default(),
-            panel_generation: 0,
+            session: RequestSession::default(),
             dark: prefs.dark,
             styled: false,
             split,
@@ -231,20 +201,14 @@ impl PostermanApp {
     }
 
     pub(super) fn cancel_in_flight(&mut self) {
-        let Some(worker) = self.http_worker.take() else {
-            return;
-        };
-        worker.cancel.store(true, Ordering::Relaxed);
-        self.sending_block = None;
-        if self.response.pending {
-            self.response.pending = false;
+        if self.session.cancel_in_flight() {
+            self.error = None;
+            self.status = "Request cancelled".into();
         }
-        self.error = None;
-        self.status = "Request cancelled".into();
     }
 
     pub(super) fn jump_to_script_location(&mut self, location: ScriptLocation) {
-        let preserved_identity = self.response_identity.clone();
+        let preserved_identity = self.session.response_identity.clone();
         let target_path = PathBuf::from(&location.file);
         if let Err(error) = self.open_file(&target_path) {
             self.error = Some(format!("{error:#}"));
@@ -264,8 +228,8 @@ impl PostermanApp {
         });
         self.focus_editor = true;
         // Keep the paired `.http` response / Scripts report visible while fixing the error.
-        self.response_identity = preserved_identity;
-        self.response.tab = ResponseTab::Scripts;
+        self.session.response_identity = preserved_identity;
+        self.session.response.tab = ResponseTab::Scripts;
         self.status = format!("Jumped to {location}");
     }
 
@@ -477,6 +441,25 @@ impl PostermanApp {
         self.flush_state();
     }
 
+    fn build_request_identity(
+        cards: &mut CardViewState,
+        path: PathBuf,
+        index: usize,
+        block: &parser::RequestBlock,
+    ) -> RequestIdentity {
+        let block_key = match &block.request_id {
+            Some(id) => BlockKey::Named(id.clone()),
+            None => BlockKey::Position(cards.stable_block_id(&path, index)),
+        };
+        RequestIdentity {
+            key: ResponseKey {
+                path,
+                block: block_key,
+            },
+            signature: response_cache::block_signature(block),
+        }
+    }
+
     /// Identity of the request block at `block_index`, or of the block under the cursor
     /// when `block_index` is `None`. `None` when no `.http` block is selected.
     fn request_identity(&mut self, block_index: Option<usize>) -> Option<RequestIdentity> {
@@ -498,19 +481,15 @@ impl PostermanApp {
             }
         };
         let block = doc.blocks.get(index)?;
-        self.last_http_block
+        self.session
+            .last_http_block
             .insert(path.clone(), (index, block.name.clone()));
-        let block_key = match &block.request_id {
-            Some(id) => BlockKey::Named(id.clone()),
-            None => BlockKey::Position(self.cards.stable_block_id(&path, index)),
-        };
-        Some(RequestIdentity {
-            key: ResponseKey {
-                path,
-                block: block_key,
-            },
-            signature: response_cache::block_signature(block),
-        })
+        Some(Self::build_request_identity(
+            &mut self.cards,
+            path,
+            index,
+            block,
+        ))
     }
 
     /// Identity of the request the editor currently points at: the active card in Cards
@@ -527,11 +506,12 @@ impl PostermanApp {
         if !is_http {
             if let Some(http_path) = self.paired_http_for_open_sidecar()
                 && self
+                    .session
                     .response_identity
                     .as_ref()
                     .is_some_and(|shown| shown.key.path == http_path)
             {
-                return self.response_identity.clone();
+                return self.session.response_identity.clone();
             }
             return None;
         }
@@ -547,124 +527,7 @@ impl PostermanApp {
     /// request being left and restore whatever was cached for the request being entered.
     fn sync_response_panel(&mut self) {
         let active = self.active_request_identity();
-        if self.is_displaying(active.as_ref()) {
-            return;
-        }
-        let active_key = active.as_ref().map(|identity| &identity.key);
-        let pending_origin = self.http_worker.as_ref().and_then(|worker| {
-            (worker.generation == self.panel_generation
-                && worker.identity.as_ref().map(|identity| &identity.key) == active_key)
-                .then(|| worker.origin.clone())
-        });
-        if let Some(origin) = pending_origin {
-            self.stash_displayed_response();
-            self.response.begin(origin);
-            self.response_identity = active;
-            return;
-        }
-
-        self.switch_response_panel(active);
-    }
-
-    /// Whether the panel is already showing `identity`.
-    fn is_displaying(&self, identity: Option<&RequestIdentity>) -> bool {
-        self.response_identity.as_ref().map(|shown| &shown.key)
-            == identity.map(|identity| &identity.key)
-    }
-
-    /// Show `identity` in the panel, stashing the displayed request's response and
-    /// restoring whatever was cached for the request being entered.
-    fn switch_response_panel(&mut self, identity: Option<RequestIdentity>) {
-        self.stash_displayed_response();
-        match identity {
-            Some(identity) => {
-                let cached = self.panel_cache.take(&identity);
-                self.response_identity = Some(identity);
-                self.response.load_state(cached.unwrap_or_default());
-            }
-            None => {
-                self.response_identity = None;
-                self.response.load_state(ResponseState::default());
-            }
-        }
-    }
-
-    /// Move a completed response (or script report) into the session cache before switching away.
-    fn stash_displayed_response(&mut self) {
-        let Some(identity) = self.response_identity.take() else {
-            return;
-        };
-        if self.response.pending
-            || (self.response.response.is_none() && self.response.script_report.is_none())
-        {
-            return;
-        }
-        let state = self.response.take_state();
-        self.panel_cache.insert(identity, state);
-    }
-
-    /// Forget every cached response (workspace or environment switch). In-flight
-    /// responses from the previous context are discarded when they arrive.
-    fn reset_response_panel(&mut self) {
-        self.panel_generation = self.panel_generation.wrapping_add(1);
-        self.panel_cache.clear();
-        self.response_identity = None;
-        self.response.load_state(ResponseState::default());
-    }
-
-    /// Follow a renamed file in the displayed and in-flight request identities.
-    fn retarget_response_path(&mut self, old: &Path, new: &Path) {
-        for identity in self.response_identity.iter_mut().chain(
-            self.http_worker
-                .iter_mut()
-                .filter_map(|worker| worker.identity.as_mut()),
-        ) {
-            if identity.key.path == old {
-                identity.key.path = new.to_path_buf();
-            }
-        }
-    }
-
-    /// Follow a renamed folder in the displayed and in-flight request identities.
-    fn retarget_response_dir(&mut self, old: &Path, new: &Path) {
-        for identity in self.response_identity.iter_mut().chain(
-            self.http_worker
-                .iter_mut()
-                .filter_map(|worker| worker.identity.as_mut()),
-        ) {
-            if let Ok(rest) = identity.key.path.strip_prefix(old) {
-                identity.key.path = new.join(rest);
-            }
-        }
-    }
-
-    /// Drop panel state for a deleted file (`is_dir` → every file under it), including a
-    /// response that is still in flight.
-    fn forget_response_path(&mut self, path: &Path, is_dir: bool) {
-        let matches = |candidate: &Path| {
-            if is_dir {
-                candidate.starts_with(path)
-            } else {
-                candidate == path
-            }
-        };
-        if self
-            .response_identity
-            .as_ref()
-            .is_some_and(|identity| matches(&identity.key.path))
-        {
-            self.response_identity = None;
-            self.response.load_state(ResponseState::default());
-        }
-        if let Some(worker) = &mut self.http_worker
-            && worker
-                .identity
-                .as_ref()
-                .is_some_and(|identity| matches(&identity.key.path))
-        {
-            worker.identity = None;
-            worker.discarded = true;
-        }
+        self.session.sync_panel(active);
     }
 
     fn open_workspace(&mut self, path: &Path) -> Result<()> {
@@ -672,13 +535,11 @@ impl PostermanApp {
         self.workspace.open(path)?;
         self.cards.clear();
         self.explorer_ui.reset();
-        self.last_http_block.clear();
         self.doc_cache = None;
         self.known_vars_cache = None;
         self.variables_cache = None;
         self.pending_raw_jump = None;
-        self.sending_block = None;
-        self.reset_response_panel();
+        self.session.reset_for_session_change(true);
         self.modal = None;
         self.focus_editor = false;
         if let Some(root) = self.workspace.root()
@@ -893,7 +754,7 @@ impl PostermanApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let repaint_ctx = ctx.clone();
         let workspace_root = pending.prepared.workspace_root.clone();
-        let selected_environment = pending.prepared.selected_environment.clone();
+        let session_generation = self.workspace.session_generation();
         let file_path = pending.prepared.file_path.clone();
         let request_id = pending.prepared.request_id.clone();
         let request_name = pending.prepared.name.clone();
@@ -901,16 +762,16 @@ impl PostermanApp {
             repaint_ctx.request_repaint()
         }) {
             Ok(receiver) => {
-                if !self.is_displaying(pending.identity.as_ref()) {
-                    self.switch_response_panel(pending.identity.clone());
+                if !self.session.is_displaying(pending.identity.as_ref()) {
+                    self.session.switch_response_panel(pending.identity.clone());
                 }
-                self.response.begin(full_origin.clone());
-                self.response_identity = pending.identity.clone();
-                self.http_worker = Some(InFlightRequest {
+                self.session.response.begin(full_origin.clone());
+                self.session.response_identity = pending.identity.clone();
+                self.session.http_worker = Some(InFlightRequest {
                     receiver,
                     cancel,
                     workspace_root,
-                    selected_environment,
+                    session_generation,
                     file_path,
                     request_id,
                     origin_prefix: pending.origin_prefix,
@@ -918,10 +779,10 @@ impl PostermanApp {
                     environment_label: pending.environment_label,
                     origin: full_origin,
                     identity: pending.identity,
-                    generation: self.panel_generation,
+                    generation: self.session.panel_generation,
                     discarded: false,
                 });
-                self.sending_block = pending
+                self.session.sending_block = pending
                     .block_index
                     .zip(pending.buffer_path)
                     .map(|(idx, path)| (path, idx));
@@ -929,21 +790,44 @@ impl PostermanApp {
                 self.status = "Sending request…".into();
             }
             Err(error) => {
-                let message = format!("{error:#}");
-                self.error = Some(message.clone());
-                if !self.is_displaying(pending.identity.as_ref()) {
-                    self.switch_response_panel(pending.identity);
-                }
-                self.response
-                    .set_pre_send_error(pending.origin_prefix, message);
-                self.status = "Request not sent".into();
+                self.report_pre_send_error(ctx, pending.identity, pending.origin_prefix, error);
+                return;
             }
         }
         ctx.request_repaint();
     }
 
+    fn submit_prepared_request(&mut self, ctx: &egui::Context, pending: PendingTrustRequest) {
+        if pending.prepared.script.is_some()
+            && !self
+                .state
+                .is_workspace_trusted(&pending.prepared.workspace_root)
+        {
+            self.modal = Some(ActiveModal::TrustScripts(Box::new(pending)));
+            ctx.request_repaint();
+            return;
+        }
+        self.launch_prepared_request(ctx, pending);
+    }
+
+    fn report_pre_send_error(
+        &mut self,
+        ctx: &egui::Context,
+        identity: Option<RequestIdentity>,
+        origin_prefix: String,
+        error: anyhow::Error,
+    ) {
+        let message = format!("{error:#}");
+        self.error = Some(message.clone());
+        // Show the failure on the request it belongs to, not on whichever request happens to be displayed.
+        self.session
+            .set_pre_send_error(identity, origin_prefix, message);
+        self.status = "Request not sent".into();
+        ctx.request_repaint();
+    }
+
     pub(super) fn start_request(&mut self, ctx: &egui::Context, block_index: Option<usize>) {
-        if self.http_worker.is_some() {
+        if self.session.is_sending() {
             return;
         }
         self.reconcile_active_buffer();
@@ -973,36 +857,20 @@ impl PostermanApp {
         };
         match prepared {
             Ok(prepared) => {
-                let pending = PendingTrustRequest {
-                    prepared,
-                    identity,
-                    origin_prefix,
-                    environment_label: env_label,
-                    block_index,
-                    buffer_path,
-                };
-                if pending.prepared.script.is_some()
-                    && !self
-                        .state
-                        .is_workspace_trusted(&pending.prepared.workspace_root)
-                {
-                    self.modal = Some(ActiveModal::TrustScripts(Box::new(pending)));
-                    ctx.request_repaint();
-                    return;
-                }
-                self.launch_prepared_request(ctx, pending);
+                self.submit_prepared_request(
+                    ctx,
+                    PendingTrustRequest {
+                        prepared,
+                        identity,
+                        origin_prefix,
+                        environment_label: env_label,
+                        block_index,
+                        buffer_path,
+                    },
+                );
             }
             Err(error) => {
-                let message = format!("{error:#}");
-                self.error = Some(message.clone());
-                // Show the failure on the request it belongs to, not on whichever request
-                // happens to be displayed.
-                if !self.is_displaying(identity.as_ref()) {
-                    self.switch_response_panel(identity);
-                }
-                self.response.set_pre_send_error(origin_prefix, message);
-                self.status = "Request not sent".into();
-                ctx.request_repaint();
+                self.report_pre_send_error(ctx, identity, origin_prefix, error);
             }
         }
     }
@@ -1014,91 +882,75 @@ impl PostermanApp {
         let origin_prefix = format!("{} · {}", root.display(), http_path.display());
         let env_label = self.workspace.environment_label();
         let target_index = self
+            .session
             .last_http_block
             .get(&http_path)
             .map(|(idx, _)| *idx)
             .unwrap_or(0);
 
-        let prepared_with_identity =
-            (|| -> Result<(workspace::PreparedRequest, Option<RequestIdentity>, usize)> {
-                // Autosave the edited `.http.js` sidecar before loading it for execution.
-                self.workspace.save()?;
-                let full_http = fs_safe::resolve_existing_in_workspace(&root, &http_path)?;
-                let source = fs_safe::read_utf8_bounded(
-                    &full_http,
-                    fs_safe::MAX_TEXT_FILE_BYTES,
-                    &http_path.display().to_string(),
-                    "8 MiB editable text file limit",
-                )?;
-                let mut chosen_index = 0usize;
-                let mut chosen_identity = None;
-                let prepared = workspace::prepare_request_from_source(
-                    &root,
-                    self.workspace.selected_environment(),
-                    &http_path,
-                    &source,
-                    self.workspace.cached_responses(),
-                    self.workspace.script_vars(),
-                    self.scripts_enabled,
-                    |_text, blocks| {
-                        let (idx, block) = blocks
-                            .get(target_index)
-                            .map(|b| (target_index, b))
-                            .or_else(|| blocks.first().map(|b| (0, b)))
-                            .context("No request found in paired .http file")?;
-                        chosen_index = idx;
-                        let block_key = match &block.request_id {
-                            Some(id) => BlockKey::Named(id.clone()),
-                            None => BlockKey::Position(self.cards.stable_block_id(&http_path, idx)),
-                        };
-                        chosen_identity = Some(RequestIdentity {
-                            key: ResponseKey {
-                                path: http_path.clone(),
-                                block: block_key,
-                            },
-                            signature: response_cache::block_signature(block),
-                        });
-                        Ok(block)
-                    },
-                )?;
-                Ok((prepared, chosen_identity, chosen_index))
-            })();
+        let mut chosen_index = 0usize;
+        let mut chosen_identity = None;
+        let prepared_result = (|| -> Result<workspace::PreparedRequest> {
+            // Autosave the edited `.http.js` sidecar before loading it for execution.
+            self.workspace.save()?;
+            let full_http = fs_safe::resolve_existing_in_workspace(&root, &http_path)?;
+            let source = fs_safe::read_utf8_bounded(
+                &full_http,
+                fs_safe::MAX_TEXT_FILE_BYTES,
+                &http_path.display().to_string(),
+                "8 MiB editable text file limit",
+            )?;
+            workspace::prepare_request_from_source(
+                &root,
+                self.workspace.selected_environment(),
+                &http_path,
+                &source,
+                self.workspace.cached_responses(),
+                self.workspace.script_vars(),
+                self.scripts_enabled,
+                |_text, blocks| {
+                    let (idx, block) = blocks
+                        .get(target_index)
+                        .map(|b| (target_index, b))
+                        .or_else(|| blocks.first().map(|b| (0, b)))
+                        .context("No request found in paired .http file")?;
+                    chosen_index = idx;
+                    chosen_identity = Some(Self::build_request_identity(
+                        &mut self.cards,
+                        http_path.clone(),
+                        idx,
+                        block,
+                    ));
+                    Ok(block)
+                },
+            )
+        })();
 
-        match prepared_with_identity {
-            Ok((prepared, identity, chosen_index)) => {
-                self.last_http_block
+        match prepared_result {
+            Ok(prepared) => {
+                self.session
+                    .last_http_block
                     .insert(http_path.clone(), (chosen_index, prepared.name.clone()));
-                let pending = PendingTrustRequest {
-                    prepared,
-                    identity,
-                    origin_prefix,
-                    environment_label: env_label,
-                    block_index: Some(chosen_index),
-                    buffer_path: Some(http_path),
-                };
-                if pending.prepared.script.is_some()
-                    && !self
-                        .state
-                        .is_workspace_trusted(&pending.prepared.workspace_root)
-                {
-                    self.modal = Some(ActiveModal::TrustScripts(Box::new(pending)));
-                    ctx.request_repaint();
-                    return;
-                }
-                self.launch_prepared_request(ctx, pending);
+                self.submit_prepared_request(
+                    ctx,
+                    PendingTrustRequest {
+                        prepared,
+                        identity: chosen_identity,
+                        origin_prefix,
+                        environment_label: env_label,
+                        block_index: Some(chosen_index),
+                        buffer_path: Some(http_path),
+                    },
+                );
             }
             Err(error) => {
-                let message = format!("{error:#}");
-                self.error = Some(message.clone());
-                self.response.set_pre_send_error(origin_prefix, message);
-                self.status = "Request not sent".into();
-                ctx.request_repaint();
+                self.report_pre_send_error(ctx, chosen_identity, origin_prefix, error);
             }
         }
     }
 
     fn poll_http_worker(&mut self) {
-        let Some(in_flight) = &self.http_worker else {
+        let Some(in_flight) = &self.session.http_worker else {
             return;
         };
         let outcome = match in_flight.receiver.try_recv() {
@@ -1112,22 +964,24 @@ impl PostermanApp {
                 effective_url: String::new(),
             },
         };
-        let in_flight = self.http_worker.take().unwrap();
-        self.sending_block = None;
+        let Some(in_flight) = self.session.http_worker.take() else {
+            return;
+        };
+        self.session.sending_block = None;
         if in_flight.discarded {
             self.status = "Response discarded · request was deleted".into();
             return;
         }
-        if in_flight.generation != self.panel_generation {
+        if in_flight.generation != self.session.panel_generation {
             self.status = "Response discarded · workspace or environment changed".into();
             return;
         }
 
-        // Apply script overlay only when workspace and environment still match the send snapshot.
+        // Apply script overlay only when workspace and session generation still match the send snapshot.
         if !outcome.overlay.is_empty()
-            && let Err(err) = self.workspace.apply_script_overlay(
+            && let Err(err) = self.workspace.apply_script_overlay_in_session(
+                in_flight.session_generation,
                 &in_flight.workspace_root,
-                in_flight.selected_environment.as_deref(),
                 &outcome.overlay,
             )
         {
@@ -1137,9 +991,9 @@ impl PostermanApp {
         let mut cached_as = None;
         if let Ok(response) = &outcome.response
             && let Some(request_id) = in_flight.request_id
-            && self.workspace.record_named_response(
+            && self.workspace.record_named_response_in_session(
+                in_flight.session_generation,
                 &in_flight.workspace_root,
-                in_flight.selected_environment.as_deref(),
                 in_flight.file_path,
                 request_id.clone(),
                 response,
@@ -1166,11 +1020,7 @@ impl PostermanApp {
             cached_as.as_deref(),
         );
 
-        let displayed = self
-            .response_identity
-            .as_ref()
-            .map(|identity| &identity.key)
-            == in_flight.identity.as_ref().map(|identity| &identity.key);
+        let displayed = self.session.is_displaying(in_flight.identity.as_ref());
         match in_flight.identity {
             // The user navigated to another request while this one was in flight: keep the
             // result for the request it belongs to instead of overwriting the panel.
@@ -1179,13 +1029,14 @@ impl PostermanApp {
                 state.begin(final_origin);
                 state.finish_with_script(outcome.response, outcome.report);
                 state.cached_as = cached_as;
-                self.panel_cache.insert(identity, state);
+                self.session.panel_cache.insert(identity, state);
             }
             _ => {
-                self.response.origin = final_origin;
-                self.response
+                self.session.response.origin = final_origin;
+                self.session
+                    .response
                     .finish_with_script(outcome.response, outcome.report);
-                self.response.cached_as = cached_as;
+                self.session.response.cached_as = cached_as;
             }
         }
     }
@@ -1388,8 +1239,8 @@ mod tests {
         let mut app = PostermanApp::new(None);
         app.workspace = workspace;
         app.start_request(&egui::Context::default(), None);
-        assert!(app.http_worker.is_none());
-        assert!(!app.response.pending);
+        assert!(app.session.http_worker.is_none());
+        assert!(!app.session.response.pending);
         assert!(app.error.as_ref().unwrap().contains("changed outside"));
         assert!(app.workspace.buffer().unwrap().is_dirty());
     }
@@ -1609,11 +1460,12 @@ mod tests {
             .unwrap();
 
         let (_tx, rx) = mpsc::channel();
-        app.http_worker = Some(InFlightRequest {
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        app.session.http_worker = Some(InFlightRequest {
             receiver: rx,
-            cancel: Arc::new(AtomicBool::new(false)),
+            cancel: Arc::clone(&cancel_flag),
             workspace_root: app.workspace.root().unwrap().to_path_buf(),
-            selected_environment: None,
+            session_generation: app.workspace.session_generation(),
             file_path: PathBuf::from("a.http"),
             request_id: Some("login".into()),
             origin_prefix: "origin".into(),
@@ -1624,7 +1476,7 @@ mod tests {
             generation: 0,
             discarded: false,
         });
-        app.sending_block = Some((PathBuf::from("a.http"), 0));
+        app.session.sending_block = Some((PathBuf::from("a.http"), 0));
         app.pending_raw_jump = Some(RawJump {
             path: PathBuf::from("a.http"),
             char_index: 5,
@@ -1633,10 +1485,13 @@ mod tests {
 
         app.sync_file_operation_state(&FileOperation::Rename(ticket.clone()), Path::new("c.http"));
         assert_eq!(
-            app.http_worker.as_ref().unwrap().file_path,
+            app.session.http_worker.as_ref().unwrap().file_path,
             Path::new("c.http")
         );
-        assert_eq!(app.sending_block.as_ref().unwrap().0, Path::new("c.http"));
+        assert_eq!(
+            app.session.sending_block.as_ref().unwrap().0,
+            Path::new("c.http")
+        );
         assert_eq!(
             app.pending_raw_jump.as_ref().unwrap().path,
             Path::new("c.http")
@@ -1645,7 +1500,9 @@ mod tests {
         let mut deleted_ticket = ticket;
         deleted_ticket.path = PathBuf::from("c.http");
         app.sync_file_operation_state(&FileOperation::Delete(deleted_ticket), Path::new("c.http"));
-        assert!(app.sending_block.is_none());
+        assert!(cancel_flag.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(app.session.http_worker.is_none());
+        assert!(app.session.sending_block.is_none());
         assert!(app.pending_raw_jump.is_none());
     }
 

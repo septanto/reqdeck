@@ -74,21 +74,43 @@ pub fn normal_components(relative: &Path) -> Result<Vec<&OsStr>> {
     Ok(names)
 }
 
-/// Resolve an existing file inside `root` by verifying `relative` has only normal components
-/// and canonicalizes within `root`.
+/// Resolve an existing file inside `root` without following symlinks, verifying `root` is safe
+/// and `relative` is a non-empty workspace-relative path outside `.git`/`.posterman`.
 pub fn resolve_existing_in_workspace(root: &Path, relative: &Path) -> Result<PathBuf> {
-    if relative.is_absolute()
-        || relative
-            .components()
-            .any(|part| !matches!(part, Component::Normal(_)))
-    {
+    check_root_safe(root)?;
+    if relative.as_os_str().is_empty() || relative.is_absolute() {
+        bail!("Invalid workspace-relative path");
+    }
+    let mut parts = Vec::new();
+    for part in relative.components() {
+        let Component::Normal(name) = part else {
+            bail!("Invalid workspace-relative path");
+        };
+        if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".posterman") {
+            bail!("Git internals and .posterman cache cannot be modified");
+        }
+        parts.push(name);
+    }
+    if parts.is_empty() {
         bail!("Invalid workspace-relative path");
     }
     let canonical_root = root
         .canonicalize()
         .context("Workspace folder is no longer available")?;
-    let path = root
-        .join(relative)
+    check_root_safe(&canonical_root)?;
+    let mut current = canonical_root.clone();
+    for name in &parts {
+        current.push(name);
+        let metadata = fs::symlink_metadata(&current)
+            .with_context(|| format!("Could not open {}", relative.display()))?;
+        if metadata.file_type().is_symlink() {
+            bail!(
+                "{} cannot be opened through a symlink",
+                format_posix_path(relative)
+            );
+        }
+    }
+    let path = current
         .canonicalize()
         .with_context(|| format!("Could not open {}", relative.display()))?;
     if !path.starts_with(&canonical_root) {
@@ -317,6 +339,30 @@ mod tests {
             "a\0b",
         ] {
             assert_eq!(decode_posix_relative(bad), None, "should reject {bad:?}");
+        }
+    }
+
+    #[test]
+    fn resolve_existing_rejects_empty_git_posterman_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        fs::create_dir_all(root.join(".posterman")).unwrap();
+        fs::write(root.join(".posterman/state.json"), "{}").unwrap();
+        fs::write(root.join("users.http"), "GET https://api.test\n").unwrap();
+
+        assert!(resolve_existing_in_workspace(root, Path::new("users.http")).is_ok());
+        assert!(resolve_existing_in_workspace(root, Path::new("")).is_err());
+        assert!(resolve_existing_in_workspace(root, Path::new(".git/config")).is_err());
+        assert!(resolve_existing_in_workspace(root, Path::new(".GIT/config")).is_err());
+        assert!(resolve_existing_in_workspace(root, Path::new(".posterman/state.json")).is_err());
+        assert!(resolve_existing_in_workspace(&root.join(".git"), Path::new("config")).is_err());
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("users.http"), root.join("alias.http")).unwrap();
+            assert!(resolve_existing_in_workspace(root, Path::new("alias.http")).is_err());
         }
     }
 }
