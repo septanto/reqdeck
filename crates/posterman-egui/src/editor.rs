@@ -397,7 +397,7 @@ pub fn show_slice<T: egui::TextBuffer>(
             .galley
             .rows
             .partition_point(|row| galley_y + row.rect().bottom() < clip_y.min);
-        let gutter_color = ui.visuals().weak_text_color().gamma_multiply(0.5);
+        let gutter_color = crate::theme::Palette::of(ui.ctx()).gutter_line_number();
         for (index, row) in output.galley.rows.iter().enumerate().skip(first_visible) {
             let y = galley_y + row.rect().center().y;
             if y > clip_y.max {

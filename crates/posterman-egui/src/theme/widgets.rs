@@ -57,11 +57,11 @@ fn square_icon_button(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>, p: &Palette)
         match spec.tone {
             IconButtonTone::Standard { active } => {
                 let bg = if active {
-                    p.tint(p.accent, if p.dark { 42 } else { 28 })
+                    p.pill_bg(p.accent)
                 } else if pressed {
                     p.widget_active
                 } else if hovered {
-                    p.tint(p.text, if p.dark { 20 } else { 14 })
+                    p.surface_hover()
                 } else {
                     Color32::TRANSPARENT
                 };
@@ -78,16 +78,16 @@ fn square_icon_button(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>, p: &Palette)
                 let bg = if pressed {
                     p.accent
                 } else if hovered {
-                    p.tint(p.accent, if p.dark { 62 } else { 44 })
+                    p.hover_tint(p.accent)
                 } else {
-                    p.tint(p.accent, if p.dark { 34 } else { 22 })
+                    p.active_tint(p.accent)
                 };
                 let fg = if pressed { p.on_accent } else { p.accent };
                 (bg, fg)
             }
             IconButtonTone::Danger => {
                 let bg = if hovered {
-                    p.tint(p.danger, if p.dark { 34 } else { 22 })
+                    p.active_tint(p.danger)
                 } else {
                     Color32::TRANSPARENT
                 };
@@ -301,7 +301,7 @@ fn mono_badge(
         galley.size().y + style.pad.y,
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let bg = p.tint(color, if p.dark { 44 } else { 30 });
+    let bg = p.pill_bg(color);
     let corner = CornerRadius::same(style.radius);
     ui.painter().rect_filled(rect, corner, bg);
     paint_focus_ring(ui.painter(), rect, corner, &response, p);
@@ -480,17 +480,17 @@ fn labeled_icon_button_impl(
         if pressed {
             p.accent
         } else if response.hovered() {
-            p.tint(p.accent, if p.dark { 62 } else { 44 })
+            p.hover_tint(p.accent)
         } else {
-            p.tint(p.accent, if p.dark { 34 } else { 22 })
+            p.active_tint(p.accent)
         }
     } else if active {
         if pressed {
             p.widget_active
         } else if response.hovered() {
-            p.tint(p.accent, if p.dark { 62 } else { 44 })
+            p.hover_tint(p.accent)
         } else {
-            p.tint(p.accent, if p.dark { 42 } else { 28 })
+            p.pill_bg(p.accent)
         }
     } else if pressed {
         p.widget_active
@@ -556,7 +556,7 @@ pub fn ghost_action_button(
     let bg = if response.is_pointer_button_down_on() {
         p.widget_active
     } else if response.hovered() {
-        p.tint(p.text, if p.dark { 20 } else { 14 })
+        p.surface_hover()
     } else {
         Color32::TRANSPARENT
     };

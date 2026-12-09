@@ -91,7 +91,7 @@ pub fn workspace_chip(
 
     let (bg, stroke) = if open {
         (
-            p.tint(p.accent, if p.dark { 34 } else { 22 }),
+            p.active_tint(p.accent),
             Stroke::new(1.0, p.tint(p.accent, if p.dark { 120 } else { 100 })),
         )
     } else if response.hovered() {
@@ -407,10 +407,7 @@ pub fn toolbar_env_button(
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
 
     let (bg, stroke) = if open {
-        (
-            p.tint(p.accent, if p.dark { 34 } else { 22 }),
-            Stroke::new(1.0, p.accent),
-        )
+        (p.active_tint(p.accent), Stroke::new(1.0, p.accent))
     } else if response.hovered() {
         (
             p.widget_hover,
@@ -511,14 +508,9 @@ pub fn toolbar_send_button(ui: &mut egui::Ui, enabled: bool, p: &Palette) -> egu
     painter.rect_filled(rect, CornerRadius::same(7), bg);
     if enabled {
         if response.is_pointer_button_down_on() {
-            painter.rect_filled(rect, CornerRadius::same(7), Color32::from_black_alpha(32));
+            painter.rect_filled(rect, CornerRadius::same(7), p.accent_press_overlay());
         } else if response.hovered() {
-            let hover_tint = if p.dark {
-                Color32::from_white_alpha(26)
-            } else {
-                Color32::from_black_alpha(18)
-            };
-            painter.rect_filled(rect, CornerRadius::same(7), hover_tint);
+            painter.rect_filled(rect, CornerRadius::same(7), p.accent_hover_overlay());
         }
     }
     if response.has_focus() {
@@ -591,7 +583,7 @@ fn allocate_dropdown_row(
     let bg = if !enabled {
         Color32::TRANSPARENT
     } else if selected {
-        p.tint(p.accent, if p.dark { 34 } else { 22 })
+        p.active_tint(p.accent)
     } else if response.is_pointer_button_down_on() {
         p.widget_active
     } else if response.hovered() {

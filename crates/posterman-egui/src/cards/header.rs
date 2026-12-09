@@ -191,7 +191,7 @@ pub(super) fn show_card_header(
                             let (fg, bg, tip) = if is_cached {
                                 (
                                     p.success,
-                                    p.tint(p.success, if p.dark { 42 } else { 28 }),
+                                    p.pill_bg(p.success),
                                     format!(
                                         "Named request @{request_id} · response cached in memory"
                                     ),
@@ -260,7 +260,7 @@ pub(super) fn show_card_header(
                         egui::Shape::rect_filled(
                             header_rect,
                             egui::CornerRadius::same(6),
-                            p.tint(p.text, if p.dark { 10 } else { 7 }),
+                            p.subtle_hover_bg(),
                         ),
                     );
                 }

@@ -521,7 +521,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                                                     ui,
                                                     status.to_string(),
                                                     color,
-                                                    p.tint(color, if p.dark { 44 } else { 30 }),
+                                                    p.pill_bg(color),
                                                 );
                                                 let label = format!(
                                                     "{}#{id}",

@@ -206,7 +206,7 @@ impl ResponseView {
                                             egui::Shape::rect_filled(
                                                 row_rect,
                                                 CornerRadius::ZERO,
-                                                p.tint(p.text, if p.dark { 10 } else { 7 }),
+                                                p.subtle_hover_bg(),
                                             ),
                                         );
                                     }

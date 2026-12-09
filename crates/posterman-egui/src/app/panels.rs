@@ -233,7 +233,7 @@ impl PostermanApp {
                                 ui,
                                 "Modified · saves on switch or close",
                                 p.warning,
-                                p.tint(p.warning, if p.dark { 40 } else { 28 }),
+                                p.pill_bg(p.warning),
                             );
                         }
                     }
@@ -814,13 +814,8 @@ fn show_editor_header(
                 ui.add(egui::Label::new(path_job).truncate())
                     .on_hover_text(&full_display);
                 if buffer_dirty {
-                    theme::pill(
-                        ui,
-                        "Modified",
-                        p.warning,
-                        p.tint(p.warning, if p.dark { 40 } else { 28 }),
-                    )
-                    .on_hover_text("Saves when switching files or closing the window");
+                    theme::pill(ui, "Modified", p.warning, p.pill_bg(p.warning))
+                        .on_hover_text("Saves when switching files or closing the window");
                 }
                 // 1-click `.http` <-> `.http.js` sidecar switch pill (cheap lstat only),
                 // or `+ Script` to create a starter sidecar pre-populated with `# @name` ids.
@@ -845,28 +840,18 @@ fn show_editor_header(
                                 format!("Open paired script {pill_name} (not yet trusted)"),
                             )
                         };
-                        if theme::clickable_pill(
-                            ui,
-                            &pill_name,
-                            fg,
-                            p.tint(fg, if p.dark { 40 } else { 26 }),
-                        )
-                        .on_hover_text(tip)
-                        .clicked()
+                        if theme::clickable_pill(ui, &pill_name, fg, p.pill_bg(fg))
+                            .on_hover_text(tip)
+                            .clicked()
                         {
                             header_action = Some(EditorHeaderAction::OpenFile(sidecar));
                         }
-                    } else if theme::clickable_pill(
-                        ui,
-                        "+ Script",
-                        p.weak,
-                        p.tint(p.text, if p.dark { 22 } else { 14 }),
-                    )
-                    .on_hover_text(format!(
-                        "Create paired script {}",
-                        discover::sidecar_path(&buffer.path).display()
-                    ))
-                    .clicked()
+                    } else if theme::clickable_pill(ui, "+ Script", p.weak, p.surface_hover())
+                        .on_hover_text(format!(
+                            "Create paired script {}",
+                            discover::sidecar_path(&buffer.path).display()
+                        ))
+                        .clicked()
                     {
                         header_action =
                             Some(EditorHeaderAction::CreateSidecar(buffer.path.clone()));
@@ -885,14 +870,9 @@ fn show_editor_header(
                         .to_string_lossy()
                         .into_owned();
                     let pill_label = format!("← {http_name}");
-                    if theme::clickable_pill(
-                        ui,
-                        &pill_label,
-                        p.accent,
-                        p.tint(p.accent, if p.dark { 40 } else { 26 }),
-                    )
-                    .on_hover_text(format!("Switch back to {}", http_path.display()))
-                    .clicked()
+                    if theme::clickable_pill(ui, &pill_label, p.accent, p.pill_bg(p.accent))
+                        .on_hover_text(format!("Switch back to {}", http_path.display()))
+                        .clicked()
                     {
                         header_action = Some(EditorHeaderAction::OpenFile(http_path));
                     }

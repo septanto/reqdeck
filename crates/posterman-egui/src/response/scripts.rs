@@ -54,7 +54,7 @@ impl ResponseView {
                                     ui,
                                     format!("Aborted: {reason}"),
                                     p.warning,
-                                    p.tint(p.warning, if p.dark { 40 } else { 28 }),
+                                    p.pill_bg(p.warning),
                                 );
                             }
                             let passed = report.passed_count();
@@ -64,7 +64,7 @@ impl ResponseView {
                                     ui,
                                     format!("{passed} passed"),
                                     p.success,
-                                    p.tint(p.success, if p.dark { 40 } else { 26 }),
+                                    p.pill_bg(p.success),
                                 );
                             }
                             if failed > 0 {
@@ -72,7 +72,7 @@ impl ResponseView {
                                     ui,
                                     format!("{failed} failed"),
                                     p.danger,
-                                    p.tint(p.danger, if p.dark { 44 } else { 30 }),
+                                    p.pill_bg(p.danger),
                                 );
                             }
                             if !report.warnings.is_empty() {
@@ -82,7 +82,7 @@ impl ResponseView {
                                     ui,
                                     format!("{w} {noun}"),
                                     p.warning,
-                                    p.tint(p.warning, if p.dark { 40 } else { 28 }),
+                                    p.pill_bg(p.warning),
                                 );
                             }
                         });
@@ -130,7 +130,7 @@ impl ResponseView {
                                             ui,
                                             &loc_label,
                                             p.accent,
-                                            p.tint(p.accent, if p.dark { 40 } else { 26 }),
+                                            p.pill_bg(p.accent),
                                         )
                                         .on_hover_text(format!("Jump to {loc_label}"))
                                         .clicked()
@@ -165,19 +165,9 @@ impl ResponseView {
                                 ui.horizontal_wrapped(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     if test.passed {
-                                        theme::pill(
-                                            ui,
-                                            "PASS",
-                                            p.success,
-                                            p.tint(p.success, if p.dark { 40 } else { 26 }),
-                                        );
+                                        theme::pill(ui, "PASS", p.success, p.pill_bg(p.success));
                                     } else {
-                                        theme::pill(
-                                            ui,
-                                            "FAIL",
-                                            p.danger,
-                                            p.tint(p.danger, if p.dark { 44 } else { 30 }),
-                                        );
+                                        theme::pill(ui, "FAIL", p.danger, p.pill_bg(p.danger));
                                     }
                                     ui.label(egui::RichText::new(&test.name).color(p.text));
                                     if !test.passed
@@ -188,7 +178,7 @@ impl ResponseView {
                                             ui,
                                             &loc_label,
                                             p.accent,
-                                            p.tint(p.accent, if p.dark { 40 } else { 26 }),
+                                            p.pill_bg(p.accent),
                                         )
                                         .on_hover_text(format!("Jump to {loc_label}"))
                                         .clicked()

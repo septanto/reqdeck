@@ -144,7 +144,7 @@ impl ResponseView {
                                     table.column_count
                                 ),
                                 p.warning,
-                                p.tint(p.warning, if p.dark { 38 } else { 24 }),
+                                p.pill_bg(p.warning),
                             );
                             ui.add_space(6.0);
                         }
@@ -324,7 +324,7 @@ impl ResponseView {
                                             egui::Shape::rect_filled(
                                                 row_rect,
                                                 CornerRadius::ZERO,
-                                                p.tint(p.text, if p.dark { 10 } else { 7 }),
+                                                p.subtle_hover_bg(),
                                             ),
                                         );
                                     }

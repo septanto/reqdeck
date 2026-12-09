@@ -605,11 +605,7 @@ fn show_file_row(
             egui::pos2(right_edge - tag_size.x, cy - tag_size.y / 2.0),
             tag_size,
         );
-        painter.rect_filled(
-            tag_rect,
-            CornerRadius::same(4),
-            p.tint(p.success, if p.dark { 42 } else { 28 }),
-        );
+        painter.rect_filled(tag_rect, CornerRadius::same(4), p.pill_bg(p.success));
         painter.galley(
             tag_rect.left_top() + Vec2::new(4.0, (tag_size.y - tag_galley.size().y) / 2.0),
             tag_galley,

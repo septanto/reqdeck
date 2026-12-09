@@ -712,11 +712,7 @@ fn show_json_row(
         );
         painter.rect_filled(bar, CornerRadius::same(2), p.accent);
     } else if hovered {
-        painter.rect_filled(
-            rect,
-            CornerRadius::same(4),
-            p.tint(p.text, if p.dark { 14 } else { 10 }),
-        );
+        painter.rect_filled(rect, CornerRadius::same(4), p.hover_bg());
     }
     if is_container_open {
         theme::paint_focus_ring(painter, rect, CornerRadius::same(4), &response, p);
@@ -775,9 +771,9 @@ fn show_json_row(
         } => {
             let badge_fg = if hovered { p.accent } else { p.weak };
             let badge_bg = if hovered {
-                p.tint(p.accent, if p.dark { 40 } else { 26 })
+                p.pill_bg(p.accent)
             } else {
-                p.tint(p.text, if p.dark { 22 } else { 14 })
+                p.surface_hover()
             };
 
             if let Some((min_c, max_c)) = row_sel {

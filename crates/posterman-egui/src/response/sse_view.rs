@@ -200,14 +200,14 @@ impl ResponseView {
                                     format!("{total} events")
                                 },
                                 p.weak,
-                                p.tint(p.text, if p.dark { 20 } else { 12 }),
+                                p.subtle_pill_bg(),
                             );
                             if stream.truncated {
                                 theme::pill(
                                     ui,
                                     "Event limit reached",
                                     p.warning,
-                                    p.tint(p.warning, if p.dark { 38 } else { 24 }),
+                                    p.pill_bg(p.warning),
                                 );
                             }
                         });
@@ -354,22 +354,12 @@ fn show_event(
             let name = event.display_name();
             let is_default = event.event.is_none();
             let color = if is_default { p.weak } else { p.accent };
-            theme::pill(ui, name, color, p.tint(color, if p.dark { 40 } else { 26 }));
+            theme::pill(ui, name, color, p.pill_bg(color));
             if let Some(id) = &event.id {
-                theme::pill(
-                    ui,
-                    format!("id {id}"),
-                    p.weak,
-                    p.tint(p.text, if p.dark { 20 } else { 12 }),
-                );
+                theme::pill(ui, format!("id {id}"), p.weak, p.subtle_pill_bg());
             }
             if let Some(retry) = event.retry {
-                theme::pill(
-                    ui,
-                    format!("retry {retry} ms"),
-                    p.weak,
-                    p.tint(p.text, if p.dark { 20 } else { 12 }),
-                );
+                theme::pill(ui, format!("retry {retry} ms"), p.weak, p.subtle_pill_bg());
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !event.data.is_empty()

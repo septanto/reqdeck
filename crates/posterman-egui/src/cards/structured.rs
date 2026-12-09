@@ -504,12 +504,7 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
         ui.horizontal(|ui| {
             theme::section(ui, "Body");
             if is_json_badge {
-                theme::pill(
-                    ui,
-                    "JSON",
-                    p.accent,
-                    p.tint(p.accent, if p.dark { 40 } else { 26 }),
-                );
+                theme::pill(ui, "JSON", p.accent, p.pill_bg(p.accent));
             }
         });
         ui.add_space(2.0);
@@ -631,7 +626,7 @@ fn show_headers_table(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>,
                 ui,
                 req.headers.len().to_string(),
                 p.weak,
-                p.tint(p.text, if p.dark { 20 } else { 12 }),
+                p.subtle_pill_bg(),
             );
         } else if !has_pending_header {
             ui.label(egui::RichText::new("None").small().color(p.weak));

@@ -178,7 +178,7 @@ fn paint_binary_banner(ui: &mut egui::Ui, p: &Palette) {
         ui,
         "Binary/non-UTF-8 body · hex preview (first 4096 bytes)",
         p.warning,
-        p.tint(p.warning, if p.dark { 38 } else { 24 }),
+        p.pill_bg(p.warning),
     );
     ui.add_space(6.0);
 }

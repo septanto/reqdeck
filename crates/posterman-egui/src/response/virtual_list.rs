@@ -212,7 +212,7 @@ impl GutterMetrics {
     pub fn paint(&self, ui: &egui::Ui, row: GutterRow, p: &Palette) {
         let painter = ui.painter();
         let line_right = row.left + 4.0 + self.line_num_w;
-        let line_color = p.tint(p.weak, if p.dark { 140 } else { 165 });
+        let line_color = p.gutter_line_number();
         let line_galley = ui.ctx().fonts_mut(|f| {
             f.layout_no_wrap(
                 row.line_number.to_string(),
@@ -236,11 +236,7 @@ impl GutterMetrics {
                 Vec2::splat(16.0),
             );
             if row.hovered {
-                painter.rect_filled(
-                    chevron_rect,
-                    CornerRadius::same(4),
-                    p.tint(p.text, if p.dark { 22 } else { 14 }),
-                );
+                painter.rect_filled(chevron_rect, CornerRadius::same(4), p.surface_hover());
             }
             let glyph = if collapsed {
                 icons::CHEVRON_RIGHT

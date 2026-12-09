@@ -838,7 +838,7 @@ impl ResponseView {
                             ui,
                             format!("{} {}", response.status, response.reason),
                             color,
-                            p.tint(color, if p.dark { 44 } else { 30 }),
+                            p.pill_bg(color),
                         );
                         let elapsed_ms = response.elapsed.as_secs_f64() * 1000.0;
                         let size_text = theme::format_bytes(response.body.len());
@@ -859,7 +859,7 @@ impl ResponseView {
                                 ui,
                                 format!("Cached as @{request_id}"),
                                 p.accent,
-                                p.tint(p.accent, if p.dark { 40 } else { 26 }),
+                                p.pill_bg(p.accent),
                             );
                         }
                     }
@@ -949,41 +949,25 @@ impl ResponseView {
                     } else {
                         "Error".into()
                     };
-                    theme::pill(
-                        ui,
-                        badge,
-                        p.danger,
-                        p.tint(p.danger, if p.dark { 44 } else { 30 }),
-                    );
+                    theme::pill(ui, badge, p.danger, p.pill_bg(p.danger));
                 } else if passed > 0 {
                     theme::pill(
                         ui,
                         format!("{passed} passed"),
                         p.success,
-                        p.tint(p.success, if p.dark { 40 } else { 26 }),
+                        p.pill_bg(p.success),
                     );
                 }
             }
 
             if self.state.tab == ResponseTab::Headers && header_count > 0 {
-                theme::pill(
-                    ui,
-                    header_count.to_string(),
-                    p.weak,
-                    p.tint(p.text, if p.dark { 20 } else { 12 }),
-                );
+                theme::pill(ui, header_count.to_string(), p.weak, p.subtle_pill_bg());
             }
 
             if self.state.tab == ResponseTab::Body && self.state.response.is_some() {
                 let label = self.state.format.label();
                 let tooltip = format!("Detected response format: {label}");
-                theme::pill(
-                    ui,
-                    label,
-                    p.weak,
-                    p.tint(p.text, if p.dark { 20 } else { 12 }),
-                )
-                .on_hover_text(tooltip);
+                theme::pill(ui, label, p.weak, p.subtle_pill_bg()).on_hover_text(tooltip);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

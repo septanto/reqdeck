@@ -106,12 +106,7 @@ pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: Preambl
                                 } else {
                                     format!("{count} vars")
                                 };
-                                theme::pill(
-                                    ui,
-                                    badge,
-                                    p.accent,
-                                    p.tint(p.accent, if p.dark { 40 } else { 28 }),
-                                );
+                                theme::pill(ui, badge, p.accent, p.pill_bg(p.accent));
                                 let preview = preamble
                                     .variable_names
                                     .iter()
@@ -148,7 +143,7 @@ pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: Preambl
                         egui::Shape::rect_filled(
                             header_rect,
                             egui::CornerRadius::same(6),
-                            p.tint(p.text, if p.dark { 10 } else { 7 }),
+                            p.subtle_hover_bg(),
                         ),
                     );
                 }
