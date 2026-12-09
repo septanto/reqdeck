@@ -102,24 +102,21 @@ impl ResponseView {
                                 return;
                             }
 
-                            let total_w = ui.available_width().max(180.0);
-                            let inner_w = (total_w - 2.0 - 16.0).max(150.0);
-                            let item_gap = ui.spacing().item_spacing.x;
-                            let sep_w = 1.0;
-                            let action_w = 22.0;
-                            let fixed_w = sep_w + action_w + item_gap * 3.0;
-                            let name_w = (inner_w * 0.34)
-                                .clamp(90.0, 240.0)
-                                .min((inner_w - fixed_w - 50.0).max(50.0));
-                            let val_w = (inner_w - fixed_w - name_w).max(50.0);
+                            let cols = theme::KvTableColumns::compute(
+                                ui.available_width(),
+                                ui.spacing().item_spacing.x,
+                                90.0,
+                                50.0,
+                                22.0,
+                            );
+                            let name_w = cols.left_width;
+                            let val_w = cols.right_width;
+                            let sep_w = cols.sep_width;
 
                             theme::card_table_frame(p).show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
 
-                                theme::kv_table_header(
-                                    ui, "HEADER", "VALUE", inner_w, name_w, val_w, sep_w, action_w,
-                                    p,
-                                );
+                                theme::kv_table_header(ui, "HEADER", "VALUE", cols, p);
 
                                 for (row_idx, (name, value)) in filtered.into_iter().enumerate() {
                                     theme::hairline(ui, p);

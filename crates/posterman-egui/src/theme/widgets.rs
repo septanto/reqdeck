@@ -279,27 +279,30 @@ fn pill_with_sense(
     response
 }
 
-#[allow(clippy::too_many_arguments)]
-fn mono_badge(
-    ui: &mut egui::Ui,
-    label: &str,
-    color: Color32,
+struct MonoBadgeStyle {
     font_size: f32,
     min_width: f32,
     pad: Vec2,
     radius: u8,
+}
+
+fn mono_badge(
+    ui: &mut egui::Ui,
+    label: &str,
+    color: Color32,
+    style: MonoBadgeStyle,
     p: &Palette,
 ) -> egui::Response {
-    let font = FontId::monospace(font_size);
+    let font = FontId::monospace(style.font_size);
     let job = LayoutJob::simple(label.to_owned(), font, color, f32::INFINITY);
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let size = Vec2::new(
-        (galley.size().x + pad.x).max(min_width),
-        galley.size().y + pad.y,
+        (galley.size().x + style.pad.x).max(style.min_width),
+        galley.size().y + style.pad.y,
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let bg = p.tint(color, if p.dark { 44 } else { 30 });
-    let corner = CornerRadius::same(radius);
+    let corner = CornerRadius::same(style.radius);
     ui.painter().rect_filled(rect, corner, bg);
     paint_focus_ring(ui.painter(), rect, corner, &response, p);
     let pos = rect.left_top() + (size - galley.size()) / 2.0;
@@ -313,12 +316,34 @@ fn mono_badge(
 /// Fixed-width centered monospace HTTP method pill for request cards.
 pub fn method_pill(ui: &mut egui::Ui, method: &str, p: &Palette) -> egui::Response {
     let color = super::method_color(method, p);
-    mono_badge(ui, method, color, 11.0, 54.0, Vec2::new(14.0, 7.0), 6, p)
+    mono_badge(
+        ui,
+        method,
+        color,
+        MonoBadgeStyle {
+            font_size: 11.0,
+            min_width: 54.0,
+            pad: Vec2::new(14.0, 7.0),
+            radius: 6,
+        },
+        p,
+    )
 }
 
 /// Fixed-width centered `ERR` pill for malformed request cards.
 pub fn error_pill(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
-    mono_badge(ui, "ERR", p.danger, 11.0, 54.0, Vec2::new(14.0, 7.0), 6, p)
+    mono_badge(
+        ui,
+        "ERR",
+        p.danger,
+        MonoBadgeStyle {
+            font_size: 11.0,
+            min_width: 54.0,
+            pad: Vec2::new(14.0, 7.0),
+            radius: 6,
+        },
+        p,
+    )
 }
 
 /// Compact monospace HTTP method pill for the sidebar Pinned list.
@@ -327,7 +352,18 @@ pub fn compact_method_pill(ui: &mut egui::Ui, method: Option<&str>, p: &Palette)
         Some(method) => (method, super::method_color(method, p)),
         None => ("ERR", p.danger),
     };
-    mono_badge(ui, label, color, 10.0, 36.0, Vec2::new(10.0, 5.0), 5, p)
+    mono_badge(
+        ui,
+        label,
+        color,
+        MonoBadgeStyle {
+            font_size: 10.0,
+            min_width: 36.0,
+            pad: Vec2::new(10.0, 5.0),
+            radius: 5,
+        },
+        p,
+    )
 }
 
 // Labeled icon buttons & toggles -----------------------------------------
@@ -342,6 +378,12 @@ pub fn labeled_icon_button_size(ui: &egui::Ui, icon: &str, label: &str) -> Vec2 
     Vec2::new(20.0 + icon_size.x + 5.0 + label_size.x, 26.0)
 }
 
+#[derive(Clone, Copy)]
+enum LabeledButtonTone {
+    Standard { active: bool },
+    Accent,
+}
+
 /// Pill-shaped Lucide icon and text button with a generous click target.
 pub fn labeled_icon_button(
     ui: &mut egui::Ui,
@@ -351,7 +393,15 @@ pub fn labeled_icon_button(
     enabled: bool,
     p: &Palette,
 ) -> egui::Response {
-    labeled_icon_button_impl(ui, icon, label, label, active, false, enabled, p)
+    labeled_icon_button_impl(
+        ui,
+        icon,
+        label,
+        label,
+        LabeledButtonTone::Standard { active },
+        enabled,
+        p,
+    )
 }
 
 /// Pill-shaped Lucide icon and text button with a distinct accessible label (useful when
@@ -370,8 +420,7 @@ pub fn labeled_icon_button_accessible(
         icon,
         display_text,
         accessible_label,
-        active,
-        false,
+        LabeledButtonTone::Standard { active },
         enabled,
         p,
     )
@@ -385,20 +434,30 @@ pub fn accent_labeled_icon_button(
     enabled: bool,
     p: &Palette,
 ) -> egui::Response {
-    labeled_icon_button_impl(ui, icon, label, label, false, true, enabled, p)
+    labeled_icon_button_impl(
+        ui,
+        icon,
+        label,
+        label,
+        LabeledButtonTone::Accent,
+        enabled,
+        p,
+    )
 }
 
-#[allow(clippy::too_many_arguments)]
 fn labeled_icon_button_impl(
     ui: &mut egui::Ui,
     icon: &str,
     label: &str,
     accessible_label: &str,
-    active: bool,
-    accent: bool,
+    tone: LabeledButtonTone,
     enabled: bool,
     p: &Palette,
 ) -> egui::Response {
+    let (active, accent) = match tone {
+        LabeledButtonTone::Standard { active } => (active, false),
+        LabeledButtonTone::Accent => (false, true),
+    };
     let icon_font = crate::icons::font(ui.ctx(), 13.5);
     let label_font = FontId::proportional(12.0);
     let icon_galley = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
@@ -645,20 +704,29 @@ pub struct FilterBarResponse {
     pub dismissed: bool,
 }
 
+/// Configuration for [`inline_filter_bar`].
+pub struct FilterBarConfig<'a> {
+    pub id: egui::Id,
+    pub hint: &'a str,
+    pub badge: Option<(&'a str, Color32, Color32)>,
+    pub clear_label: &'a str,
+    pub request_focus: bool,
+    /// When `true`, the trailing `×` button is always shown and Escape/click also sets
+    /// `FilterBarResponse::dismissed`. When `false`, `×` only clears a non-empty query.
+    pub dismissible: bool,
+    /// Optional fixed outer width for toolbar-embedded filter bars.
+    pub width: Option<f32>,
+}
+
 /// Shared recessed inline filter bar (`🔍 [query...] [badge?] [×]`) used across
 /// Explorer, Request Cards, and Response Body/Headers panels.
-#[allow(clippy::too_many_arguments)]
 pub fn inline_filter_bar(
     ui: &mut egui::Ui,
-    id: egui::Id,
     query: &mut String,
-    hint: &str,
-    badge: Option<(&str, Color32, Color32)>,
-    clear_label: &str,
-    request_focus: bool,
+    config: FilterBarConfig<'_>,
     p: &Palette,
 ) -> FilterBarResponse {
-    let focused = ui.ctx().memory(|m| m.has_focus(id));
+    let focused = ui.ctx().memory(|m| m.has_focus(config.id));
     let stroke_color = if focused { p.accent } else { p.border };
     let mut changed = false;
     let mut dismissed = false;
@@ -669,6 +737,9 @@ pub fn inline_filter_bar(
         .stroke(Stroke::new(1.0, stroke_color))
         .inner_margin(egui::Margin::symmetric(6, 3))
         .show(ui, |ui| {
+            if let Some(width) = config.width {
+                ui.set_width((width - 14.0).max(94.0));
+            }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 ui.label(
@@ -677,67 +748,79 @@ pub fn inline_filter_bar(
                         .color(if focused { p.accent } else { p.weak }),
                 );
 
-                let badge_reserve = badge
+                let show_clear = config.dismissible || !query.is_empty();
+                let badge_reserve = config
+                    .badge
                     .map(|(text, _, _)| pill_size(ui, text).x + 6.0)
                     .unwrap_or(0.0);
-                let clear_btn_width = 18.0;
+                let clear_btn_width = if show_clear { 18.0 } else { 0.0 };
                 let edit_width =
                     (ui.available_width() - badge_reserve - clear_btn_width - 8.0).max(40.0);
 
                 let prev_len = query.len();
                 let output = egui::TextEdit::singleline(query)
-                    .id(id)
+                    .id(config.id)
                     .frame(egui::Frame::NONE)
-                    .hint_text(egui::RichText::new(hint).color(p.weak))
+                    .hint_text(egui::RichText::new(config.hint).color(p.weak))
                     .desired_width(edit_width)
                     .show(ui);
                 if output.response.changed() || query.len() != prev_len {
                     changed = true;
                 }
 
-                if request_focus {
+                if config.request_focus {
                     output.response.request_focus();
                 }
 
-                let mut close_and_clear = (output.response.has_focus()
+                let mut trigger_clear = (output.response.has_focus()
                     || output.response.lost_focus())
+                    && (config.dismissible || !query.is_empty())
                     && ui
                         .ctx()
                         .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    let clear_resp = ui.add(
-                        egui::Button::new(
-                            crate::icons::rich(ui.ctx(), crate::icons::X)
-                                .size(12.0)
-                                .color(p.weak),
-                        )
-                        .frame(false)
-                        .min_size(Vec2::splat(16.0)),
-                    );
-                    clear_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
-                            ui.is_enabled(),
-                            clear_label,
-                        )
-                    });
-                    if clear_resp.on_hover_text("Clear and close filter").clicked() {
-                        close_and_clear = true;
+                    if show_clear {
+                        let clear_resp = ui.add(
+                            egui::Button::new(
+                                crate::icons::rich(ui.ctx(), crate::icons::X)
+                                    .size(12.0)
+                                    .color(p.weak),
+                            )
+                            .frame(false)
+                            .min_size(Vec2::splat(16.0)),
+                        );
+                        clear_resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                ui.is_enabled(),
+                                config.clear_label,
+                            )
+                        });
+                        let clear_tip = if config.dismissible {
+                            "Clear and close filter"
+                        } else {
+                            "Clear filter"
+                        };
+                        if clear_resp.on_hover_text(clear_tip).clicked() {
+                            trigger_clear = true;
+                        }
                     }
 
-                    if let Some((label, fg, bg)) = badge {
+                    if let Some((label, fg, bg)) = config.badge {
                         pill(ui, label, fg, bg);
                     }
                 });
 
-                if close_and_clear {
+                if trigger_clear {
                     if !query.is_empty() {
                         query.clear();
                         changed = true;
                     }
-                    dismissed = true;
+                    if config.dismissible {
+                        dismissed = true;
+                    }
                 }
             });
         });
@@ -745,28 +828,61 @@ pub fn inline_filter_bar(
     FilterBarResponse { changed, dismissed }
 }
 
+/// Column widths for two-column key-value tables shared by Request Headers and Response Headers.
+#[derive(Clone, Copy, Debug)]
+pub struct KvTableColumns {
+    pub inner_width: f32,
+    pub left_width: f32,
+    pub right_width: f32,
+    pub sep_width: f32,
+    pub action_width: f32,
+}
+
+impl KvTableColumns {
+    /// Compute column widths for a framed two-column table with a 1 px divider and trailing action slot.
+    pub fn compute(
+        available_width: f32,
+        item_gap: f32,
+        min_left: f32,
+        min_right: f32,
+        action_width: f32,
+    ) -> Self {
+        let min_total = (min_left + min_right + action_width + 40.0).max(180.0);
+        let total_w = available_width.max(min_total);
+        let inner_width = (total_w - 2.0 - 16.0).max(min_left + min_right + 10.0);
+        let sep_width = 1.0;
+        let fixed_w = sep_width + action_width + item_gap * 3.0;
+        let left_width = (inner_width * 0.34)
+            .clamp(min_left, 240.0)
+            .min((inner_width - fixed_w - min_right).max(min_right));
+        let right_width = (inner_width - fixed_w - left_width).max(min_right);
+        Self {
+            inner_width,
+            left_width,
+            right_width,
+            sep_width,
+            action_width,
+        }
+    }
+}
+
 /// Shared two-column key-value table header bar (`LEFT | RIGHT`) with a crisp vertical divider
 /// and optional trailing action column reservation.
-#[allow(clippy::too_many_arguments)]
 pub fn kv_table_header(
     ui: &mut egui::Ui,
     left_label: &str,
     right_label: &str,
-    inner_width: f32,
-    left_width: f32,
-    right_width: f32,
-    sep_width: f32,
-    action_width: f32,
+    cols: KvTableColumns,
     p: &Palette,
 ) {
     table_header_frame(p).show(ui, |ui| {
-        ui.set_min_width(inner_width);
+        ui.set_min_width(cols.inner_width);
         ui.horizontal(|ui| {
             ui.allocate_ui_with_layout(
-                Vec2::new(left_width, 16.0),
+                Vec2::new(cols.left_width, 16.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.set_width(left_width);
+                    ui.set_width(cols.left_width);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(left_label)
@@ -778,17 +894,18 @@ pub fn kv_table_header(
                     );
                 },
             );
-            let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(sep_width, 14.0), Sense::hover());
+            let (sep_rect, _) =
+                ui.allocate_exact_size(Vec2::new(cols.sep_width, 14.0), Sense::hover());
             ui.painter().vline(
                 sep_rect.center().x,
                 sep_rect.y_range(),
                 Stroke::new(1.0, p.border),
             );
             ui.allocate_ui_with_layout(
-                Vec2::new(right_width, 16.0),
+                Vec2::new(cols.right_width, 16.0),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
-                    ui.set_width(right_width);
+                    ui.set_width(cols.right_width);
                     ui.add(
                         egui::Label::new(
                             egui::RichText::new(right_label)
@@ -800,8 +917,8 @@ pub fn kv_table_header(
                     );
                 },
             );
-            if action_width > 0.0 {
-                ui.allocate_exact_size(Vec2::new(action_width, 16.0), Sense::hover());
+            if cols.action_width > 0.0 {
+                ui.allocate_exact_size(Vec2::new(cols.action_width, 16.0), Sense::hover());
             }
         });
     });

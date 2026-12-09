@@ -346,6 +346,17 @@ pub fn known_names_with_overlay<'a>(
     Ok(names)
 }
 
+#[derive(Default)]
+struct ExpandState<'a> {
+    stack: Vec<String>,
+    cache: Values,
+    response_ctx: Option<(&'a Path, &'a ResponseCache)>,
+    json_cache: HashMap<(PathBuf, String), serde_json::Value>,
+    accessed_process: Option<&'a mut BTreeSet<String>>,
+    script_overlay: Option<&'a Values>,
+    touched_secret: Option<&'a mut bool>,
+}
+
 #[derive(Clone, Debug)]
 pub struct Variables {
     entries: BTreeMap<String, ResolvedVar>,
@@ -538,16 +549,8 @@ impl Variables {
     }
 
     pub fn interpolate(&self, text: &str) -> Result<String> {
-        self.expand(
-            text,
-            &mut Vec::new(),
-            &mut Values::new(),
-            None,
-            &mut HashMap::new(),
-            None,
-            None,
-            None,
-        )
+        let mut state = ExpandState::default();
+        self.expand(text, &mut state)
     }
 
     pub fn interpolate_with_responses(
@@ -556,16 +559,11 @@ impl Variables {
         current_file: &Path,
         responses: &ResponseCache,
     ) -> Result<String> {
-        self.expand(
-            text,
-            &mut Vec::new(),
-            &mut Values::new(),
-            Some((current_file, responses)),
-            &mut HashMap::new(),
-            None,
-            None,
-            None,
-        )
+        let mut state = ExpandState {
+            response_ctx: Some((current_file, responses)),
+            ..ExpandState::default()
+        };
+        self.expand(text, &mut state)
     }
 
     /// Resolve a single variable for UI hover inspection, tracking transitive secret
@@ -588,20 +586,13 @@ impl Variables {
                 masked: false,
             });
         }
-        let mut stack = vec![name.to_owned()];
-        let mut cache = Values::new();
-        let mut json_cache = HashMap::new();
         let mut touched_secret = false;
-        let expanded = self.expand(
-            &entry.value,
-            &mut stack,
-            &mut cache,
-            None,
-            &mut json_cache,
-            None,
-            None,
-            Some(&mut touched_secret),
-        );
+        let mut state = ExpandState {
+            stack: vec![name.to_owned()],
+            touched_secret: Some(&mut touched_secret),
+            ..ExpandState::default()
+        };
+        let expanded = self.expand(&entry.value, &mut state);
         if touched_secret {
             return Some(VarInspection {
                 value: None,
@@ -656,34 +647,18 @@ impl Variables {
         if layer == VarLayer::Script {
             return Ok(Some((raw_value.to_owned(), layer, accessed_process)));
         }
-        let mut stack = vec![name.to_owned()];
-        let mut cache = Values::new();
-        let mut json_cache = HashMap::new();
-        let expanded = self.expand(
-            raw_value,
-            &mut stack,
-            &mut cache,
-            Some((current_file, responses)),
-            &mut json_cache,
-            Some(&mut accessed_process),
+        let mut state = ExpandState {
+            stack: vec![name.to_owned()],
+            response_ctx: Some((current_file, responses)),
+            accessed_process: Some(&mut accessed_process),
             script_overlay,
-            None,
-        )?;
+            ..ExpandState::default()
+        };
+        let expanded = self.expand(raw_value, &mut state)?;
         Ok(Some((expanded, layer, accessed_process)))
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn expand(
-        &self,
-        text: &str,
-        stack: &mut Vec<String>,
-        cache: &mut Values,
-        response_ctx: Option<(&Path, &ResponseCache)>,
-        json_cache: &mut HashMap<(PathBuf, String), serde_json::Value>,
-        mut accessed_process: Option<&mut BTreeSet<String>>,
-        script_overlay: Option<&Values>,
-        mut touched_secret: Option<&mut bool>,
-    ) -> Result<String> {
+    fn expand(&self, text: &str, state: &mut ExpandState<'_>) -> Result<String> {
         let mut output = String::new();
         let mut rest = text;
         while let Some(start) = rest.find("{{") {
@@ -694,7 +669,7 @@ impl Variables {
             };
             let name = placeholder[..end].trim();
             if let Some(reference) = ResponseRef::parse(name)? {
-                let value = match response_ctx {
+                let value = match state.response_ctx {
                     Some((current_file, responses)) => {
                         let target_file = reference.target_file(current_file);
                         let Some(cached) = responses.get(target_file, &reference.request_id) else {
@@ -703,7 +678,11 @@ impl Variables {
                                 reference.display_target(current_file)
                             );
                         };
-                        reference.extract_with_json_cache(cached, target_file, json_cache)?
+                        reference.extract_with_json_cache(
+                            cached,
+                            target_file,
+                            &mut state.json_cache,
+                        )?
                     }
                     None => {
                         bail!("Request '{}' has not been run yet", reference.request_id);
@@ -717,25 +696,26 @@ impl Variables {
             if !is_valid_name(name) {
                 bail!("Invalid variable placeholder name");
             }
-            if stack.iter().any(|item| item == name) {
+            if state.stack.iter().any(|item| item == name) {
                 bail!(
                     "Cyclic variable reference: {} -> {name}",
-                    stack.join(" -> ")
+                    state.stack.join(" -> ")
                 );
             }
-            if stack.len() >= MAX_DEPTH {
+            if state.stack.len() >= MAX_DEPTH {
                 bail!("Variable nesting exceeds {MAX_DEPTH} levels");
             }
-            if !cache.contains_key(name) {
-                let Some((raw_value, layer)) = self.resolve_raw_layer(name, script_overlay) else {
+            if !state.cache.contains_key(name) {
+                let Some((raw_value, layer)) = self.resolve_raw_layer(name, state.script_overlay)
+                else {
                     bail!("Undefined variable: {name}");
                 };
                 if layer == VarLayer::Process
-                    && let Some(set) = accessed_process.as_deref_mut()
+                    && let Some(set) = state.accessed_process.as_deref_mut()
                 {
                     set.insert(name.to_owned());
                 }
-                if let Some(secret_flag) = touched_secret.as_deref_mut()
+                if let Some(secret_flag) = state.touched_secret.as_deref_mut()
                     && is_masked_var(&layer, name)
                 {
                     *secret_flag = true;
@@ -744,23 +724,14 @@ impl Variables {
                     // Script-set variables are inserted literally and never re-expanded.
                     raw_value.to_owned()
                 } else {
-                    stack.push(name.into());
-                    let value = self.expand(
-                        raw_value,
-                        stack,
-                        cache,
-                        response_ctx,
-                        json_cache,
-                        accessed_process.as_deref_mut(),
-                        script_overlay,
-                        touched_secret.as_deref_mut(),
-                    )?;
-                    stack.pop();
+                    state.stack.push(name.into());
+                    let value = self.expand(raw_value, state)?;
+                    state.stack.pop();
                     value
                 };
-                cache.insert(name.into(), expanded);
+                state.cache.insert(name.into(), expanded);
             }
-            push_bounded(&mut output, &cache[name])?;
+            push_bounded(&mut output, &state.cache[name])?;
             rest = &placeholder[end + 2..];
         }
         push_bounded(&mut output, rest)?;
@@ -798,22 +769,15 @@ impl Variables {
         request: Request,
         response_ctx: Option<(&Path, &ResponseCache)>,
     ) -> Result<(Request, BTreeSet<String>)> {
-        let mut stack = Vec::new();
-        let mut cache = Values::new();
-        let mut json_cache = HashMap::new();
         let mut accessed_process = BTreeSet::new();
+        let mut state = ExpandState {
+            response_ctx,
+            accessed_process: Some(&mut accessed_process),
+            ..ExpandState::default()
+        };
         let mut interpolate = |text: &str| {
-            stack.clear();
-            self.expand(
-                text,
-                &mut stack,
-                &mut cache,
-                response_ctx,
-                &mut json_cache,
-                Some(&mut accessed_process),
-                None,
-                None,
-            )
+            state.stack.clear();
+            self.expand(text, &mut state)
         };
         let method = interpolate(&request.method).context("Could not resolve request method")?;
         let url = interpolate(&request.url).context("Could not resolve request URL")?;

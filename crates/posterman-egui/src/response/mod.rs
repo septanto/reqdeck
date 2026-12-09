@@ -1260,12 +1260,16 @@ impl ResponseView {
         };
         let res = theme::inline_filter_bar(
             ui,
-            input_id,
             query,
-            hint,
-            badge_tuple,
-            "Close filter",
-            request_focus,
+            theme::FilterBarConfig {
+                id: input_id,
+                hint,
+                badge: badge_tuple,
+                clear_label: "Close filter",
+                request_focus,
+                dismissible: true,
+                width: None,
+            },
             p,
         );
         if res.changed && body {

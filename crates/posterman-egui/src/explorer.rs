@@ -305,12 +305,16 @@ pub fn show_panel(
         let focus = std::mem::take(&mut state.focus_filter);
         let res = theme::inline_filter_bar(
             ui,
-            input_id,
             &mut state.filter_query,
-            "Filter files…",
-            None,
-            "Close filter",
-            focus,
+            theme::FilterBarConfig {
+                id: input_id,
+                hint: "Filter files…",
+                badge: None,
+                clear_label: "Close filter",
+                request_focus: focus,
+                dismissible: true,
+                width: None,
+            },
             &p,
         );
         if res.dismissed {

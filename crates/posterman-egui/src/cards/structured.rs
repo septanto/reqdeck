@@ -93,7 +93,7 @@ impl BlockEditDraft {
     }
 }
 
-pub(super) struct StructuredCardParams<'a> {
+pub(super) struct CardBodyCtx<'a> {
     pub root: Option<&'a Path>,
     pub buffer_path: &'a Path,
     pub buffer_rev: u64,
@@ -101,7 +101,6 @@ pub(super) struct StructuredCardParams<'a> {
     pub index: usize,
     pub block_id: BlockId,
     pub block: &'a RequestBlock,
-    pub req: &'a Request,
     pub is_active: bool,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: u64,
@@ -120,9 +119,18 @@ pub(super) struct StructuredCardParams<'a> {
 pub(super) fn show_structured_card_body(
     ui: &mut egui::Ui,
     p: &Palette,
-    params: StructuredCardParams<'_>,
+    mut ctx: CardBodyCtx<'_>,
+    req: &Request,
 ) {
-    let StructuredCardParams {
+    show_method_and_url(ui, p, &mut ctx, req);
+    ui.add_space(6.0);
+    show_headers_table(ui, p, &mut ctx, req);
+    ui.add_space(6.0);
+    show_request_body(ui, p, &mut ctx, req);
+}
+
+fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, req: &Request) {
+    let CardBodyCtx {
         root,
         buffer_path,
         buffer_rev,
@@ -130,7 +138,6 @@ pub(super) fn show_structured_card_body(
         index,
         block_id,
         block,
-        req,
         is_active,
         known,
         known_rev,
@@ -144,8 +151,23 @@ pub(super) fn show_structured_card_body(
         pending_focus_block,
         focus_editor,
         pending_edits,
-    } = params;
-
+    } = ctx;
+    let root = *root;
+    let buffer_path = *buffer_path;
+    let buffer_rev = *buffer_rev;
+    let source = *source;
+    let index = *index;
+    let block_id = *block_id;
+    let is_active = *is_active;
+    let known = *known;
+    let known_rev = *known_rev;
+    let variables = *variables;
+    let response_highlight = *response_highlight;
+    let responses_rev = *responses_rev;
+    let current_frame = *current_frame;
+    let cursor_index = &mut **cursor_index;
+    let pending_focus_block = &mut **pending_focus_block;
+    let focus_editor = &mut **focus_editor;
     let block_byte_start = block.body_bytes.start;
 
     // 1. Method selector + dedicated URL field.
@@ -323,20 +345,17 @@ pub(super) fn show_structured_card_body(
     {
         show_validation_hint(ui, &format!("{err} · Esc to revert"), p.danger);
     }
+}
 
-    // 2. Headers table.
-    ui.add_space(6.0);
-    show_headers_table(
-        ui,
-        p,
+fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, req: &Request) {
+    let CardBodyCtx {
         root,
         buffer_path,
         buffer_rev,
         source,
-        block_byte_start,
         index,
         block_id,
-        req,
+        block,
         known,
         known_rev,
         variables,
@@ -347,10 +366,24 @@ pub(super) fn show_structured_card_body(
         caches,
         cursor_index,
         pending_edits,
-    );
+        ..
+    } = ctx;
+    let root = *root;
+    let buffer_path = *buffer_path;
+    let buffer_rev = *buffer_rev;
+    let source = *source;
+    let index = *index;
+    let block_id = *block_id;
+    let block = *block;
+    let known = *known;
+    let known_rev = *known_rev;
+    let variables = *variables;
+    let response_highlight = *response_highlight;
+    let responses_rev = *responses_rev;
+    let current_frame = *current_frame;
+    let cursor_index = &mut **cursor_index;
+    let block_byte_start = block.body_bytes.start;
 
-    // 3. Request body field.
-    ui.add_space(6.0);
     let editable_body = parser::editable_request_body(source, block);
     let has_body = editable_body.is_some();
     let show_body =
@@ -476,29 +509,42 @@ pub(super) fn show_structured_card_body(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show_headers_table(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    root: Option<&Path>,
-    buffer_path: &Path,
-    buffer_rev: u64,
-    source: &str,
-    block_byte_start: usize,
-    index: usize,
-    block_id: BlockId,
-    req: &Request,
-    known: Option<&BTreeSet<String>>,
-    known_rev: u64,
-    variables: Option<&Variables>,
-    response_highlight: ResponseHighlightContext<'_>,
-    responses_rev: u64,
-    current_frame: u64,
-    file_state: &mut FileCardState,
-    caches: &mut HashMap<egui::Id, (u64, HighlightCache)>,
-    cursor_index: &mut usize,
-    pending_edits: &mut Vec<PendingEdit>,
-) {
+fn show_headers_table(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, req: &Request) {
+    let CardBodyCtx {
+        root,
+        buffer_path,
+        buffer_rev,
+        source,
+        index,
+        block_id,
+        block,
+        known,
+        known_rev,
+        variables,
+        response_highlight,
+        responses_rev,
+        current_frame,
+        file_state,
+        caches,
+        cursor_index,
+        pending_edits,
+        ..
+    } = ctx;
+    let root = *root;
+    let buffer_path = *buffer_path;
+    let buffer_rev = *buffer_rev;
+    let source = *source;
+    let index = *index;
+    let block_id = *block_id;
+    let block_byte_start = block.body_bytes.start;
+    let known = *known;
+    let known_rev = *known_rev;
+    let variables = *variables;
+    let response_highlight = *response_highlight;
+    let responses_rev = *responses_rev;
+    let current_frame = *current_frame;
+    let cursor_index = &mut **cursor_index;
+
     let has_pending_header = file_state
         .drafts
         .get(&block_id)
@@ -541,24 +587,23 @@ fn show_headers_table(
     }
 
     ui.add_space(2.0);
-    let total_w = ui.available_width().max(220.0);
-    let inner_w = (total_w - 2.0 - 16.0).max(180.0);
-    let item_gap = ui.spacing().item_spacing.x;
-    let action_w = 22.0;
-    let sep_w = 1.0;
-    let fixed_w = action_w + sep_w + item_gap * 3.0;
-    let name_w = (inner_w * 0.34)
-        .clamp(100.0, 240.0)
-        .min((inner_w - fixed_w - 60.0).max(60.0));
-    let val_w = (inner_w - fixed_w - name_w).max(60.0);
+    let cols = theme::KvTableColumns::compute(
+        ui.available_width(),
+        ui.spacing().item_spacing.x,
+        100.0,
+        60.0,
+        22.0,
+    );
+    let name_w = cols.left_width;
+    let val_w = cols.right_width;
+    let sep_w = cols.sep_width;
+    let action_w = cols.action_width;
     let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
 
     theme::card_table_frame(p).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        theme::kv_table_header(
-            ui, "NAME", "VALUE", inner_w, name_w, val_w, sep_w, action_w, p,
-        );
+        theme::kv_table_header(ui, "NAME", "VALUE", cols, p);
 
         let row_h = ui.spacing().interact_size.y;
 
@@ -959,36 +1004,13 @@ fn show_validation_hint(ui: &mut egui::Ui, message: &str, color: egui::Color32) 
     });
 }
 
-pub(super) struct MalformedCardParams<'a> {
-    pub root: Option<&'a Path>,
-    pub buffer_path: &'a Path,
-    pub buffer_rev: u64,
-    pub source: &'a str,
-    pub index: usize,
-    pub block_id: BlockId,
-    pub block: &'a RequestBlock,
-    pub err: &'a str,
-    pub is_active: bool,
-    pub known: Option<&'a BTreeSet<String>>,
-    pub known_rev: u64,
-    pub variables: Option<&'a Variables>,
-    pub response_highlight: ResponseHighlightContext<'a>,
-    pub responses_rev: u64,
-    pub current_frame: u64,
-    pub file_state: &'a mut FileCardState,
-    pub caches: &'a mut HashMap<egui::Id, (u64, HighlightCache)>,
-    pub cursor_index: &'a mut usize,
-    pub pending_focus_block: &'a mut Option<BlockId>,
-    pub focus_editor: &'a mut bool,
-    pub pending_edits: &'a mut Vec<PendingEdit>,
-}
-
 pub(super) fn show_malformed_card_body(
     ui: &mut egui::Ui,
     p: &Palette,
-    params: MalformedCardParams<'_>,
+    ctx: CardBodyCtx<'_>,
+    err: &str,
 ) {
-    let MalformedCardParams {
+    let CardBodyCtx {
         root,
         buffer_path,
         buffer_rev,
@@ -996,7 +1018,6 @@ pub(super) fn show_malformed_card_body(
         index,
         block_id,
         block,
-        err,
         is_active,
         known,
         known_rev,
@@ -1010,7 +1031,7 @@ pub(super) fn show_malformed_card_body(
         pending_focus_block,
         focus_editor,
         pending_edits,
-    } = params;
+    } = ctx;
 
     ui.label(egui::RichText::new(err).small().color(p.danger));
     ui.add_space(4.0);

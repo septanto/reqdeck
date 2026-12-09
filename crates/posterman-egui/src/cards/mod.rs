@@ -23,7 +23,7 @@ use std::{
 
 use header::CardHeaderParams;
 use preamble::PreambleParams;
-use structured::{BlockEditDraft, MalformedCardParams, StructuredCardParams};
+use structured::{BlockEditDraft, CardBodyCtx};
 
 /// Stable runtime identity for a request block within a file, decoupled from its
 /// positional index so insertions, splits, deletions, and reorders preserve per-card
@@ -604,10 +604,12 @@ impl CardViewState {
                         buffer,
                         raw_cache,
                         raw_id,
-                        known,
-                        Some(known_rev),
-                        Some(cached_responses),
-                        Some(responses_rev),
+                        editor::EditorHighlightContext {
+                            known,
+                            known_rev: Some(known_rev),
+                            cached_responses: Some(cached_responses),
+                            responses_rev: Some(responses_rev),
+                        },
                     );
                     if let Some(range) = output.cursor_range {
                         *cursor_index = range.primary.index.0;
@@ -681,12 +683,14 @@ impl CardViewState {
 
         show_cards_toolbar(
             ui,
-            root,
-            &buffer.path,
-            doc.preamble.is_some(),
-            &matching,
-            can_expand,
-            can_collapse,
+            &CardsToolbarCtx {
+                root,
+                buffer_path: &buffer.path,
+                has_preamble: doc.preamble.is_some(),
+                matching: &matching,
+                can_expand,
+                can_collapse,
+            },
             file_state,
             &mut pending_edits,
             &p,
@@ -846,60 +850,34 @@ impl CardViewState {
                                         ui.add_space(3.0);
                                         theme::hairline(ui, &p);
                                         ui.add_space(4.0);
+                                        let body_ctx = CardBodyCtx {
+                                            root,
+                                            buffer_path: &buffer.path,
+                                            buffer_rev,
+                                            source: &buffer.text,
+                                            index,
+                                            block_id,
+                                            block,
+                                            is_active,
+                                            known,
+                                            known_rev,
+                                            variables,
+                                            response_highlight,
+                                            responses_rev,
+                                            current_frame,
+                                            file_state,
+                                            caches,
+                                            cursor_index,
+                                            pending_focus_block,
+                                            focus_editor,
+                                            pending_edits: &mut pending_edits,
+                                        };
                                         match &block.request {
                                             Ok(req) => structured::show_structured_card_body(
-                                                ui,
-                                                &p,
-                                                StructuredCardParams {
-                                                    root,
-                                                    buffer_path: &buffer.path,
-                                                    buffer_rev,
-                                                    source: &buffer.text,
-                                                    index,
-                                                    block_id,
-                                                    block,
-                                                    req,
-                                                    is_active,
-                                                    known,
-                                                    known_rev,
-                                                    variables,
-                                                    response_highlight,
-                                                    responses_rev,
-                                                    current_frame,
-                                                    file_state,
-                                                    caches,
-                                                    cursor_index,
-                                                    pending_focus_block,
-                                                    focus_editor,
-                                                    pending_edits: &mut pending_edits,
-                                                },
+                                                ui, &p, body_ctx, req,
                                             ),
                                             Err(err) => structured::show_malformed_card_body(
-                                                ui,
-                                                &p,
-                                                MalformedCardParams {
-                                                    root,
-                                                    buffer_path: &buffer.path,
-                                                    buffer_rev,
-                                                    source: &buffer.text,
-                                                    index,
-                                                    block_id,
-                                                    block,
-                                                    err,
-                                                    is_active,
-                                                    known,
-                                                    known_rev,
-                                                    variables,
-                                                    response_highlight,
-                                                    responses_rev,
-                                                    current_frame,
-                                                    file_state,
-                                                    caches,
-                                                    cursor_index,
-                                                    pending_focus_block,
-                                                    focus_editor,
-                                                    pending_edits: &mut pending_edits,
-                                                },
+                                                ui, &p, body_ctx, err,
                                             ),
                                         }
                                     }
@@ -1154,65 +1132,48 @@ fn apply_pending_edits(
     (buffer_mutated, blocks_inserted, renamed_block)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show_cards_toolbar(
-    ui: &mut egui::Ui,
-    root: Option<&Path>,
-    buffer_path: &Path,
+struct CardsToolbarCtx<'a> {
+    root: Option<&'a Path>,
+    buffer_path: &'a Path,
     has_preamble: bool,
-    matching: &[usize],
+    matching: &'a [usize],
     can_expand: bool,
     can_collapse: bool,
+}
+
+fn show_cards_toolbar(
+    ui: &mut egui::Ui,
+    ctx: &CardsToolbarCtx<'_>,
     file_state: &mut FileCardState,
     pending_edits: &mut Vec<PendingEdit>,
     p: &Palette,
 ) {
+    let CardsToolbarCtx {
+        root,
+        buffer_path,
+        has_preamble,
+        matching,
+        can_expand,
+        can_collapse,
+    } = *ctx;
     ui.horizontal(|ui| {
         let filter_id = egui::Id::new(("card_filter", root, buffer_path));
-        let filter_focused = ui.ctx().memory(|mem| mem.has_focus(filter_id));
         let icons_reserve = 92.0;
         let bar_width = (ui.available_width() - icons_reserve).clamp(110.0, 340.0);
-        theme::inline_input_frame(p, filter_focused).show(ui, |ui| {
-            ui.set_width((bar_width - 16.0).max(94.0));
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(
-                    icons::rich(ui.ctx(), icons::SEARCH)
-                        .size(12.5)
-                        .color(if filter_focused { p.accent } else { p.weak }),
-                );
-                let has_query = !file_state.filter.is_empty();
-                let clear_reserve = if has_query { 22.0 } else { 0.0 };
-                let edit_w = (ui.available_width() - clear_reserve).max(40.0);
-                let output = egui::TextEdit::singleline(&mut file_state.filter)
-                    .id(filter_id)
-                    .frame(egui::Frame::NONE)
-                    .hint_text(egui::RichText::new("Filter requests…").color(p.weak))
-                    .desired_width(edit_w)
-                    .show(ui);
-                if (output.response.has_focus() || output.response.lost_focus())
-                    && !file_state.filter.is_empty()
-                    && ui
-                        .ctx()
-                        .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                {
-                    file_state.filter.clear();
-                }
-                if has_query {
-                    let clear_resp = ui.add(
-                        egui::Button::new(icons::rich(ui.ctx(), icons::X).size(12.0).color(p.weak))
-                            .frame(false)
-                            .min_size(egui::Vec2::splat(16.0)),
-                    );
-                    clear_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "×")
-                    });
-                    if clear_resp.on_hover_text("Clear filter").clicked() {
-                        file_state.filter.clear();
-                    }
-                }
-            });
-        });
+        theme::inline_filter_bar(
+            ui,
+            &mut file_state.filter,
+            theme::FilterBarConfig {
+                id: filter_id,
+                hint: "Filter requests…",
+                badge: None,
+                clear_label: "×",
+                request_focus: false,
+                dismissible: false,
+                width: Some(bar_width),
+            },
+            p,
+        );
 
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
