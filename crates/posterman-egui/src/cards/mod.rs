@@ -1,6 +1,12 @@
+mod edits;
 mod header;
+mod headers_table;
 mod preamble;
+mod state;
 mod structured;
+
+use edits::{PendingEdit, apply_pending_edits};
+pub use state::{BlockId, EditorViewMode, FileCardState};
 
 use crate::{
     editor::{self, HighlightCache},
@@ -18,204 +24,11 @@ use posterman_core::{
 use std::{
     collections::{BTreeSet, HashMap},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 use header::CardHeaderParams;
 use preamble::PreambleParams;
-use structured::{BlockEditDraft, CardBodyCtx};
-
-/// Stable runtime identity for a request block within a file, decoupled from its
-/// positional index so insertions, splits, deletions, and reorders preserve per-card
-/// expansion, drafts, heights, and widget IDs cleanly.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BlockId(u64);
-
-impl BlockId {
-    fn next() -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        Self(NEXT.fetch_add(1, Ordering::Relaxed))
-    }
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EditorViewMode {
-    #[default]
-    Cards,
-    Raw,
-}
-
-#[derive(Default)]
-pub struct FileCardState {
-    pub initialized: bool,
-    pub preamble_expanded: bool,
-    block_ids: Vec<BlockId>,
-    expanded_blocks: BTreeSet<BlockId>,
-    body_shown_blocks: BTreeSet<BlockId>,
-    active_block: Option<BlockId>,
-    pub filter: String,
-    /// Stay in raw editor fallback while the user is actively typing in a
-    /// newly opened empty/preamble-only file so typing `### Name` never loses focus.
-    pub raw_fallback: bool,
-    drafts: HashMap<BlockId, BlockEditDraft>,
-    /// Cached `(buffer_revision, byte_offset, char_offset)` to avoid O(file_len)
-    /// `chars().count()` scans on every frame while a card field is focused.
-    cached_char_offset: Option<(u64, usize, usize)>,
-    /// Cached matching block indices keyed by `(buffer_revision, filter_text)`.
-    cached_matching: Option<(u64, String, Vec<usize>)>,
-    /// Measured card heights (including trailing gap) for off-screen culling in large files.
-    card_heights: HashMap<BlockId, f32>,
-    collapsed_card_height: f32,
-}
-
-impl FileCardState {
-    pub(super) fn sync_block_count(&mut self, count: usize) {
-        while self.block_ids.len() < count {
-            self.block_ids.push(BlockId::next());
-        }
-        if self.block_ids.len() > count {
-            let removed: Vec<BlockId> = self.block_ids.drain(count..).collect();
-            for id in removed {
-                self.prune_id(id);
-            }
-        }
-        if let Some(active) = self.active_block
-            && !self.block_ids.contains(&active)
-        {
-            self.active_block = self.block_ids.last().copied();
-        }
-        if self.active_block.is_none() && !self.block_ids.is_empty() {
-            self.active_block = Some(self.block_ids[0]);
-        }
-    }
-
-    fn prune_id(&mut self, id: BlockId) {
-        self.expanded_blocks.remove(&id);
-        self.body_shown_blocks.remove(&id);
-        self.drafts.remove(&id);
-        self.card_heights.remove(&id);
-        if self.active_block == Some(id) {
-            self.active_block = None;
-        }
-    }
-
-    pub(super) fn ensure_id(&mut self, index: usize) -> BlockId {
-        if index >= self.block_ids.len() {
-            self.sync_block_count(index + 1);
-        }
-        self.block_ids[index]
-    }
-
-    pub fn block_id(&self, index: usize) -> Option<BlockId> {
-        self.block_ids.get(index).copied()
-    }
-
-    pub fn index_of(&self, id: BlockId) -> Option<usize> {
-        self.block_ids.iter().position(|&existing| existing == id)
-    }
-
-    pub fn is_block_expanded(&self, index: usize) -> bool {
-        self.block_id(index)
-            .is_some_and(|id| self.expanded_blocks.contains(&id))
-    }
-
-    pub(super) fn is_id_expanded(&self, id: BlockId) -> bool {
-        self.expanded_blocks.contains(&id)
-    }
-
-    pub(super) fn set_id_expanded(&mut self, id: BlockId, expanded: bool) {
-        if expanded {
-            self.expanded_blocks.insert(id);
-        } else {
-            self.expanded_blocks.remove(&id);
-        }
-    }
-
-    pub(super) fn set_block_expanded(&mut self, index: usize, expanded: bool) {
-        let id = self.ensure_id(index);
-        self.set_id_expanded(id, expanded);
-    }
-
-    pub(super) fn is_id_body_shown(&self, id: BlockId) -> bool {
-        self.body_shown_blocks.contains(&id)
-    }
-
-    pub(super) fn set_id_body_shown(&mut self, id: BlockId) {
-        self.body_shown_blocks.insert(id);
-    }
-
-    pub fn active_block_index(&self) -> Option<usize> {
-        self.active_block.and_then(|id| self.index_of(id))
-    }
-
-    pub(super) fn set_active_block(&mut self, index: Option<usize>) {
-        self.active_block = index.map(|idx| self.ensure_id(idx));
-    }
-
-    pub(super) fn set_active_id(&mut self, id: Option<BlockId>) {
-        self.active_block = id;
-    }
-
-    /// Splice `delta` newly split/inserted blocks right after `after_index`.
-    /// Existing blocks after `after_index` retain their stable [`BlockId`]s (keeping
-    /// their expanded state, body visibility, heights, and drafts intact).
-    pub(super) fn on_blocks_inserted(&mut self, after_index: usize, delta: usize) {
-        if delta == 0 {
-            return;
-        }
-        let insert_at = (after_index + 1).min(self.block_ids.len());
-        let mut new_ids = Vec::with_capacity(delta);
-        for _ in 0..delta {
-            let id = BlockId::next();
-            self.expanded_blocks.insert(id);
-            new_ids.push(id);
-        }
-        self.block_ids.splice(insert_at..insert_at, new_ids);
-        // Clear drafts on the split block itself since its body was replaced.
-        if let Some(split_id) = self.block_id(after_index) {
-            self.drafts.remove(&split_id);
-        }
-    }
-
-    /// Remove the block at `index` and prune its associated per-card UI state.
-    #[allow(dead_code)]
-    pub(super) fn on_block_removed(&mut self, index: usize) {
-        if index < self.block_ids.len() {
-            let removed = self.block_ids.remove(index);
-            self.prune_id(removed);
-            if self.active_block.is_none() && !self.block_ids.is_empty() {
-                let next_idx = index.min(self.block_ids.len() - 1);
-                self.active_block = Some(self.block_ids[next_idx]);
-            }
-        }
-    }
-
-    /// Reorder a block from `from` to `to`, keeping all per-card state attached to its [`BlockId`].
-    #[allow(dead_code)]
-    pub(super) fn on_block_moved(&mut self, from: usize, to: usize) {
-        if from < self.block_ids.len() && to < self.block_ids.len() && from != to {
-            let id = self.block_ids.remove(from);
-            self.block_ids.insert(to, id);
-        }
-    }
-
-    pub(super) fn char_offset_for(
-        &mut self,
-        buffer_rev: u64,
-        source: &str,
-        byte_offset: usize,
-    ) -> usize {
-        if let Some((rev, cached_byte, cached_char)) = self.cached_char_offset
-            && rev == buffer_rev
-            && cached_byte == byte_offset
-        {
-            return cached_char;
-        }
-        let char_offset = source[..byte_offset].chars().count();
-        self.cached_char_offset = Some((buffer_rev, byte_offset, char_offset));
-        char_offset
-    }
-}
+use structured::CardBodyCtx;
 
 pub(super) struct RenameState {
     pub path: PathBuf,
@@ -269,44 +82,6 @@ pub struct CardShowContext<'a> {
     pub any_sending: bool,
     pub sending_block: Option<usize>,
     pub pinned_blocks: &'a BTreeSet<usize>,
-}
-
-pub(super) enum PendingEdit {
-    Preamble {
-        new_preamble: String,
-    },
-    BlockRaw {
-        index: usize,
-        new_body: String,
-    },
-    SetMethod {
-        index: usize,
-        method: String,
-    },
-    SetUrl {
-        index: usize,
-        url: String,
-    },
-    SetHeader {
-        index: usize,
-        header_index: usize,
-        name: String,
-        value: String,
-    },
-    AddHeader {
-        index: usize,
-        name: String,
-        value: String,
-    },
-    RemoveHeader {
-        index: usize,
-        header_index: usize,
-    },
-    SetBody {
-        index: usize,
-        new_body: String,
-    },
-    Append,
 }
 
 impl CardViewState {
@@ -982,153 +757,6 @@ impl CardViewState {
     }
 }
 
-fn apply_pending_edits(
-    text: &mut String,
-    doc: &Document,
-    file_state: &mut FileCardState,
-    pending_edits: Vec<PendingEdit>,
-    mut committed_rename: Option<(usize, String)>,
-    renaming: &mut Option<RenameState>,
-    pending_focus_block: &mut Option<BlockId>,
-) -> (bool, Option<(usize, usize)>, Option<usize>) {
-    let mut blocks_inserted = None;
-    let mut renamed_block = None;
-    let mut buffer_mutated = false;
-    let mut current_doc: Option<Document> = None;
-    let mut edits_iter = pending_edits.into_iter().peekable();
-
-    while let Some(edit) = edits_iter.next() {
-        let active_doc = current_doc.as_ref().unwrap_or(doc);
-        let mut mutated = false;
-        match edit {
-            PendingEdit::Preamble { new_preamble } => {
-                if let Some(preamble) = &active_doc.preamble {
-                    parser::replace_preamble(text, preamble, &new_preamble);
-                    mutated = true;
-                }
-            }
-            PendingEdit::BlockRaw { index, new_body } => {
-                if let Some(block) = active_doc.blocks.get(index) {
-                    let old_count = active_doc.blocks.len();
-                    parser::replace_block_body(text, block, &new_body);
-                    let parsed = parser::parse_document(text);
-                    if parsed.blocks.len() > old_count {
-                        let delta = parsed.blocks.len() - old_count;
-                        file_state.on_blocks_inserted(index, delta);
-                        blocks_inserted = Some((index, delta));
-                        *renaming = None;
-                    }
-                    current_doc = Some(parsed);
-                    buffer_mutated = true;
-                    continue;
-                }
-            }
-            PendingEdit::SetMethod { index, method } => {
-                if let Some(block) = active_doc.blocks.get(index)
-                    && parser::set_request_method(text, block, &method)
-                {
-                    mutated = true;
-                }
-            }
-            PendingEdit::SetUrl { index, url } => {
-                if let Some(block) = active_doc.blocks.get(index)
-                    && parser::set_request_url(text, block, &url)
-                {
-                    mutated = true;
-                }
-            }
-            PendingEdit::SetHeader {
-                index,
-                header_index,
-                name,
-                value,
-            } => {
-                if let Some(block) = active_doc.blocks.get(index)
-                    && parser::set_request_header(text, block, header_index, &name, &value)
-                {
-                    mutated = true;
-                }
-            }
-            PendingEdit::AddHeader { index, name, value } => {
-                if let Some(block) = active_doc.blocks.get(index)
-                    && parser::add_request_header(text, block, &name, &value)
-                {
-                    mutated = true;
-                }
-            }
-            PendingEdit::RemoveHeader {
-                index,
-                header_index,
-            } => {
-                if let Some(block) = active_doc.blocks.get(index)
-                    && parser::remove_request_header(text, block, header_index)
-                {
-                    mutated = true;
-                }
-            }
-            PendingEdit::SetBody { index, new_body } => {
-                if let Some(block) = active_doc.blocks.get(index) {
-                    let old_count = active_doc.blocks.len();
-                    if parser::set_request_body(text, block, &new_body) {
-                        let parsed = parser::parse_document(text);
-                        if parsed.blocks.len() > old_count {
-                            let delta = parsed.blocks.len() - old_count;
-                            file_state.on_blocks_inserted(index, delta);
-                            blocks_inserted = Some((index, delta));
-                            *renaming = None;
-                        }
-                        current_doc = Some(parsed);
-                        buffer_mutated = true;
-                        continue;
-                    }
-                }
-            }
-            PendingEdit::Append => {
-                if let Some((index, new_name)) = committed_rename.take()
-                    && let Some(block) = active_doc.blocks.get(index)
-                    && parser::rename_block(text, block, &new_name)
-                {
-                    renamed_block = Some(index);
-                }
-                let new_idx = parser::append_request(text, "New request");
-                file_state.filter.clear();
-                file_state.raw_fallback = false;
-                let new_id = file_state.ensure_id(new_idx);
-                file_state.set_id_expanded(new_id, true);
-                file_state.set_active_id(Some(new_id));
-                *pending_focus_block = Some(new_id);
-                mutated = true;
-            }
-        }
-        if mutated {
-            buffer_mutated = true;
-            if edits_iter.peek().is_some() {
-                current_doc = Some(parser::parse_document(text));
-            }
-        }
-    }
-
-    if let Some((index, new_name)) = committed_rename {
-        let changed = if buffer_mutated {
-            let fresh = parser::parse_document(text);
-            fresh
-                .blocks
-                .get(index)
-                .is_some_and(|block| parser::rename_block(text, block, &new_name))
-        } else {
-            doc.blocks
-                .get(index)
-                .is_some_and(|block| parser::rename_block(text, block, &new_name))
-        };
-        if changed {
-            renamed_block = Some(index);
-            buffer_mutated = true;
-        }
-    }
-
-    (buffer_mutated, blocks_inserted, renamed_block)
-}
-
 struct CardsToolbarCtx<'a> {
     root: Option<&'a Path>,
     buffer_path: &'a Path,
@@ -1249,6 +877,7 @@ pub fn block_matches_filter(block: &RequestBlock, filter: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::structured::BlockEditDraft;
     use super::*;
     use structured::{validate_header_name, validate_url_draft};
 
