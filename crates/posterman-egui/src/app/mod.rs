@@ -1046,7 +1046,7 @@ impl eframe::App for PostermanApp {
         self.show(ui);
     }
 
-    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+    fn on_exit(&mut self) {
         self.reconcile_active_buffer();
         let _ = self.state.flush();
         if !self.discard_on_exit
