@@ -12,7 +12,6 @@ scripting = [
     "dep:sha2",
     "dep:hmac",
     "dep:base64",
-    "dep:percent-encoding",
     "dep:uuid",
 ]
 test-support = []
@@ -23,7 +22,7 @@ base64 = { version = "0.22", optional = true }
 fuzzy-matcher = "0.3"
 hmac = { version = "0.12", optional = true }
 ignore = "0.4"
-percent-encoding = { version = "2", optional = true }
+percent-encoding = "2"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "http2"] }
 rquickjs = { version = "0.15", optional = true, default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }

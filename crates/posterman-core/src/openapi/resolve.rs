@@ -39,7 +39,7 @@ pub fn load_spec_str(source: &str, hint_stem: Option<&str>, is_json: bool) -> Re
     if source.len() as u64 > MAX_SPEC_BYTES {
         bail!("OpenAPI specification exceeds the 8 MiB limit");
     }
-    let trimmed = source.trim_start_matches('\u{feff}');
+    let trimmed = crate::strip_utf8_bom(source);
     let first_non_ws = trimmed.bytes().find(|b| !b.is_ascii_whitespace());
 
     let root: Value = if is_json {
@@ -268,40 +268,12 @@ pub fn resolve_pointer<'a>(root: &'a Value, pointer: &str) -> Option<&'a Value> 
 }
 
 fn decode_pointer_segment(segment: &str) -> String {
-    let percent_decoded = percent_decode(segment);
+    let percent_decoded = percent_encoding::percent_decode_str(segment)
+        .decode_utf8()
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_else(|_| segment.to_owned());
     // RFC 6901: replace ~1 with / first, then ~0 with ~.
     percent_decoded.replace("~1", "/").replace("~0", "~")
-}
-
-fn percent_decode(input: &str) -> String {
-    if !input.contains('%') {
-        return input.to_owned();
-    }
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
-}
-
-fn hex_val(byte: u8) -> Option<u8> {
-    match byte {
-        b'0'..=b'9' => Some(byte - b'0'),
-        b'a'..=b'f' => Some(byte - b'a' + 10),
-        b'A'..=b'F' => Some(byte - b'A' + 10),
-        _ => None,
-    }
 }
 
 #[cfg(test)]

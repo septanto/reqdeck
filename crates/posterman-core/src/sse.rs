@@ -84,6 +84,7 @@ impl Pending {
 ///
 /// Returns `None` for empty or oversized input so callers can fall back to raw text.
 pub fn parse_sse(text: &str) -> Option<SseStream> {
+    let text = crate::strip_utf8_bom(text);
     if text.trim().is_empty() || text.len() > MAX_SSE_BYTES {
         return None;
     }
@@ -218,6 +219,13 @@ mod tests {
         let huge = "data: y\n\n".repeat(MAX_SSE_BYTES / 8);
         assert!(huge.len() > MAX_SSE_BYTES);
         assert!(parse_sse(&huge).is_none());
+    }
+
+    #[test]
+    fn strips_leading_utf8_bom_before_parsing_first_event() {
+        let stream = parse_sse("\u{feff}data: hello\n\n").expect("stream");
+        assert_eq!(stream.events.len(), 1);
+        assert_eq!(stream.events[0].data, "hello");
     }
 
     #[test]

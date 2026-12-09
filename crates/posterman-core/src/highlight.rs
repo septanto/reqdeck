@@ -188,13 +188,11 @@ fn push_name_directive(spans: &mut Vec<Span>, offset: usize, line: &str) -> bool
 
 /// Emit a leading `Plain` span for a UTF-8 BOM (if present) and return `(bom_len, rest)`.
 fn split_leading_bom<'a>(spans: &mut Vec<Span>, text: &'a str) -> (usize, &'a str) {
-    if let Some(rest) = text.strip_prefix('\u{feff}') {
-        let bom_len = '\u{feff}'.len_utf8();
+    let (bom_len, rest) = crate::split_utf8_bom(text);
+    if bom_len > 0 {
         push_span(spans, 0, bom_len, TokenKind::Plain);
-        (bom_len, rest)
-    } else {
-        (0, text)
     }
+    (bom_len, rest)
 }
 
 /// Find the byte length of the leading token on a request line, skipping whitespace
@@ -221,30 +219,21 @@ fn request_first_token_len(trimmed: &str) -> usize {
 }
 
 pub fn is_json_content_type(value: &str) -> Option<bool> {
-    let media_type = value.split(';').next().unwrap_or(value).trim();
-    if media_type.is_empty() || media_type.contains("{{") {
+    let media = crate::response_format::media_type(value);
+    if media.is_empty() || media.contains("{{") {
         None
-    } else if media_type.eq_ignore_ascii_case("application/json")
-        || (media_type.contains('/')
-            && media_type.len() > 5
-            && media_type.as_bytes()[media_type.len() - 5..].eq_ignore_ascii_case(b"+json"))
-    {
-        Some(true)
     } else {
-        Some(false)
+        Some(
+            crate::response_format::content_type_format(value)
+                == Some(crate::response_format::ResponseFormat::Json),
+        )
     }
 }
 
 /// Inspect parsed request headers to determine whether the body should be highlighted as JSON.
 /// Follows the same last-header-wins rule as `http_spans_with_responses`.
 pub fn headers_json_content_type(headers: &[(String, String)]) -> Option<bool> {
-    let mut result = None;
-    for (name, value) in headers {
-        if name.trim().eq_ignore_ascii_case("content-type") {
-            result = is_json_content_type(value);
-        }
-    }
-    result
+    crate::response_format::header_content_type(headers).and_then(is_json_content_type)
 }
 
 /// Highlight a standalone request body (JSON when indicated by `Content-Type` or sniffed from
@@ -297,14 +286,12 @@ pub fn http_spans_with_responses(
     known: Option<&BTreeSet<String>>,
     responses: Option<ResponseHighlightContext<'_>>,
 ) -> Vec<Span> {
-    enum State {
-        Preamble,
-        Headers { json_content_type: Option<bool> },
-        Body { start: usize, is_json: Option<bool> },
-    }
+    use crate::parser::{HttpLineKind, scan_http_lines};
+
     let mut spans = Vec::new();
-    let mut state = State::Preamble;
-    let (mut offset, content) = split_leading_bom(&mut spans, text);
+    let _ = split_leading_bom(&mut spans, text);
+    let mut json_content_type: Option<bool> = None;
+    let mut active_body: Option<(usize, Option<bool>)> = None;
 
     let flush_body = |spans: &mut Vec<Span>, start: usize, end: usize, is_json: Option<bool>| {
         if start >= end {
@@ -318,136 +305,126 @@ pub fn http_spans_with_responses(
         }
     };
 
-    for line in content.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("###") {
-            if let State::Body { start, is_json } = state {
-                flush_body(&mut spans, start, offset, is_json);
+    for scanned in scan_http_lines(text) {
+        let offset = scanned.offset;
+        let line = scanned.text;
+        match scanned.kind {
+            HttpLineKind::Separator => {
+                if let Some((start, is_json)) = active_body.take() {
+                    flush_body(&mut spans, start, offset, is_json);
+                }
+                json_content_type = None;
+                push_span(
+                    &mut spans,
+                    offset,
+                    offset + line.len(),
+                    TokenKind::Separator,
+                );
             }
-            state = State::Preamble;
-            push_span(
-                &mut spans,
-                offset,
-                offset + line.len(),
-                TokenKind::Separator,
-            );
-        } else if !matches!(state, State::Body { .. })
-            && (trimmed.starts_with('#') || trimmed.starts_with("//"))
-        {
-            if matches!(state, State::Preamble) && push_name_directive(&mut spans, offset, line) {
-                // Highlighted as `# @name <id>` directive.
-            } else {
+            HttpLineKind::PreambleComment => {
+                if !push_name_directive(&mut spans, offset, line) {
+                    push_span(&mut spans, offset, offset + line.len(), TokenKind::Comment);
+                }
+            }
+            HttpLineKind::PreambleVariable => {
+                push_assignment(&mut spans, offset, line, known, responses);
+            }
+            HttpLineKind::PreambleBlank => {
+                push_variables(&mut spans, offset, line, TokenKind::Plain, known, responses);
+            }
+            HttpLineKind::RequestLine => {
+                let trimmed = line.trim_start();
+                let leading = line.len() - trimmed.len();
+                let end = leading + request_first_token_len(trimmed);
+                let first_token = &line[leading..end];
+                let is_bare_url =
+                    first_token.starts_with("http://") || first_token.starts_with("https://");
+                push_span(&mut spans, offset, offset + leading, TokenKind::Plain);
+                if is_bare_url {
+                    push_variables(
+                        &mut spans,
+                        offset + leading,
+                        first_token,
+                        TokenKind::Url,
+                        known,
+                        responses,
+                    );
+                    push_variables(
+                        &mut spans,
+                        offset + end,
+                        &line[end..],
+                        TokenKind::Plain,
+                        known,
+                        responses,
+                    );
+                } else {
+                    push_variables(
+                        &mut spans,
+                        offset + leading,
+                        first_token,
+                        TokenKind::Method,
+                        known,
+                        responses,
+                    );
+                    push_variables(
+                        &mut spans,
+                        offset + end,
+                        &line[end..],
+                        TokenKind::Url,
+                        known,
+                        responses,
+                    );
+                }
+                json_content_type = None;
+            }
+            HttpLineKind::HeaderComment => {
                 push_span(&mut spans, offset, offset + line.len(), TokenKind::Comment);
             }
-        } else {
-            match &mut state {
-                State::Preamble if trimmed.starts_with('@') => {
-                    push_assignment(&mut spans, offset, line, known, responses)
-                }
-                State::Preamble if !trimmed.is_empty() => {
-                    let leading = line.len() - trimmed.len();
-                    let end = leading + request_first_token_len(trimmed);
-                    let first_token = &line[leading..end];
-                    let is_bare_url =
-                        first_token.starts_with("http://") || first_token.starts_with("https://");
-                    push_span(&mut spans, offset, offset + leading, TokenKind::Plain);
-                    if is_bare_url {
-                        push_variables(
-                            &mut spans,
-                            offset + leading,
-                            first_token,
-                            TokenKind::Url,
-                            known,
-                            responses,
-                        );
-                        push_variables(
-                            &mut spans,
-                            offset + end,
-                            &line[end..],
-                            TokenKind::Plain,
-                            known,
-                            responses,
-                        );
-                    } else {
-                        push_variables(
-                            &mut spans,
-                            offset + leading,
-                            first_token,
-                            TokenKind::Method,
-                            known,
-                            responses,
-                        );
-                        push_variables(
-                            &mut spans,
-                            offset + end,
-                            &line[end..],
-                            TokenKind::Url,
-                            known,
-                            responses,
-                        );
+            HttpLineKind::QueryContinuation => {
+                push_variables(&mut spans, offset, line, TokenKind::Url, known, responses);
+            }
+            HttpLineKind::Header => {
+                if let Some(colon) = line.find(':') {
+                    if line[..colon].trim().eq_ignore_ascii_case("content-type") {
+                        json_content_type = is_json_content_type(&line[colon + 1..]);
                     }
-                    state = State::Headers {
-                        json_content_type: None,
-                    };
+                    push_variables(
+                        &mut spans,
+                        offset,
+                        &line[..colon + 1],
+                        TokenKind::Header,
+                        known,
+                        responses,
+                    );
+                    push_variables(
+                        &mut spans,
+                        offset + colon + 1,
+                        &line[colon + 1..],
+                        TokenKind::Plain,
+                        known,
+                        responses,
+                    );
+                } else {
+                    push_variables(&mut spans, offset, line, TokenKind::Plain, known, responses);
                 }
-                State::Headers { json_content_type } if trimmed.is_empty() => {
-                    let is_json = *json_content_type;
-                    push_span(&mut spans, offset, offset + line.len(), TokenKind::Plain);
-                    state = State::Body {
-                        start: offset + line.len(),
-                        is_json,
-                    };
-                }
-                State::Headers { .. } if trimmed.starts_with(['?', '&']) => {
-                    push_variables(&mut spans, offset, line, TokenKind::Url, known, responses);
-                }
-                State::Headers { json_content_type } => {
-                    if let Some(colon) = line.find(':') {
-                        if line[..colon].trim().eq_ignore_ascii_case("content-type") {
-                            *json_content_type = is_json_content_type(&line[colon + 1..]);
-                        }
-                        push_variables(
-                            &mut spans,
-                            offset,
-                            &line[..colon + 1],
-                            TokenKind::Header,
-                            known,
-                            responses,
-                        );
-                        push_variables(
-                            &mut spans,
-                            offset + colon + 1,
-                            &line[colon + 1..],
-                            TokenKind::Plain,
-                            known,
-                            responses,
-                        );
-                    } else {
-                        push_variables(
-                            &mut spans,
-                            offset,
-                            line,
-                            TokenKind::Plain,
-                            known,
-                            responses,
-                        );
-                    }
-                }
-                State::Body { is_json, .. } => {
+            }
+            HttpLineKind::BodySeparator => {
+                push_span(&mut spans, offset, offset + line.len(), TokenKind::Plain);
+                active_body = Some((offset + line.len(), json_content_type));
+            }
+            HttpLineKind::Body => {
+                if let Some((_, is_json)) = &mut active_body {
+                    let trimmed = line.trim_start();
                     if is_json.is_none() && !trimmed.is_empty() {
                         *is_json =
                             Some(!trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']));
                     }
                 }
-                State::Preamble => {
-                    push_variables(&mut spans, offset, line, TokenKind::Plain, known, responses)
-                }
             }
         }
-        offset += line.len();
     }
-    if let State::Body { start, is_json } = state {
-        flush_body(&mut spans, start, offset, is_json);
+    if let Some((start, is_json)) = active_body {
+        flush_body(&mut spans, start, text.len(), is_json);
     }
     spans
 }
@@ -792,124 +769,71 @@ fn push_json(
 /// UTF-8-safe lexer for XML and HTML: tags, attribute names/values, comments,
 /// CDATA sections, declarations, and character/entity references.
 pub fn markup_spans(text: &str) -> Vec<Span> {
+    use crate::markup::{MarkupTokenKind, next_markup_token};
+
     let mut spans = Vec::new();
     let (offset, content) = split_leading_bom(&mut spans, text);
-    let bytes = content.as_bytes();
-    let len = bytes.len();
+    let len = content.len();
     let mut i = 0usize;
 
     while i < len {
-        if content[i..].starts_with("<!--") {
-            let end = content[i..].find("-->").map_or(len, |n| i + n + 3);
-            push_span(&mut spans, offset + i, offset + end, TokenKind::Comment);
-            i = end;
-            continue;
-        }
-        if content[i..].starts_with("<![CDATA[") {
-            let open_end = i + 9;
-            let close = content[open_end..].find("]]>");
-            let (body_end, end) = match close {
-                Some(n) => (open_end + n, open_end + n + 3),
-                None => (len, len),
-            };
-            push_span(
-                &mut spans,
-                offset + i,
-                offset + open_end,
-                TokenKind::Separator,
-            );
-            push_span(
-                &mut spans,
-                offset + open_end,
-                offset + body_end,
-                TokenKind::Plain,
-            );
-            push_span(
-                &mut spans,
-                offset + body_end,
-                offset + end,
-                TokenKind::Separator,
-            );
-            i = end;
-            continue;
-        }
-        if content[i..].starts_with("<!") {
-            // Doctype and other declarations, including an internal subset.
-            let mut end = i + 2;
-            let mut depth = 0usize;
-            let mut quote: Option<u8> = None;
-            while end < len {
-                let byte = bytes[end];
-                match quote {
-                    Some(open) if byte == open => quote = None,
-                    Some(_) => {}
-                    None if byte == b'"' || byte == b'\'' => quote = Some(byte),
-                    None if byte == b'[' => depth += 1,
-                    None if byte == b']' => depth = depth.saturating_sub(1),
-                    None if byte == b'>' && depth == 0 => {
-                        end += 1;
-                        break;
-                    }
-                    None => {}
-                }
-                end += 1;
+        let token = next_markup_token(content, i);
+        match token.kind {
+            MarkupTokenKind::Comment => {
+                push_span(
+                    &mut spans,
+                    offset + token.start,
+                    offset + token.end,
+                    TokenKind::Comment,
+                );
             }
-            push_span(&mut spans, offset + i, offset + end, TokenKind::Separator);
-            i = end;
-            continue;
+            MarkupTokenKind::Cdata { body_end } => {
+                let open_end = token.start + 9;
+                push_span(
+                    &mut spans,
+                    offset + token.start,
+                    offset + open_end,
+                    TokenKind::Separator,
+                );
+                push_span(
+                    &mut spans,
+                    offset + open_end,
+                    offset + body_end,
+                    TokenKind::Plain,
+                );
+                push_span(
+                    &mut spans,
+                    offset + body_end,
+                    offset + token.end,
+                    TokenKind::Separator,
+                );
+            }
+            MarkupTokenKind::Declaration | MarkupTokenKind::ProcessingInstruction => {
+                push_span(
+                    &mut spans,
+                    offset + token.start,
+                    offset + token.end,
+                    TokenKind::Separator,
+                );
+            }
+            MarkupTokenKind::Tag { .. } => {
+                push_markup_tag(
+                    &mut spans,
+                    offset + token.start,
+                    &content[token.start..token.end],
+                );
+            }
+            MarkupTokenKind::Text => {
+                push_markup_text(
+                    &mut spans,
+                    offset + token.start,
+                    &content[token.start..token.end],
+                );
+            }
         }
-        if content[i..].starts_with("<?") {
-            let end = content[i..].find("?>").map_or(len, |n| i + n + 2);
-            push_span(&mut spans, offset + i, offset + end, TokenKind::Separator);
-            i = end;
-            continue;
-        }
-        if bytes[i] == b'<'
-            && bytes
-                .get(i + 1)
-                .is_some_and(|&next| next == b'/' || next.is_ascii_alphabetic())
-        {
-            let end = markup_tag_end(content, i + 1);
-            push_markup_tag(&mut spans, offset + i, &content[i..end]);
-            i = end;
-            continue;
-        }
-        // Text run: highlight `&entity;` / `&#123;` references, keep the rest plain.
-        let next = content[i..].find('<').map_or(len, |n| i + n);
-        if next == i {
-            // A `<` that does not start a recognized construct.
-            let ch_len = content[i..].chars().next().map_or(1, char::len_utf8);
-            push_span(
-                &mut spans,
-                offset + i,
-                offset + i + ch_len,
-                TokenKind::Plain,
-            );
-            i += ch_len;
-        } else {
-            push_markup_text(&mut spans, offset + i, &content[i..next]);
-            i = next;
-        }
+        i = token.end;
     }
     spans
-}
-
-fn markup_tag_end(content: &str, start: usize) -> usize {
-    let bytes = content.as_bytes();
-    let mut quote: Option<u8> = None;
-    let mut i = start;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        match quote {
-            Some(open) if byte == open => quote = None,
-            Some(_) => {}
-            None if byte == b'"' || byte == b'\'' => quote = Some(byte),
-            None if byte == b'>' => return i + 1,
-            None => {}
-        }
-        i += 1;
-    }
-    bytes.len()
 }
 
 fn push_markup_tag(spans: &mut Vec<Span>, offset: usize, raw: &str) {

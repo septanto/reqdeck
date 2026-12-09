@@ -567,7 +567,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                                                 );
                                                 let label = format!(
                                                     "{}#{id}",
-                                                    posterman_core::response_ref::display_posix_path(
+                                                    posterman_core::fs_safe::format_posix_path(
                                                         path
                                                     )
                                                 );

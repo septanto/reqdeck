@@ -287,7 +287,8 @@ fn prepare_json_limited(body: &[u8], max_bytes: usize) -> (Option<String>, Optio
             Ok(())
         }
     }
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(body) else {
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(crate::strip_utf8_bom_bytes(body))
+    else {
         return (None, None);
     };
     let mut buffer = LimitedBuffer(Vec::new(), max_bytes);
@@ -490,6 +491,14 @@ mod tests {
         assert!(!state.pending);
         assert_eq!(state.origin, "new request");
         assert_eq!(state.error.as_deref(), Some("connection refused"));
+    }
+
+    #[test]
+    fn pretty_json_strips_leading_utf8_bom() {
+        let body = "\u{feff}{\"ok\":true}".as_bytes();
+        let (pretty, tree) = prepare_json(body);
+        assert!(pretty.is_some());
+        assert!(tree.is_some());
     }
 
     #[test]

@@ -9,7 +9,7 @@ use eframe::egui;
 use posterman_core::{
     env::{self, VarLayer, Variables},
     highlight::TokenKind,
-    response_ref::{self, ResponseRef},
+    response_ref::ResponseRef,
 };
 use std::{
     collections::BTreeSet,
@@ -32,7 +32,7 @@ pub(crate) fn layer_label(layer: &VarLayer) -> String {
         VarLayer::Script => "Script variable · session overlay".into(),
         VarLayer::Environment(path) => format!(
             "Environment · {}",
-            response_ref::display_posix_path(path.as_path())
+            posterman_core::fs_safe::format_posix_path(path.as_path())
         ),
         VarLayer::Local => "Local secrets · .env.local".into(),
         VarLayer::Process => "Process environment".into(),
@@ -312,7 +312,7 @@ fn show_response_reference(
     ui.label(
         egui::RichText::new(format!(
             "{}#{}",
-            response_ref::display_posix_path(target),
+            posterman_core::fs_safe::format_posix_path(target),
             reference.request_id
         ))
         .monospace()

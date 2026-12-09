@@ -143,7 +143,7 @@ fn format_js_property_key(id: &str) -> String {
 
 fn parse_directives(source: &str, display: &str) -> Result<ScriptLimits> {
     let mut limits = ScriptLimits::default();
-    let text = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let text = crate::strip_utf8_bom(source);
     for (index, raw_line) in text.lines().enumerate() {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {

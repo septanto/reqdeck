@@ -793,8 +793,8 @@ fn pick_request_media_type(content: &Map<String, Value>) -> String {
 }
 
 fn is_json_media_type(mt: &str) -> bool {
-    let base = mt.split(';').next().unwrap_or(mt).trim();
-    base.eq_ignore_ascii_case("application/json") || base.to_ascii_lowercase().ends_with("+json")
+    crate::response_format::content_type_format(mt)
+        == Some(crate::response_format::ResponseFormat::Json)
 }
 
 fn render_env_file(spec: &OpenApiSpec, env_path: &Path, resolver: &mut Resolver<'_>) -> String {
@@ -923,21 +923,18 @@ fn resolve_server_url(
     }
 }
 
+/// Bytes left unencoded by `application/x-www-form-urlencoded` (space is then replaced with `+`).
+const FORM_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b' ');
+
 fn form_urlencode(input: &str) -> String {
-    use std::fmt::Write;
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                out.push(b as char);
-            }
-            b' ' => out.push('+'),
-            other => {
-                let _ = write!(out, "%{other:02X}");
-            }
-        }
-    }
-    out
+    percent_encoding::utf8_percent_encode(input, FORM_ENCODE_SET)
+        .to_string()
+        .replace(' ', "+")
 }
 
 fn collapse_whitespace(input: &str) -> String {

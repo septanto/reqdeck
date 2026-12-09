@@ -160,7 +160,7 @@ fn parse_env_entries<F>(source: &str, mut on_entry: F) -> Result<()>
 where
     F: FnMut(&str, &str),
 {
-    for (i, line) in source.trim_start_matches('\u{feff}').lines().enumerate() {
+    for (i, line) in crate::strip_utf8_bom(source).lines().enumerate() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with("//") {
             continue;
@@ -234,35 +234,17 @@ fn scan_file_variables<F>(source: &str, strict: bool, mut on_entry: F) -> Result
 where
     F: FnMut(&str, &str),
 {
-    enum State {
-        Preamble,
-        Headers,
-        Body,
-    }
-    let mut state = State::Preamble;
-    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
-    for (i, line) in source.lines().enumerate() {
-        let line = line.trim();
-        if line.starts_with("###") {
-            state = State::Preamble;
-            continue;
-        }
-        match state {
-            State::Preamble => {
-                if let Some(declaration) = line.strip_prefix('@') {
-                    match assignment_slices(declaration, i + 1, false) {
-                        Ok((name, value)) => on_entry(name, value),
-                        Err(err) if strict => {
-                            return Err(err).context("Invalid file variable declaration");
-                        }
-                        Err(_) => {}
-                    }
-                } else if !line.is_empty() && !line.starts_with('#') && !line.starts_with("//") {
-                    state = State::Headers;
+    for line in crate::parser::scan_http_lines(source) {
+        if line.kind == crate::parser::HttpLineKind::PreambleVariable
+            && let Some(declaration) = line.text.trim().strip_prefix('@')
+        {
+            match assignment_slices(declaration, line.line_number, false) {
+                Ok((name, value)) => on_entry(name, value),
+                Err(err) if strict => {
+                    return Err(err).context("Invalid file variable declaration");
                 }
+                Err(_) => {}
             }
-            State::Headers if line.is_empty() => state = State::Body,
-            _ => {}
         }
     }
     Ok(())

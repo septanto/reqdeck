@@ -71,8 +71,8 @@ impl EditorBuffer {
         if source.contains('\0') {
             bail!("Binary files cannot be edited");
         }
-        let bom = source.starts_with('\u{feff}');
-        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+        let (bom_len, source) = crate::split_utf8_bom(source);
+        let bom = bom_len > 0;
         let endings: Vec<_> = source
             .match_indices('\n')
             .map(|(i, _)| {
