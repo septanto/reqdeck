@@ -1,4 +1,7 @@
-use super::{ResponseView, WrappedHeightCache};
+use super::{
+    ResponseView,
+    virtual_list::{HeightMeasure, VirtualizedList, WrappedHeightCache},
+};
 use crate::{
     highlight, icons,
     theme::{self, Palette},
@@ -109,8 +112,66 @@ fn measure_event(ui: &egui::Ui, event: &SseEvent, ctx: &EventCtx<'_>) -> (f32, f
     (height + EVENT_GAP, max_w)
 }
 
+fn estimate_event(event: &SseEvent, ctx: &EventCtx<'_>, char_w: f32) -> (f32, f32) {
+    let chars_per_line = if ctx.word_wrap {
+        (ctx.text_width / char_w).floor().max(1.0)
+    } else {
+        f32::INFINITY
+    };
+    let estimate_block = |text: &str, extra_prefix: usize| -> (f32, f32) {
+        let mut lines = 0.0_f32;
+        let mut widest = 0usize;
+        for segment in text.split('\n') {
+            let len = segment.len() + extra_prefix;
+            widest = widest.max(len);
+            let wrapped = if chars_per_line.is_finite() {
+                (len.max(1) as f32 / chars_per_line).ceil().max(1.0)
+            } else {
+                1.0
+            };
+            lines += wrapped;
+        }
+        (lines.max(1.0) * ctx.line_h, widest as f32 * char_w + 12.0)
+    };
+
+    let mut height = HEADER_HEIGHT;
+    let mut max_w = 220.0_f32;
+    for comment in &event.comments {
+        let (h, w) = estimate_block(comment, 2);
+        height += 2.0 + h;
+        max_w = max_w.max(w);
+    }
+    if !event.data.is_empty() {
+        let (h, w) = estimate_block(&event.data, 0);
+        height += 2.0 + h;
+        max_w = max_w.max(w);
+    }
+    (height + EVENT_GAP, max_w)
+}
+
 impl ResponseView {
+    pub(super) fn ensure_events_rows(&mut self) {
+        if !self.events_rows_dirty {
+            return;
+        }
+        self.events_rows_dirty = false;
+        let query = self.body_filter_query.trim();
+        self.events_visible = match &self.events {
+            Some(stream) if query.is_empty() => (0..stream.events.len()).collect(),
+            Some(stream) => stream
+                .events
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| super::event_matches(event, query))
+                .map(|(index, _)| index)
+                .collect(),
+            None => Vec::new(),
+        };
+        self.events_heights = None;
+    }
+
     pub(super) fn show_events_body_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
+        self.ensure_events_rows();
         let Some(stream) = self.events.clone() else {
             self.show_raw_body_card(ui, p);
             return;
@@ -119,19 +180,9 @@ impl ResponseView {
         let mut clear_filter_clicked = false;
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
         let line_h = ui.ctx().fonts_mut(|f| f.row_height(&mono_font)).max(16.0);
-        let query = self.body_filter_query.trim().to_owned();
-        let visible: Vec<usize> = if query.is_empty() {
-            (0..stream.events.len()).collect()
-        } else {
-            stream
-                .events
-                .iter()
-                .enumerate()
-                .filter(|(_, event)| super::event_matches(event, &query))
-                .map(|(index, _)| index)
-                .collect()
-        };
-        let total = visible.len();
+        let char_w = ui
+            .ctx()
+            .fonts_mut(|f| f.glyph_width(&mono_font, '0').max(7.0));
         let word_wrap = self.word_wrap;
         let scroll_id = self.scoped_id(if word_wrap {
             "response_events_wrapped"
@@ -143,6 +194,11 @@ impl ResponseView {
         } else {
             egui::ScrollArea::both()
         };
+
+        let visible = &self.events_visible;
+        let total = visible.len();
+        let events_heights = &mut self.events_heights;
+        let events_content_width = &mut self.events_content_width;
 
         theme::response_card_frame(p).show(ui, |ui| {
             scroll_area
@@ -199,101 +255,81 @@ impl ResponseView {
                         };
 
                         let font_bits = mono_font.size.to_bits();
-                        let width_px = panel_width.round() as u32;
-                        let needs_rebuild = self.events_heights.as_ref().is_none_or(|cache| {
-                            cache.width_px != width_px
-                                || cache.font_bits != font_bits
-                                || cache.prefix_y.len() != total + 1
-                        }) || self.events_heights_query != query
-                            || self.events_heights_wrap != word_wrap;
-                        if needs_rebuild {
-                            let mut prefix_y = Vec::with_capacity(total + 1);
-                            prefix_y.push(0.0);
-                            let mut y = 0.0_f32;
-                            let mut max_content_w = 0.0_f32;
-                            for &index in &visible {
-                                let Some(event) = stream.events.get(index) else {
-                                    continue;
-                                };
-                                let (event_h, event_w) = measure_event(ui, event, &ctx);
-                                y += event_h;
-                                max_content_w = max_content_w.max(event_w);
-                                prefix_y.push(y);
-                            }
-                            self.events_heights = Some(WrappedHeightCache {
-                                width_px,
-                                font_bits,
-                                exact: true,
-                                prefix_y,
-                            });
-                            self.events_heights_query = query.clone();
-                            self.events_heights_wrap = word_wrap;
-                            self.events_content_width = max_content_w;
-                        }
-                        let prefix_y = self
-                            .events_heights
-                            .as_ref()
-                            .map(|cache| cache.prefix_y.clone())
-                            .unwrap_or_default();
+                        let width_px = if word_wrap {
+                            panel_width.round() as u32
+                        } else {
+                            0
+                        };
+                        let prefix_y = WrappedHeightCache::ensure(
+                            events_heights,
+                            ui,
+                            total,
+                            width_px,
+                            font_bits,
+                            |mode| {
+                                let mut prefix_y = Vec::with_capacity(total + 1);
+                                prefix_y.push(0.0);
+                                let mut y = 0.0_f32;
+                                let mut max_content_w = 0.0_f32;
+                                for &index in visible {
+                                    let Some(event) = stream.events.get(index) else {
+                                        continue;
+                                    };
+                                    let (event_h, event_w) = match mode {
+                                        HeightMeasure::FastEstimate => {
+                                            estimate_event(event, &ctx, char_w)
+                                        }
+                                        HeightMeasure::Exact => measure_event(ui, event, &ctx),
+                                    };
+                                    y += event_h;
+                                    max_content_w = max_content_w.max(event_w);
+                                    prefix_y.push(y);
+                                }
+                                *events_content_width = max_content_w;
+                                prefix_y
+                            },
+                        );
                         if prefix_y.len() != total + 1 {
                             return;
                         }
                         let row_width = if word_wrap {
                             panel_width
                         } else {
-                            panel_width.max(self.events_content_width)
+                            panel_width.max(*events_content_width)
                         };
-                        let total_h = *prefix_y.last().unwrap_or(&0.0);
-                        let top_pad = (ui.cursor().top() - scroll_origin_y).max(0.0);
-                        let view_top = (viewport.min.y - top_pad).max(0.0);
-                        let view_bottom = (viewport.max.y - top_pad).max(view_top);
-                        let first = prefix_y
-                            .partition_point(|&y| y <= view_top)
-                            .saturating_sub(1)
-                            .min(total);
-                        let last = (prefix_y.partition_point(|&y| y < view_bottom) + 1)
-                            .max((first + 1).min(total))
-                            .min(total);
-
-                        let top_space = prefix_y[first];
-                        if top_space > 0.0 {
-                            ui.allocate_exact_size(Vec2::new(row_width, top_space), Sense::hover());
-                        }
-                        for visible_index in first..last {
-                            let Some(&index) = visible.get(visible_index) else {
-                                continue;
-                            };
-                            let Some(event) = stream.events.get(index) else {
-                                continue;
-                            };
-                            let height = (prefix_y[visible_index + 1] - prefix_y[visible_index])
-                                .max(HEADER_HEIGHT);
-                            let (rect, _) = ui
-                                .allocate_exact_size(Vec2::new(row_width, height), Sense::hover());
-                            ui.scope_builder(
-                                egui::UiBuilder::new()
-                                    .id_salt(("response_event", index))
-                                    .max_rect(rect),
-                                |ui| {
-                                    if let Some(text) = show_event(ui, index, event, &ctx) {
-                                        copy_text = Some(text);
-                                    }
-                                },
-                            );
-                            let line_y = rect.bottom() - EVENT_GAP / 2.0;
-                            ui.painter().hline(
-                                rect.x_range(),
-                                line_y,
-                                egui::Stroke::new(1.0, p.border),
-                            );
-                        }
-                        let bottom_space = (total_h - prefix_y[last]).max(0.0);
-                        if bottom_space > 0.0 {
-                            ui.allocate_exact_size(
-                                Vec2::new(row_width, bottom_space),
-                                Sense::hover(),
-                            );
-                        }
+                        VirtualizedList::new(viewport, scroll_origin_y, row_width).show_variable(
+                            ui,
+                            prefix_y,
+                            |ui, visible_index, row_h, _| {
+                                let Some(&index) = visible.get(visible_index) else {
+                                    return;
+                                };
+                                let Some(event) = stream.events.get(index) else {
+                                    return;
+                                };
+                                let height = row_h.max(HEADER_HEIGHT);
+                                let (rect, _) = ui.allocate_exact_size(
+                                    Vec2::new(row_width, height),
+                                    Sense::hover(),
+                                );
+                                ui.scope_builder(
+                                    egui::UiBuilder::new()
+                                        .id_salt(("response_event", index))
+                                        .max_rect(rect),
+                                    |ui| {
+                                        if let Some(text) = show_event(ui, index, event, &ctx) {
+                                            copy_text = Some(text);
+                                        }
+                                    },
+                                );
+                                let line_y = rect.bottom() - EVENT_GAP / 2.0;
+                                ui.painter().hline(
+                                    rect.x_range(),
+                                    line_y,
+                                    egui::Stroke::new(1.0, p.border),
+                                );
+                            },
+                        );
                     });
                 });
         });
@@ -304,6 +340,7 @@ impl ResponseView {
         if clear_filter_clicked {
             self.body_filter_query.clear();
             self.focus_filter = true;
+            self.mark_body_filter_dirty();
         }
     }
 }

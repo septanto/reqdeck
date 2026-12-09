@@ -1,10 +1,23 @@
-use super::{ResponseView, WrappedHeightCache};
+use super::{
+    ResponseView,
+    virtual_list::{HeightMeasure, VirtualizedList, WrappedHeightCache},
+};
 use crate::theme::{self, Palette};
 use eframe::egui::{
-    self, FontId, Sense, Vec2,
+    self, FontId, Vec2,
     text::{LayoutJob, TextWrapping},
 };
 use std::ops::Range;
+
+struct RawMeasureCtx<'a> {
+    text: &'a str,
+    lines: &'a [Range<usize>],
+    mono_font: &'a FontId,
+    color: egui::Color32,
+    row_width: f32,
+    char_w: f32,
+    line_h: f32,
+}
 
 impl ResponseView {
     pub(super) fn show_raw_body_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -37,19 +50,23 @@ impl ResponseView {
             }
 
             let total_lines = self.raw_lines.len();
+            let body_text = self.state.body_text.as_str();
+            let raw_lines = &self.raw_lines;
+            let binary = self.state.binary;
+
             if self.word_wrap {
-                if total_lines <= 128 && self.state.body_text.len() <= 64 * 1024 {
+                if total_lines <= 128 && body_text.len() <= 64 * 1024 {
                     egui::ScrollArea::vertical()
                         .id_salt(wrapped_scroll_id)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
                             theme::response_content_frame().show(ui, |ui| {
-                                if self.state.binary {
+                                if binary {
                                     paint_binary_banner(ui, p);
                                 }
                                 ui.spacing_mut().item_spacing.y = 0.0;
-                                for range in &self.raw_lines {
-                                    let line = &self.state.body_text[range.clone()];
+                                for range in raw_lines {
+                                    let line = &body_text[range.clone()];
                                     ui.add(
                                         egui::Label::new(egui::RichText::new(line).monospace())
                                             .selectable(true)
@@ -60,98 +77,56 @@ impl ResponseView {
                         });
                 } else {
                     let font_bits = mono_font.size.to_bits();
+                    let raw_wrapped_heights = &mut self.raw_wrapped_heights;
                     egui::ScrollArea::vertical()
                         .id_salt(wrapped_scroll_id)
                         .auto_shrink([false, false])
                         .show_viewport(ui, |ui, viewport| {
+                            let scroll_origin_y = ui.cursor().top();
                             theme::response_content_frame().show(ui, |ui| {
-                                let header_offset = if self.state.binary {
+                                if binary {
                                     paint_binary_banner(ui, p);
-                                    28.0
-                                } else {
-                                    0.0
-                                };
+                                }
                                 ui.spacing_mut().item_spacing.y = 0.0;
                                 let row_width = ui.available_width().max(80.0);
                                 let width_px = row_width.round() as u32;
-                                let dragging = ui.ctx().input(|i| i.pointer.any_down());
-                                let fast_drag = dragging && total_lines > 256;
-                                let needs_rebuild =
-                                    self.raw_wrapped_heights.as_ref().is_none_or(|cache| {
-                                        cache.width_px != width_px
-                                            || cache.font_bits != font_bits
-                                            || cache.prefix_y.len() != total_lines + 1
-                                            || (!fast_drag && !cache.exact)
+                                let measure_ctx = RawMeasureCtx {
+                                    text: body_text,
+                                    lines: raw_lines,
+                                    mono_font: &mono_font,
+                                    color: p.text,
+                                    row_width,
+                                    char_w,
+                                    line_h,
+                                };
+                                let prefix_y = WrappedHeightCache::ensure(
+                                    raw_wrapped_heights,
+                                    ui,
+                                    total_lines,
+                                    width_px,
+                                    font_bits,
+                                    |mode| match mode {
+                                        HeightMeasure::FastEstimate => {
+                                            estimate_raw_wrapped_prefix_y(&measure_ctx)
+                                        }
+                                        HeightMeasure::Exact => {
+                                            compute_raw_wrapped_prefix_y(ui, &measure_ctx)
+                                        }
+                                    },
+                                );
+                                VirtualizedList::new(viewport, scroll_origin_y, row_width)
+                                    .show_variable(ui, prefix_y, |ui, row_idx, _, _| {
+                                        if let Some(range) = raw_lines.get(row_idx) {
+                                            let line = &body_text[range.clone()];
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(line).monospace(),
+                                                )
+                                                .selectable(true)
+                                                .wrap(),
+                                            );
+                                        }
                                     });
-                                if needs_rebuild {
-                                    let (prefix_y, exact) = if fast_drag {
-                                        (
-                                            estimate_raw_wrapped_prefix_y(
-                                                &self.state.body_text,
-                                                &self.raw_lines,
-                                                row_width,
-                                                char_w,
-                                                line_h,
-                                            ),
-                                            false,
-                                        )
-                                    } else {
-                                        (
-                                            compute_raw_wrapped_prefix_y(
-                                                ui,
-                                                &self.state.body_text,
-                                                &self.raw_lines,
-                                                &mono_font,
-                                                p.text,
-                                                row_width,
-                                                char_w,
-                                                line_h,
-                                            ),
-                                            true,
-                                        )
-                                    };
-                                    self.raw_wrapped_heights = Some(WrappedHeightCache {
-                                        width_px,
-                                        font_bits,
-                                        exact,
-                                        prefix_y,
-                                    });
-                                }
-                                let prefix_y = &self.raw_wrapped_heights.as_ref().unwrap().prefix_y;
-                                let total_h = *prefix_y.last().unwrap_or(&0.0);
-                                let top_pad = 8.0 + header_offset;
-                                let view_top = (viewport.min.y - top_pad).max(0.0);
-                                let view_bottom = (viewport.max.y - top_pad).max(view_top);
-                                let first_row = prefix_y
-                                    .partition_point(|&y| y <= view_top)
-                                    .saturating_sub(1)
-                                    .min(total_lines);
-                                let last_row = (prefix_y.partition_point(|&y| y < view_bottom) + 1)
-                                    .max((first_row + 1).min(total_lines))
-                                    .min(total_lines);
-
-                                let top_space = prefix_y[first_row];
-                                if top_space > 0.0 {
-                                    ui.allocate_exact_size(
-                                        Vec2::new(row_width, top_space),
-                                        Sense::hover(),
-                                    );
-                                }
-                                for range in &self.raw_lines[first_row..last_row] {
-                                    let line = &self.state.body_text[range.clone()];
-                                    ui.add(
-                                        egui::Label::new(egui::RichText::new(line).monospace())
-                                            .selectable(true)
-                                            .wrap(),
-                                    );
-                                }
-                                let bottom_space = (total_h - prefix_y[last_row]).max(0.0);
-                                if bottom_space > 0.0 {
-                                    ui.allocate_exact_size(
-                                        Vec2::new(row_width, bottom_space),
-                                        Sense::hover(),
-                                    );
-                                }
                             });
                         });
                 }
@@ -161,51 +136,36 @@ impl ResponseView {
                     .id_salt(raw_scroll_id)
                     .auto_shrink([false, false])
                     .show_viewport(ui, |ui, viewport| {
+                        let scroll_origin_y = ui.cursor().top();
                         theme::response_content_frame().show(ui, |ui| {
-                            let header_offset = if self.state.binary {
+                            if binary {
                                 paint_binary_banner(ui, p);
-                                28.0
-                            } else {
-                                0.0
-                            };
+                            }
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let row_width = ui.available_width().max(content_min_w);
-                            let top_pad = 8.0 + header_offset;
-                            let first_row = (((viewport.min.y - top_pad) / line_h).floor().max(0.0)
-                                as usize)
-                                .min(total_lines);
-                            let last_row = ((((viewport.max.y - top_pad) / line_h).ceil().max(0.0)
-                                as usize)
-                                + 1)
-                            .max((first_row + 1).min(total_lines))
-                            .min(total_lines);
-
-                            if first_row > 0 {
-                                ui.allocate_exact_size(
-                                    Vec2::new(row_width, first_row as f32 * line_h),
-                                    Sense::hover(),
-                                );
-                            }
-                            for range in &self.raw_lines[first_row..last_row] {
-                                let line = &self.state.body_text[range.clone()];
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(row_width, line_h),
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(egui::RichText::new(line).monospace())
-                                                .selectable(true)
-                                                .extend(),
+                            VirtualizedList::new(viewport, scroll_origin_y, row_width).show_fixed(
+                                ui,
+                                total_lines,
+                                line_h,
+                                |ui, row_idx, _| {
+                                    if let Some(range) = raw_lines.get(row_idx) {
+                                        let line = &body_text[range.clone()];
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(row_width, line_h),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        egui::RichText::new(line).monospace(),
+                                                    )
+                                                    .selectable(true)
+                                                    .extend(),
+                                                );
+                                            },
                                         );
-                                    },
-                                );
-                            }
-                            if last_row < total_lines {
-                                ui.allocate_exact_size(
-                                    Vec2::new(row_width, (total_lines - last_row) as f32 * line_h),
-                                    Sense::hover(),
-                                );
-                            }
+                                    }
+                                },
+                            );
                         });
                     });
             }
@@ -252,51 +212,40 @@ pub(super) fn index_raw_lines(text: &str) -> (Vec<Range<usize>>, usize) {
     (lines, max_chars)
 }
 
-fn estimate_raw_wrapped_prefix_y(
-    text: &str,
-    lines: &[Range<usize>],
-    row_width: f32,
-    char_w: f32,
-    line_h: f32,
-) -> Vec<f32> {
-    let mut prefix = Vec::with_capacity(lines.len() + 1);
+fn estimate_raw_wrapped_prefix_y(ctx: &RawMeasureCtx<'_>) -> Vec<f32> {
+    let mut prefix = Vec::with_capacity(ctx.lines.len() + 1);
     prefix.push(0.0);
     let mut y = 0.0_f32;
-    let chars_per_line = (row_width / char_w).floor().max(1.0);
-    for range in lines {
-        let len = text[range.clone()].len().max(1) as f32;
+    let chars_per_line = (ctx.row_width / ctx.char_w).floor().max(1.0);
+    for range in ctx.lines {
+        let len = ctx.text[range.clone()].len().max(1) as f32;
         let wrapped_lines = (len / chars_per_line).ceil().max(1.0);
-        y += wrapped_lines * line_h;
+        y += wrapped_lines * ctx.line_h;
         prefix.push(y);
     }
     prefix
 }
 
-#[allow(clippy::too_many_arguments)]
-fn compute_raw_wrapped_prefix_y(
-    ui: &egui::Ui,
-    text: &str,
-    lines: &[Range<usize>],
-    mono_font: &FontId,
-    color: egui::Color32,
-    row_width: f32,
-    char_w: f32,
-    line_h: f32,
-) -> Vec<f32> {
-    let mut prefix = Vec::with_capacity(lines.len() + 1);
+fn compute_raw_wrapped_prefix_y(ui: &egui::Ui, ctx: &RawMeasureCtx<'_>) -> Vec<f32> {
+    let mut prefix = Vec::with_capacity(ctx.lines.len() + 1);
     prefix.push(0.0);
     let mut y = 0.0_f32;
-    for range in lines {
-        let line = &text[range.clone()];
+    for range in ctx.lines {
+        let line = &ctx.text[range.clone()];
         let h = if line.is_empty()
-            || (line.is_ascii() && (line.len() as f32) * char_w + 8.0 <= row_width)
+            || (line.is_ascii() && (line.len() as f32) * ctx.char_w + 8.0 <= ctx.row_width)
         {
-            line_h
+            ctx.line_h
         } else {
-            let mut job = LayoutJob::simple(line.to_owned(), mono_font.clone(), color, row_width);
-            job.wrap = TextWrapping::wrap_at_width(row_width);
+            let mut job = LayoutJob::simple(
+                line.to_owned(),
+                ctx.mono_font.clone(),
+                ctx.color,
+                ctx.row_width,
+            );
+            job.wrap = TextWrapping::wrap_at_width(ctx.row_width);
             let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
-            galley.size().y.max(line_h)
+            galley.size().y.max(ctx.line_h)
         };
         y += h;
         prefix.push(y);
