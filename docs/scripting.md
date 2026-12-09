@@ -1,5 +1,9 @@
 # Scripting Guide
 
+> New to Posterman? Start with the [Getting started](getting-started.md) guide
+> or browse the full [user documentation](README.md). This page is the complete
+> reference for `.http.js` sidecar scripts.
+
 Posterman lets you run sandboxed JavaScript before a request is sent and after a response arrives—without modifying your `.http` or `.env` files. Your `.http` files remain 100% compatible with VS Code REST Client and IntelliJ HTTP Client.
 
 ## Quick start

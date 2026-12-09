@@ -12,6 +12,23 @@ toggle in the toolbar.
 
 Build targets: Linux / WSLg and native x64 Windows.
 
+## Documentation
+
+Human-friendly user guides live in [`docs/`](docs/README.md):
+
+- [Getting started](docs/getting-started.md) — install, open a workspace, first request
+- [The interface](docs/interface.md) — toolbar, Explorer, editor, response pane, shortcuts
+- [Writing requests](docs/requests.md) — `.http` syntax, sending, chaining with `# @name`
+- [Variables & environments](docs/variables-and-environments.md) — `{{vars}}`, `env/*.env`, `.env.local`
+- [Reading responses](docs/responses.md) — renderers, filtering, limits, session cache
+- [Scripts](docs/scripting.md) — pre-request / post-response JavaScript hooks
+- [OpenAPI import](docs/openapi-import.md) — spec → `.http` + `env/*.env`
+- [Files & safety](docs/files-and-safety.md) — saving, file operations, what is stored
+- [Troubleshooting & FAQ](docs/troubleshooting.md) — common problems and quick answers
+
+The rest of this README is the developer-facing reference: build instructions,
+exact behaviours, and test coverage.
+
 ## Run on Linux / WSLg
 
 Requires Rust 1.100.1 or newer and a graphical session (Wayland or X11).
