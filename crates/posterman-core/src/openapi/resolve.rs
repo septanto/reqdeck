@@ -95,7 +95,7 @@ pub fn load_spec_str(source: &str, hint_stem: Option<&str>, is_json: bool) -> Re
         .filter(|s| !s.is_empty())
         .or(hint_stem)
         .unwrap_or("api");
-    let default_slug = super::render::slugify(slug_source, "api");
+    let default_slug = super::slugify(slug_source, "api");
 
     Ok(OpenApiSpec {
         title,

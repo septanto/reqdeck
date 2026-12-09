@@ -1,0 +1,598 @@
+use super::{AuthKind, OperationEntry, collapse_whitespace, truncate_chars};
+use crate::openapi::{
+    OpenApiSpec,
+    resolve::Resolver,
+    sanitize_var_name,
+    schema::{parameter_example, synthesize_media_value},
+};
+use serde_json::{Map, Value};
+use std::collections::{BTreeMap, HashSet};
+
+const MAX_DESCRIPTION_CHARS: usize = 200;
+
+pub(super) fn collect_parameters(
+    resolver: &mut Resolver<'_>,
+    raw: Option<&Value>,
+    context: &str,
+) -> Vec<Value> {
+    let Some(arr) = raw.and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    arr.iter()
+        .map(|item| resolver.resolve(item, context).into_owned())
+        .filter(|v| v.is_object())
+        .collect()
+}
+
+pub(super) fn merge_parameters(mut base: Vec<Value>, overrides: Vec<Value>) -> Vec<Value> {
+    for param in overrides {
+        let key = param_identity(&param);
+        if let Some(pos) = base
+            .iter()
+            .position(|existing| param_identity(existing) == key)
+        {
+            base[pos] = param;
+        } else {
+            base.push(param);
+        }
+    }
+    base
+}
+
+fn param_identity(param: &Value) -> (String, String) {
+    let name = param
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    let loc = param
+        .get("in")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_owned();
+    (name, loc)
+}
+
+pub(super) fn render_http_file(
+    spec: &OpenApiSpec,
+    tag: &str,
+    entries: &[OperationEntry],
+    resolver: &mut Resolver<'_>,
+) -> String {
+    let mut file_vars: Vec<(String, String)> = Vec::new();
+    let mut seen_vars: HashSet<String> = HashSet::new();
+    let mut blocks: Vec<String> = Vec::with_capacity(entries.len());
+
+    let mut declare_var = |name: String, value: String| {
+        if seen_vars.insert(name.clone()) {
+            file_vars.push((name, value));
+        }
+    };
+
+    for entry in entries {
+        let block = render_operation(spec, entry, resolver, &mut declare_var);
+        blocks.push(block);
+    }
+
+    let mut out = String::new();
+    let title = collapse_whitespace(&spec.title);
+    let version = collapse_whitespace(&spec.version);
+    let tag_display = collapse_whitespace(tag);
+    if version.is_empty() {
+        out.push_str(&format!("# Generated from {title} — Tag: {tag_display}\n"));
+    } else {
+        out.push_str(&format!(
+            "# Generated from {title} ({version}) — Tag: {tag_display}\n"
+        ));
+    }
+
+    if !file_vars.is_empty() {
+        out.push('\n');
+        for (name, value) in &file_vars {
+            let safe_value = collapse_whitespace(value);
+            out.push_str(&format!("@{name} = {safe_value}\n"));
+        }
+    }
+
+    for block in blocks {
+        out.push('\n');
+        out.push_str(&block);
+    }
+
+    out
+}
+
+fn render_operation<F>(
+    spec: &OpenApiSpec,
+    entry: &OperationEntry,
+    resolver: &mut Resolver<'_>,
+    declare_var: &mut F,
+) -> String
+where
+    F: FnMut(String, String),
+{
+    let op = entry.operation.as_object();
+    let context = format!("{} {}", entry.method, entry.path);
+
+    let summary = op
+        .and_then(|o| o.get("summary"))
+        .and_then(Value::as_str)
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty());
+    let operation_id = op
+        .and_then(|o| o.get("operationId"))
+        .and_then(Value::as_str)
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty());
+    let title = summary
+        .clone()
+        .or(operation_id)
+        .unwrap_or_else(|| context.clone());
+
+    let mut comments: Vec<String> = Vec::new();
+    if op
+        .and_then(|o| o.get("deprecated"))
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        comments.push("DEPRECATED".into());
+    }
+
+    if let Some(desc) = op
+        .and_then(|o| o.get("description"))
+        .and_then(Value::as_str)
+        .map(collapse_whitespace)
+        .filter(|s| !s.is_empty())
+        && summary.as_deref() != Some(desc.as_str())
+    {
+        comments.push(truncate_chars(&desc, MAX_DESCRIPTION_CHARS));
+    }
+
+    // Security scheme resolution (before partitioning parameters so security schemes
+    // take ownership of matching query/cookie/header names without duplicates).
+    let auth = resolve_auth(spec, entry.operation.as_object(), resolver, &context);
+
+    // Partition parameters by location.
+    let mut path_param_examples: BTreeMap<String, String> = BTreeMap::new();
+    let mut required_query: Vec<(String, String)> = Vec::new();
+    let mut optional_query: Vec<(String, String)> = Vec::new();
+    let mut header_params: Vec<(String, String)> = Vec::new();
+    let mut cookie_params: Vec<(String, String)> = Vec::new();
+
+    for param in &entry.parameters {
+        let Some(name) = param.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        let Some(loc) = param.get("in").and_then(Value::as_str) else {
+            continue;
+        };
+        let owned_by_auth = match (&auth, loc) {
+            (Some(AuthKind::ApiKeyQuery(auth_name)), "query") => {
+                collapse_whitespace(name) == collapse_whitespace(auth_name)
+            }
+            (Some(AuthKind::ApiKeyCookie(auth_name)), "cookie") => {
+                collapse_whitespace(name) == collapse_whitespace(auth_name)
+            }
+            (Some(AuthKind::ApiKeyHeader(auth_name)), "header") => {
+                collapse_whitespace(name).eq_ignore_ascii_case(&collapse_whitespace(auth_name))
+            }
+            (Some(AuthKind::Bearer | AuthKind::Basic), "header") => {
+                collapse_whitespace(name).eq_ignore_ascii_case("authorization")
+            }
+            _ => false,
+        };
+        if owned_by_auth {
+            continue;
+        }
+        let required = param
+            .get("required")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let example = parameter_example(resolver, param, &context);
+
+        match loc {
+            "path" => {
+                path_param_examples.insert(name.to_owned(), example);
+            }
+            "query" => {
+                if required {
+                    let var = sanitize_var_name(name);
+                    declare_var(var.clone(), example);
+                    required_query.push((name.to_owned(), format!("{{{{{var}}}}}")));
+                } else {
+                    optional_query.push((name.to_owned(), example));
+                }
+            }
+            "header" => {
+                let var = sanitize_var_name(name);
+                declare_var(var.clone(), example);
+                header_params.push((name.to_owned(), format!("{{{{{var}}}}}")));
+            }
+            "cookie" => {
+                let var = sanitize_var_name(name);
+                declare_var(var.clone(), example);
+                cookie_params.push((name.to_owned(), format!("{{{{{var}}}}}")));
+            }
+            _ => {}
+        }
+    }
+
+    if let Some(AuthKind::ApiKeyQuery(ref key_name)) = auth {
+        required_query.push((key_name.clone(), "{{apiKey}}".into()));
+    }
+
+    // Build URL with {{baseUrl}} and {{pathParam}} substitutions.
+    let rendered_path = replace_path_templates(&entry.path, &path_param_examples, declare_var);
+    let url = format!("{{{{baseUrl}}}}{rendered_path}");
+
+    // Required query parameters (active continuation lines).
+    let query_lines: Vec<String> = required_query
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, value))| {
+            let prefix = if idx == 0 { '?' } else { '&' };
+            format!(
+                "{prefix}{}={}",
+                collapse_whitespace(name),
+                collapse_whitespace(value)
+            )
+        })
+        .collect();
+
+    // Optional query parameters (commented continuation lines).
+    let commented_query_lines: Vec<String> = optional_query
+        .iter()
+        .enumerate()
+        .map(|(idx, (name, value))| {
+            let prefix = if required_query.is_empty() && idx == 0 {
+                '?'
+            } else {
+                '&'
+            };
+            format!(
+                "{prefix}{}={}",
+                collapse_whitespace(name),
+                collapse_whitespace(value)
+            )
+        })
+        .collect();
+
+    // Prepare request body if present.
+    let (content_type, body_text) = extract_request_body(op, resolver, &context);
+    if let Some(body) = &body_text
+        && body.contains("{{")
+    {
+        resolver.warn(format!(
+            "Example body in {context} contains '{{{{' which Posterman treats as a variable placeholder"
+        ));
+    }
+
+    // Collect deduplicated headers.
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut emitted_headers: HashSet<String> = HashSet::new();
+
+    if let Some(accept) = extract_accept_header(op, resolver, &context) {
+        headers.push(("Accept".into(), collapse_whitespace(&accept)));
+        emitted_headers.insert("accept".into());
+    }
+
+    if let Some(ct) = &content_type {
+        headers.push(("Content-Type".into(), collapse_whitespace(ct)));
+        emitted_headers.insert("content-type".into());
+    }
+
+    match &auth {
+        Some(AuthKind::Bearer) => {
+            headers.push(("Authorization".into(), "Bearer {{token}}".into()));
+            emitted_headers.insert("authorization".into());
+        }
+        Some(AuthKind::Basic) => {
+            headers.push(("Authorization".into(), "Basic {{basicAuth}}".into()));
+            emitted_headers.insert("authorization".into());
+        }
+        Some(AuthKind::ApiKeyHeader(name)) => {
+            let name = collapse_whitespace(name);
+            emitted_headers.insert(name.to_ascii_lowercase());
+            headers.push((name, "{{apiKey}}".into()));
+        }
+        Some(AuthKind::ApiKeyCookie(name)) => {
+            cookie_params.push((collapse_whitespace(name), "{{apiKey}}".into()));
+        }
+        Some(AuthKind::ApiKeyQuery(_)) | None => {}
+    }
+
+    for (name, value) in header_params {
+        let name = collapse_whitespace(&name);
+        let value = collapse_whitespace(&value);
+        let lower = name.to_ascii_lowercase();
+        if emitted_headers.contains(&lower) {
+            continue;
+        }
+        emitted_headers.insert(lower);
+        headers.push((name, value));
+    }
+
+    if !cookie_params.is_empty() {
+        let cookie_val = cookie_params
+            .iter()
+            .map(|(k, v)| format!("{}={}", collapse_whitespace(k), collapse_whitespace(v)))
+            .collect::<Vec<_>>()
+            .join("; ");
+        headers.push(("Cookie".into(), cookie_val));
+    }
+
+    let request = crate::parser::Request {
+        method: entry.method.clone(),
+        url,
+        version: None,
+        headers,
+        body: body_text,
+    };
+    request.format_http_block(&crate::parser::HttpBlockFormat {
+        title: Some(&title),
+        comments: &comments,
+        request_id: None,
+        query_lines: &query_lines,
+        commented_query_lines: &commented_query_lines,
+        eol: "\n",
+    })
+}
+
+fn replace_path_templates<F>(
+    path: &str,
+    examples: &BTreeMap<String, String>,
+    declare_var: &mut F,
+) -> String
+where
+    F: FnMut(String, String),
+{
+    let mut out = String::with_capacity(path.len());
+    let mut rest = path;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('}') {
+            let raw_name = after[..close].trim();
+            if raw_name.is_empty() {
+                out.push_str("{}");
+            } else {
+                let var = sanitize_var_name(raw_name);
+                let example = examples
+                    .get(raw_name)
+                    .cloned()
+                    .unwrap_or_else(|| "example".into());
+                declare_var(var.clone(), example);
+                out.push_str("{{");
+                out.push_str(&var);
+                out.push_str("}}");
+            }
+            rest = &after[close + 1..];
+        } else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn resolve_auth(
+    spec: &OpenApiSpec,
+    op: Option<&Map<String, Value>>,
+    resolver: &mut Resolver<'_>,
+    context: &str,
+) -> Option<AuthKind> {
+    let security = op
+        .and_then(|o| o.get("security"))
+        .or_else(|| spec.root.get("security"))
+        .and_then(Value::as_array)?;
+
+    // Explicit `security: []` disables auth. Otherwise inspect alternatives in order
+    // so fallback schemes are used when an earlier alternative is unsupported or empty.
+    let schemes = spec
+        .root
+        .get("components")
+        .and_then(|c| c.get("securitySchemes"))
+        .and_then(Value::as_object)?;
+
+    for requirement in security {
+        let Some(req_obj) = requirement.as_object() else {
+            continue;
+        };
+        for scheme_name in req_obj.keys() {
+            let Some(raw_scheme) = schemes.get(scheme_name) else {
+                continue;
+            };
+            let scheme = resolver.resolve(raw_scheme, context);
+            let Some(obj) = scheme.as_object() else {
+                continue;
+            };
+            let scheme_type = obj.get("type").and_then(Value::as_str).unwrap_or_default();
+            match scheme_type {
+                "http" => {
+                    let http_scheme = obj
+                        .get("scheme")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if http_scheme == "bearer" {
+                        return Some(AuthKind::Bearer);
+                    } else if http_scheme == "basic" {
+                        return Some(AuthKind::Basic);
+                    }
+                }
+                "apiKey" => {
+                    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    match obj.get("in").and_then(Value::as_str) {
+                        Some("header") => return Some(AuthKind::ApiKeyHeader(name.to_owned())),
+                        Some("query") => return Some(AuthKind::ApiKeyQuery(name.to_owned())),
+                        Some("cookie") => return Some(AuthKind::ApiKeyCookie(name.to_owned())),
+                        _ => {}
+                    }
+                }
+                "oauth2" | "openIdConnect" => return Some(AuthKind::Bearer),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn extract_accept_header(
+    op: Option<&Map<String, Value>>,
+    resolver: &mut Resolver<'_>,
+    context: &str,
+) -> Option<String> {
+    let responses = op?.get("responses")?.as_object()?;
+    // Prefer 2xx responses, then default/others.
+    let mut ordered: Vec<&Value> = Vec::new();
+    for (code, resp) in responses {
+        if code.starts_with('2') {
+            ordered.push(resp);
+        }
+    }
+    for (code, resp) in responses {
+        if !code.starts_with('2') {
+            ordered.push(resp);
+        }
+    }
+
+    for raw_resp in ordered {
+        let resp = resolver.resolve(raw_resp, context);
+        let Some(content) = resp.get("content").and_then(Value::as_object) else {
+            continue;
+        };
+        if content.contains_key("application/json") {
+            return Some("application/json".into());
+        }
+        if let Some(json_mt) = content.keys().find(|k| is_json_media_type(k)) {
+            return Some(json_mt.clone());
+        }
+        for preferred in ["text/plain", "application/xml", "text/html"] {
+            if content.contains_key(preferred) {
+                return Some(preferred.into());
+            }
+        }
+    }
+    None
+}
+
+fn extract_request_body(
+    op: Option<&Map<String, Value>>,
+    resolver: &mut Resolver<'_>,
+    context: &str,
+) -> (Option<String>, Option<String>) {
+    let Some(raw_body) = op.and_then(|o| o.get("requestBody")) else {
+        return (None, None);
+    };
+    let body_obj = resolver.resolve(raw_body, context);
+    let Some(content) = body_obj.get("content").and_then(Value::as_object) else {
+        return (None, None);
+    };
+    if content.is_empty() {
+        return (None, None);
+    }
+
+    let chosen_mt = pick_request_media_type(content);
+    let Some(media_type_obj) = content.get(&chosen_mt) else {
+        return (None, None);
+    };
+
+    if is_json_media_type(&chosen_mt) {
+        let value = synthesize_media_value(resolver, media_type_obj, context)
+            .unwrap_or_else(|| Value::Object(Map::new()));
+        let pretty = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
+        return (Some(chosen_mt), Some(pretty));
+    }
+
+    if chosen_mt.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
+        let value = synthesize_media_value(resolver, media_type_obj, context);
+        let form = match value {
+            Some(Value::Object(map)) => map
+                .iter()
+                .map(|(k, v)| {
+                    let s = match v {
+                        Value::String(s) => s.clone(),
+                        other => other.to_string(),
+                    };
+                    format!("{}={}", form_urlencode(k), form_urlencode(&s))
+                })
+                .collect::<Vec<_>>()
+                .join("&"),
+            Some(Value::String(s)) => s,
+            Some(other) => other.to_string(),
+            None => String::new(),
+        };
+        return (Some(chosen_mt), (!form.is_empty()).then_some(form));
+    }
+
+    if chosen_mt.eq_ignore_ascii_case("text/plain") {
+        let value = synthesize_media_value(resolver, media_type_obj, context);
+        let text = match value {
+            Some(Value::String(s)) => s,
+            Some(other) => other.to_string(),
+            None => "text".into(),
+        };
+        return (Some(chosen_mt), Some(text));
+    }
+
+    if chosen_mt.eq_ignore_ascii_case("multipart/form-data") {
+        resolver.warn(format!(
+            "Media type 'multipart/form-data' in {context} requires manual body formatting"
+        ));
+        return (Some(chosen_mt), None);
+    }
+
+    let value = synthesize_media_value(resolver, media_type_obj, context);
+    let rendered = value.map(|v| match v {
+        Value::String(s) => s,
+        other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string()),
+    });
+    if rendered.is_none() {
+        resolver.warn(format!(
+            "Unsupported request body media type '{chosen_mt}' in {context}"
+        ));
+    }
+    (Some(chosen_mt), rendered)
+}
+
+fn pick_request_media_type(content: &Map<String, Value>) -> String {
+    if content.contains_key("application/json") {
+        return "application/json".into();
+    }
+    if let Some(mt) = content.keys().find(|k| is_json_media_type(k)) {
+        return mt.clone();
+    }
+    for preferred in [
+        "application/x-www-form-urlencoded",
+        "text/plain",
+        "multipart/form-data",
+    ] {
+        if let Some(key) = content.keys().find(|k| k.eq_ignore_ascii_case(preferred)) {
+            return key.clone();
+        }
+    }
+    content.keys().next().cloned().unwrap_or_default()
+}
+
+fn is_json_media_type(mt: &str) -> bool {
+    crate::response_format::content_type_format(mt)
+        == Some(crate::response_format::ResponseFormat::Json)
+}
+
+/// Bytes left unencoded by `application/x-www-form-urlencoded` (space is then replaced with `+`).
+const FORM_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~')
+    .remove(b' ');
+
+fn form_urlencode(input: &str) -> String {
+    percent_encoding::utf8_percent_encode(input, FORM_ENCODE_SET)
+        .to_string()
+        .replace(' ', "+")
+}

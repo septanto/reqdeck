@@ -5,7 +5,7 @@ pub mod schema;
 use anyhow::{Result, bail};
 use std::path::{Path, PathBuf};
 
-pub use render::{plan_import, sanitize_var_name, slugify};
+pub use render::plan_import;
 pub use resolve::{MAX_REF_DEPTH, MAX_SPEC_BYTES, OpenApiSpec, load_spec, load_spec_str};
 
 /// User-configurable options for planning an OpenAPI import.
@@ -96,4 +96,53 @@ pub fn default_options(spec: &OpenApiSpec) -> ImportOptions {
         generate_env: true,
         env_path: PathBuf::from("env").join(format!("{}.env", spec.default_slug)),
     }
+}
+
+/// Portable lowercase ASCII slug safe on Linux and Windows.
+pub fn slugify(input: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in input.chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_lowercase() || lower.is_ascii_digit() || lower == '_' {
+            out.push(lower);
+            prev_dash = false;
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '.']).to_owned();
+    let mut slug = if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed
+    };
+    if crate::fs_safe::is_windows_device_name(&slug) {
+        slug.push_str("-api");
+    }
+    slug
+}
+
+/// Sanitize a parameter name into a valid Posterman variable name (`env::is_valid_name`).
+pub fn sanitize_var_name(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-') {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+    }
+    if out.is_empty() {
+        return "param".into();
+    }
+    if !out
+        .chars()
+        .next()
+        .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
+    {
+        out.insert(0, '_');
+    }
+    out
 }
