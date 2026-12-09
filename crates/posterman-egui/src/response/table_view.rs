@@ -2,15 +2,41 @@ use super::ResponseView;
 use crate::theme::{self, Palette};
 use eframe::egui::{self, CornerRadius, Sense, Vec2};
 use posterman_core::{
-    csv_table::{CsvDelimiter, CsvTable},
+    csv_table::{CsvTable, format_record},
     json_tree::contains_ascii_case_insensitive,
 };
+use std::borrow::Cow;
 
-const ROW_HEIGHT: f32 = 22.0;
+const CELL_HEIGHT: f32 = 22.0;
+/// Total vertical step per rendered row: 1px hairline + 6px `table_row_frame` vertical margin + cell height.
+const ROW_STEP: f32 = 1.0 + 6.0 + CELL_HEIGHT;
 const CELL_PADDING: f32 = 12.0;
 const MIN_COLUMN_WIDTH: f32 = 64.0;
 const MAX_COLUMN_CHARS: usize = 48;
 const ROW_NUMBER_CHARS: usize = 6;
+
+/// Flatten embedded line breaks for single-line table cell display while keeping the
+/// zero-allocation fast path for ordinary single-line cells.
+fn single_line_cell(cell: &str) -> Cow<'_, str> {
+    if !cell.contains(['\n', '\r']) {
+        return Cow::Borrowed(cell);
+    }
+    let mut flattened = String::with_capacity(cell.len());
+    let mut chars = cell.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                flattened.push('⏎');
+            }
+            '\n' => flattened.push('⏎'),
+            other => flattened.push(other),
+        }
+    }
+    Cow::Owned(flattened)
+}
 
 /// Width in pixels of every column, sized from the widest visible cell.
 pub(super) fn column_widths(table: &CsvTable, char_w: f32) -> Vec<f32> {
@@ -45,16 +71,6 @@ fn column_labels(table: &CsvTable) -> Vec<String> {
         (1..=table.column_count)
             .map(|index| index.to_string())
             .collect()
-    }
-}
-
-/// Separator used when copying a whole row back to the clipboard.
-fn delimiter_str(delimiter: CsvDelimiter) -> &'static str {
-    match delimiter {
-        CsvDelimiter::Comma => ",",
-        CsvDelimiter::Semicolon => ";",
-        CsvDelimiter::Tab => "\t",
-        CsvDelimiter::Pipe => "|",
     }
 }
 
@@ -99,12 +115,14 @@ impl ResponseView {
                 .id_salt(scroll_id)
                 .auto_shrink([false, false])
                 .show_viewport(ui, |ui, viewport| {
+                    let scroll_origin_y = ui.cursor().top();
                     theme::response_content_frame().show(ui, |ui| {
                         if table.truncated {
                             theme::pill(
                                 ui,
                                 format!(
-                                    "Showing the first {total_rows} rows and {} columns",
+                                    "Showing the first {} rows and {} columns",
+                                    table.rows.len(),
                                     table.column_count
                                 ),
                                 p.warning,
@@ -146,12 +164,15 @@ impl ResponseView {
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
                                                 ui.set_width(width);
+                                                let header_display = single_line_cell(label);
                                                 ui.add(
                                                     egui::Label::new(
-                                                        egui::RichText::new(label)
-                                                            .small()
-                                                            .strong()
-                                                            .color(key_color),
+                                                        egui::RichText::new(
+                                                            header_display.as_ref(),
+                                                        )
+                                                        .small()
+                                                        .strong()
+                                                        .color(key_color),
                                                     )
                                                     .truncate(),
                                                 )
@@ -185,21 +206,20 @@ impl ResponseView {
                                 return;
                             }
 
-                            let top_pad = 8.0_f32;
-                            let first_row = (((viewport.min.y - top_pad) / ROW_HEIGHT)
-                                .floor()
-                                .max(0.0) as usize)
+                            let top_pad = (ui.cursor().top() - scroll_origin_y).max(0.0);
+                            let first_row =
+                                (((viewport.min.y - top_pad) / ROW_STEP).floor().max(0.0) as usize)
+                                    .min(total_rows);
+                            let last_row =
+                                ((((viewport.max.y - top_pad) / ROW_STEP).ceil().max(0.0)
+                                    as usize)
+                                    + 1)
+                                .max((first_row + 1).min(total_rows))
                                 .min(total_rows);
-                            let last_row = ((((viewport.max.y - top_pad) / ROW_HEIGHT)
-                                .ceil()
-                                .max(0.0) as usize)
-                                + 1)
-                            .max((first_row + 1).min(total_rows))
-                            .min(total_rows);
 
                             if first_row > 0 {
                                 ui.allocate_exact_size(
-                                    Vec2::new(content_w, first_row as f32 * ROW_HEIGHT),
+                                    Vec2::new(content_w, first_row as f32 * ROW_STEP),
                                     Sense::hover(),
                                 );
                             }
@@ -218,9 +238,10 @@ impl ResponseView {
                                         .sense(Sense::hover()),
                                     |ui| {
                                         theme::table_row_frame().show(ui, |ui| {
+                                            ui.set_height(CELL_HEIGHT);
                                             ui.horizontal(|ui| {
                                                 ui.allocate_ui_with_layout(
-                                                    Vec2::new(row_num_w, ROW_HEIGHT),
+                                                    Vec2::new(row_num_w, CELL_HEIGHT),
                                                     egui::Layout::left_to_right(
                                                         egui::Align::Center,
                                                     ),
@@ -244,9 +265,10 @@ impl ResponseView {
                                                         .get(column)
                                                         .map(String::as_str)
                                                         .unwrap_or_default();
+                                                    let display = single_line_cell(cell);
                                                     let cell_response = ui
                                                         .allocate_ui_with_layout(
-                                                            Vec2::new(*width, ROW_HEIGHT),
+                                                            Vec2::new(*width, CELL_HEIGHT),
                                                             egui::Layout::left_to_right(
                                                                 egui::Align::Center,
                                                             ),
@@ -254,9 +276,11 @@ impl ResponseView {
                                                                 ui.set_width(*width);
                                                                 ui.add(
                                                                     egui::Label::new(
-                                                                        egui::RichText::new(cell)
-                                                                            .monospace()
-                                                                            .color(p.text),
+                                                                        egui::RichText::new(
+                                                                            display.as_ref(),
+                                                                        )
+                                                                        .monospace()
+                                                                        .color(p.text),
                                                                     )
                                                                     .selectable(true)
                                                                     .truncate(),
@@ -273,8 +297,9 @@ impl ResponseView {
                                                             ui.close();
                                                         }
                                                         if ui.button("Copy row").clicked() {
-                                                            copy_text = Some(row.join(
-                                                                delimiter_str(table.delimiter),
+                                                            copy_text = Some(format_record(
+                                                                row,
+                                                                table.delimiter,
                                                             ));
                                                             ui.close();
                                                         }
@@ -298,10 +323,7 @@ impl ResponseView {
                             }
                             if last_row < total_rows {
                                 ui.allocate_exact_size(
-                                    Vec2::new(
-                                        content_w,
-                                        (total_rows - last_row) as f32 * ROW_HEIGHT,
-                                    ),
+                                    Vec2::new(content_w, (total_rows - last_row) as f32 * ROW_STEP),
                                     Sense::hover(),
                                 );
                             }
@@ -363,10 +385,8 @@ mod tests {
     }
 
     #[test]
-    fn delimiter_str_round_trips_the_separator() {
-        assert_eq!(delimiter_str(CsvDelimiter::Tab), "\t");
-        assert_eq!(delimiter_str(CsvDelimiter::Pipe), "|");
-        assert_eq!(delimiter_str(CsvDelimiter::Comma), ",");
-        assert_eq!(delimiter_str(CsvDelimiter::Semicolon), ";");
+    fn single_line_cell_flattens_line_breaks_without_allocating_plain_cells() {
+        assert!(matches!(single_line_cell("plain"), Cow::Borrowed("plain")));
+        assert_eq!(single_line_cell("a\nb\r\nc\rd").as_ref(), "a⏎b⏎c⏎d");
     }
 }

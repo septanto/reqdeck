@@ -58,24 +58,43 @@ pub fn yaml_to_json(value: YamlValue) -> JsonValue {
     }
 }
 
+/// Parse a YAML body into a `serde_json::Value` matching [`prepare_yaml`]'s tree.
+///
+/// Multi-document streams become a JSON array of documents. Invalid, oversized,
+/// or empty input returns `None`.
+pub fn parse_yaml_to_json(body: &[u8]) -> Option<JsonValue> {
+    let documents = parse_yaml_documents(body)?;
+    if documents.len() == 1 {
+        documents.into_iter().next().map(yaml_to_json)
+    } else {
+        Some(JsonValue::Array(
+            documents.into_iter().map(yaml_to_json).collect(),
+        ))
+    }
+}
+
+fn parse_yaml_documents(body: &[u8]) -> Option<Vec<YamlValue>> {
+    if body.is_empty() || body.len() > MAX_YAML_BYTES {
+        return None;
+    }
+    let mut documents = Vec::new();
+    for document in serde_yaml_ng::Deserializer::from_slice(body) {
+        let Ok(value) = YamlValue::deserialize(document) else {
+            return None;
+        };
+        documents.push(value);
+    }
+    (!documents.is_empty()).then_some(documents)
+}
+
 /// Parse a YAML body into `(pretty text, foldable tree)`.
 ///
 /// Multi-document streams become a JSON array of documents. Invalid, oversized,
 /// or empty input returns `(None, None)` so the caller can fall back to raw text.
 pub fn prepare_yaml(body: &[u8]) -> (Option<String>, Option<Arc<JsonTree>>) {
-    if body.is_empty() || body.len() > MAX_YAML_BYTES {
+    let Some(documents) = parse_yaml_documents(body) else {
         return (None, None);
-    }
-    let mut documents = Vec::new();
-    for document in serde_yaml_ng::Deserializer::from_slice(body) {
-        let Ok(value) = YamlValue::deserialize(document) else {
-            return (None, None);
-        };
-        documents.push(value);
-    }
-    if documents.is_empty() {
-        return (None, None);
-    }
+    };
 
     let pretty = if documents.len() == 1 {
         serde_yaml_ng::to_string(&documents[0]).ok()

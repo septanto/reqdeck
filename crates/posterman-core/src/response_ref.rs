@@ -330,12 +330,7 @@ impl ResponseRef {
     pub fn extract(&self, response: &CachedResponse) -> Result<String> {
         let mut parsed = None;
         self.extract_inner(response, |resp| {
-            let root: Value = serde_json::from_slice(&resp.body).with_context(|| {
-                format!(
-                    "Response body for '{}' (HTTP {}) is not valid JSON",
-                    self.request_id, resp.status
-                )
-            })?;
+            let root = self.parse_structured_body(resp)?;
             Ok(parsed.insert(root))
         })
     }
@@ -349,15 +344,29 @@ impl ResponseRef {
         self.extract_inner(response, |resp| {
             let key = (target_file.to_path_buf(), self.request_id.clone());
             if !json_cache.contains_key(&key) {
-                let root: Value = serde_json::from_slice(&resp.body).with_context(|| {
-                    format!(
-                        "Response body for '{}' (HTTP {}) is not valid JSON",
-                        self.request_id, resp.status
-                    )
-                })?;
+                let root = self.parse_structured_body(resp)?;
                 json_cache.insert(key.clone(), root);
             }
             Ok(&json_cache[&key])
+        })
+    }
+
+    fn parse_structured_body(&self, resp: &CachedResponse) -> Result<Value> {
+        if crate::response_format::header_format(&resp.headers)
+            == Some(crate::response_format::ResponseFormat::Yaml)
+        {
+            return crate::yaml::parse_yaml_to_json(&resp.body).with_context(|| {
+                format!(
+                    "Response body for '{}' (HTTP {}) is not valid YAML",
+                    self.request_id, resp.status
+                )
+            });
+        }
+        serde_json::from_slice(&resp.body).with_context(|| {
+            format!(
+                "Response body for '{}' (HTTP {}) is not valid JSON",
+                self.request_id, resp.status
+            )
         })
     }
 
@@ -946,5 +955,57 @@ mod tests {
         assert_eq!(cache.revision(), r1);
         cache.rename_file(Path::new("a.http"), Path::new("b.http"));
         assert!(cache.revision() > r1);
+    }
+
+    #[test]
+    fn extracts_selectors_from_yaml_responses_and_reports_invalid_yaml() {
+        let yaml_resp = CachedResponse {
+            status: 200,
+            headers: vec![(
+                "Content-Type".into(),
+                "application/yaml; charset=utf-8".into(),
+            )],
+            body: b"user:\n  id: 42\n  handle: ada\nalias_user: &u\n  role: admin\ncopy: *u\n"
+                .to_vec(),
+        };
+        let extract = |expr: &str| {
+            ResponseRef::parse(expr)
+                .unwrap()
+                .unwrap()
+                .extract(&yaml_resp)
+        };
+        assert_eq!(extract("profile.response.body.$.user.id").unwrap(), "42");
+        assert_eq!(extract("profile.response.body.user.handle").unwrap(), "ada");
+        assert_eq!(extract("profile.response.body.copy.role").unwrap(), "admin");
+
+        let mut json_cache = HashMap::new();
+        let cached_ref = ResponseRef::parse("profile.response.body.$.user.handle")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            cached_ref
+                .extract_with_json_cache(&yaml_resp, Path::new("profile.http"), &mut json_cache)
+                .unwrap(),
+            "ada"
+        );
+        assert_eq!(json_cache.len(), 1);
+
+        let multi_doc = CachedResponse {
+            status: 200,
+            headers: vec![("content-type".into(), "text/yaml".into())],
+            body: b"---\nid: first\n---\nid: second\n".to_vec(),
+        };
+        let second = ResponseRef::parse("stream.response.body.$[1].id")
+            .unwrap()
+            .unwrap();
+        assert_eq!(second.extract(&multi_doc).unwrap(), "second");
+
+        let broken_yaml = CachedResponse {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/yaml".into())],
+            body: b"key: [unclosed".to_vec(),
+        };
+        let err = format!("{:#}", second.extract(&broken_yaml).unwrap_err());
+        assert!(err.contains("not valid YAML"), "err={err}");
     }
 }

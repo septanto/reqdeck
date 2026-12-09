@@ -3518,3 +3518,113 @@ fn response_panel_renders_yaml_as_a_tree_and_highlights_unparseable_bodies() {
     assert!(h.query_by_label(broken).is_some());
     assert!(h.query_by_label("Collapse markup").is_none());
 }
+
+#[test]
+fn sse_word_wrap_recomputes_event_heights_and_yaml_response_refs_chain_end_to_end() {
+    let long_payload = format!("data: {}\n\ndata: tail\n\n", "word ".repeat(120));
+    let sse_server = TestServer::start(200, "text/event-stream", &long_payload).unwrap();
+    let yaml_server = TestServer::start(200, "application/yaml", "user:\n  id: ada-42\n").unwrap();
+    let echo_server = TestServer::start(200, "text/plain", "ok").unwrap();
+    let dir = workspace(&[
+        (
+            "stream.http",
+            &format!("### Stream\nGET {}/stream\n", sse_server.url),
+        ),
+        (
+            "profile.http",
+            &format!(
+                "### Profile\n# @name profile\nGET {}/profile\n",
+                yaml_server.url
+            ),
+        ),
+        (
+            "use_yaml.http",
+            &format!(
+                "### Use YAML ref\nGET {}/users/{{{{profile.http#profile.response.body.$.user.id}}}}\n",
+                echo_server.url
+            ),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Unwrapped SSE keeps single-line event height; enabling word wrap grows the measured height.
+    click(&mut h, "stream.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = sse_server.received();
+    let unwrapped_total = h
+        .state()
+        .response
+        .events_heights
+        .as_ref()
+        .and_then(|cache| cache.prefix_y.last().copied())
+        .expect("measured unwrapped sse heights");
+    click(&mut h, "Word wrap");
+    h.run_steps(2);
+    let wrapped_total = h
+        .state()
+        .response
+        .events_heights
+        .as_ref()
+        .and_then(|cache| cache.prefix_y.last().copied())
+        .expect("measured wrapped sse heights");
+    assert!(
+        wrapped_total > unwrapped_total + 20.0,
+        "expected wrapped SSE height ({wrapped_total}) > unwrapped ({unwrapped_total})"
+    );
+
+    // Named YAML request resolves `response.body.$.user.id` in a downstream request.
+    click(&mut h, "profile.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = yaml_server.received();
+
+    click(&mut h, "use_yaml.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let captured = echo_server.received();
+    assert_eq!(captured.method, "GET");
+    assert_eq!(captured.path, "/users/ada-42");
+}
+
+#[test]
+fn multiline_xml_tags_fold_aligned_lines_and_multiline_csv_cells_stay_single_line() {
+    let xml = "<root><item\n  id=\"1\"><name>Ada</name></item><tail><x>1</x></tail></root>";
+    let csv = "id,note\n1,\"first\nsecond\"\n2,plain\n";
+    let xml_server = TestServer::start(200, "text/xml", xml).unwrap();
+    let csv_server = TestServer::start(200, "text/csv", csv).unwrap();
+    let dir = workspace(&[
+        (
+            "items.http",
+            &format!("### Items\nGET {}/items\n", xml_server.url),
+        ),
+        (
+            "notes.http",
+            &format!("### Notes\nGET {}/notes\n", csv_server.url),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    click(&mut h, "items.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = xml_server.received();
+    assert!(h.query_by_label("<tail>").is_some());
+    assert!(h.query_by_label("<x>1</x>").is_some());
+    // `<tail>` starts on line 6 (after 2-line `<item\n  id="1">`, `<name>`, and `</item>`).
+    click(&mut h, "Fold line 6");
+    assert!(h.query_by_label("<x>1</x>").is_none());
+    assert!(h.query_by_label("<name>Ada</name>").is_some());
+
+    click(&mut h, "notes.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = csv_server.received();
+    assert!(h.query_by_label("first⏎second").is_some());
+    assert!(h.query_by_label("plain").is_some());
+}

@@ -90,20 +90,23 @@ fn comment_job(comment: &str, ctx: &EventCtx<'_>) -> LayoutJob {
     job
 }
 
-/// Height of one event block for the current width and font.
-fn measure_event(ui: &egui::Ui, event: &SseEvent, ctx: &EventCtx<'_>) -> f32 {
+/// `(height, min_content_width)` of one event block for the current width and font.
+fn measure_event(ui: &egui::Ui, event: &SseEvent, ctx: &EventCtx<'_>) -> (f32, f32) {
     let mut height = HEADER_HEIGHT;
+    let mut max_w = 220.0_f32;
     for comment in &event.comments {
         let galley = ui
             .ctx()
             .fonts_mut(|f| f.layout_job(comment_job(comment, ctx)));
-        height += galley.size().y.max(ctx.line_h);
+        height += 2.0 + galley.size().y.max(ctx.line_h);
+        max_w = max_w.max(galley.size().x + 12.0);
     }
     if !event.data.is_empty() {
         let galley = ui.ctx().fonts_mut(|f| f.layout_job(data_job(event, ctx)));
-        height += galley.size().y.max(ctx.line_h) + 2.0;
+        height += 2.0 + galley.size().y.max(ctx.line_h);
+        max_w = max_w.max(galley.size().x + 12.0);
     }
-    height + EVENT_GAP
+    (height + EVENT_GAP, max_w)
 }
 
 impl ResponseView {
@@ -114,7 +117,6 @@ impl ResponseView {
         };
         let mut copy_text: Option<String> = None;
         let mut clear_filter_clicked = false;
-        let scroll_id = self.scoped_id("response_events");
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
         let line_h = ui.ctx().fonts_mut(|f| f.row_height(&mono_font)).max(16.0);
         let query = self.body_filter_query.trim().to_owned();
@@ -131,12 +133,23 @@ impl ResponseView {
         };
         let total = visible.len();
         let word_wrap = self.word_wrap;
+        let scroll_id = self.scoped_id(if word_wrap {
+            "response_events_wrapped"
+        } else {
+            "response_events"
+        });
+        let scroll_area = if word_wrap {
+            egui::ScrollArea::vertical()
+        } else {
+            egui::ScrollArea::both()
+        };
 
         theme::response_card_frame(p).show(ui, |ui| {
-            egui::ScrollArea::vertical()
+            scroll_area
                 .id_salt(scroll_id)
                 .auto_shrink([false, false])
                 .show_viewport(ui, |ui, viewport| {
+                    let scroll_origin_y = ui.cursor().top();
                     theme::response_content_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -175,8 +188,8 @@ impl ResponseView {
                             return;
                         }
 
-                        let row_width = ui.available_width().max(120.0);
-                        let text_width = (row_width - 12.0).max(60.0);
+                        let panel_width = ui.available_width().max(120.0);
+                        let text_width = (panel_width - 12.0).max(60.0);
                         let ctx = EventCtx {
                             p,
                             mono_font: &mono_font,
@@ -186,21 +199,25 @@ impl ResponseView {
                         };
 
                         let font_bits = mono_font.size.to_bits();
-                        let width_px = row_width.round() as u32;
+                        let width_px = panel_width.round() as u32;
                         let needs_rebuild = self.events_heights.as_ref().is_none_or(|cache| {
                             cache.width_px != width_px
                                 || cache.font_bits != font_bits
                                 || cache.prefix_y.len() != total + 1
-                        }) || self.events_heights_query != query;
+                        }) || self.events_heights_query != query
+                            || self.events_heights_wrap != word_wrap;
                         if needs_rebuild {
                             let mut prefix_y = Vec::with_capacity(total + 1);
                             prefix_y.push(0.0);
                             let mut y = 0.0_f32;
+                            let mut max_content_w = 0.0_f32;
                             for &index in &visible {
                                 let Some(event) = stream.events.get(index) else {
                                     continue;
                                 };
-                                y += measure_event(ui, event, &ctx);
+                                let (event_h, event_w) = measure_event(ui, event, &ctx);
+                                y += event_h;
+                                max_content_w = max_content_w.max(event_w);
                                 prefix_y.push(y);
                             }
                             self.events_heights = Some(WrappedHeightCache {
@@ -210,6 +227,8 @@ impl ResponseView {
                                 prefix_y,
                             });
                             self.events_heights_query = query.clone();
+                            self.events_heights_wrap = word_wrap;
+                            self.events_content_width = max_content_w;
                         }
                         let prefix_y = self
                             .events_heights
@@ -219,8 +238,13 @@ impl ResponseView {
                         if prefix_y.len() != total + 1 {
                             return;
                         }
+                        let row_width = if word_wrap {
+                            panel_width
+                        } else {
+                            panel_width.max(self.events_content_width)
+                        };
                         let total_h = *prefix_y.last().unwrap_or(&0.0);
-                        let top_pad = 8.0_f32;
+                        let top_pad = (ui.cursor().top() - scroll_origin_y).max(0.0);
                         let view_top = (viewport.min.y - top_pad).max(0.0);
                         let view_bottom = (viewport.max.y - top_pad).max(view_top);
                         let first = prefix_y
@@ -296,6 +320,7 @@ fn show_event(
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         ui.horizontal(|ui| {
+            ui.set_min_height(HEADER_HEIGHT);
             ui.spacing_mut().item_spacing.x = 6.0;
             ui.add(
                 egui::Label::new(
@@ -338,19 +363,27 @@ fn show_event(
         });
 
         for comment in &event.comments {
-            ui.add(
-                egui::Label::new(comment_job(comment, ctx))
-                    .selectable(true)
-                    .wrap(),
-            );
+            let label = egui::Label::new(comment_job(comment, ctx)).selectable(true);
+            if ctx.word_wrap {
+                ui.scope(|ui| {
+                    ui.set_max_width(ctx.text_width);
+                    ui.add(label.wrap());
+                });
+            } else {
+                ui.add(label.extend());
+            }
         }
 
         if !event.data.is_empty() {
-            ui.add(
-                egui::Label::new(data_job(event, ctx))
-                    .selectable(true)
-                    .wrap(),
-            );
+            let label = egui::Label::new(data_job(event, ctx)).selectable(true);
+            if ctx.word_wrap {
+                ui.scope(|ui| {
+                    ui.set_max_width(ctx.text_width);
+                    ui.add(label.wrap());
+                });
+            } else {
+                ui.add(label.extend());
+            }
         }
     });
     copy_text

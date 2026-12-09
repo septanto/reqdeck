@@ -261,11 +261,15 @@ pub fn parse_table(text: &str, delimiter: Option<CsvDelimiter>) -> Option<CsvTab
     let has_header = !first.is_empty()
         && first.iter().all(|cell| !cell.trim().is_empty())
         && !first.iter().any(|cell| is_number(cell));
-    let (headers, body) = if has_header {
+    let (headers, mut body) = if has_header {
         (first, records.split_off(1))
     } else {
         (Vec::new(), records)
     };
+    if body.len() > MAX_CSV_ROWS {
+        body.truncate(MAX_CSV_ROWS);
+        truncated = true;
+    }
 
     let pad = |mut row: Vec<String>| {
         row.resize(column_count, String::new());
@@ -282,6 +286,35 @@ pub fn parse_table(text: &str, delimiter: Option<CsvDelimiter>) -> Option<CsvTab
         column_count,
         truncated,
     })
+}
+
+/// Format a slice of cells back into a single delimited RFC 4180 record,
+/// quoting fields that contain the delimiter, double quotes, or line breaks.
+pub fn format_record(cells: &[String], delimiter: CsvDelimiter) -> String {
+    let sep = delimiter.byte() as char;
+    let mut out = String::new();
+    for (index, cell) in cells.iter().enumerate() {
+        if index > 0 {
+            out.push(sep);
+        }
+        let needs_quotes = cell
+            .chars()
+            .any(|ch| ch == sep || ch == '"' || ch == '\n' || ch == '\r');
+        if needs_quotes {
+            out.push('"');
+            for ch in cell.chars() {
+                if ch == '"' {
+                    out.push_str("\"\"");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push('"');
+        } else {
+            out.push_str(cell);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -378,6 +411,15 @@ mod tests {
         assert_eq!(table.rows.len(), MAX_CSV_ROWS);
         assert!(table.truncated);
 
+        let mut headerless = String::new();
+        for index in 0..(MAX_CSV_ROWS + 10) {
+            headerless.push_str(&format!("{index},1\n"));
+        }
+        let headerless_table = parse_table(&headerless, None).expect("table");
+        assert!(!headerless_table.has_header);
+        assert_eq!(headerless_table.rows.len(), MAX_CSV_ROWS);
+        assert!(headerless_table.truncated);
+
         let wide = format!(
             "{}\n{}\n",
             (0..MAX_CSV_COLUMNS + 5)
@@ -400,5 +442,20 @@ mod tests {
         assert_eq!(table.headers, ["value"]);
         assert_eq!(table.column_count, 1);
         assert_eq!(table.rows, vec![vec!["1".to_owned()], vec!["2".to_owned()]]);
+    }
+
+    #[test]
+    fn format_record_quotes_delimiters_quotes_and_newlines_and_roundtrips() {
+        let cells = vec![
+            "1".to_owned(),
+            "Ada".to_owned(),
+            "says \"hi\", ok".to_owned(),
+            "multi\nline".to_owned(),
+        ];
+        let encoded = format_record(&cells, CsvDelimiter::Comma);
+        assert_eq!(encoded, "1,Ada,\"says \"\"hi\"\", ok\",\"multi\nline\"");
+        let parsed = parse_table(&format!("a,b,c,d\n{encoded}\n"), Some(CsvDelimiter::Comma))
+            .expect("roundtrip");
+        assert_eq!(parsed.rows[0], cells);
     }
 }

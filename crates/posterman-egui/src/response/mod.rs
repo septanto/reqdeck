@@ -106,6 +106,10 @@ pub struct ResponseView {
     pub(super) events_heights: Option<WrappedHeightCache>,
     /// Filter query the cached event heights were measured for.
     pub(super) events_heights_query: String,
+    /// Word-wrap setting the cached event heights were measured for.
+    pub(super) events_heights_wrap: bool,
+    /// Widest measured event content width, used for horizontal scrolling when unwrapped.
+    pub(super) events_content_width: f32,
     /// Decoded image preview for the current response.
     pub(super) image: Option<image_view::ImageState>,
     /// Scale the image preview to the panel width instead of showing native pixels.
@@ -151,6 +155,8 @@ impl Default for ResponseView {
             events: None,
             events_heights: None,
             events_heights_query: String::new(),
+            events_heights_wrap: false,
+            events_content_width: 0.0,
             image: None,
             image_fit: true,
             code_lines: Vec::new(),
@@ -248,6 +254,8 @@ impl ResponseView {
         self.events = None;
         self.events_heights = None;
         self.events_heights_query.clear();
+        self.events_heights_wrap = false;
+        self.events_content_width = 0.0;
         self.image = None;
         self.code_lines.clear();
         self.code_rows.clear();
@@ -1026,6 +1034,8 @@ impl ResponseView {
                             self.word_wrap = !self.word_wrap;
                             self.wrapped_heights = None;
                             self.raw_wrapped_heights = None;
+                            self.code_wrapped_heights = None;
+                            self.events_heights = None;
                         }
                     }
 

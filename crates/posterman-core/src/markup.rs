@@ -54,6 +54,8 @@ struct Element {
     close_tag: Option<String>,
     /// Void or self-closing: no children and no end tag.
     leaf: bool,
+    /// HTML `<pre>` and `<textarea>`: keep internal whitespace and newlines verbatim.
+    preserve_whitespace: bool,
 }
 
 #[derive(Debug)]
@@ -158,11 +160,27 @@ fn find_declaration_end(source: &str, start: usize) -> Option<usize> {
     None
 }
 
-fn find_ci(source: &str, needle: &str, from: usize) -> Option<usize> {
-    let haystack = source.get(from..)?;
-    let lower_haystack = haystack.to_ascii_lowercase();
-    let lower_needle = needle.to_ascii_lowercase();
-    lower_haystack.find(&lower_needle).map(|idx| from + idx)
+/// Start offset of the matching `</name…>` end tag for an HTML raw-text element,
+/// requiring a tag-name boundary (`>`, `/`, or ASCII whitespace) without allocating
+/// a lowercased copy of the remaining document.
+fn find_raw_text_close(source: &str, name: &str, from: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let name_bytes = name.as_bytes();
+    let mut i = from;
+    while i + 2 + name_bytes.len() < bytes.len() {
+        let rel = bytes[i..].iter().position(|&b| b == b'<')?;
+        let pos = i + rel;
+        let after_name = pos + 2 + name_bytes.len();
+        if after_name < bytes.len()
+            && bytes[pos + 1] == b'/'
+            && bytes[pos + 2..after_name].eq_ignore_ascii_case(name_bytes)
+            && (bytes[after_name].is_ascii_whitespace() || matches!(bytes[after_name], b'>' | b'/'))
+        {
+            return Some(pos);
+        }
+        i = pos + 1;
+    }
+    None
 }
 
 struct Parser<'a> {
@@ -268,11 +286,14 @@ impl<'a> Parser<'a> {
                         }
                     }
                 }
+                let preserve_whitespace = self.flavor == MarkupFlavor::Html
+                    && matches!(name.to_ascii_lowercase().as_str(), "pre" | "textarea");
                 let id = self.push(NodeKind::Element(Element {
                     name: name.to_owned(),
                     open_tag: raw.to_owned(),
                     close_tag: None,
                     leaf,
+                    preserve_whitespace,
                 }));
                 self.element_count += 1;
                 if leaf {
@@ -281,8 +302,7 @@ impl<'a> Parser<'a> {
                 }
                 if self.flavor == MarkupFlavor::Html && is_html_raw_text(name) {
                     // Copy the raw text content verbatim up to the matching end tag.
-                    let close_marker = format!("</{name}");
-                    match find_ci(source, &close_marker, end) {
+                    match find_raw_text_close(source, name, end) {
                         Some(close_start) => {
                             if close_start > end {
                                 self.push_child_of(
@@ -417,6 +437,14 @@ impl Renderer<'_> {
         "  ".repeat(depth)
     }
 
+    /// Append one or more lines, splitting embedded `\n`s so `self.lines.len()`
+    /// always matches the 0-based line index in [`MarkupDocument::text`].
+    fn push_lines(&mut self, text: &str) {
+        for part in text.split('\n') {
+            self.lines.push(part.trim_end_matches('\r').to_owned());
+        }
+    }
+
     fn push_verbatim(&mut self, text: &str, depth: usize) {
         let mut lines = text.split('\n');
         if let Some(first) = lines.next() {
@@ -430,14 +458,37 @@ impl Renderer<'_> {
         }
     }
 
+    fn record_fold_since(&mut self, open_line: usize) {
+        let close_line = self.lines.len().saturating_sub(1);
+        if close_line > open_line {
+            self.folds.push(MarkupFold {
+                open_line,
+                close_line,
+            });
+        }
+    }
+
     fn render_block(&mut self, id: usize, depth: usize) {
         let node = &self.nodes[id];
         match &node.kind {
             NodeKind::Element(element) => {
                 let open_line = self.lines.len();
                 if element.leaf {
-                    self.lines
-                        .push(format!("{}{}", Self::indent(depth), element.open_tag));
+                    self.push_lines(&format!("{}{}", Self::indent(depth), element.open_tag));
+                    self.record_fold_since(open_line);
+                    return;
+                }
+                if element.preserve_whitespace {
+                    let mut line = Self::indent(depth);
+                    line.push_str(&element.open_tag);
+                    for &child in &node.children {
+                        render_compact(self.nodes, child, &mut line);
+                    }
+                    if let Some(close_tag) = &element.close_tag {
+                        line.push_str(close_tag);
+                    }
+                    self.push_lines(&line);
+                    self.record_fold_since(open_line);
                     return;
                 }
                 let block_children: Vec<usize> = node
@@ -465,30 +516,18 @@ impl Renderer<'_> {
                     if let Some(close_tag) = &element.close_tag {
                         line.push_str(close_tag);
                     }
-                    self.lines.push(line);
+                    self.push_lines(&line);
+                    self.record_fold_since(open_line);
                     return;
                 }
-                self.lines
-                    .push(format!("{}{}", Self::indent(depth), element.open_tag));
+                self.push_lines(&format!("{}{}", Self::indent(depth), element.open_tag));
                 for child in block_children {
                     self.render_block(child, depth + 1);
                 }
-                let close_line = match &element.close_tag {
-                    Some(close_tag) => {
-                        let line = self.lines.len();
-                        self.lines
-                            .push(format!("{}{}", Self::indent(depth), close_tag));
-                        line
-                    }
-                    // Implicitly closed (HTML): fold down to the last rendered child line.
-                    None => self.lines.len().saturating_sub(1),
-                };
-                if close_line > open_line {
-                    self.folds.push(MarkupFold {
-                        open_line,
-                        close_line,
-                    });
+                if let Some(close_tag) = &element.close_tag {
+                    self.push_lines(&format!("{}{}", Self::indent(depth), close_tag));
                 }
+                self.record_fold_since(open_line);
             }
             NodeKind::Text(text) => self.push_verbatim(text.trim_end(), depth),
             NodeKind::Verbatim(text) => self.push_verbatim(text, depth),
@@ -698,6 +737,73 @@ mod tests {
         assert_eq!(
             doc.text,
             "<root>\n  <!-- first\nsecond -->\n  <child/>\n</root>"
+        );
+    }
+
+    #[test]
+    fn multiline_open_tags_and_mixed_content_keep_fold_lines_aligned() {
+        let doc = xml(concat!(
+            "<root>",
+            "<item\n  id=\"1\"><name>Ada</name></item>",
+            "<note>Hello\n  <b>world</b></note>",
+            "<tail><x>1</x></tail>",
+            "</root>"
+        ));
+        let lines: Vec<&str> = doc.text.lines().collect();
+        assert_eq!(lines[0], "<root>");
+        assert_eq!(lines[1], "  <item");
+        assert_eq!(lines[2], "  id=\"1\">");
+        assert_eq!(lines[3], "    <name>Ada</name>");
+        assert_eq!(lines[4], "  </item>");
+        assert_eq!(lines[5], "  <note>Hello");
+        assert_eq!(lines[6], "  <b>world</b></note>");
+        assert_eq!(lines[7], "  <tail>");
+        assert_eq!(lines[8], "    <x>1</x>");
+        assert_eq!(lines[9], "  </tail>");
+        assert_eq!(lines[10], "</root>");
+        assert_eq!(
+            doc.folds,
+            vec![
+                MarkupFold {
+                    open_line: 0,
+                    close_line: 10
+                },
+                MarkupFold {
+                    open_line: 1,
+                    close_line: 4
+                },
+                MarkupFold {
+                    open_line: 5,
+                    close_line: 6
+                },
+                MarkupFold {
+                    open_line: 7,
+                    close_line: 9
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn html_raw_text_requires_matching_end_tag_boundary_and_preserves_pre_whitespace() {
+        let doc =
+            html("<div><pre>line 1\n  </prefix>  </pre><script>\"</scripture>\"</script></div>");
+        assert_eq!(
+            doc.text,
+            "<div>\n  <pre>line 1\n  </prefix>  </pre>\n  <script>\"</scripture>\"</script>\n</div>"
+        );
+        assert_eq!(
+            doc.folds,
+            vec![
+                MarkupFold {
+                    open_line: 0,
+                    close_line: 4
+                },
+                MarkupFold {
+                    open_line: 1,
+                    close_line: 2
+                },
+            ]
         );
     }
 }
