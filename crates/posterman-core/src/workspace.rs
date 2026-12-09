@@ -740,7 +740,10 @@ mod tests {
         workspace.buffer.as_mut().unwrap().text = "POST /changed\n".into();
         workspace.open(next.path()).unwrap();
         assert!(workspace.buffer.is_none());
-        assert_eq!(workspace.root.as_deref(), Some(next.path()));
+        assert_eq!(
+            workspace.root.as_deref(),
+            Some(next.path().canonicalize().unwrap().as_path())
+        );
         assert_eq!(
             fs::read_to_string(dir.path().join("a.http")).unwrap(),
             "POST /changed\n"
@@ -755,7 +758,10 @@ mod tests {
         fs::write(dir.path().join("a.http"), "GET /external\n").unwrap();
         assert!(workspace.select(Path::new("b.http")).is_err());
         assert!(workspace.open(next.path()).is_err());
-        assert_eq!(workspace.root.as_deref(), Some(dir.path()));
+        assert_eq!(
+            workspace.root.as_deref(),
+            Some(dir.path().canonicalize().unwrap().as_path())
+        );
         assert_eq!(workspace.buffer.as_ref().unwrap().path, Path::new("a.http"));
         assert_eq!(workspace.buffer.as_ref().unwrap().text, "POST /mine\n");
     }

@@ -16,8 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # os: [ubuntu-latest, windows-latest]
-        os: [ubuntu-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -39,25 +38,4 @@ jobs:
           path: |
             target/release/posterman
             target/release/posterman.exe
-          if-no-files-found: error
-
-  windows-cross:
-    name: Windows (Linux cross-build)
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-gnu
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-gnu
-      - name: Install MinGW-w64
-        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
-      - name: Build Windows executable
-        run: bash scripts/build-windows.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: posterman-Windows-gnu-x64
-          path: target/x86_64-pc-windows-gnu/release/posterman.exe
           if-no-files-found: error
