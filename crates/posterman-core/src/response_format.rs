@@ -143,7 +143,7 @@ pub fn sniff_format(body: &[u8]) -> ResponseFormat {
     }
     let head = &body[..body.len().min(SNIFF_BYTES)];
     let text = String::from_utf8_lossy(head);
-    let trimmed = text.trim_start_matches('\u{feff}').trim_start();
+    let trimmed = crate::strip_utf8_bom(&text).trim_start();
     if trimmed.starts_with('<') {
         let lower = trimmed.to_ascii_lowercase();
         if lower.starts_with("<!doctype html") || lower.contains("<html") {

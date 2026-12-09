@@ -149,16 +149,13 @@ pub(super) fn show_card_header(
 
                         if is_renaming {
                             if let Some(rename) = renaming.as_mut() {
-                                show_inline_rename_field(
-                                    ui,
-                                    root,
-                                    buffer_path,
-                                    block_id,
-                                    rename,
-                                    &mut out.commit_rename,
-                                    &mut out.cancel_rename,
-                                    p,
-                                );
+                                let rename_id =
+                                    egui::Id::new(("card_rename", root, buffer_path, block_id));
+                                match show_inline_rename_field(ui, rename_id, rename, p) {
+                                    RenameOutcome::None => {}
+                                    RenameOutcome::Commit => out.commit_rename = true,
+                                    RenameOutcome::Cancel => out.cancel_rename = true,
+                                }
                             }
                         } else {
                             let title_resp = ui
@@ -194,7 +191,7 @@ pub(super) fn show_card_header(
                             let (fg, bg, tip) = if is_cached {
                                 (
                                     p.success,
-                                    p.tint(p.success, if p.dark { 42 } else { 28 }),
+                                    p.pill_bg(p.success),
                                     format!(
                                         "Named request @{request_id} · response cached in memory"
                                     ),
@@ -263,7 +260,7 @@ pub(super) fn show_card_header(
                         egui::Shape::rect_filled(
                             header_rect,
                             egui::CornerRadius::same(6),
-                            p.tint(p.text, if p.dark { 10 } else { 7 }),
+                            p.subtle_hover_bg(),
                         ),
                     );
                 }
@@ -324,18 +321,18 @@ pub(super) fn show_card_header(
     out
 }
 
-#[allow(clippy::too_many_arguments)]
+enum RenameOutcome {
+    None,
+    Commit,
+    Cancel,
+}
+
 fn show_inline_rename_field(
     ui: &mut egui::Ui,
-    root: Option<&Path>,
-    buffer_path: &Path,
-    block_id: BlockId,
+    rename_id: egui::Id,
     rename: &mut RenameState,
-    commit_rename: &mut bool,
-    cancel_rename: &mut bool,
     p: &Palette,
-) {
-    let rename_id = egui::Id::new(("card_rename", root, buffer_path, block_id));
+) -> RenameOutcome {
     let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
     let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter));
     let max_width = ui.available_width().max(80.0);
@@ -366,11 +363,12 @@ fn show_inline_rename_field(
     }
     if !just_focused {
         if escape_pressed {
-            *cancel_rename = true;
+            return RenameOutcome::Cancel;
         } else if output.response.lost_focus() || (output.response.has_focus() && enter_pressed) {
-            *commit_rename = true;
+            return RenameOutcome::Commit;
         }
     }
+    RenameOutcome::None
 }
 
 fn attach_card_context_menu(

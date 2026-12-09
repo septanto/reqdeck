@@ -1,4 +1,4 @@
-use super::ResponseView;
+use super::{ResponseView, virtual_list::VirtualizedList};
 use crate::theme::{self, Palette};
 use eframe::egui::{self, CornerRadius, Sense, Vec2};
 use posterman_core::{
@@ -14,6 +14,8 @@ const CELL_PADDING: f32 = 12.0;
 const MIN_COLUMN_WIDTH: f32 = 64.0;
 const MAX_COLUMN_CHARS: usize = 48;
 const ROW_NUMBER_CHARS: usize = 6;
+/// Combined left + right inner margin of `table_header_frame` / `table_row_frame` (`Margin::symmetric(8, _)`).
+const TABLE_ROW_MARGIN_X: f32 = 16.0;
 
 /// Flatten embedded line breaks for single-line table cell display while keeping the
 /// zero-allocation fast path for ordinary single-line cells.
@@ -38,33 +40,34 @@ fn single_line_cell(cell: &str) -> Cow<'_, str> {
     Cow::Owned(flattened)
 }
 
-/// Width in pixels of every column, sized from the widest visible cell.
-pub(super) fn column_widths(table: &CsvTable, char_w: f32) -> Vec<f32> {
-    (0..table.column_count)
-        .map(|column| {
-            let header_chars = if table.has_header {
-                table
-                    .headers
-                    .get(column)
-                    .map_or(0, |cell| cell.chars().count())
-            } else {
-                0
-            };
-            let widest = table
-                .rows
-                .iter()
-                .map(|row| row.get(column).map_or(0, |cell| cell.chars().count()))
-                .chain(std::iter::once(header_chars))
-                .max()
-                .unwrap_or(0)
-                .min(MAX_COLUMN_CHARS);
-            (widest as f32 * char_w + CELL_PADDING).max(MIN_COLUMN_WIDTH)
-        })
+/// Precompute the clamped widest character count for every column in one pass over the table.
+pub(super) fn column_max_chars(table: &CsvTable) -> Vec<usize> {
+    let mut max_chars = vec![0usize; table.column_count];
+    if table.has_header {
+        for (max_w, header) in max_chars.iter_mut().zip(&table.headers) {
+            *max_w = header.chars().count().min(MAX_COLUMN_CHARS);
+        }
+    }
+    for row in &table.rows {
+        for (max_w, cell) in max_chars.iter_mut().zip(row) {
+            if *max_w < MAX_COLUMN_CHARS {
+                *max_w = (*max_w).max(cell.chars().count()).min(MAX_COLUMN_CHARS);
+            }
+        }
+    }
+    max_chars
+}
+
+/// Pixel widths derived in O(columns) from precomputed per-column character counts.
+fn column_widths_from_chars(max_chars: &[usize], char_w: f32) -> Vec<f32> {
+    max_chars
+        .iter()
+        .map(|&widest| (widest as f32 * char_w + CELL_PADDING).max(MIN_COLUMN_WIDTH))
         .collect()
 }
 
 /// Column labels: the header row when present, otherwise 1-based column numbers.
-fn column_labels(table: &CsvTable) -> Vec<String> {
+pub(super) fn column_labels(table: &CsvTable) -> Vec<String> {
     if table.has_header {
         table.headers.clone()
     } else {
@@ -75,7 +78,30 @@ fn column_labels(table: &CsvTable) -> Vec<String> {
 }
 
 impl ResponseView {
+    pub(super) fn ensure_table_rows(&mut self) {
+        if !self.table_rows_dirty {
+            return;
+        }
+        self.table_rows_dirty = false;
+        let query = self.body_filter_query.trim();
+        self.table_visible_rows = match &self.table {
+            Some(table) if query.is_empty() => (0..table.rows.len()).collect(),
+            Some(table) => table
+                .rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| {
+                    row.iter()
+                        .any(|cell| contains_ascii_case_insensitive(cell, query))
+                })
+                .map(|(index, _)| index)
+                .collect(),
+            None => Vec::new(),
+        };
+    }
+
     pub(super) fn show_table_body_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
+        self.ensure_table_rows();
         let Some(table) = self.table.clone() else {
             self.show_raw_body_card(ui, p);
             return;
@@ -88,26 +114,18 @@ impl ResponseView {
         let char_w = ui
             .ctx()
             .fonts_mut(|f| f.glyph_width(&mono_font, '0').max(7.0));
-        let widths = column_widths(&table, char_w);
+        let widths = column_widths_from_chars(&self.table_col_max_chars, char_w);
         let row_num_w = ROW_NUMBER_CHARS as f32 * char_w + CELL_PADDING;
-        let total_w: f32 = row_num_w + widths.iter().sum::<f32>() + 2.0;
-        let labels = column_labels(&table);
-        let query = self.body_filter_query.trim().to_owned();
-        let visible_rows: Vec<usize> = if query.is_empty() {
-            (0..table.rows.len()).collect()
-        } else {
-            table
-                .rows
-                .iter()
-                .enumerate()
-                .filter(|(_, row)| {
-                    row.iter()
-                        .any(|cell| contains_ascii_case_insensitive(cell, &query))
-                })
-                .map(|(index, _)| index)
-                .collect()
-        };
+        let item_gap = ui.spacing().item_spacing.x;
+        let total_w: f32 = row_num_w
+            + widths.iter().sum::<f32>()
+            + (widths.len() as f32) * item_gap
+            + TABLE_ROW_MARGIN_X
+            + 2.0;
+        let labels = &self.table_labels;
+        let visible_rows = &self.table_visible_rows;
         let total_rows = visible_rows.len();
+        let filtering = !self.body_filter_query.trim().is_empty();
         let key_color = crate::highlight::json_colors(p.dark).key;
 
         theme::response_card_frame(p).show(ui, |ui| {
@@ -126,7 +144,7 @@ impl ResponseView {
                                     table.column_count
                                 ),
                                 p.warning,
-                                p.tint(p.warning, if p.dark { 38 } else { 24 }),
+                                p.pill_bg(p.warning),
                             );
                             ui.add_space(6.0);
                         }
@@ -184,7 +202,7 @@ impl ResponseView {
                             });
 
                             if total_rows == 0 {
-                                if query.is_empty() {
+                                if !filtering {
                                     ui.vertical_centered(|ui| {
                                         ui.add_space(16.0);
                                         ui.label(
@@ -206,127 +224,112 @@ impl ResponseView {
                                 return;
                             }
 
-                            let top_pad = (ui.cursor().top() - scroll_origin_y).max(0.0);
-                            let first_row =
-                                (((viewport.min.y - top_pad) / ROW_STEP).floor().max(0.0) as usize)
-                                    .min(total_rows);
-                            let last_row =
-                                ((((viewport.max.y - top_pad) / ROW_STEP).ceil().max(0.0)
-                                    as usize)
-                                    + 1)
-                                .max((first_row + 1).min(total_rows))
-                                .min(total_rows);
-
-                            if first_row > 0 {
-                                ui.allocate_exact_size(
-                                    Vec2::new(content_w, first_row as f32 * ROW_STEP),
-                                    Sense::hover(),
-                                );
-                            }
-                            for visible_index in first_row..last_row {
-                                let Some(&row_index) = visible_rows.get(visible_index) else {
-                                    continue;
-                                };
-                                let Some(row) = table.rows.get(row_index) else {
-                                    continue;
-                                };
-                                theme::hairline(ui, p);
-                                let row_bg_idx = ui.painter().add(egui::Shape::Noop);
-                                let row_scope = ui.scope_builder(
-                                    egui::UiBuilder::new()
-                                        .id_salt((row_salt, row_index))
-                                        .sense(Sense::hover()),
-                                    |ui| {
-                                        theme::table_row_frame().show(ui, |ui| {
-                                            ui.set_height(CELL_HEIGHT);
-                                            ui.horizontal(|ui| {
-                                                ui.allocate_ui_with_layout(
-                                                    Vec2::new(row_num_w, CELL_HEIGHT),
-                                                    egui::Layout::left_to_right(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.set_width(row_num_w);
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(
-                                                                    (row_index + 1).to_string(),
-                                                                )
-                                                                .monospace()
-                                                                .small()
-                                                                .color(p.weak),
-                                                            )
-                                                            .truncate(),
-                                                        );
-                                                    },
-                                                );
-                                                for (column, width) in widths.iter().enumerate() {
-                                                    let cell = row
-                                                        .get(column)
-                                                        .map(String::as_str)
-                                                        .unwrap_or_default();
-                                                    let display = single_line_cell(cell);
-                                                    let cell_response = ui
-                                                        .allocate_ui_with_layout(
-                                                            Vec2::new(*width, CELL_HEIGHT),
-                                                            egui::Layout::left_to_right(
-                                                                egui::Align::Center,
-                                                            ),
-                                                            |ui| {
-                                                                ui.set_width(*width);
-                                                                ui.add(
-                                                                    egui::Label::new(
-                                                                        egui::RichText::new(
-                                                                            display.as_ref(),
-                                                                        )
-                                                                        .monospace()
-                                                                        .color(p.text),
+                            VirtualizedList::new(viewport, scroll_origin_y, content_w).show_fixed(
+                                ui,
+                                total_rows,
+                                ROW_STEP,
+                                |ui, visible_index, _| {
+                                    let Some(&row_index) = visible_rows.get(visible_index) else {
+                                        return;
+                                    };
+                                    let Some(row) = table.rows.get(row_index) else {
+                                        return;
+                                    };
+                                    theme::hairline(ui, p);
+                                    let row_bg_idx = ui.painter().add(egui::Shape::Noop);
+                                    let row_scope = ui.scope_builder(
+                                        egui::UiBuilder::new()
+                                            .id_salt((row_salt, row_index))
+                                            .sense(Sense::hover()),
+                                        |ui| {
+                                            theme::table_row_frame().show(ui, |ui| {
+                                                ui.set_height(CELL_HEIGHT);
+                                                ui.horizontal(|ui| {
+                                                    ui.allocate_ui_with_layout(
+                                                        Vec2::new(row_num_w, CELL_HEIGHT),
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            ui.set_width(row_num_w);
+                                                            ui.add(
+                                                                egui::Label::new(
+                                                                    egui::RichText::new(
+                                                                        (row_index + 1).to_string(),
                                                                     )
-                                                                    .selectable(true)
-                                                                    .truncate(),
+                                                                    .monospace()
+                                                                    .small()
+                                                                    .color(p.weak),
                                                                 )
-                                                            },
-                                                        )
-                                                        .inner;
-                                                    if !cell.is_empty() {
-                                                        cell_response.clone().on_hover_text(cell);
+                                                                .truncate(),
+                                                            );
+                                                        },
+                                                    );
+                                                    for (column, width) in widths.iter().enumerate()
+                                                    {
+                                                        let cell = row
+                                                            .get(column)
+                                                            .map(String::as_str)
+                                                            .unwrap_or_default();
+                                                        let display = single_line_cell(cell);
+                                                        let cell_response = ui
+                                                            .allocate_ui_with_layout(
+                                                                Vec2::new(*width, CELL_HEIGHT),
+                                                                egui::Layout::left_to_right(
+                                                                    egui::Align::Center,
+                                                                ),
+                                                                |ui| {
+                                                                    ui.set_width(*width);
+                                                                    ui.add(
+                                                                        egui::Label::new(
+                                                                            egui::RichText::new(
+                                                                                display.as_ref(),
+                                                                            )
+                                                                            .monospace()
+                                                                            .color(p.text),
+                                                                        )
+                                                                        .selectable(true)
+                                                                        .truncate(),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .inner;
+                                                        if !cell.is_empty() {
+                                                            cell_response
+                                                                .clone()
+                                                                .on_hover_text(cell);
+                                                        }
+                                                        cell_response.context_menu(|ui| {
+                                                            if ui.button("Copy cell").clicked() {
+                                                                copy_text = Some(cell.to_owned());
+                                                                ui.close();
+                                                            }
+                                                            if ui.button("Copy row").clicked() {
+                                                                copy_text = Some(format_record(
+                                                                    row,
+                                                                    table.delimiter,
+                                                                ));
+                                                                ui.close();
+                                                            }
+                                                        });
                                                     }
-                                                    cell_response.context_menu(|ui| {
-                                                        if ui.button("Copy cell").clicked() {
-                                                            copy_text = Some(cell.to_owned());
-                                                            ui.close();
-                                                        }
-                                                        if ui.button("Copy row").clicked() {
-                                                            copy_text = Some(format_record(
-                                                                row,
-                                                                table.delimiter,
-                                                            ));
-                                                            ui.close();
-                                                        }
-                                                    });
-                                                }
+                                                });
                                             });
-                                        });
-                                    },
-                                );
-                                let row_rect = row_scope.response.rect;
-                                if row_scope.response.hovered() {
-                                    ui.painter().set(
-                                        row_bg_idx,
-                                        egui::Shape::rect_filled(
-                                            row_rect,
-                                            CornerRadius::ZERO,
-                                            p.tint(p.text, if p.dark { 10 } else { 7 }),
-                                        ),
+                                        },
                                     );
-                                }
-                            }
-                            if last_row < total_rows {
-                                ui.allocate_exact_size(
-                                    Vec2::new(content_w, (total_rows - last_row) as f32 * ROW_STEP),
-                                    Sense::hover(),
-                                );
-                            }
+                                    let row_rect = row_scope.response.rect;
+                                    if row_scope.response.hovered() {
+                                        ui.painter().set(
+                                            row_bg_idx,
+                                            egui::Shape::rect_filled(
+                                                row_rect,
+                                                CornerRadius::ZERO,
+                                                p.subtle_hover_bg(),
+                                            ),
+                                        );
+                                    }
+                                },
+                            );
                         });
                     });
                 });
@@ -338,6 +341,7 @@ impl ResponseView {
         if clear_filter_clicked {
             self.body_filter_query.clear();
             self.focus_filter = true;
+            self.mark_body_filter_dirty();
         }
     }
 }
@@ -349,6 +353,10 @@ mod tests {
 
     fn parse(text: &str) -> CsvTable {
         parse_table(text, Some(CsvDelimiter::Comma)).expect("table")
+    }
+
+    fn column_widths(table: &CsvTable, char_w: f32) -> Vec<f32> {
+        column_widths_from_chars(&column_max_chars(table), char_w)
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use super::Palette;
-use eframe::egui::{self, Color32, CornerRadius, Margin, Sense, Shadow, Stroke, Vec2};
+use eframe::egui::{self, Color32, CornerRadius, Margin, Sense, Stroke, Vec2};
 
 fn solid(fill: Color32) -> egui::Frame {
     egui::Frame::new().fill(fill)
@@ -196,12 +196,7 @@ pub fn modal_frame(p: &Palette) -> egui::Frame {
         .corner_radius(12)
         .inner_margin(Margin::same(18))
         .stroke(Stroke::new(1.0, p.border))
-        .shadow(Shadow {
-            offset: [0, 12],
-            blur: 40,
-            spread: 0,
-            color: Color32::from_black_alpha(if p.dark { 190 } else { 90 }),
-        })
+        .shadow(p.modal_shadow())
 }
 
 /// Consistent modal title typography used across all Posterman modal dialogs.
@@ -264,12 +259,7 @@ pub fn dropdown_frame(p: &Palette) -> egui::Frame {
         .corner_radius(10)
         .inner_margin(Margin::same(6))
         .stroke(Stroke::new(1.0, p.border))
-        .shadow(Shadow {
-            offset: [0, 8],
-            blur: 24,
-            spread: 0,
-            color: Color32::from_black_alpha(if p.dark { 150 } else { 70 }),
-        })
+        .shadow(p.popup_shadow())
 }
 
 /// Paint a full-width rounded sidebar row background with hover state and an optional
@@ -314,9 +304,9 @@ pub fn paint_sidebar_row_bg_at(
 
 fn sidebar_row_bg_color(active: bool, hovered: bool, p: &Palette) -> Color32 {
     if active {
-        p.tint(p.accent, if p.dark { 34 } else { 22 })
+        p.active_tint(p.accent)
     } else if hovered {
-        p.tint(p.text, if p.dark { 14 } else { 10 })
+        p.hover_bg()
     } else {
         Color32::TRANSPARENT
     }

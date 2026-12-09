@@ -6,6 +6,7 @@ mod raw;
 mod scripts;
 mod sse_view;
 mod table_view;
+mod virtual_list;
 
 use crate::{
     icons,
@@ -23,7 +24,7 @@ use posterman_core::{
     sse::SseStream,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     ops::{Deref, DerefMut, Range},
     sync::{
         Arc,
@@ -31,6 +32,7 @@ use std::{
     },
     time::Duration,
 };
+use virtual_list::WrappedHeightCache;
 
 const COPY_FEEDBACK_SECS: f64 = 1.5;
 
@@ -71,13 +73,6 @@ pub enum BodyRenderer {
     Plain,
 }
 
-pub(super) struct WrappedHeightCache {
-    pub width_px: u32,
-    pub font_bits: u32,
-    pub exact: bool,
-    pub prefix_y: Vec<f32>,
-}
-
 pub struct ResponseView {
     /// Instance-scoped ID salt so multiple response panels (e.g. response history/diff)
     /// never collide on scroll areas or filter inputs.
@@ -100,14 +95,20 @@ pub struct ResponseView {
     pub(super) code_text: Option<Arc<str>>,
     /// CSV/TSV table.
     pub(super) table: Option<Arc<CsvTable>>,
+    /// Precomputed max visible char count per table column.
+    pub(super) table_col_max_chars: Vec<usize>,
+    /// Precomputed column header labels.
+    pub(super) table_labels: Vec<String>,
+    /// Filtered row indices into `table.rows`.
+    pub(super) table_visible_rows: Vec<usize>,
+    pub(super) table_rows_dirty: bool,
     /// Parsed Server-Sent Events.
     pub(super) events: Option<Arc<SseStream>>,
+    /// Filtered event indices into `events.events`.
+    pub(super) events_visible: Vec<usize>,
+    pub(super) events_rows_dirty: bool,
     /// Measured heights of the visible event blocks.
     pub(super) events_heights: Option<WrappedHeightCache>,
-    /// Filter query the cached event heights were measured for.
-    pub(super) events_heights_query: String,
-    /// Word-wrap setting the cached event heights were measured for.
-    pub(super) events_heights_wrap: bool,
     /// Widest measured event content width, used for horizontal scrolling when unwrapped.
     pub(super) events_content_width: f32,
     /// Decoded image preview for the current response.
@@ -117,6 +118,10 @@ pub struct ResponseView {
     /// Line ranges of the prepared code document.
     pub(super) code_lines: Vec<Range<usize>>,
     pub(super) code_max_line_chars: usize,
+    /// Precomputed markup fold map (`open_line -> close_line`).
+    pub(super) code_folds: HashMap<usize, usize>,
+    /// Precomputed collapse-all target lines for the current markup document.
+    pub(super) code_collapse_targets: Vec<usize>,
     /// Visible rows after folding.
     pub(super) code_rows: Vec<code_view::CodeRow>,
     pub(super) code_rows_dirty: bool,
@@ -152,15 +157,21 @@ impl Default for ResponseView {
             markup: None,
             code_text: None,
             table: None,
+            table_col_max_chars: Vec::new(),
+            table_labels: Vec::new(),
+            table_visible_rows: Vec::new(),
+            table_rows_dirty: false,
             events: None,
+            events_visible: Vec::new(),
+            events_rows_dirty: false,
             events_heights: None,
-            events_heights_query: String::new(),
-            events_heights_wrap: false,
             events_content_width: 0.0,
             image: None,
             image_fit: true,
             code_lines: Vec::new(),
             code_max_line_chars: 0,
+            code_folds: HashMap::new(),
+            code_collapse_targets: Vec::new(),
             code_rows: Vec::new(),
             code_rows_dirty: false,
             code_collapsed: HashSet::new(),
@@ -251,13 +262,19 @@ impl ResponseView {
         self.markup = None;
         self.code_text = None;
         self.table = None;
+        self.table_col_max_chars.clear();
+        self.table_labels.clear();
+        self.table_visible_rows.clear();
+        self.table_rows_dirty = false;
         self.events = None;
+        self.events_visible.clear();
+        self.events_rows_dirty = false;
         self.events_heights = None;
-        self.events_heights_query.clear();
-        self.events_heights_wrap = false;
         self.events_content_width = 0.0;
         self.image = None;
         self.code_lines.clear();
+        self.code_folds.clear();
+        self.code_collapse_targets.clear();
         self.code_rows.clear();
         self.code_max_line_chars = 0;
         self.code_rows_dirty = false;
@@ -270,6 +287,13 @@ impl ResponseView {
         self.headers_filter_query.clear();
         self.focus_filter = false;
         self.copied_until = None;
+    }
+
+    pub(super) fn mark_body_filter_dirty(&mut self) {
+        self.rows_dirty = true;
+        self.code_rows_dirty = true;
+        self.table_rows_dirty = true;
+        self.events_rows_dirty = true;
     }
 
     /// Rebuild the derived caches (raw line index, JSON tree, prepared artifacts, row dirty
@@ -289,18 +313,29 @@ impl ResponseView {
         });
         self.markup = None;
         self.code_text = None;
+        self.code_folds.clear();
+        self.code_collapse_targets.clear();
         self.table = None;
+        self.table_col_max_chars.clear();
+        self.table_labels.clear();
         self.events = None;
         if let Some(prepared) = response.and_then(|resp| resp.prepared.as_ref()) {
             match prepared {
                 PreparedBody::Markup(document) => {
                     self.markup = Some(document.clone());
                     self.code_text = Some(Arc::from(document.text.as_str()));
+                    let (folds, targets) = code_view::precompute_folds(document);
+                    self.code_folds = folds;
+                    self.code_collapse_targets = targets;
                 }
                 PreparedBody::Yaml { tree, .. } => {
                     self.json_tree = self.json_tree.take().or_else(|| tree.clone());
                 }
-                PreparedBody::Table(table) => self.table = Some(table.clone()),
+                PreparedBody::Table(table) => {
+                    self.table_col_max_chars = table_view::column_max_chars(table);
+                    self.table_labels = table_view::column_labels(table);
+                    self.table = Some(table.clone());
+                }
                 PreparedBody::Events(events) => self.events = Some(events.clone()),
             }
         }
@@ -318,6 +353,8 @@ impl ResponseView {
         }
         self.code_rows_dirty = self.code_text.is_some();
         self.rows_dirty = self.json_tree.is_some();
+        self.table_rows_dirty = self.table.is_some();
+        self.events_rows_dirty = self.events.is_some();
     }
 
     pub fn begin(&mut self, origin: String) {
@@ -342,6 +379,7 @@ impl ResponseView {
     /// Move the panel state out so it can be cached for the request it belongs to.
     /// The panel is left empty; call [`ResponseView::load_state`] right after.
     pub fn take_state(&mut self) -> ResponseState {
+        self.reset_derived_view();
         std::mem::take(&mut self.state)
     }
 
@@ -370,8 +408,7 @@ impl ResponseView {
                     self.body_filter_open = false;
                     if !self.body_filter_query.is_empty() {
                         self.body_filter_query.clear();
-                        self.rows_dirty = true;
-                        self.code_rows_dirty = true;
+                        self.mark_body_filter_dirty();
                     }
                     self.focus_filter = false;
                 } else {
@@ -600,26 +637,14 @@ impl ResponseView {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    let copy_icon = if copied_recently {
-                                        icons::CHECK
-                                    } else {
-                                        icons::COPY
-                                    };
-                                    if theme::icon_button(
+                                    if copy_icon_button(
                                         ui,
-                                        copy_icon,
                                         "Copy error",
+                                        "Copy error message",
                                         copied_recently,
                                         true,
                                         p,
-                                    )
-                                    .on_hover_text(if copied_recently {
-                                        "Copied!"
-                                    } else {
-                                        "Copy error message"
-                                    })
-                                    .clicked()
-                                    {
+                                    ) {
                                         copy_err = true;
                                     }
                                 },
@@ -722,19 +747,14 @@ impl ResponseView {
                         {
                             dismiss = true;
                         }
-                        let copy_icon = if copied_recently {
-                            icons::CHECK
-                        } else {
-                            icons::COPY
-                        };
-                        if theme::icon_button(ui, copy_icon, "Copy error", copied_recently, true, p)
-                            .on_hover_text(if copied_recently {
-                                "Copied!"
-                            } else {
-                                "Copy error message"
-                            })
-                            .clicked()
-                        {
+                        if copy_icon_button(
+                            ui,
+                            "Copy error",
+                            "Copy error message",
+                            copied_recently,
+                            true,
+                            p,
+                        ) {
                             copy_err = true;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -818,7 +838,7 @@ impl ResponseView {
                             ui,
                             format!("{} {}", response.status, response.reason),
                             color,
-                            p.tint(color, if p.dark { 44 } else { 30 }),
+                            p.pill_bg(color),
                         );
                         let elapsed_ms = response.elapsed.as_secs_f64() * 1000.0;
                         let size_text = theme::format_bytes(response.body.len());
@@ -839,7 +859,7 @@ impl ResponseView {
                                 ui,
                                 format!("Cached as @{request_id}"),
                                 p.accent,
-                                p.tint(p.accent, if p.dark { 40 } else { 26 }),
+                                p.pill_bg(p.accent),
                             );
                         }
                     }
@@ -929,71 +949,43 @@ impl ResponseView {
                     } else {
                         "Error".into()
                     };
-                    theme::pill(
-                        ui,
-                        badge,
-                        p.danger,
-                        p.tint(p.danger, if p.dark { 44 } else { 30 }),
-                    );
+                    theme::pill(ui, badge, p.danger, p.pill_bg(p.danger));
                 } else if passed > 0 {
                     theme::pill(
                         ui,
                         format!("{passed} passed"),
                         p.success,
-                        p.tint(p.success, if p.dark { 40 } else { 26 }),
+                        p.pill_bg(p.success),
                     );
                 }
             }
 
             if self.state.tab == ResponseTab::Headers && header_count > 0 {
-                theme::pill(
-                    ui,
-                    header_count.to_string(),
-                    p.weak,
-                    p.tint(p.text, if p.dark { 20 } else { 12 }),
-                );
+                theme::pill(ui, header_count.to_string(), p.weak, p.subtle_pill_bg());
             }
 
             if self.state.tab == ResponseTab::Body && self.state.response.is_some() {
                 let label = self.state.format.label();
                 let tooltip = format!("Detected response format: {label}");
-                theme::pill(
-                    ui,
-                    label,
-                    p.weak,
-                    p.tint(p.text, if p.dark { 20 } else { 12 }),
-                )
-                .on_hover_text(tooltip);
+                theme::pill(ui, label, p.weak, p.subtle_pill_bg()).on_hover_text(tooltip);
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
 
-                let copy_icon = if copied_recently {
-                    icons::CHECK
-                } else {
-                    icons::COPY
+                let copy_tip = match self.state.tab {
+                    ResponseTab::Body => "Copy response body",
+                    ResponseTab::Headers => "Copy response headers",
+                    ResponseTab::Scripts => "Copy script report",
                 };
-                let copy_tip = if copied_recently {
-                    "Copied!"
-                } else {
-                    match self.state.tab {
-                        ResponseTab::Body => "Copy response body",
-                        ResponseTab::Headers => "Copy response headers",
-                        ResponseTab::Scripts => "Copy script report",
-                    }
-                };
-                if theme::icon_button(
+                if copy_icon_button(
                     ui,
-                    copy_icon,
                     "Copy",
+                    copy_tip,
                     copied_recently,
                     self.state.can_copy(),
                     p,
-                )
-                .on_hover_text(copy_tip)
-                .clicked()
-                {
+                ) {
                     copy_text = self.state.copy_text();
                 }
 
@@ -1068,7 +1060,7 @@ impl ResponseView {
                         .clicked()
                         {
                             if showing_code {
-                                for open in self.code_collapse_targets() {
+                                for &open in &self.code_collapse_targets {
                                     self.code_collapsed.insert(open);
                                 }
                                 self.code_rows_dirty = true;
@@ -1168,32 +1160,14 @@ impl ResponseView {
                     self.ensure_code_rows();
                     self.code_rows.len()
                 }
-                FilterTarget::Table => self
-                    .table
-                    .as_ref()
-                    .map(|table| {
-                        table
-                            .rows
-                            .iter()
-                            .filter(|row| {
-                                row.iter().any(|cell| {
-                                    contains_ascii_case_insensitive(cell, &trimmed_query)
-                                })
-                            })
-                            .count()
-                    })
-                    .unwrap_or(0),
-                FilterTarget::Events => self
-                    .events
-                    .as_ref()
-                    .map(|stream| {
-                        stream
-                            .events
-                            .iter()
-                            .filter(|event| event_matches(event, &trimmed_query))
-                            .count()
-                    })
-                    .unwrap_or(0),
+                FilterTarget::Table => {
+                    self.ensure_table_rows();
+                    self.table_visible_rows.len()
+                }
+                FilterTarget::Events => {
+                    self.ensure_events_rows();
+                    self.events_visible.len()
+                }
                 FilterTarget::Headers => self.state.response.as_ref().map_or(0, |response| {
                     response
                         .headers
@@ -1241,28 +1215,49 @@ impl ResponseView {
         };
         let res = theme::inline_filter_bar(
             ui,
-            input_id,
             query,
-            hint,
-            badge_tuple,
-            "Close filter",
-            request_focus,
+            theme::FilterBarConfig {
+                id: input_id,
+                hint,
+                badge: badge_tuple,
+                clear_label: "Close filter",
+                request_focus,
+                dismissible: true,
+                width: None,
+            },
             p,
         );
         if res.changed && body {
-            self.rows_dirty = true;
-            self.code_rows_dirty = true;
+            self.mark_body_filter_dirty();
         }
         if res.dismissed {
             if body {
                 self.body_filter_open = false;
-                self.rows_dirty = true;
-                self.code_rows_dirty = true;
+                self.mark_body_filter_dirty();
             } else {
                 self.headers_filter_open = false;
             }
         }
     }
+}
+
+fn copy_icon_button(
+    ui: &mut egui::Ui,
+    accessible_label: &str,
+    tooltip: &str,
+    copied_recently: bool,
+    enabled: bool,
+    p: &Palette,
+) -> bool {
+    let icon = if copied_recently {
+        icons::CHECK
+    } else {
+        icons::COPY
+    };
+    let tip = if copied_recently { "Copied!" } else { tooltip };
+    theme::icon_button(ui, icon, accessible_label, copied_recently, enabled, p)
+        .on_hover_text(tip)
+        .clicked()
 }
 
 /// Which response view the inline filter bar currently targets.

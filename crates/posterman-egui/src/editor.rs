@@ -129,19 +129,17 @@ impl HighlightCache {
         self.spans.get(idx)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn layout_cached(
-        &mut self,
-        ui: &egui::Ui,
-        content: &str,
-        font: &FontId,
-        dark: bool,
-        syntax: SliceSyntax,
-        known: Option<&BTreeSet<String>>,
-        known_rev: Option<u64>,
-        responses: Option<ResponseHighlightContext<'_>>,
-        responses_rev: Option<u64>,
-    ) -> Arc<egui::Galley> {
+    fn layout_cached(&mut self, ui: &egui::Ui, req: LayoutRequest<'_>) -> Arc<egui::Galley> {
+        let LayoutRequest {
+            content,
+            font,
+            dark,
+            syntax,
+            known,
+            known_rev,
+            responses,
+            responses_rev,
+        } = req;
         let ppp_bits = ui.ctx().pixels_per_point().to_bits();
         let trust_known = known.is_some();
         let known_changed = match (known_rev, self.known_rev) {
@@ -274,27 +272,44 @@ pub fn known_variables(
     Some(known)
 }
 
+struct LayoutRequest<'a> {
+    content: &'a str,
+    font: &'a FontId,
+    dark: bool,
+    syntax: SliceSyntax,
+    known: Option<&'a BTreeSet<String>>,
+    known_rev: Option<u64>,
+    responses: Option<ResponseHighlightContext<'a>>,
+    responses_rev: Option<u64>,
+}
+
+/// Variable and cached-response snapshots used for syntax highlighting in [`show`].
+#[derive(Default)]
+pub struct EditorHighlightContext<'a> {
+    pub known: Option<&'a BTreeSet<String>>,
+    pub known_rev: Option<u64>,
+    pub cached_responses: Option<&'a BTreeSet<(PathBuf, String)>>,
+    pub responses_rev: Option<u64>,
+}
 /// One unwrapped row per logical line. The gutter uses the TextEdit's actual
 /// galley positions, so edits, empty lines, and scrolling cannot desynchronise it.
 ///
-/// `known` is the pre-merged disk, process, and file variable snapshot (`None` means
+/// `highlight.known` is the pre-merged disk, process, and file variable snapshot (`None` means
 /// the environment snapshot failed to load, so unknown names are not painted red).
-#[allow(clippy::too_many_arguments)]
 pub fn show(
     ui: &mut egui::Ui,
     buffer: &mut EditorBuffer,
     cache: &mut HighlightCache,
     id: egui::Id,
-    known: Option<&BTreeSet<String>>,
-    known_rev: Option<u64>,
-    cached_responses: Option<&BTreeSet<(PathBuf, String)>>,
-    responses_rev: Option<u64>,
+    highlight: EditorHighlightContext<'_>,
 ) -> egui::text_edit::TextEditOutput {
     let kind = buffer.syntax_kind();
-    let responses = cached_responses.map(|cached_responses| ResponseHighlightContext {
-        current_file: &buffer.path,
-        cached_responses,
-    });
+    let responses = highlight
+        .cached_responses
+        .map(|cached_responses| ResponseHighlightContext {
+            current_file: &buffer.path,
+            cached_responses,
+        });
     let output = show_slice(
         ui,
         &mut buffer.text,
@@ -302,10 +317,10 @@ pub fn show(
         SliceConfig {
             syntax: SliceSyntax::File(kind),
             id,
-            known,
-            known_rev,
+            known: highlight.known,
+            known_rev: highlight.known_rev,
             responses,
-            responses_rev,
+            responses_rev: highlight.responses_rev,
             first_line_number: 1,
             desired_rows: 30,
             min_gutter_digits: 1,
@@ -334,14 +349,16 @@ pub fn show_slice<T: egui::TextBuffer>(
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _width: f32| {
         cache.layout_cached(
             ui,
-            buf.as_str(),
-            &font,
-            dark,
-            syntax,
-            config.known,
-            config.known_rev,
-            config.responses,
-            config.responses_rev,
+            LayoutRequest {
+                content: buf.as_str(),
+                font: &font,
+                dark,
+                syntax,
+                known: config.known,
+                known_rev: config.known_rev,
+                responses: config.responses,
+                responses_rev: config.responses_rev,
+            },
         )
     };
 
@@ -380,7 +397,7 @@ pub fn show_slice<T: egui::TextBuffer>(
             .galley
             .rows
             .partition_point(|row| galley_y + row.rect().bottom() < clip_y.min);
-        let gutter_color = ui.visuals().weak_text_color().gamma_multiply(0.5);
+        let gutter_color = crate::theme::Palette::of(ui.ctx()).gutter_line_number();
         for (index, row) in output.galley.rows.iter().enumerate().skip(first_visible) {
             let y = galley_y + row.rect().center().y;
             if y > clip_y.max {
@@ -427,14 +444,16 @@ pub fn show_variable_singleline<T: egui::TextBuffer>(
     let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _width: f32| {
         cache.layout_cached(
             ui,
-            buf.as_str(),
-            &font,
-            dark,
-            syntax,
-            config.known,
-            config.known_rev,
-            config.responses,
-            config.responses_rev,
+            LayoutRequest {
+                content: buf.as_str(),
+                font: &font,
+                dark,
+                syntax,
+                known: config.known,
+                known_rev: config.known_rev,
+                responses: config.responses,
+                responses_rev: config.responses_rev,
+            },
         )
     };
     let mut edit = egui::TextEdit::singleline(text)
@@ -479,10 +498,7 @@ mod tests {
                         &mut buffer,
                         &mut cache,
                         egui::Id::new("test"),
-                        None,
-                        None,
-                        None,
-                        None,
+                        EditorHighlightContext::default(),
                     );
                     assert_eq!(output.galley.rows.len(), 4);
                 });

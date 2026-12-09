@@ -158,26 +158,21 @@ impl JsonTree {
     /// Build a foldable node arena from an already-parsed owned [`serde_json::Value`],
     /// moving keys and strings directly without re-parsing or cloning.
     pub fn from_value(value: Value) -> Self {
-        let mut nodes = Vec::new();
-        let mut foldable_ids = Vec::new();
-        let mut next_line = 1usize;
-        build_node(
-            value,
-            None,
-            None,
-            None,
-            0,
-            false,
-            &mut nodes,
-            &mut foldable_ids,
-            &mut next_line,
-        );
-        let total_lines = next_line.saturating_sub(1).max(1);
-        let has_nested_foldables = foldable_ids.iter().any(|&id| nodes[id].depth > 0);
+        let mut builder = TreeBuilder {
+            nodes: Vec::new(),
+            foldable_ids: Vec::new(),
+            next_line: 1,
+        };
+        builder.build_node(value, NodeSlot::root());
+        let total_lines = builder.next_line.saturating_sub(1).max(1);
+        let has_nested_foldables = builder
+            .foldable_ids
+            .iter()
+            .any(|&id| builder.nodes[id].depth > 0);
         Self {
-            nodes,
+            nodes: builder.nodes,
             total_lines,
-            foldable_ids,
+            foldable_ids: builder.foldable_ids,
             has_nested_foldables,
         }
     }
@@ -648,170 +643,133 @@ fn is_plain_json_ascii(s: &str) -> bool {
         .all(|b| (0x20..0x7f).contains(&b) && b != b'"' && b != b'\\')
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_node(
-    value: Value,
+struct NodeSlot {
     parent: Option<usize>,
     key: Option<String>,
     index_in_parent: Option<usize>,
     depth: usize,
     has_trailing_comma: bool,
-    nodes: &mut Vec<JsonNode>,
-    foldable_ids: &mut Vec<usize>,
-    next_line: &mut usize,
-) -> usize {
-    let id = nodes.len();
-    let open_line = *next_line;
-    *next_line += 1;
+}
 
-    match value {
-        Value::Object(map) => {
-            nodes.push(JsonNode {
-                id,
-                parent,
-                key,
-                index_in_parent,
-                depth,
-                has_trailing_comma,
-                open_line,
-                close_line: open_line,
-                kind: JsonNodeKind::Object {
-                    children: Vec::new(),
-                },
-                quoted_key_cache: OnceLock::new(),
-                scalar_display_cache: OnceLock::new(),
-            });
-            if !map.is_empty() {
-                foldable_ids.push(id);
-                let len = map.len();
-                let mut child_ids = Vec::with_capacity(len);
-                for (idx, (child_key, child_val)) in map.into_iter().enumerate() {
-                    let child_id = build_node(
-                        child_val,
-                        Some(id),
-                        Some(child_key),
-                        None,
-                        depth + 1,
-                        idx + 1 < len,
-                        nodes,
-                        foldable_ids,
-                        next_line,
-                    );
-                    child_ids.push(child_id);
-                }
-                let close_line = *next_line;
-                *next_line += 1;
-                nodes[id].close_line = close_line;
-                nodes[id].kind = JsonNodeKind::Object {
-                    children: child_ids,
-                };
-            }
-        }
-        Value::Array(items) => {
-            nodes.push(JsonNode {
-                id,
-                parent,
-                key,
-                index_in_parent,
-                depth,
-                has_trailing_comma,
-                open_line,
-                close_line: open_line,
-                kind: JsonNodeKind::Array {
-                    children: Vec::new(),
-                },
-                quoted_key_cache: OnceLock::new(),
-                scalar_display_cache: OnceLock::new(),
-            });
-            if !items.is_empty() {
-                foldable_ids.push(id);
-                let len = items.len();
-                let mut child_ids = Vec::with_capacity(len);
-                for (idx, child_val) in items.into_iter().enumerate() {
-                    let child_id = build_node(
-                        child_val,
-                        Some(id),
-                        None,
-                        Some(idx),
-                        depth + 1,
-                        idx + 1 < len,
-                        nodes,
-                        foldable_ids,
-                        next_line,
-                    );
-                    child_ids.push(child_id);
-                }
-                let close_line = *next_line;
-                *next_line += 1;
-                nodes[id].close_line = close_line;
-                nodes[id].kind = JsonNodeKind::Array {
-                    children: child_ids,
-                };
-            }
-        }
-        Value::String(s) => {
-            nodes.push(JsonNode {
-                id,
-                parent,
-                key,
-                index_in_parent,
-                depth,
-                has_trailing_comma,
-                open_line,
-                close_line: open_line,
-                kind: JsonNodeKind::String(s),
-                quoted_key_cache: OnceLock::new(),
-                scalar_display_cache: OnceLock::new(),
-            });
-        }
-        Value::Number(n) => {
-            nodes.push(JsonNode {
-                id,
-                parent,
-                key,
-                index_in_parent,
-                depth,
-                has_trailing_comma,
-                open_line,
-                close_line: open_line,
-                kind: JsonNodeKind::Number(n.to_string()),
-                quoted_key_cache: OnceLock::new(),
-                scalar_display_cache: OnceLock::new(),
-            });
-        }
-        Value::Bool(b) => {
-            nodes.push(JsonNode {
-                id,
-                parent,
-                key,
-                index_in_parent,
-                depth,
-                has_trailing_comma,
-                open_line,
-                close_line: open_line,
-                kind: JsonNodeKind::Bool(b),
-                quoted_key_cache: OnceLock::new(),
-                scalar_display_cache: OnceLock::new(),
-            });
-        }
-        Value::Null => {
-            nodes.push(JsonNode {
-                id,
-                parent,
-                key,
-                index_in_parent,
-                depth,
-                has_trailing_comma,
-                open_line,
-                close_line: open_line,
-                kind: JsonNodeKind::Null,
-                quoted_key_cache: OnceLock::new(),
-                scalar_display_cache: OnceLock::new(),
-            });
+impl NodeSlot {
+    fn root() -> Self {
+        Self {
+            parent: None,
+            key: None,
+            index_in_parent: None,
+            depth: 0,
+            has_trailing_comma: false,
         }
     }
+}
 
-    id
+struct TreeBuilder {
+    nodes: Vec<JsonNode>,
+    foldable_ids: Vec<usize>,
+    next_line: usize,
+}
+
+impl TreeBuilder {
+    fn push_node(&mut self, slot: NodeSlot, open_line: usize, kind: JsonNodeKind) -> usize {
+        let id = self.nodes.len();
+        self.nodes.push(JsonNode {
+            id,
+            parent: slot.parent,
+            key: slot.key,
+            index_in_parent: slot.index_in_parent,
+            depth: slot.depth,
+            has_trailing_comma: slot.has_trailing_comma,
+            open_line,
+            close_line: open_line,
+            kind,
+            quoted_key_cache: OnceLock::new(),
+            scalar_display_cache: OnceLock::new(),
+        });
+        id
+    }
+
+    fn build_node(&mut self, value: Value, slot: NodeSlot) -> usize {
+        let open_line = self.next_line;
+        self.next_line += 1;
+        let depth = slot.depth;
+
+        match value {
+            Value::Object(map) => {
+                let id = self.push_node(
+                    slot,
+                    open_line,
+                    JsonNodeKind::Object {
+                        children: Vec::new(),
+                    },
+                );
+                if !map.is_empty() {
+                    self.foldable_ids.push(id);
+                    let len = map.len();
+                    let mut child_ids = Vec::with_capacity(len);
+                    for (idx, (child_key, child_val)) in map.into_iter().enumerate() {
+                        let child_id = self.build_node(
+                            child_val,
+                            NodeSlot {
+                                parent: Some(id),
+                                key: Some(child_key),
+                                index_in_parent: None,
+                                depth: depth + 1,
+                                has_trailing_comma: idx + 1 < len,
+                            },
+                        );
+                        child_ids.push(child_id);
+                    }
+                    let close_line = self.next_line;
+                    self.next_line += 1;
+                    self.nodes[id].close_line = close_line;
+                    self.nodes[id].kind = JsonNodeKind::Object {
+                        children: child_ids,
+                    };
+                }
+                id
+            }
+            Value::Array(items) => {
+                let id = self.push_node(
+                    slot,
+                    open_line,
+                    JsonNodeKind::Array {
+                        children: Vec::new(),
+                    },
+                );
+                if !items.is_empty() {
+                    self.foldable_ids.push(id);
+                    let len = items.len();
+                    let mut child_ids = Vec::with_capacity(len);
+                    for (idx, child_val) in items.into_iter().enumerate() {
+                        let child_id = self.build_node(
+                            child_val,
+                            NodeSlot {
+                                parent: Some(id),
+                                key: None,
+                                index_in_parent: Some(idx),
+                                depth: depth + 1,
+                                has_trailing_comma: idx + 1 < len,
+                            },
+                        );
+                        child_ids.push(child_id);
+                    }
+                    let close_line = self.next_line;
+                    self.next_line += 1;
+                    self.nodes[id].close_line = close_line;
+                    self.nodes[id].kind = JsonNodeKind::Array {
+                        children: child_ids,
+                    };
+                }
+                id
+            }
+            Value::String(s) => self.push_node(slot, open_line, JsonNodeKind::String(s)),
+            Value::Number(n) => {
+                self.push_node(slot, open_line, JsonNodeKind::Number(n.to_string()))
+            }
+            Value::Bool(b) => self.push_node(slot, open_line, JsonNodeKind::Bool(b)),
+            Value::Null => self.push_node(slot, open_line, JsonNodeKind::Null),
+        }
+    }
 }
 
 fn is_bare_json_path_key(key: &str) -> bool {

@@ -89,7 +89,6 @@ pub struct Palette {
     /// Text edit (editor, fields) background.
     pub text_edit: Color32,
     /// Syntax-highlighting colors for this mode.
-    #[allow(dead_code)]
     pub syntax: SyntaxPalette,
 }
 
@@ -152,6 +151,94 @@ impl Palette {
         let [red, green, blue, _] = color.to_array();
         Color32::from_rgba_unmultiplied(red, green, blue, alpha)
     }
+
+    /// Mode-adaptive translucent tint of `color`.
+    pub fn adaptive_tint(&self, color: Color32, dark_alpha: u8, light_alpha: u8) -> Color32 {
+        self.tint(color, if self.dark { dark_alpha } else { light_alpha })
+    }
+
+    /// Soft semantic pill background tinted from `color`.
+    pub fn pill_bg(&self, color: Color32) -> Color32 {
+        self.adaptive_tint(color, 40, 26)
+    }
+
+    /// Neutral muted pill background (counts, format labels, subtle badges).
+    pub fn subtle_pill_bg(&self) -> Color32 {
+        self.adaptive_tint(self.text, 20, 12)
+    }
+
+    /// Standard row/item hover fill.
+    pub fn hover_bg(&self) -> Color32 {
+        self.adaptive_tint(self.text, 14, 10)
+    }
+
+    /// Subtle row hover fill (cards, tables, headers).
+    pub fn subtle_hover_bg(&self) -> Color32 {
+        self.adaptive_tint(self.text, 10, 7)
+    }
+
+    /// Prominent surface hover fill (icon buttons, chevrons, compact controls).
+    pub fn surface_hover(&self) -> Color32 {
+        self.adaptive_tint(self.text, 22, 14)
+    }
+
+    /// Soft tinted fill for active/selected interactive controls.
+    pub fn active_tint(&self, color: Color32) -> Color32 {
+        self.adaptive_tint(color, 34, 22)
+    }
+
+    /// Stronger tinted fill for hovered accent controls.
+    pub fn hover_tint(&self, color: Color32) -> Color32 {
+        self.adaptive_tint(color, 62, 44)
+    }
+
+    /// Muted gutter line-number color shared by editors and response viewers.
+    pub fn gutter_line_number(&self) -> Color32 {
+        self.adaptive_tint(self.weak, 140, 165)
+    }
+
+    /// Checkerboard tile colors (`(light_tile, dark_tile)`) for transparent image previews.
+    pub fn checkerboard(&self) -> (Color32, Color32) {
+        if self.dark {
+            (rgb(0x3a3e4a), rgb(0x282b35))
+        } else {
+            (rgb(0xe8ebf2), rgb(0xd0d5e0))
+        }
+    }
+
+    /// Overlay tint when pressing an accent-filled primary button.
+    pub fn accent_press_overlay(&self) -> Color32 {
+        Color32::from_black_alpha(32)
+    }
+
+    /// Overlay tint when hovering an accent-filled primary button.
+    pub fn accent_hover_overlay(&self) -> Color32 {
+        if self.dark {
+            Color32::from_white_alpha(26)
+        } else {
+            Color32::from_black_alpha(18)
+        }
+    }
+
+    /// Shared elevation shadow for modal dialogs.
+    pub fn modal_shadow(&self) -> Shadow {
+        Shadow {
+            offset: [0, 12],
+            blur: 40,
+            spread: 0,
+            color: Color32::from_black_alpha(if self.dark { 190 } else { 90 }),
+        }
+    }
+
+    /// Shared elevation shadow for floating dropdowns and popovers.
+    pub fn popup_shadow(&self) -> Shadow {
+        Shadow {
+            offset: [0, 8],
+            blur: 24,
+            spread: 0,
+            color: Color32::from_black_alpha(if self.dark { 150 } else { 70 }),
+        }
+    }
 }
 
 /// Install the Posterman style for one mode. Re-run when toggling themes.
@@ -203,18 +290,8 @@ fn visuals(p: &Palette) -> Visuals {
     v.window_stroke = Stroke::new(1.0, p.border);
     v.window_corner_radius = CornerRadius::same(12);
     v.menu_corner_radius = CornerRadius::same(10);
-    v.window_shadow = Shadow {
-        offset: [0, 12],
-        blur: 40,
-        spread: 0,
-        color: Color32::from_black_alpha(if p.dark { 190 } else { 90 }),
-    };
-    v.popup_shadow = Shadow {
-        offset: [0, 8],
-        blur: 24,
-        spread: 0,
-        color: Color32::from_black_alpha(if p.dark { 150 } else { 70 }),
-    };
+    v.window_shadow = p.modal_shadow();
+    v.popup_shadow = p.popup_shadow();
     v.interact_cursor = Some(CursorIcon::PointingHand);
     v.disabled_alpha = 0.45;
     v.window_highlight_topmost = false;

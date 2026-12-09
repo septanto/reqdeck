@@ -233,7 +233,7 @@ impl PostermanApp {
                                 ui,
                                 "Modified · saves on switch or close",
                                 p.warning,
-                                p.tint(p.warning, if p.dark { 40 } else { 28 }),
+                                p.pill_bg(p.warning),
                             );
                         }
                     }
@@ -424,25 +424,28 @@ impl PostermanApp {
                 if let Some(buffer) = self.workspace.buffer_mut() {
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
                     let is_active_env = selected_env.as_deref() == Some(buffer.path.as_path());
-                    header_action = show_editor_header(
+                    let header_out = show_editor_header(
                         ui,
-                        root.as_deref(),
+                        EditorHeaderCtx {
+                            root: root.as_deref(),
+                            is_http,
+                            is_active_env,
+                            buffer_dirty,
+                            cursor_index,
+                            cached_doc: cached_doc.as_deref(),
+                            scripts_enabled: self.scripts_enabled,
+                            workspace_trusted,
+                            paired_rerun_label: paired_rerun_label.as_deref(),
+                            any_sending,
+                        },
                         buffer,
-                        is_http,
-                        is_active_env,
-                        buffer_dirty,
-                        cursor_index,
-                        cached_doc.as_deref(),
                         &mut self.cards,
                         &mut self.state,
-                        &mut mode_changed,
-                        &mut pin_renamed,
-                        self.scripts_enabled,
-                        workspace_trusted,
-                        paired_rerun_label.as_deref(),
-                        any_sending,
                         p,
                     );
+                    header_action = header_out.action;
+                    mode_changed = header_out.mode_changed;
+                    pin_renamed = header_out.pin_renamed;
                     if let Some(error) = &env_names_error {
                         ui.colored_label(p.danger, error);
                     }
@@ -526,10 +529,12 @@ impl PostermanApp {
                                     buffer,
                                     &mut self.highlight,
                                     id,
-                                    known_vars.as_deref(),
-                                    Some(known_rev),
-                                    Some(&cached_keys),
-                                    Some(responses_rev),
+                                    editor::EditorHighlightContext {
+                                        known: known_vars.as_deref(),
+                                        known_rev: Some(known_rev),
+                                        cached_responses: Some(&cached_keys),
+                                        responses_rev: Some(responses_rev),
+                                    },
                                 );
                                 if let Some(variables) = variable_inspector.as_deref() {
                                     variable_tooltip::show(
@@ -643,26 +648,49 @@ enum EditorHeaderAction {
     RerunPaired,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show_editor_header(
-    ui: &mut egui::Ui,
-    root: Option<&Path>,
-    buffer: &mut EditorBuffer,
+struct EditorHeaderCtx<'a> {
+    root: Option<&'a Path>,
     is_http: bool,
     is_active_env: bool,
     buffer_dirty: bool,
     cursor_index: usize,
-    cached_doc: Option<&parser::Document>,
-    cards: &mut CardViewState,
-    state: &mut StateStore,
-    mode_changed: &mut bool,
-    pin_renamed: &mut bool,
+    cached_doc: Option<&'a parser::Document>,
     scripts_enabled: bool,
     workspace_trusted: bool,
-    paired_rerun_label: Option<&str>,
+    paired_rerun_label: Option<&'a str>,
     any_sending: bool,
+}
+
+#[derive(Default)]
+struct EditorHeaderOutput {
+    action: Option<EditorHeaderAction>,
+    mode_changed: bool,
+    pin_renamed: bool,
+}
+
+fn show_editor_header(
+    ui: &mut egui::Ui,
+    ctx: EditorHeaderCtx<'_>,
+    buffer: &mut EditorBuffer,
+    cards: &mut CardViewState,
+    state: &mut StateStore,
     p: &Palette,
-) -> Option<EditorHeaderAction> {
+) -> EditorHeaderOutput {
+    let EditorHeaderCtx {
+        root,
+        is_http,
+        is_active_env,
+        buffer_dirty,
+        cursor_index,
+        cached_doc,
+        scripts_enabled,
+        workspace_trusted,
+        paired_rerun_label,
+        any_sending,
+    } = ctx;
+    let mut out = EditorHeaderOutput::default();
+    let mode_changed = &mut out.mode_changed;
+    let pin_renamed = &mut out.pin_renamed;
     let mut header_action = None;
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -786,13 +814,8 @@ fn show_editor_header(
                 ui.add(egui::Label::new(path_job).truncate())
                     .on_hover_text(&full_display);
                 if buffer_dirty {
-                    theme::pill(
-                        ui,
-                        "Modified",
-                        p.warning,
-                        p.tint(p.warning, if p.dark { 40 } else { 28 }),
-                    )
-                    .on_hover_text("Saves when switching files or closing the window");
+                    theme::pill(ui, "Modified", p.warning, p.pill_bg(p.warning))
+                        .on_hover_text("Saves when switching files or closing the window");
                 }
                 // 1-click `.http` <-> `.http.js` sidecar switch pill (cheap lstat only),
                 // or `+ Script` to create a starter sidecar pre-populated with `# @name` ids.
@@ -817,28 +840,18 @@ fn show_editor_header(
                                 format!("Open paired script {pill_name} (not yet trusted)"),
                             )
                         };
-                        if theme::clickable_pill(
-                            ui,
-                            &pill_name,
-                            fg,
-                            p.tint(fg, if p.dark { 40 } else { 26 }),
-                        )
-                        .on_hover_text(tip)
-                        .clicked()
+                        if theme::clickable_pill(ui, &pill_name, fg, p.pill_bg(fg))
+                            .on_hover_text(tip)
+                            .clicked()
                         {
                             header_action = Some(EditorHeaderAction::OpenFile(sidecar));
                         }
-                    } else if theme::clickable_pill(
-                        ui,
-                        "+ Script",
-                        p.weak,
-                        p.tint(p.text, if p.dark { 22 } else { 14 }),
-                    )
-                    .on_hover_text(format!(
-                        "Create paired script {}",
-                        discover::sidecar_path(&buffer.path).display()
-                    ))
-                    .clicked()
+                    } else if theme::clickable_pill(ui, "+ Script", p.weak, p.surface_hover())
+                        .on_hover_text(format!(
+                            "Create paired script {}",
+                            discover::sidecar_path(&buffer.path).display()
+                        ))
+                        .clicked()
                     {
                         header_action =
                             Some(EditorHeaderAction::CreateSidecar(buffer.path.clone()));
@@ -857,14 +870,9 @@ fn show_editor_header(
                         .to_string_lossy()
                         .into_owned();
                     let pill_label = format!("← {http_name}");
-                    if theme::clickable_pill(
-                        ui,
-                        &pill_label,
-                        p.accent,
-                        p.tint(p.accent, if p.dark { 40 } else { 26 }),
-                    )
-                    .on_hover_text(format!("Switch back to {}", http_path.display()))
-                    .clicked()
+                    if theme::clickable_pill(ui, &pill_label, p.accent, p.pill_bg(p.accent))
+                        .on_hover_text(format!("Switch back to {}", http_path.display()))
+                        .clicked()
                     {
                         header_action = Some(EditorHeaderAction::OpenFile(http_path));
                     }
@@ -872,7 +880,8 @@ fn show_editor_header(
             });
         });
     });
-    header_action
+    out.action = header_action;
+    out
 }
 
 fn show_welcome_state(ui: &mut egui::Ui, p: &Palette) {

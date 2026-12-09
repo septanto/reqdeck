@@ -212,15 +212,125 @@ pub fn parse(source: &str) -> Vec<RequestBlock> {
     parse_document(source).blocks
 }
 
+/// Structural classification of a single line in a `.http` file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HttpLineKind {
+    /// `### ...` block separator.
+    Separator,
+    /// Comment (`#` or `//`) inside a block preamble (may be a `# @name` directive).
+    PreambleComment,
+    /// `@name = value` declaration inside a block preamble.
+    PreambleVariable,
+    /// Blank line inside a block preamble.
+    PreambleBlank,
+    /// First non-preamble line of a request block (method + URL or bare URL).
+    RequestLine,
+    /// Comment (`#` or `//`) inside the header/query section.
+    HeaderComment,
+    /// Query continuation (`?...` or `&...`) inside the header section.
+    QueryContinuation,
+    /// Header line inside the header section.
+    Header,
+    /// Blank line separating headers from body.
+    BodySeparator,
+    /// Line inside the request body.
+    Body,
+}
+
+/// One scanned line from a `.http` document with its 1-based line number, exact byte offset
+/// in the original source (accounting for any leading UTF-8 BOM), raw slice (including line
+/// ending), and structural [`HttpLineKind`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HttpLine<'a> {
+    pub line_number: usize,
+    pub offset: usize,
+    pub text: &'a str,
+    pub kind: HttpLineKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScanSection {
+    Preamble,
+    Headers,
+    Body,
+}
+
+/// Shared line-by-line structural scanner for `.http` files, used by `parser`, `env`, and `highlight`.
+pub(crate) struct HttpLineIter<'a> {
+    lines: std::str::SplitInclusive<'a, char>,
+    offset: usize,
+    line_number: usize,
+    section: ScanSection,
+}
+
+impl<'a> Iterator for HttpLineIter<'a> {
+    type Item = HttpLine<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let text = self.lines.next()?;
+        let offset = self.offset;
+        self.offset += text.len();
+        self.line_number += 1;
+        let line_number = self.line_number;
+        let trimmed = text.trim_start();
+
+        let kind = if trimmed.starts_with("###") {
+            self.section = ScanSection::Preamble;
+            HttpLineKind::Separator
+        } else {
+            match self.section {
+                ScanSection::Preamble => {
+                    if trimmed.is_empty() {
+                        HttpLineKind::PreambleBlank
+                    } else if trimmed.starts_with('#') || trimmed.starts_with("//") {
+                        HttpLineKind::PreambleComment
+                    } else if trimmed.starts_with('@') {
+                        HttpLineKind::PreambleVariable
+                    } else {
+                        self.section = ScanSection::Headers;
+                        HttpLineKind::RequestLine
+                    }
+                }
+                ScanSection::Headers => {
+                    if trimmed.is_empty() {
+                        self.section = ScanSection::Body;
+                        HttpLineKind::BodySeparator
+                    } else if trimmed.starts_with('#') || trimmed.starts_with("//") {
+                        HttpLineKind::HeaderComment
+                    } else if trimmed.starts_with(['?', '&']) {
+                        HttpLineKind::QueryContinuation
+                    } else {
+                        HttpLineKind::Header
+                    }
+                }
+                ScanSection::Body => HttpLineKind::Body,
+            }
+        };
+
+        Some(HttpLine {
+            line_number,
+            offset,
+            text,
+            kind,
+        })
+    }
+}
+
+/// Scan the structural sections of a `.http` document line by line, skipping any leading UTF-8 BOM.
+pub(crate) fn scan_http_lines(source: &str) -> HttpLineIter<'_> {
+    let (bom_len, content) = crate::split_utf8_bom(source);
+    HttpLineIter {
+        lines: content.split_inclusive('\n'),
+        offset: bom_len,
+        line_number: 0,
+        section: ScanSection::Preamble,
+    }
+}
+
 /// Parse a `.http` document into an optional leading preamble and independent request blocks,
 /// recording exact byte and line ranges for lossless slice editing.
 pub fn parse_document(source: &str) -> Document {
-    let bom_len = if source.starts_with('\u{feff}') {
-        '\u{feff}'.len_utf8()
-    } else {
-        0
-    };
-    let content = &source[bom_len..];
+    let (bom_len, content) = crate::split_utf8_bom(source);
     let mut lines: Vec<&str> = content.split_inclusive('\n').collect();
     if content.is_empty() || content.ends_with('\n') {
         lines.push("");

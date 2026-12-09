@@ -93,7 +93,110 @@ impl BlockEditDraft {
     }
 }
 
-pub(super) struct StructuredCardParams<'a> {
+pub(super) struct CardMultilineField<'a> {
+    pub editor_id: egui::Id,
+    pub hscroll_id: egui::Id,
+    pub syntax: SliceSyntax,
+    pub initial: &'a str,
+    pub first_line_number: usize,
+    pub min_rows: usize,
+    pub hint_text: Option<&'a str>,
+    pub buffer_path: &'a Path,
+    pub known: Option<&'a BTreeSet<String>>,
+    pub known_rev: u64,
+    pub variables: Option<&'a Variables>,
+    pub response_highlight: ResponseHighlightContext<'a>,
+    pub responses_rev: u64,
+    pub current_frame: u64,
+}
+
+pub(super) struct CardMultilineOutput {
+    pub text_edit: egui::text_edit::TextEditOutput,
+    pub changed: Option<String>,
+}
+
+/// Strip a single trailing `\n` when the slice is followed by more text in `source` so the
+/// editor doesn't show a phantom trailing empty line, returning `(slice, trimmed_nl)`.
+pub(super) fn trim_trailing_block_newline(
+    source: &str,
+    bytes: std::ops::Range<usize>,
+) -> (&str, bool) {
+    let has_following = bytes.end < source.len();
+    let raw_slice = &source[bytes];
+    if has_following {
+        match raw_slice.strip_suffix('\n') {
+            Some(stripped) => (stripped, true),
+            None => (raw_slice, false),
+        }
+    } else {
+        (raw_slice, false)
+    }
+}
+
+/// Shared framed, horizontally-scrollable, syntax-highlighted multiline editor with variable
+/// hover tooltips used by request body, malformed card, and preamble cards.
+pub(super) fn show_card_multiline_field(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    caches: &mut HashMap<egui::Id, (u64, HighlightCache)>,
+    field: CardMultilineField<'_>,
+) -> CardMultilineOutput {
+    let mut edit_buf = EditBuffer::new(field.initial);
+    let line_count = field.initial.bytes().filter(|&b| b == b'\n').count() + 1;
+    let editor_focused = ui.ctx().memory(|mem| mem.has_focus(field.editor_id));
+    let entry = caches.entry(field.editor_id).or_default();
+    entry.0 = field.current_frame;
+    let cache = &mut entry.1;
+    let text_edit = theme::card_field_frame_focused(p, editor_focused)
+        .show(ui, |ui| {
+            egui::ScrollArea::horizontal()
+                .id_salt(field.hscroll_id)
+                .max_width(ui.available_width())
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    editor::show_slice(
+                        ui,
+                        &mut edit_buf,
+                        cache,
+                        SliceConfig {
+                            syntax: field.syntax,
+                            id: field.editor_id,
+                            known: field.known,
+                            known_rev: Some(field.known_rev),
+                            responses: Some(field.response_highlight),
+                            responses_rev: Some(field.responses_rev),
+                            first_line_number: field.first_line_number,
+                            desired_rows: line_count.max(field.min_rows),
+                            min_gutter_digits: 1,
+                            show_line_numbers: false,
+                            hint_text: field.hint_text,
+                            frame: false,
+                        },
+                    )
+                })
+                .inner
+        })
+        .inner;
+    if let Some(vars) = field.variables {
+        variable_tooltip::show(
+            ui,
+            &text_edit,
+            cache,
+            edit_buf.as_str(),
+            VariableTooltip {
+                variables: vars,
+                current_file: field.buffer_path,
+                cached_responses: field.response_highlight.cached_responses,
+            },
+        );
+    }
+    CardMultilineOutput {
+        text_edit,
+        changed: edit_buf.into_changed(),
+    }
+}
+
+pub(super) struct CardBodyCtx<'a> {
     pub root: Option<&'a Path>,
     pub buffer_path: &'a Path,
     pub buffer_rev: u64,
@@ -101,7 +204,6 @@ pub(super) struct StructuredCardParams<'a> {
     pub index: usize,
     pub block_id: BlockId,
     pub block: &'a RequestBlock,
-    pub req: &'a Request,
     pub is_active: bool,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: u64,
@@ -120,9 +222,18 @@ pub(super) struct StructuredCardParams<'a> {
 pub(super) fn show_structured_card_body(
     ui: &mut egui::Ui,
     p: &Palette,
-    params: StructuredCardParams<'_>,
+    mut ctx: CardBodyCtx<'_>,
+    req: &Request,
 ) {
-    let StructuredCardParams {
+    show_method_and_url(ui, p, &mut ctx, req);
+    ui.add_space(6.0);
+    show_headers_table(ui, p, &mut ctx, req);
+    ui.add_space(6.0);
+    show_request_body(ui, p, &mut ctx, req);
+}
+
+fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, req: &Request) {
+    let CardBodyCtx {
         root,
         buffer_path,
         buffer_rev,
@@ -130,7 +241,6 @@ pub(super) fn show_structured_card_body(
         index,
         block_id,
         block,
-        req,
         is_active,
         known,
         known_rev,
@@ -144,8 +254,23 @@ pub(super) fn show_structured_card_body(
         pending_focus_block,
         focus_editor,
         pending_edits,
-    } = params;
-
+    } = ctx;
+    let root = *root;
+    let buffer_path = *buffer_path;
+    let buffer_rev = *buffer_rev;
+    let source = *source;
+    let index = *index;
+    let block_id = *block_id;
+    let is_active = *is_active;
+    let known = *known;
+    let known_rev = *known_rev;
+    let variables = *variables;
+    let response_highlight = *response_highlight;
+    let responses_rev = *responses_rev;
+    let current_frame = *current_frame;
+    let cursor_index = &mut **cursor_index;
+    let pending_focus_block = &mut **pending_focus_block;
+    let focus_editor = &mut **focus_editor;
     let block_byte_start = block.body_bytes.start;
 
     // 1. Method selector + dedicated URL field.
@@ -323,20 +448,17 @@ pub(super) fn show_structured_card_body(
     {
         show_validation_hint(ui, &format!("{err} · Esc to revert"), p.danger);
     }
+}
 
-    // 2. Headers table.
-    ui.add_space(6.0);
-    show_headers_table(
-        ui,
-        p,
+fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, req: &Request) {
+    let CardBodyCtx {
         root,
         buffer_path,
         buffer_rev,
         source,
-        block_byte_start,
         index,
         block_id,
-        req,
+        block,
         known,
         known_rev,
         variables,
@@ -347,10 +469,24 @@ pub(super) fn show_structured_card_body(
         caches,
         cursor_index,
         pending_edits,
-    );
+        ..
+    } = ctx;
+    let root = *root;
+    let buffer_path = *buffer_path;
+    let buffer_rev = *buffer_rev;
+    let source = *source;
+    let index = *index;
+    let block_id = *block_id;
+    let block = *block;
+    let known = *known;
+    let known_rev = *known_rev;
+    let variables = *variables;
+    let response_highlight = *response_highlight;
+    let responses_rev = *responses_rev;
+    let current_frame = *current_frame;
+    let cursor_index = &mut **cursor_index;
+    let block_byte_start = block.body_bytes.start;
 
-    // 3. Request body field.
-    ui.add_space(6.0);
     let editable_body = parser::editable_request_body(source, block);
     let has_body = editable_body.is_some();
     let show_body =
@@ -368,67 +504,33 @@ pub(super) fn show_structured_card_body(
         ui.horizontal(|ui| {
             theme::section(ui, "Body");
             if is_json_badge {
-                theme::pill(
-                    ui,
-                    "JSON",
-                    p.accent,
-                    p.tint(p.accent, if p.dark { 40 } else { 26 }),
-                );
+                theme::pill(ui, "JSON", p.accent, p.pill_bg(p.accent));
             }
         });
         ui.add_space(2.0);
 
-        let mut body_buf = EditBuffer::new(initial_body);
-        let line_count = initial_body.bytes().filter(|&b| b == b'\n').count() + 1;
-        let body_id = egui::Id::new(("card_body_editor", root, buffer_path, block_id));
-        let body_focused = ui.ctx().memory(|mem| mem.has_focus(body_id));
-        let entry = caches.entry(body_id).or_default();
-        entry.0 = current_frame;
-        let cache = &mut entry.1;
-        let output = theme::card_field_frame_focused(p, body_focused)
-            .show(ui, |ui| {
-                egui::ScrollArea::horizontal()
-                    .id_salt(("card_body_hscroll", root, buffer_path, block_id))
-                    .max_width(ui.available_width())
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        editor::show_slice(
-                            ui,
-                            &mut body_buf,
-                            cache,
-                            SliceConfig {
-                                syntax: SliceSyntax::Body { json_content_type },
-                                id: body_id,
-                                known,
-                                known_rev: Some(known_rev),
-                                responses: Some(response_highlight),
-                                responses_rev: Some(responses_rev),
-                                first_line_number: 1,
-                                desired_rows: line_count.max(3),
-                                min_gutter_digits: 1,
-                                show_line_numbers: false,
-                                hint_text: Some("Request body…"),
-                                frame: false,
-                            },
-                        )
-                    })
-                    .inner
-            })
-            .inner;
-
-        if let Some(vars) = variables {
-            variable_tooltip::show(
-                ui,
-                &output,
-                cache,
-                body_buf.as_str(),
-                VariableTooltip {
-                    variables: vars,
-                    current_file: buffer_path,
-                    cached_responses: response_highlight.cached_responses,
-                },
-            );
-        }
+        let body_out = show_card_multiline_field(
+            ui,
+            p,
+            caches,
+            CardMultilineField {
+                editor_id: egui::Id::new(("card_body_editor", root, buffer_path, block_id)),
+                hscroll_id: egui::Id::new(("card_body_hscroll", root, buffer_path, block_id)),
+                syntax: SliceSyntax::Body { json_content_type },
+                initial: initial_body,
+                first_line_number: 1,
+                min_rows: 3,
+                hint_text: Some("Request body…"),
+                buffer_path,
+                known,
+                known_rev,
+                variables,
+                response_highlight,
+                responses_rev,
+                current_frame,
+            },
+        );
+        let output = body_out.text_edit;
 
         if file_state
             .drafts
@@ -445,7 +547,7 @@ pub(super) fn show_structured_card_body(
             *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
         }
 
-        if let Some(mut body_text) = body_buf.into_changed() {
+        if let Some(mut body_text) = body_out.changed {
             if body_text.is_empty() {
                 file_state.set_id_body_shown(block_id);
             } else if trimmed_nl {
@@ -476,29 +578,42 @@ pub(super) fn show_structured_card_body(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn show_headers_table(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    root: Option<&Path>,
-    buffer_path: &Path,
-    buffer_rev: u64,
-    source: &str,
-    block_byte_start: usize,
-    index: usize,
-    block_id: BlockId,
-    req: &Request,
-    known: Option<&BTreeSet<String>>,
-    known_rev: u64,
-    variables: Option<&Variables>,
-    response_highlight: ResponseHighlightContext<'_>,
-    responses_rev: u64,
-    current_frame: u64,
-    file_state: &mut FileCardState,
-    caches: &mut HashMap<egui::Id, (u64, HighlightCache)>,
-    cursor_index: &mut usize,
-    pending_edits: &mut Vec<PendingEdit>,
-) {
+fn show_headers_table(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, req: &Request) {
+    let CardBodyCtx {
+        root,
+        buffer_path,
+        buffer_rev,
+        source,
+        index,
+        block_id,
+        block,
+        known,
+        known_rev,
+        variables,
+        response_highlight,
+        responses_rev,
+        current_frame,
+        file_state,
+        caches,
+        cursor_index,
+        pending_edits,
+        ..
+    } = ctx;
+    let root = *root;
+    let buffer_path = *buffer_path;
+    let buffer_rev = *buffer_rev;
+    let source = *source;
+    let index = *index;
+    let block_id = *block_id;
+    let block_byte_start = block.body_bytes.start;
+    let known = *known;
+    let known_rev = *known_rev;
+    let variables = *variables;
+    let response_highlight = *response_highlight;
+    let responses_rev = *responses_rev;
+    let current_frame = *current_frame;
+    let cursor_index = &mut **cursor_index;
+
     let has_pending_header = file_state
         .drafts
         .get(&block_id)
@@ -511,7 +626,7 @@ fn show_headers_table(
                 ui,
                 req.headers.len().to_string(),
                 p.weak,
-                p.tint(p.text, if p.dark { 20 } else { 12 }),
+                p.subtle_pill_bg(),
             );
         } else if !has_pending_header {
             ui.label(egui::RichText::new("None").small().color(p.weak));
@@ -541,26 +656,36 @@ fn show_headers_table(
     }
 
     ui.add_space(2.0);
-    let total_w = ui.available_width().max(220.0);
-    let inner_w = (total_w - 2.0 - 16.0).max(180.0);
-    let item_gap = ui.spacing().item_spacing.x;
-    let action_w = 22.0;
-    let sep_w = 1.0;
-    let fixed_w = action_w + sep_w + item_gap * 3.0;
-    let name_w = (inner_w * 0.34)
-        .clamp(100.0, 240.0)
-        .min((inner_w - fixed_w - 60.0).max(60.0));
-    let val_w = (inner_w - fixed_w - name_w).max(60.0);
+    let cols = theme::KvTableColumns::compute(
+        ui.available_width(),
+        ui.spacing().item_spacing.x,
+        100.0,
+        60.0,
+        22.0,
+    );
     let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
 
     theme::card_table_frame(p).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
 
-        theme::kv_table_header(
-            ui, "NAME", "VALUE", inner_w, name_w, val_w, sep_w, action_w, p,
-        );
+        theme::kv_table_header(ui, "NAME", "VALUE", cols, p);
 
         let row_h = ui.spacing().interact_size.y;
+        let row_env = HeaderRowEnv {
+            root,
+            buffer_path,
+            block_id,
+            cols,
+            row_h,
+            mono_font: &mono_font,
+            known,
+            known_rev,
+            variables,
+            response_highlight,
+            responses_rev,
+            current_frame,
+            p,
+        };
 
         // Existing header rows.
         for (h_idx, (orig_name, orig_val)) in req.headers.iter().enumerate() {
@@ -572,15 +697,7 @@ fn show_headers_table(
                 .and_then(|n| validate_header_name(n));
             theme::table_row_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let name_id =
-                        egui::Id::new(("card_hdr_name", root, buffer_path, block_id, h_idx));
-                    let val_id =
-                        egui::Id::new(("card_hdr_val", root, buffer_path, block_id, h_idx));
-                    let val_cache_entry = caches.entry(val_id).or_default();
-                    val_cache_entry.0 = current_frame;
-                    let val_cache = &mut val_cache_entry.1;
-
-                    let (name_resp, val_output, remove_clicked, name_changed, val_changed) = {
+                    let (row_out, name_changed, val_changed) = {
                         let initial_name = file_state
                             .drafts
                             .get(&block_id)
@@ -596,73 +713,26 @@ fn show_headers_table(
 
                         let mut name_buf = EditBuffer::new(initial_name);
                         let mut val_buf = EditBuffer::new(initial_val);
-
-                        let name_resp = ui.add(
-                            egui::TextEdit::singleline(&mut name_buf)
-                                .id(name_id)
-                                .font(mono_font.clone())
-                                .frame(egui::Frame::NONE)
-                                .margin(egui::Margin::symmetric(0, 2))
-                                .hint_text("Header name")
-                                .desired_width(name_w),
-                        );
-                        if let Some(err) = name_error_before {
-                            paint_field_stroke(ui, name_resp.rect, p.danger);
-                            let _ = name_resp
-                                .clone()
-                                .on_hover_text(format!("{err} · press Esc to revert"));
-                        }
-
-                        paint_column_divider(ui, sep_w, row_h, p);
-
-                        let val_output = editor::show_variable_singleline(
+                        let name_alert = name_error_before
+                            .map(|err| (p.danger, format!("{err} · press Esc to revert")));
+                        let row_out = row_env.render_row(
                             ui,
+                            caches,
+                            h_idx,
+                            &mut name_buf,
                             &mut val_buf,
-                            val_cache,
-                            VariableFieldConfig {
-                                id: val_id,
-                                base_kind: TokenKind::Plain,
-                                known,
-                                known_rev: Some(known_rev),
-                                responses: Some(response_highlight),
-                                responses_rev: Some(responses_rev),
-                                hint_text: "Value",
-                                desired_width: val_w,
-                                frame: false,
+                            HeaderRowOpts {
+                                name_alert: name_alert.as_ref().map(|(c, tip)| (*c, tip.as_str())),
+                                focus_name: false,
                             },
                         );
-                        if let Some(vars) = variables {
-                            variable_tooltip::show(
-                                ui,
-                                &val_output,
-                                val_cache,
-                                val_buf.as_str(),
-                                VariableTooltip {
-                                    variables: vars,
-                                    current_file: buffer_path,
-                                    cached_responses: response_highlight.cached_responses,
-                                },
-                            );
-                        }
-
-                        let remove_clicked = theme::danger_icon_button(
-                            ui,
-                            icons::X,
-                            "×",
-                            egui::vec2(action_w, row_h),
-                            p,
-                        )
-                        .on_hover_text("Remove header")
-                        .clicked();
-
-                        (
-                            name_resp,
-                            val_output,
-                            remove_clicked,
-                            name_buf.into_changed(),
-                            val_buf.into_changed(),
-                        )
+                        (row_out, name_buf.into_changed(), val_buf.into_changed())
                     };
+                    let HeaderRowOutput {
+                        name_resp,
+                        val_output,
+                        remove_clicked,
+                    } = row_out;
 
                     if name_resp.has_focus()
                         || name_resp.clicked()
@@ -718,6 +788,8 @@ fn show_headers_table(
                             draft.header_names.insert(h_idx, name_buf);
                             if val_buf != *orig_val {
                                 draft.header_values.insert(h_idx, val_buf);
+                            } else {
+                                draft.header_values.remove(&h_idx);
                             }
                         } else {
                             let trimmed_name = name_buf.trim();
@@ -790,83 +862,31 @@ fn show_headers_table(
             let mut keep_pending = true;
             theme::table_row_frame().show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let pending_name_err_before = if !p_name.is_empty() {
-                        validate_header_name(&p_name)
+                    let name_alert = if !p_name.is_empty()
+                        && let Some(err) = validate_header_name(&p_name)
+                    {
+                        Some((p.danger, err))
+                    } else if p_name.trim().is_empty() && !p_val.trim().is_empty() {
+                        Some((p.warning, "Enter a header name to save this header"))
                     } else {
                         None
                     };
-                    let missing_name_warn_before =
-                        p_name.trim().is_empty() && !p_val.trim().is_empty();
 
-                    let name_id =
-                        egui::Id::new(("card_hdr_name", root, buffer_path, block_id, slot));
-                    let name_resp = ui.add(
-                        egui::TextEdit::singleline(&mut p_name)
-                            .id(name_id)
-                            .font(mono_font.clone())
-                            .frame(egui::Frame::NONE)
-                            .margin(egui::Margin::symmetric(0, 2))
-                            .hint_text("Header name")
-                            .desired_width(name_w),
-                    );
-                    if let Some(err) = pending_name_err_before {
-                        paint_field_stroke(ui, name_resp.rect, p.danger);
-                        let _ = name_resp.clone().on_hover_text(err);
-                    } else if missing_name_warn_before {
-                        paint_field_stroke(ui, name_resp.rect, p.warning);
-                        let _ = name_resp
-                            .clone()
-                            .on_hover_text("Enter a header name to save this header");
-                    }
-                    if focus_now {
-                        name_resp.request_focus();
-                    }
-
-                    paint_column_divider(ui, sep_w, row_h, p);
-
-                    let val_id = egui::Id::new(("card_hdr_val", root, buffer_path, block_id, slot));
-                    let val_cache_entry = caches.entry(val_id).or_default();
-                    val_cache_entry.0 = current_frame;
-                    let val_cache = &mut val_cache_entry.1;
-                    let val_output = editor::show_variable_singleline(
+                    let HeaderRowOutput {
+                        name_resp,
+                        val_output,
+                        remove_clicked: cancel_clicked,
+                    } = row_env.render_row(
                         ui,
+                        caches,
+                        slot,
+                        &mut p_name,
                         &mut p_val,
-                        val_cache,
-                        VariableFieldConfig {
-                            id: val_id,
-                            base_kind: TokenKind::Plain,
-                            known,
-                            known_rev: Some(known_rev),
-                            responses: Some(response_highlight),
-                            responses_rev: Some(responses_rev),
-                            hint_text: "Value",
-                            desired_width: val_w,
-                            frame: false,
+                        HeaderRowOpts {
+                            name_alert,
+                            focus_name: focus_now,
                         },
                     );
-                    if let Some(vars) = variables {
-                        variable_tooltip::show(
-                            ui,
-                            &val_output,
-                            val_cache,
-                            &p_val,
-                            VariableTooltip {
-                                variables: vars,
-                                current_file: buffer_path,
-                                cached_responses: response_highlight.cached_responses,
-                            },
-                        );
-                    }
-
-                    let cancel_clicked = theme::danger_icon_button(
-                        ui,
-                        icons::X,
-                        "×",
-                        egui::vec2(action_w, row_h),
-                        p,
-                    )
-                    .on_hover_text("Remove header")
-                    .clicked();
 
                     if name_resp.has_focus()
                         || name_resp.clicked()
@@ -929,6 +949,128 @@ fn show_headers_table(
     });
 }
 
+struct HeaderRowEnv<'a> {
+    root: Option<&'a Path>,
+    buffer_path: &'a Path,
+    block_id: BlockId,
+    cols: theme::KvTableColumns,
+    row_h: f32,
+    mono_font: &'a egui::FontId,
+    known: Option<&'a BTreeSet<String>>,
+    known_rev: u64,
+    variables: Option<&'a Variables>,
+    response_highlight: ResponseHighlightContext<'a>,
+    responses_rev: u64,
+    current_frame: u64,
+    p: &'a Palette,
+}
+
+struct HeaderRowOutput {
+    name_resp: egui::Response,
+    val_output: egui::text_edit::TextEditOutput,
+    remove_clicked: bool,
+}
+
+struct HeaderRowOpts<'a> {
+    name_alert: Option<(egui::Color32, &'a str)>,
+    focus_name: bool,
+}
+
+impl HeaderRowEnv<'_> {
+    fn render_row<N: egui::TextBuffer, V: egui::TextBuffer>(
+        &self,
+        ui: &mut egui::Ui,
+        caches: &mut HashMap<egui::Id, (u64, HighlightCache)>,
+        slot: usize,
+        name_buf: &mut N,
+        val_buf: &mut V,
+        opts: HeaderRowOpts<'_>,
+    ) -> HeaderRowOutput {
+        let name_id = egui::Id::new((
+            "card_hdr_name",
+            self.root,
+            self.buffer_path,
+            self.block_id,
+            slot,
+        ));
+        let val_id = egui::Id::new((
+            "card_hdr_val",
+            self.root,
+            self.buffer_path,
+            self.block_id,
+            slot,
+        ));
+        let val_cache_entry = caches.entry(val_id).or_default();
+        val_cache_entry.0 = self.current_frame;
+        let val_cache = &mut val_cache_entry.1;
+
+        let name_resp = ui.add(
+            egui::TextEdit::singleline(name_buf)
+                .id(name_id)
+                .font(self.mono_font.clone())
+                .frame(egui::Frame::NONE)
+                .margin(egui::Margin::symmetric(0, 2))
+                .hint_text("Header name")
+                .desired_width(self.cols.left_width),
+        );
+        if let Some((color, tip)) = opts.name_alert {
+            paint_field_stroke(ui, name_resp.rect, color);
+            let _ = name_resp.clone().on_hover_text(tip);
+        }
+        if opts.focus_name {
+            name_resp.request_focus();
+        }
+
+        paint_column_divider(ui, self.cols.sep_width, self.row_h, self.p);
+
+        let val_output = editor::show_variable_singleline(
+            ui,
+            val_buf,
+            val_cache,
+            VariableFieldConfig {
+                id: val_id,
+                base_kind: TokenKind::Plain,
+                known: self.known,
+                known_rev: Some(self.known_rev),
+                responses: Some(self.response_highlight),
+                responses_rev: Some(self.responses_rev),
+                hint_text: "Value",
+                desired_width: self.cols.right_width,
+                frame: false,
+            },
+        );
+        if let Some(vars) = self.variables {
+            variable_tooltip::show(
+                ui,
+                &val_output,
+                val_cache,
+                val_buf.as_str(),
+                VariableTooltip {
+                    variables: vars,
+                    current_file: self.buffer_path,
+                    cached_responses: self.response_highlight.cached_responses,
+                },
+            );
+        }
+
+        let remove_clicked = theme::danger_icon_button(
+            ui,
+            icons::X,
+            "×",
+            egui::vec2(self.cols.action_width, self.row_h),
+            self.p,
+        )
+        .on_hover_text("Remove header")
+        .clicked();
+
+        HeaderRowOutput {
+            name_resp,
+            val_output,
+            remove_clicked,
+        }
+    }
+}
+
 fn paint_field_stroke(ui: &egui::Ui, rect: egui::Rect, color: egui::Color32) {
     ui.painter().rect_stroke(
         rect.expand2(egui::vec2(2.0, 0.0)),
@@ -959,36 +1101,13 @@ fn show_validation_hint(ui: &mut egui::Ui, message: &str, color: egui::Color32) 
     });
 }
 
-pub(super) struct MalformedCardParams<'a> {
-    pub root: Option<&'a Path>,
-    pub buffer_path: &'a Path,
-    pub buffer_rev: u64,
-    pub source: &'a str,
-    pub index: usize,
-    pub block_id: BlockId,
-    pub block: &'a RequestBlock,
-    pub err: &'a str,
-    pub is_active: bool,
-    pub known: Option<&'a BTreeSet<String>>,
-    pub known_rev: u64,
-    pub variables: Option<&'a Variables>,
-    pub response_highlight: ResponseHighlightContext<'a>,
-    pub responses_rev: u64,
-    pub current_frame: u64,
-    pub file_state: &'a mut FileCardState,
-    pub caches: &'a mut HashMap<egui::Id, (u64, HighlightCache)>,
-    pub cursor_index: &'a mut usize,
-    pub pending_focus_block: &'a mut Option<BlockId>,
-    pub focus_editor: &'a mut bool,
-    pub pending_edits: &'a mut Vec<PendingEdit>,
-}
-
 pub(super) fn show_malformed_card_body(
     ui: &mut egui::Ui,
     p: &Palette,
-    params: MalformedCardParams<'_>,
+    ctx: CardBodyCtx<'_>,
+    err: &str,
 ) {
-    let MalformedCardParams {
+    let CardBodyCtx {
         root,
         buffer_path,
         buffer_rev,
@@ -996,7 +1115,6 @@ pub(super) fn show_malformed_card_body(
         index,
         block_id,
         block,
-        err,
         is_active,
         known,
         known_rev,
@@ -1010,72 +1128,34 @@ pub(super) fn show_malformed_card_body(
         pending_focus_block,
         focus_editor,
         pending_edits,
-    } = params;
+    } = ctx;
 
     ui.label(egui::RichText::new(err).small().color(p.danger));
     ui.add_space(4.0);
 
-    let has_following = block.body_bytes.end < source.len();
-    let raw_slice = &source[block.body_bytes.clone()];
-    let (initial_slice, trimmed_nl) = if has_following {
-        match raw_slice.strip_suffix('\n') {
-            Some(stripped) => (stripped, true),
-            None => (raw_slice, false),
-        }
-    } else {
-        (raw_slice, false)
-    };
-    let mut edit_buf = EditBuffer::new(initial_slice);
-    let line_count = initial_slice.bytes().filter(|&b| b == b'\n').count() + 1;
-    let editor_id = egui::Id::new(("card_editor", root, buffer_path, block_id));
-    let editor_focused = ui.ctx().memory(|mem| mem.has_focus(editor_id));
-    let entry = caches.entry(editor_id).or_default();
-    entry.0 = current_frame;
-    let cache = &mut entry.1;
-    let output = theme::card_field_frame_focused(p, editor_focused)
-        .show(ui, |ui| {
-            egui::ScrollArea::horizontal()
-                .id_salt(("card_hscroll", root, buffer_path, block_id))
-                .max_width(ui.available_width())
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    editor::show_slice(
-                        ui,
-                        &mut edit_buf,
-                        cache,
-                        SliceConfig {
-                            syntax: SliceSyntax::File(SyntaxKind::Http),
-                            id: editor_id,
-                            known,
-                            known_rev: Some(known_rev),
-                            responses: Some(response_highlight),
-                            responses_rev: Some(responses_rev),
-                            first_line_number: block.body_start_line + 1,
-                            desired_rows: line_count.max(3),
-                            min_gutter_digits: 1,
-                            show_line_numbers: false,
-                            hint_text: None,
-                            frame: false,
-                        },
-                    )
-                })
-                .inner
-        })
-        .inner;
-
-    if let Some(vars) = variables {
-        variable_tooltip::show(
-            ui,
-            &output,
-            cache,
-            edit_buf.as_str(),
-            VariableTooltip {
-                variables: vars,
-                current_file: buffer_path,
-                cached_responses: response_highlight.cached_responses,
-            },
-        );
-    }
+    let (initial_slice, trimmed_nl) = trim_trailing_block_newline(source, block.body_bytes.clone());
+    let field_out = show_card_multiline_field(
+        ui,
+        p,
+        caches,
+        CardMultilineField {
+            editor_id: egui::Id::new(("card_editor", root, buffer_path, block_id)),
+            hscroll_id: egui::Id::new(("card_hscroll", root, buffer_path, block_id)),
+            syntax: SliceSyntax::File(SyntaxKind::Http),
+            initial: initial_slice,
+            first_line_number: block.body_start_line + 1,
+            min_rows: 3,
+            hint_text: None,
+            buffer_path,
+            known,
+            known_rev,
+            variables,
+            response_highlight,
+            responses_rev,
+            current_frame,
+        },
+    );
+    let output = field_out.text_edit;
 
     if output.response.has_focus() || output.response.gained_focus() || output.response.clicked() {
         file_state.set_active_id(Some(block_id));
@@ -1095,7 +1175,7 @@ pub(super) fn show_malformed_card_body(
         *focus_editor = false;
     }
 
-    if let Some(mut edit_text) = edit_buf.into_changed() {
+    if let Some(mut edit_text) = field_out.changed {
         if trimmed_nl {
             edit_text.push('\n');
         }

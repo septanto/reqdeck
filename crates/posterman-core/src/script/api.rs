@@ -377,6 +377,53 @@ impl HostState {
         });
         Ok(())
     }
+
+    /// Mask a hook error (before any rollback so staged secrets are masked too), optionally
+    /// roll back the current hook transaction and record `aborted`, and append the failed
+    /// [`HookExecution`] to the report. Returns the masked error.
+    fn record_hook_error(
+        &mut self,
+        phase: HookPhase,
+        elapsed: std::time::Duration,
+        err: ScriptError,
+        rollback: bool,
+        record_abort: bool,
+    ) -> ScriptError {
+        let err = self.mask_error(err);
+        if rollback {
+            self.rollback_hook();
+        }
+        if record_abort && err.kind == ScriptErrorKind::Aborted {
+            self.report.aborted = Some(err.message.clone());
+        }
+        self.report.hooks.push(HookExecution {
+            phase,
+            elapsed,
+            error: Some(err.clone()),
+        });
+        err
+    }
+
+    /// Take the accumulated report (and optionally committed overlay) into a [`ScriptOutcome`].
+    fn take_outcome(
+        &mut self,
+        response: Result<http::HttpResponse>,
+        include_overlay: bool,
+        effective_method: String,
+        effective_url: String,
+    ) -> ScriptOutcome {
+        ScriptOutcome {
+            response,
+            report: Some(std::mem::take(&mut self.report)),
+            overlay: if include_overlay {
+                std::mem::take(&mut self.committed_ops)
+            } else {
+                Vec::new()
+            },
+            effective_method,
+            effective_url,
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -470,18 +517,19 @@ fn execute_with_script(
             Ok(bridge) => bridge,
             Err(err) => {
                 let mut state = host_state.borrow_mut();
-                state.report.hooks.push(HookExecution {
-                    phase: HookPhase::Load,
-                    elapsed: std::time::Duration::ZERO,
-                    error: Some(err.clone()),
-                });
-                return ScriptOutcome {
-                    response: Err(anyhow!("{err}")),
-                    report: Some(std::mem::take(&mut state.report)),
-                    overlay: Vec::new(),
+                let err = state.record_hook_error(
+                    HookPhase::Load,
+                    std::time::Duration::ZERO,
+                    err,
+                    false,
+                    false,
+                );
+                return state.take_outcome(
+                    Err(anyhow!("{err}")),
+                    false,
                     effective_method,
                     effective_url,
-                };
+                );
             }
         };
 
@@ -492,19 +540,14 @@ fn execute_with_script(
             js::eval_with_filename::<()>(&ctx, &plan.source, &script_filename, &interrupt)
         {
             let mut state = host_state.borrow_mut();
-            let err = state.mask_error(err);
-            state.report.hooks.push(HookExecution {
-                phase: HookPhase::Load,
-                elapsed: load_started.elapsed(),
-                error: Some(err.clone()),
-            });
-            return ScriptOutcome {
-                response: Err(anyhow!("{err}")),
-                report: Some(std::mem::take(&mut state.report)),
-                overlay: Vec::new(),
+            let err =
+                state.record_hook_error(HookPhase::Load, load_started.elapsed(), err, false, false);
+            return state.take_outcome(
+                Err(anyhow!("{err}")),
+                false,
                 effective_method,
                 effective_url,
-            };
+            );
         }
         {
             let mut state = host_state.borrow_mut();
@@ -533,19 +576,19 @@ fn execute_with_script(
             Ok(parsed) => parsed,
             Err(err) => {
                 let mut state = host_state.borrow_mut();
-                let err = state.mask_error(err);
-                state.report.hooks.push(HookExecution {
-                    phase: HookPhase::Load,
-                    elapsed: std::time::Duration::ZERO,
-                    error: Some(err.clone()),
-                });
-                return ScriptOutcome {
-                    response: Err(anyhow!("{err}")),
-                    report: Some(std::mem::take(&mut state.report)),
-                    overlay: Vec::new(),
+                let err = state.record_hook_error(
+                    HookPhase::Load,
+                    std::time::Duration::ZERO,
+                    err,
+                    false,
+                    false,
+                );
+                return state.take_outcome(
+                    Err(anyhow!("{err}")),
+                    false,
                     effective_method,
                     effective_url,
-                };
+                );
             }
         };
 
@@ -588,19 +631,19 @@ fn execute_with_script(
             &interrupt,
         ) {
             let mut state = host_state.borrow_mut();
-            let err = state.mask_error(err);
-            state.report.hooks.push(HookExecution {
-                phase: HookPhase::Load,
-                elapsed: std::time::Duration::ZERO,
-                error: Some(err.clone()),
-            });
-            return ScriptOutcome {
-                response: Err(anyhow!("{err}")),
-                report: Some(std::mem::take(&mut state.report)),
-                overlay: Vec::new(),
+            let err = state.record_hook_error(
+                HookPhase::Load,
+                std::time::Duration::ZERO,
+                err,
+                false,
+                false,
+            );
+            return state.take_outcome(
+                Err(anyhow!("{err}")),
+                false,
                 effective_method,
                 effective_url,
-            };
+            );
         }
 
         // 4. Run file `before`, then request `before`.
@@ -618,20 +661,19 @@ fn execute_with_script(
             }
             if cancel.load(Ordering::Relaxed) {
                 let mut state = host_state.borrow_mut();
-                let err =
-                    ScriptError::new(ScriptErrorKind::Cancelled, "Script execution was cancelled");
-                state.report.hooks.push(HookExecution {
+                let err = state.record_hook_error(
                     phase,
-                    elapsed: std::time::Duration::ZERO,
-                    error: Some(err.clone()),
-                });
-                return ScriptOutcome {
-                    response: Err(anyhow!("{err}")),
-                    report: Some(std::mem::take(&mut state.report)),
-                    overlay: std::mem::take(&mut state.committed_ops),
+                    std::time::Duration::ZERO,
+                    ScriptError::new(ScriptErrorKind::Cancelled, "Script execution was cancelled"),
+                    false,
+                    false,
+                );
+                return state.take_outcome(
+                    Err(anyhow!("{err}")),
+                    true,
                     effective_method,
                     effective_url,
-                };
+                );
             }
             interrupt.reset_deadline(plan.limits.timeout);
             host_state.borrow_mut().begin_hook();
@@ -657,37 +699,24 @@ fn execute_with_script(
                 }
                 Err(err) => {
                     let mut state = host_state.borrow_mut();
-                    // Mask before rollback so secrets staged during the failing hook are masked too.
-                    let err = state.mask_error(err);
-                    state.rollback_hook();
-                    if err.kind == ScriptErrorKind::Aborted {
-                        state.report.aborted = Some(err.message.clone());
-                    }
-                    state.report.hooks.push(HookExecution {
-                        phase,
-                        elapsed,
-                        error: Some(err.clone()),
-                    });
-                    return ScriptOutcome {
-                        response: Err(anyhow!("{err}")),
-                        report: Some(std::mem::take(&mut state.report)),
-                        overlay: std::mem::take(&mut state.committed_ops),
+                    let err = state.record_hook_error(phase, elapsed, err, true, true);
+                    return state.take_outcome(
+                        Err(anyhow!("{err}")),
+                        true,
                         effective_method,
                         effective_url,
-                    };
+                    );
                 }
             }
         }
 
         if cancel.load(Ordering::Relaxed) {
-            let mut state = host_state.borrow_mut();
-            return ScriptOutcome {
-                response: Err(anyhow!("Request cancelled")),
-                report: Some(std::mem::take(&mut state.report)),
-                overlay: std::mem::take(&mut state.committed_ops),
+            return host_state.borrow_mut().take_outcome(
+                Err(anyhow!("Request cancelled")),
+                true,
                 effective_method,
                 effective_url,
-            };
+            );
         }
 
         // 5. Read final mutated request back as JSON and execute HTTP.
@@ -703,19 +732,19 @@ fn execute_with_script(
             Ok(parsed) => parsed,
             Err(err) => {
                 let mut state = host_state.borrow_mut();
-                let err = state.mask_error(err);
-                state.report.hooks.push(HookExecution {
-                    phase: HookPhase::RequestBefore,
-                    elapsed: std::time::Duration::ZERO,
-                    error: Some(err.clone()),
-                });
-                return ScriptOutcome {
-                    response: Err(anyhow!("{err}")),
-                    report: Some(std::mem::take(&mut state.report)),
-                    overlay: std::mem::take(&mut state.committed_ops),
+                let err = state.record_hook_error(
+                    HookPhase::RequestBefore,
+                    std::time::Duration::ZERO,
+                    err,
+                    false,
+                    false,
+                );
+                return state.take_outcome(
+                    Err(anyhow!("{err}")),
+                    true,
                     effective_method,
                     effective_url,
-                };
+                );
             }
         };
         effective_method = final_payload.method.clone();
@@ -732,14 +761,12 @@ fn execute_with_script(
 
         // 6. If cancelled during HTTP, skip `after` hooks and exit cleanly.
         if cancel.load(Ordering::Relaxed) {
-            let mut state = host_state.borrow_mut();
-            return ScriptOutcome {
-                response: http_result,
-                report: Some(std::mem::take(&mut state.report)),
-                overlay: std::mem::take(&mut state.committed_ops),
+            return host_state.borrow_mut().take_outcome(
+                http_result,
+                true,
                 effective_method,
                 effective_url,
-            };
+            );
         }
 
         // 7. Install response metadata (body remains lazy in Rust) and run `after` hooks.
@@ -780,19 +807,14 @@ fn execute_with_script(
             &interrupt,
         ) {
             let mut state = host_state.borrow_mut();
-            let err = state.mask_error(err);
-            state.report.hooks.push(HookExecution {
-                phase: HookPhase::RequestAfter,
-                elapsed: std::time::Duration::ZERO,
-                error: Some(err),
-            });
-            return ScriptOutcome {
-                response: http_result,
-                report: Some(std::mem::take(&mut state.report)),
-                overlay: std::mem::take(&mut state.committed_ops),
-                effective_method,
-                effective_url,
-            };
+            let _ = state.record_hook_error(
+                HookPhase::RequestAfter,
+                std::time::Duration::ZERO,
+                err,
+                false,
+                false,
+            );
+            return state.take_outcome(http_result, true, effective_method, effective_url);
         }
 
         let after_steps = [
@@ -832,25 +854,14 @@ fn execute_with_script(
                 Err(err) => {
                     // An `after` error is recorded in `HookReport` and never hides `http_result`.
                     let mut state = host_state.borrow_mut();
-                    let err = state.mask_error(err);
-                    state.rollback_hook();
-                    state.report.hooks.push(HookExecution {
-                        phase,
-                        elapsed,
-                        error: Some(err),
-                    });
+                    let _ = state.record_hook_error(phase, elapsed, err, true, false);
                 }
             }
         }
 
-        let mut state = host_state.borrow_mut();
-        ScriptOutcome {
-            response: http_result,
-            report: Some(std::mem::take(&mut state.report)),
-            overlay: std::mem::take(&mut state.committed_ops),
-            effective_method,
-            effective_url,
-        }
+        host_state
+            .borrow_mut()
+            .take_outcome(http_result, true, effective_method, effective_url)
     })
 }
 
@@ -864,345 +875,306 @@ fn check_host_interrupt<'js>(
     Ok(())
 }
 
+fn map_js<'js, T>(
+    res: rquickjs::Result<T>,
+    ctx: &Ctx<'js>,
+    filename: Option<&str>,
+    interrupt: &InterruptController,
+) -> std::result::Result<T, ScriptError> {
+    res.catch(ctx)
+        .map_err(|caught| js::map_caught_error(caught, filename, interrupt))
+}
+
+fn bind_host<'js, P, F>(
+    ctx: &Ctx<'js>,
+    host: &Object<'js>,
+    name: &str,
+    func: F,
+    interrupt: &InterruptController,
+) -> std::result::Result<(), ScriptError>
+where
+    F: rquickjs::function::IntoJsFunc<'js, P> + 'js,
+{
+    let js_fn = map_js(Function::new(ctx.clone(), func), ctx, None, interrupt)?;
+    map_js(host.set(name, js_fn), ctx, None, interrupt)
+}
+
 fn install_host_and_prelude<'js>(
     ctx: &Ctx<'js>,
     state: Rc<RefCell<HostState>>,
     interrupt: &InterruptController,
 ) -> std::result::Result<Object<'js>, ScriptError> {
-    let host = Object::new(ctx.clone())
-        .catch(ctx)
-        .map_err(|caught| js::map_caught_error(caught, None, interrupt))?;
+    let host = map_js(Object::new(ctx.clone()), ctx, None, interrupt)?;
 
     // version()
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "version",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
-                check_host_interrupt(&ctx, &int)?;
-                Ok(env!("CARGO_PKG_VERSION").to_owned())
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            Ok(env!("CARGO_PKG_VERSION").to_owned())
+        },
+        interrupt,
+    )?;
 
     // log(level, message)
     let st = Rc::clone(&state);
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "log",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, level: String, message: String| -> rquickjs::Result<()> {
-                check_host_interrupt(&ctx, &int)?;
-                let level = match level.as_str() {
-                    "warn" => LogLevel::Warn,
-                    "error" => LogLevel::Error,
-                    _ => LogLevel::Log,
-                };
-                st.borrow_mut().push_log(level, &message);
-                Ok(())
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, level: String, message: String| -> rquickjs::Result<()> {
+            check_host_interrupt(&ctx, &int)?;
+            let level = match level.as_str() {
+                "warn" => LogLevel::Warn,
+                "error" => LogLevel::Error,
+                _ => LogLevel::Log,
+            };
+            st.borrow_mut().push_log(level, &message);
+            Ok(())
+        },
+        interrupt,
+    )?;
 
     // varGet(name) -> JSON string or "null"
     let st = Rc::clone(&state);
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "varGet",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<String> {
-                check_host_interrupt(&ctx, &int)?;
-                match st.borrow_mut().var_get(&name) {
-                    Ok(val) => Ok(serde_json::to_string(&val).unwrap_or_else(|_| "null".into())),
-                    Err(err) => Err(Exception::throw_message(&ctx, &format!("{err:#}"))),
-                }
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            match st.borrow_mut().var_get(&name) {
+                Ok(val) => Ok(serde_json::to_string(&val).unwrap_or_else(|_| "null".into())),
+                Err(err) => Err(Exception::throw_message(&ctx, &format!("{err:#}"))),
+            }
+        },
+        interrupt,
+    )?;
 
     // varSet(name, value)
     let st = Rc::clone(&state);
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "varSet",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, name: String, value: String| -> rquickjs::Result<()> {
-                check_host_interrupt(&ctx, &int)?;
-                st.borrow_mut()
-                    .var_set(name, value)
-                    .map_err(|err| Exception::throw_message(&ctx, &format!("{err:#}")))
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, name: String, value: String| -> rquickjs::Result<()> {
+            check_host_interrupt(&ctx, &int)?;
+            st.borrow_mut()
+                .var_set(name, value)
+                .map_err(|err| Exception::throw_message(&ctx, &format!("{err:#}")))
+        },
+        interrupt,
+    )?;
 
     // varUnset(name)
     let st = Rc::clone(&state);
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "varUnset",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<()> {
-                check_host_interrupt(&ctx, &int)?;
-                st.borrow_mut()
-                    .var_unset(name)
-                    .map_err(|err| Exception::throw_message(&ctx, &format!("{err:#}")))
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<()> {
+            check_host_interrupt(&ctx, &int)?;
+            st.borrow_mut()
+                .var_unset(name)
+                .map_err(|err| Exception::throw_message(&ctx, &format!("{err:#}")))
+        },
+        interrupt,
+    )?;
 
     // urlQuery(json) -> JSON
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "urlQuery",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, raw_json: String| -> rquickjs::Result<String> {
-                check_host_interrupt(&ctx, &int)?;
-                handle_url_query(&raw_json)
-                    .map_err(|err| Exception::throw_message(&ctx, &format!("{err:#}")))
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, raw_json: String| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            handle_url_query(&raw_json)
+                .map_err(|err| Exception::throw_message(&ctx, &format!("{err:#}")))
+        },
+        interrupt,
+    )?;
 
     // resText() -> String (lazy body accessor capped at 8 MiB)
     let st = Rc::clone(&state);
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "resText",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
-                check_host_interrupt(&ctx, &int)?;
-                let borrowed = st.borrow();
-                let Some(bytes) = &borrowed.response_body else {
-                    return Err(Exception::throw_message(&ctx, "No response body available"));
-                };
-                Ok(decode_script_body(bytes))
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            let borrowed = st.borrow();
+            let Some(bytes) = &borrowed.response_body else {
+                return Err(Exception::throw_message(&ctx, "No response body available"));
+            };
+            Ok(decode_script_body(bytes))
+        },
+        interrupt,
+    )?;
 
     // recordTest(json)
     let st = Rc::clone(&state);
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "recordTest",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, raw_json: String| -> rquickjs::Result<()> {
-                check_host_interrupt(&ctx, &int)?;
-                st.borrow_mut()
-                    .record_test(&raw_json)
-                    .map_err(|err| Exception::throw_message(&ctx, &format!("{err:#}")))
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, raw_json: String| -> rquickjs::Result<()> {
+            check_host_interrupt(&ctx, &int)?;
+            st.borrow_mut()
+                .record_test(&raw_json)
+                .map_err(|err| Exception::throw_message(&ctx, &format!("{err:#}")))
+        },
+        interrupt,
+    )?;
 
     // cryptoUuid()
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "cryptoUuid",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
-                check_host_interrupt(&ctx, &int)?;
-                Ok(uuid::Uuid::new_v4().to_string())
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            Ok(uuid::Uuid::new_v4().to_string())
+        },
+        interrupt,
+    )?;
 
     // cryptoSha256(text)
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "cryptoSha256",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<String> {
-                check_host_interrupt(&ctx, &int)?;
-                let digest = Sha256::digest(text.as_bytes());
-                Ok(hex_lower(&digest))
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            let digest = Sha256::digest(text.as_bytes());
+            Ok(hex_lower(&digest))
+        },
+        interrupt,
+    )?;
 
     // cryptoHmacSha256(key, text)
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "cryptoHmacSha256",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, key: String, text: String| -> rquickjs::Result<String> {
-                check_host_interrupt(&ctx, &int)?;
-                type HmacSha256 = Hmac<Sha256>;
-                let mut mac = HmacSha256::new_from_slice(key.as_bytes())
-                    .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
-                mac.update(text.as_bytes());
-                Ok(hex_lower(&mac.finalize().into_bytes()))
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, key: String, text: String| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            type HmacSha256 = Hmac<Sha256>;
+            let mut mac = HmacSha256::new_from_slice(key.as_bytes())
+                .map_err(|err| Exception::throw_message(&ctx, &err.to_string()))?;
+            mac.update(text.as_bytes());
+            Ok(hex_lower(&mac.finalize().into_bytes()))
+        },
+        interrupt,
+    )?;
 
     // base64Encode(text)
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "base64Encode",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<String> {
-                check_host_interrupt(&ctx, &int)?;
-                Ok(base64::engine::general_purpose::STANDARD.encode(text.as_bytes()))
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            Ok(base64::engine::general_purpose::STANDARD.encode(text.as_bytes()))
+        },
+        interrupt,
+    )?;
 
     // base64Decode(text)
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "base64Decode",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<String> {
-                check_host_interrupt(&ctx, &int)?;
-                let bytes = base64::engine::general_purpose::STANDARD
-                    .decode(text.as_bytes())
-                    .map_err(|err| {
-                        Exception::throw_type(&ctx, &format!("Invalid base64: {err}"))
-                    })?;
-                String::from_utf8(bytes)
-                    .map_err(|err| Exception::throw_type(&ctx, &format!("Invalid UTF-8: {err}")))
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(text.as_bytes())
+                .map_err(|err| Exception::throw_type(&ctx, &format!("Invalid base64: {err}")))?;
+            String::from_utf8(bytes)
+                .map_err(|err| Exception::throw_type(&ctx, &format!("Invalid UTF-8: {err}")))
+        },
+        interrupt,
+    )?;
 
     // urlEncode(text)
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "urlEncode",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<String> {
-                check_host_interrupt(&ctx, &int)?;
-                Ok(utf8_percent_encode(&text, URL_ENCODE_SET).to_string())
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            Ok(utf8_percent_encode(&text, URL_ENCODE_SET).to_string())
+        },
+        interrupt,
+    )?;
 
     // urlDecode(text)
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "urlDecode",
-        Function::new(
-            ctx.clone(),
-            move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<String> {
-                check_host_interrupt(&ctx, &int)?;
-                percent_decode_str(&text)
-                    .decode_utf8()
-                    .map(|cow| cow.into_owned())
-                    .map_err(|err| {
-                        Exception::throw_type(
-                            &ctx,
-                            &format!("Invalid percent-encoded UTF-8: {err}"),
-                        )
-                    })
-            },
-        )
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            percent_decode_str(&text)
+                .decode_utf8()
+                .map(|cow| cow.into_owned())
+                .map_err(|err| {
+                    Exception::throw_type(&ctx, &format!("Invalid percent-encoded UTF-8: {err}"))
+                })
+        },
+        interrupt,
+    )?;
 
     // now() -> UTC epoch ms
     let int = interrupt.clone();
-    host.set(
+    bind_host(
+        ctx,
+        &host,
         "now",
-        Function::new(ctx.clone(), move |ctx: Ctx<'js>| -> rquickjs::Result<f64> {
+        move |ctx: Ctx<'js>| -> rquickjs::Result<f64> {
             check_host_interrupt(&ctx, &int)?;
             let millis = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis();
             Ok(millis as f64)
-        })
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?,
-    )
-    .catch(ctx)
-    .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+        },
+        interrupt,
+    )?;
 
-    ctx.globals()
-        .set("__posterman_host", host)
-        .catch(ctx)
-        .map_err(|c| js::map_caught_error(c, None, interrupt))?;
+    map_js(
+        ctx.globals().set("__posterman_host", host),
+        ctx,
+        None,
+        interrupt,
+    )?;
 
     let mut options = EvalOptions::default();
     options.global = true;
     options.strict = true;
     options.filename = Some("<posterman-prelude>".into());
-    ctx.eval_with_options::<Object<'js>, _>(PRELUDE_JS, options)
-        .catch(ctx)
-        .map_err(|caught| js::map_caught_error(caught, None, interrupt))
+    map_js(
+        ctx.eval_with_options::<Object<'js>, _>(PRELUDE_JS, options),
+        ctx,
+        None,
+        interrupt,
+    )
 }
 
 fn call_bridge_void<'js, A: rquickjs::function::IntoArgs<'js>>(
@@ -1213,13 +1185,8 @@ fn call_bridge_void<'js, A: rquickjs::function::IntoArgs<'js>>(
     filename: &str,
     interrupt: &InterruptController,
 ) -> std::result::Result<(), ScriptError> {
-    let func: Function<'js> = bridge
-        .get(method)
-        .catch(ctx)
-        .map_err(|caught| js::map_caught_error(caught, Some(filename), interrupt))?;
-    func.call::<_, ()>(args)
-        .catch(ctx)
-        .map_err(|caught| js::map_caught_error(caught, Some(filename), interrupt))
+    let func: Function<'js> = map_js(bridge.get(method), ctx, Some(filename), interrupt)?;
+    map_js(func.call::<_, ()>(args), ctx, Some(filename), interrupt)
 }
 
 fn call_bridge_json<'js, A: rquickjs::function::IntoArgs<'js>, T: serde::de::DeserializeOwned>(
@@ -1230,14 +1197,8 @@ fn call_bridge_json<'js, A: rquickjs::function::IntoArgs<'js>, T: serde::de::Des
     filename: &str,
     interrupt: &InterruptController,
 ) -> std::result::Result<T, ScriptError> {
-    let func: Function<'js> = bridge
-        .get(method)
-        .catch(ctx)
-        .map_err(|caught| js::map_caught_error(caught, Some(filename), interrupt))?;
-    let raw: String = func
-        .call(args)
-        .catch(ctx)
-        .map_err(|caught| js::map_caught_error(caught, Some(filename), interrupt))?;
+    let func: Function<'js> = map_js(bridge.get(method), ctx, Some(filename), interrupt)?;
+    let raw: String = map_js(func.call(args), ctx, Some(filename), interrupt)?;
     serde_json::from_str(&raw).map_err(|err| {
         ScriptError::new(
             ScriptErrorKind::Runtime,

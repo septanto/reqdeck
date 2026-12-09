@@ -29,22 +29,35 @@ pub struct PreparedRequest {
     pub script_context: Option<ScriptExecutionContext>,
 }
 
+/// Borrowed inputs required to resolve a request directly from `.http` source text.
+pub struct SourceRequestContext<'a> {
+    pub root: &'a Path,
+    pub selected_environment: Option<&'a Path>,
+    pub file_path: &'a Path,
+    pub source: &'a str,
+    pub cached_responses: &'a ResponseCache,
+    pub script_vars: &'a ScriptVars,
+    pub load_scripts: bool,
+}
+
 /// Resolve a request directly from `.http` source text without requiring an [`EditorBuffer`]
 /// or autosave. Shared by GUI request execution and headless/CLI callers.
-#[allow(clippy::too_many_arguments)]
 pub fn prepare_request_from_source<F>(
-    root: &Path,
-    selected_environment: Option<&Path>,
-    file_path: &Path,
-    source: &str,
-    cached_responses: &ResponseCache,
-    script_vars: &ScriptVars,
-    load_scripts: bool,
+    ctx: SourceRequestContext<'_>,
     select: F,
 ) -> Result<PreparedRequest>
 where
     F: for<'a> FnOnce(&'a str, &'a [parser::RequestBlock]) -> Result<&'a parser::RequestBlock>,
 {
+    let SourceRequestContext {
+        root,
+        selected_environment,
+        file_path,
+        source,
+        cached_responses,
+        script_vars,
+        load_scripts,
+    } = ctx;
     if crate::editor::SyntaxKind::for_path(file_path) != crate::editor::SyntaxKind::Http {
         bail!("Requests can only be sent from .http files");
     }
@@ -562,13 +575,15 @@ impl Workspace {
         let buffer = self.buffer.as_ref().unwrap();
         let root = self.root.as_ref().unwrap();
         prepare_request_from_source(
-            root,
-            self.session.selected_environment.as_deref(),
-            &buffer.path,
-            &buffer.text,
-            &self.session.cached_responses,
-            &self.session.script_vars,
-            load_scripts,
+            SourceRequestContext {
+                root,
+                selected_environment: self.session.selected_environment.as_deref(),
+                file_path: &buffer.path,
+                source: &buffer.text,
+                cached_responses: &self.session.cached_responses,
+                script_vars: &self.session.script_vars,
+                load_scripts,
+            },
             select,
         )
     }

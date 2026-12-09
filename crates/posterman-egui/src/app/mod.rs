@@ -901,13 +901,15 @@ impl PostermanApp {
                 "8 MiB editable text file limit",
             )?;
             workspace::prepare_request_from_source(
-                &root,
-                self.workspace.selected_environment(),
-                &http_path,
-                &source,
-                self.workspace.cached_responses(),
-                self.workspace.script_vars(),
-                self.scripts_enabled,
+                workspace::SourceRequestContext {
+                    root: &root,
+                    selected_environment: self.workspace.selected_environment(),
+                    file_path: &http_path,
+                    source: &source,
+                    cached_responses: self.workspace.cached_responses(),
+                    script_vars: self.workspace.script_vars(),
+                    load_scripts: self.scripts_enabled,
+                },
                 |_text, blocks| {
                     let (idx, block) = blocks
                         .get(target_index)

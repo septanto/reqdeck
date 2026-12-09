@@ -160,6 +160,128 @@ fn find_declaration_end(source: &str, start: usize) -> Option<usize> {
     None
 }
 
+/// Kind of a raw XML/HTML token produced by [`next_markup_token`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MarkupTokenKind {
+    /// `<!-- ... -->`
+    Comment,
+    /// `<![CDATA[ ... ]]>`, with `body_end` marking the end of the CDATA body (before `]]>` or EOF).
+    Cdata { body_end: usize },
+    /// `<? ... ?>`
+    ProcessingInstruction,
+    /// `<! ... >` (DOCTYPE or other declaration, including `[...]` internal subsets).
+    Declaration,
+    /// Opening `<name ...>` or closing `</name>` tag.
+    Tag { closing: bool },
+    /// Plain text run (including any stray `<` that does not start a recognized markup construct).
+    Text,
+}
+
+/// One scanned token in an XML/HTML document, shared by the pretty-printer and syntax highlighter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MarkupToken {
+    pub start: usize,
+    pub end: usize,
+    pub terminated: bool,
+    pub kind: MarkupTokenKind,
+}
+
+/// Scan the next XML/HTML token starting at byte offset `start` (`start < source.len()`).
+///
+/// Always advances at least one UTF-8 character (`end > start`), setting `terminated = false`
+/// when a delimited construct reaches EOF without its closing delimiter.
+pub(crate) fn next_markup_token(source: &str, start: usize) -> MarkupToken {
+    let len = source.len();
+    let rest = &source[start..];
+
+    if rest.starts_with("<!--") {
+        let (end, terminated) = match rest.find("-->") {
+            Some(offset) => (start + offset + 3, true),
+            None => (len, false),
+        };
+        return MarkupToken {
+            start,
+            end,
+            terminated,
+            kind: MarkupTokenKind::Comment,
+        };
+    }
+    if rest.starts_with("<![CDATA[") {
+        let open_end = start + 9;
+        let (body_end, end, terminated) = match source[open_end..].find("]]>") {
+            Some(offset) => (open_end + offset, open_end + offset + 3, true),
+            None => (len, len, false),
+        };
+        return MarkupToken {
+            start,
+            end,
+            terminated,
+            kind: MarkupTokenKind::Cdata { body_end },
+        };
+    }
+    if rest.starts_with("<?") {
+        let (end, terminated) = match rest.find("?>") {
+            Some(offset) => (start + offset + 2, true),
+            None => (len, false),
+        };
+        return MarkupToken {
+            start,
+            end,
+            terminated,
+            kind: MarkupTokenKind::ProcessingInstruction,
+        };
+    }
+    if rest.starts_with("<!") {
+        let (end, terminated) = match find_declaration_end(source, start + 2) {
+            Some(end) => (end, true),
+            None => (len, false),
+        };
+        return MarkupToken {
+            start,
+            end,
+            terminated,
+            kind: MarkupTokenKind::Declaration,
+        };
+    }
+    if rest.starts_with("</") {
+        let (end, terminated) = match find_tag_end(source, start + 2) {
+            Some(end) => (end, true),
+            None => (len, false),
+        };
+        return MarkupToken {
+            start,
+            end,
+            terminated,
+            kind: MarkupTokenKind::Tag { closing: true },
+        };
+    }
+    if rest.starts_with('<') && rest[1..].chars().next().is_some_and(is_name_start) {
+        let (end, terminated) = match find_tag_end(source, start + 1) {
+            Some(end) => (end, true),
+            None => (len, false),
+        };
+        return MarkupToken {
+            start,
+            end,
+            terminated,
+            kind: MarkupTokenKind::Tag { closing: false },
+        };
+    }
+    let end = if rest.starts_with('<') {
+        source[start + 1..]
+            .find('<')
+            .map_or(len, |offset| start + 1 + offset)
+    } else {
+        rest.find('<').map_or(len, |offset| start + offset)
+    };
+    MarkupToken {
+        start,
+        end,
+        terminated: true,
+        kind: MarkupTokenKind::Text,
+    }
+}
+
 /// Start offset of the matching `</name…>` end tag for an HTML raw-text element,
 /// requiring a tag-name boundary (`>`, `/`, or ASCII whitespace) without allocating
 /// a lowercased copy of the remaining document.
@@ -236,106 +358,101 @@ impl<'a> Parser<'a> {
         let source = self.source;
         let mut i = 0usize;
         while i < source.len() {
-            let rest = &source[i..];
-            if rest.starts_with("<!--") {
-                let end = rest.find("-->")? + i + 3;
-                self.push(NodeKind::Verbatim(source[i..end].to_owned()));
-                i = end;
-            } else if rest.starts_with("<![CDATA[") {
-                let end = rest.find("]]>")? + i + 3;
-                self.push(NodeKind::Verbatim(source[i..end].to_owned()));
-                i = end;
-            } else if rest.starts_with("<?") {
-                let end = rest.find("?>")? + i + 2;
-                self.push(NodeKind::Verbatim(source[i..end].to_owned()));
-                i = end;
-            } else if rest.starts_with("<!") {
-                let end = find_declaration_end(source, i + 2)?;
-                self.push(NodeKind::Verbatim(source[i..end].to_owned()));
-                i = end;
-            } else if rest.starts_with("</") {
-                let end = find_tag_end(source, i + 2)?;
-                let raw = &source[i..end];
-                let name = raw[2..raw.len() - 1].trim();
-                self.close_element(name, raw)?;
-                i = end;
-            } else if rest.starts_with('<') && rest[1..].chars().next().is_some_and(is_name_start) {
-                let end = find_tag_end(source, i + 1)?;
-                let raw = &source[i..end];
-                let body = &raw[1..raw.len() - 1];
-                let name_len = body
-                    .find(|ch: char| ch.is_whitespace() || ch == '/')
-                    .unwrap_or(body.len());
-                let name = &body[..name_len];
-                let self_closing = body.trim_end().ends_with('/');
-                let leaf =
-                    self_closing || (self.flavor == MarkupFlavor::Html && is_html_void(name));
-                if !leaf && self.open.len() >= MAX_MARKUP_DEPTH {
-                    return None;
+            let token = next_markup_token(source, i);
+            let raw = &source[token.start..token.end];
+            match token.kind {
+                MarkupTokenKind::Comment
+                | MarkupTokenKind::Cdata { .. }
+                | MarkupTokenKind::ProcessingInstruction
+                | MarkupTokenKind::Declaration => {
+                    if !token.terminated {
+                        return None;
+                    }
+                    self.push(NodeKind::Verbatim(raw.to_owned()));
+                    i = token.end;
                 }
-                if self.flavor == MarkupFlavor::Html && !leaf {
-                    // `<li>a<li>b` closes the first `<li>` implicitly.
-                    while let Some(&top) = self.open.last() {
-                        let NodeKind::Element(element) = &self.nodes[top].kind else {
-                            break;
-                        };
-                        if html_implies_close(&element.name, name) {
-                            self.open.pop();
-                        } else {
-                            break;
+                MarkupTokenKind::Tag { closing: true } => {
+                    if !token.terminated {
+                        return None;
+                    }
+                    let name = raw[2..raw.len() - 1].trim();
+                    self.close_element(name, raw)?;
+                    i = token.end;
+                }
+                MarkupTokenKind::Tag { closing: false } => {
+                    if !token.terminated {
+                        return None;
+                    }
+                    let end = token.end;
+                    let body = &raw[1..raw.len() - 1];
+                    let name_len = body
+                        .find(|ch: char| ch.is_whitespace() || ch == '/')
+                        .unwrap_or(body.len());
+                    let name = &body[..name_len];
+                    let self_closing = body.trim_end().ends_with('/');
+                    let leaf =
+                        self_closing || (self.flavor == MarkupFlavor::Html && is_html_void(name));
+                    if !leaf && self.open.len() >= MAX_MARKUP_DEPTH {
+                        return None;
+                    }
+                    if self.flavor == MarkupFlavor::Html && !leaf {
+                        // `<li>a<li>b` closes the first `<li>` implicitly.
+                        while let Some(&top) = self.open.last() {
+                            let NodeKind::Element(element) = &self.nodes[top].kind else {
+                                break;
+                            };
+                            if html_implies_close(&element.name, name) {
+                                self.open.pop();
+                            } else {
+                                break;
+                            }
                         }
                     }
-                }
-                let preserve_whitespace = self.flavor == MarkupFlavor::Html
-                    && matches!(name.to_ascii_lowercase().as_str(), "pre" | "textarea");
-                let id = self.push(NodeKind::Element(Element {
-                    name: name.to_owned(),
-                    open_tag: raw.to_owned(),
-                    close_tag: None,
-                    leaf,
-                    preserve_whitespace,
-                }));
-                self.element_count += 1;
-                if leaf {
+                    let preserve_whitespace = self.flavor == MarkupFlavor::Html
+                        && matches!(name.to_ascii_lowercase().as_str(), "pre" | "textarea");
+                    let id = self.push(NodeKind::Element(Element {
+                        name: name.to_owned(),
+                        open_tag: raw.to_owned(),
+                        close_tag: None,
+                        leaf,
+                        preserve_whitespace,
+                    }));
+                    self.element_count += 1;
+                    if leaf {
+                        i = end;
+                        continue;
+                    }
+                    if self.flavor == MarkupFlavor::Html && is_html_raw_text(name) {
+                        // Copy the raw text content verbatim up to the matching end tag.
+                        match find_raw_text_close(source, name, end) {
+                            Some(close_start) => {
+                                if close_start > end {
+                                    self.push_child_of(
+                                        id,
+                                        NodeKind::Text(source[end..close_start].to_owned()),
+                                    );
+                                }
+                                let close_end = find_tag_end(source, close_start + 2)?;
+                                let close_raw = &source[close_start..close_end];
+                                if let NodeKind::Element(element) = &mut self.nodes[id].kind {
+                                    element.close_tag = Some(close_raw.to_owned());
+                                }
+                                i = close_end;
+                            }
+                            None => {
+                                self.push_child_of(id, NodeKind::Text(source[end..].to_owned()));
+                                i = source.len();
+                            }
+                        }
+                        continue;
+                    }
+                    self.open.push(id);
                     i = end;
-                    continue;
                 }
-                if self.flavor == MarkupFlavor::Html && is_html_raw_text(name) {
-                    // Copy the raw text content verbatim up to the matching end tag.
-                    match find_raw_text_close(source, name, end) {
-                        Some(close_start) => {
-                            if close_start > end {
-                                self.push_child_of(
-                                    id,
-                                    NodeKind::Text(source[end..close_start].to_owned()),
-                                );
-                            }
-                            let close_end = find_tag_end(source, close_start + 2)?;
-                            let close_raw = &source[close_start..close_end];
-                            if let NodeKind::Element(element) = &mut self.nodes[id].kind {
-                                element.close_tag = Some(close_raw.to_owned());
-                            }
-                            i = close_end;
-                        }
-                        None => {
-                            self.push_child_of(id, NodeKind::Text(source[end..].to_owned()));
-                            i = source.len();
-                        }
-                    }
-                    continue;
+                MarkupTokenKind::Text => {
+                    self.push(NodeKind::Text(raw.to_owned()));
+                    i = token.end;
                 }
-                self.open.push(id);
-                i = end;
-            } else {
-                let next = if rest.starts_with('<') {
-                    source[i + 1..]
-                        .find('<')
-                        .map_or(source.len(), |offset| i + 1 + offset)
-                } else {
-                    rest.find('<').map_or(source.len(), |offset| i + offset)
-                };
-                self.push(NodeKind::Text(source[i..next].to_owned()));
-                i = next;
             }
         }
         if self.flavor == MarkupFlavor::Xml && !self.open.is_empty() {
@@ -560,7 +677,7 @@ pub fn pretty_print(source: &str, flavor: MarkupFlavor) -> Option<MarkupDocument
     if source.len() > MAX_MARKUP_BYTES {
         return None;
     }
-    let text = source.trim_start_matches('\u{feff}');
+    let text = crate::strip_utf8_bom(source);
     let (nodes, roots, element_count) = Parser::new(text, flavor).parse()?;
     let mut renderer = Renderer {
         nodes: &nodes,

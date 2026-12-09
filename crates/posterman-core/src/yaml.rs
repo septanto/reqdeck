@@ -74,6 +74,7 @@ pub fn parse_yaml_to_json(body: &[u8]) -> Option<JsonValue> {
 }
 
 fn parse_yaml_documents(body: &[u8]) -> Option<Vec<YamlValue>> {
+    let body = crate::strip_utf8_bom_bytes(body);
     if body.is_empty() || body.len() > MAX_YAML_BYTES {
         return None;
     }

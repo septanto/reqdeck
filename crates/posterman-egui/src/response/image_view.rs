@@ -119,16 +119,7 @@ pub(super) fn decode_image(
 /// very large previews fall back to a flat fill to keep the shape count bounded.
 fn paint_checkerboard(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
     let cell = 16.0_f32;
-    let light = if p.dark {
-        Color32::from_rgb(58, 62, 74)
-    } else {
-        Color32::from_rgb(232, 235, 242)
-    };
-    let dark = if p.dark {
-        Color32::from_rgb(40, 43, 53)
-    } else {
-        Color32::from_rgb(208, 213, 224)
-    };
+    let (light, dark) = p.checkerboard();
     ui.painter().rect_filled(rect, 0.0, light);
 
     let visible = rect.intersect(ui.clip_rect());
@@ -233,7 +224,7 @@ impl ResponseView {
                                     decoded.height
                                 ),
                                 p.weak,
-                                p.tint(p.text, if p.dark { 20 } else { 12 }),
+                                p.subtle_pill_bg(),
                             );
                             let (fit_resp, actual_resp) = theme::segmented_toggle(
                                 ui,

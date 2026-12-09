@@ -235,7 +235,7 @@ pub fn parse_table(text: &str, delimiter: Option<CsvDelimiter>) -> Option<CsvTab
     if text.trim().is_empty() || text.len() > MAX_CSV_BYTES {
         return None;
     }
-    let text = text.trim_start_matches('\u{feff}');
+    let text = crate::strip_utf8_bom(text);
     let delimiter = delimiter.unwrap_or_else(|| detect_delimiter(text));
     let mut reader = RecordReader::new(text, delimiter.byte());
     let mut records: Vec<Vec<String>> = Vec::new();

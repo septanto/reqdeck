@@ -38,6 +38,50 @@ fn token_format(
     style
 }
 
+/// Append syntax-highlighted `spans` overlapping `range` of `text` into `job`, filling
+/// any gaps with `palette.plain`.
+pub fn append_spans(
+    job: &mut LayoutJob,
+    text: &str,
+    spans: &[Span],
+    range: std::ops::Range<usize>,
+    font: &FontId,
+    palette: &SyntaxPalette,
+    italic_comments: bool,
+) {
+    let mut cursor = range.start;
+    let start_index = spans.partition_point(|span| span.range.end <= range.start);
+    for span in &spans[start_index..] {
+        if span.range.start >= range.end {
+            break;
+        }
+        let start = span.range.start.max(range.start);
+        let end = span.range.end.min(range.end);
+        if start > cursor {
+            job.append(
+                &text[cursor..start],
+                0.0,
+                TextFormat::simple(font.clone(), palette.plain),
+            );
+        }
+        if start < end {
+            job.append(
+                &text[start..end],
+                0.0,
+                token_format(palette, font, span.kind, italic_comments),
+            );
+        }
+        cursor = end;
+    }
+    if cursor < range.end {
+        job.append(
+            &text[cursor..range.end],
+            0.0,
+            TextFormat::simple(font.clone(), palette.plain),
+        );
+    }
+}
+
 fn spans_to_layout(
     text: &str,
     spans: &[Span],
@@ -49,13 +93,15 @@ fn spans_to_layout(
     let mut job = LayoutJob::default();
     job.text.reserve(text.len());
     job.sections.reserve(spans.len());
-    for span in spans {
-        job.append(
-            &text[span.range.clone()],
-            0.0,
-            token_format(&palette, font, span.kind, italic_comments),
-        );
-    }
+    append_spans(
+        &mut job,
+        text,
+        spans,
+        0..text.len(),
+        font,
+        &palette,
+        italic_comments,
+    );
     job
 }
 
@@ -78,23 +124,6 @@ pub fn plain_layout(text: &str, font: FontId, dark: bool) -> LayoutJob {
         SyntaxPalette::new(dark).plain,
         f32::INFINITY,
     )
-}
-
-/// Color for a single token kind, for renderers that build their own [`LayoutJob`].
-pub fn token_color(dark: bool, kind: TokenKind) -> Color32 {
-    let palette = SyntaxPalette::new(dark);
-    match kind {
-        TokenKind::Plain => palette.plain,
-        TokenKind::Comment => palette.comment,
-        TokenKind::Separator => palette.separator,
-        TokenKind::Method => palette.method,
-        TokenKind::Url => palette.url,
-        TokenKind::Header => palette.header,
-        TokenKind::Variable => palette.variable,
-        TokenKind::MissingVariable => palette.missing,
-        TokenKind::String => palette.string,
-        TokenKind::Number => palette.number,
-    }
 }
 
 pub fn env_layout_with_spans(

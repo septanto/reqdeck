@@ -324,7 +324,11 @@ impl ResponseRef {
 
     pub fn display_target(&self, current_file: &Path) -> String {
         let file = self.target_file(current_file);
-        format!("'{}' in {}", self.request_id, display_posix_path(file))
+        format!(
+            "'{}' in {}",
+            self.request_id,
+            crate::fs_safe::format_posix_path(file)
+        )
     }
 
     pub fn extract(&self, response: &CachedResponse) -> Result<String> {
@@ -362,7 +366,7 @@ impl ResponseRef {
                 )
             });
         }
-        serde_json::from_slice(&resp.body).with_context(|| {
+        serde_json::from_slice(crate::strip_utf8_bom_bytes(&resp.body)).with_context(|| {
             format!(
                 "Response body for '{}' (HTTP {}) is not valid JSON",
                 self.request_id, resp.status
@@ -470,26 +474,13 @@ impl ResponseRef {
     }
 }
 
-pub fn display_posix_path(path: &Path) -> String {
-    crate::fs_safe::format_posix_path(path)
-}
-
 fn parse_workspace_http_path(raw: &str) -> Result<PathBuf> {
     if raw.is_empty() || raw.starts_with('/') || raw.contains('\\') {
         bail!("Response reference file path must be a workspace-relative .http path: {raw}");
     }
-    let mut path = PathBuf::new();
-    for segment in raw.split('/') {
-        if segment.is_empty()
-            || segment == "."
-            || segment == ".."
-            || segment.contains('\0')
-            || segment.contains(':')
-        {
-            bail!("Invalid workspace-relative path in response reference: {raw}");
-        }
-        path.push(segment);
-    }
+    let Some(path) = crate::fs_safe::decode_posix_relative(raw) else {
+        bail!("Invalid workspace-relative path in response reference: {raw}");
+    };
     if !path
         .extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("http"))
