@@ -992,36 +992,45 @@ fn push_markup_text(spans: &mut Vec<Span>, offset: usize, text: &str) {
 }
 
 fn is_yaml_number(word: &str) -> bool {
-    let trimmed = word.trim_end_matches(['.', ',', ']', '}']);
-    if trimmed.is_empty() {
-        return false;
-    }
-    let body = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
+    let body = word.strip_prefix(['-', '+']).unwrap_or(word);
     if body.is_empty() {
         return false;
     }
-    let mut seen_digit = false;
-    let mut seen_dot = false;
-    let mut seen_exp = false;
     let bytes = body.as_bytes();
     let mut i = 0;
-    while i < bytes.len() {
-        let byte = bytes[i];
-        if byte.is_ascii_digit() {
-            seen_digit = true;
-        } else if byte == b'.' && !seen_dot && !seen_exp {
-            seen_dot = true;
-        } else if matches!(byte, b'e' | b'E') && seen_digit && !seen_exp {
-            seen_exp = true;
-            if matches!(bytes.get(i + 1), Some(b'+' | b'-')) {
-                i += 1;
-            }
-        } else {
-            return false;
-        }
+    let mut seen_int_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        seen_int_digit = true;
         i += 1;
     }
-    seen_digit
+    let mut seen_frac_digit = false;
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            seen_frac_digit = true;
+            i += 1;
+        }
+        if !seen_frac_digit {
+            return false;
+        }
+    }
+    if !seen_int_digit && !seen_frac_digit {
+        return false;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len()
 }
 
 fn is_yaml_keyword(word: &str) -> bool {
@@ -1033,6 +1042,10 @@ fn is_yaml_keyword(word: &str) -> bool {
 
 fn is_yaml_key_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.' | b'/') || !byte.is_ascii()
+}
+
+fn is_yaml_word_byte(byte: u8) -> bool {
+    is_yaml_key_byte(byte) || matches!(byte, b'+' | b'~')
 }
 
 /// Lex a YAML scalar value (quoted strings, numbers, keywords, anchors, aliases,
@@ -1081,38 +1094,23 @@ fn push_yaml_value(spans: &mut Vec<Span>, offset: usize, text: &str, start: usiz
             push_span(spans, offset + open, offset + i, TokenKind::Separator);
             continue;
         }
-        if byte == b'-' || byte == b'+' || byte == b'.' || byte.is_ascii_digit() {
+        if is_yaml_word_byte(byte) {
             let open = i;
             let mut end = i;
-            while end < len
-                && (bytes[end].is_ascii_alphanumeric() || matches!(bytes[end], b'.' | b'+' | b'-'))
-            {
+            while end < len && is_yaml_word_byte(bytes[end]) {
                 end += 1;
             }
             let word = &text[open..end];
-            if is_yaml_number(word) {
-                push_span(spans, offset + open, offset + end, TokenKind::Number);
-                i = end;
-                continue;
-            }
-        }
-        if byte.is_ascii_alphabetic() || byte == b'~' {
-            let open = i;
-            let mut end = i;
-            while end < len && (is_yaml_key_byte(bytes[end]) || bytes[end] == b'~') {
-                end += 1;
-            }
-            let word = &text[open..end];
-            if is_yaml_keyword(word) {
-                push_span(spans, offset + open, offset + end, TokenKind::Method);
-                i = end;
-                continue;
-            }
-            if matches!(byte, b't' | b'f' | b'n' | b'T' | b'F' | b'N') {
-                i = end;
-                push_span(spans, offset + open, offset + i, TokenKind::Plain);
-                continue;
-            }
+            let kind = if is_yaml_number(word) {
+                TokenKind::Number
+            } else if is_yaml_keyword(word) {
+                TokenKind::Method
+            } else {
+                TokenKind::Plain
+            };
+            push_span(spans, offset + open, offset + end, kind);
+            i = end;
+            continue;
         }
         let ch_len = text[i..].chars().next().map_or(1, char::len_utf8);
         push_span(spans, offset + i, offset + i + ch_len, TokenKind::Plain);
@@ -2063,6 +2061,63 @@ mod tests {
             kind_at(&spans, flow.find("\"two\"").unwrap()),
             TokenKind::String
         );
+    }
+
+    #[test]
+    fn yaml_value_lexing_respects_word_boundaries_and_runs_in_linear_time() {
+        let text = concat!(
+            "flag: atrue\n",
+            "date: 2026-01-01\n",
+            "host: myhos123\n",
+            "malformed: [1e, 1e+, 1e-, 1., .]\n",
+            "valid: [0, -1.5e+3, .5, true, ~, null]\n",
+        );
+        let spans = yaml_spans(text);
+        assert_full_coverage(text, &spans);
+
+        // Embedded keywords and numeric substrings stay Plain.
+        assert_eq!(
+            kind_at(&spans, text.find("true\n").unwrap()),
+            TokenKind::Plain
+        );
+        assert_eq!(kind_at(&spans, text.find("-01").unwrap()), TokenKind::Plain);
+        assert_eq!(kind_at(&spans, text.find("123").unwrap()), TokenKind::Plain);
+        for bad in ["1e,", "1e+,", "1e-,", "1.,", ".]"] {
+            assert_eq!(
+                kind_at(&spans, text.find(bad).unwrap()),
+                TokenKind::Plain,
+                "{bad} should not be highlighted as a number"
+            );
+        }
+
+        // Valid numbers and keywords inside flow collections still highlight.
+        assert_eq!(kind_at(&spans, text.find("0,").unwrap()), TokenKind::Number);
+        assert_eq!(
+            kind_at(&spans, text.find("-1.5e+3").unwrap()),
+            TokenKind::Number
+        );
+        assert_eq!(kind_at(&spans, text.find(".5").unwrap()), TokenKind::Number);
+        assert_eq!(
+            kind_at(&spans, text.find("true,").unwrap()),
+            TokenKind::Method
+        );
+        assert_eq!(kind_at(&spans, text.find('~').unwrap()), TokenKind::Method);
+        assert_eq!(
+            kind_at(&spans, text.find("null]").unwrap()),
+            TokenKind::Method
+        );
+
+        // Long non-matching numeric and alpha scalars lex linearly (previously O(N^2)).
+        let long_digits = format!("digits: {}x\n", "0".repeat(100_000));
+        let long_alpha = format!("token: {}\n", "a".repeat(100_000));
+        for large in [&long_digits, &long_alpha] {
+            let spans = yaml_spans(large);
+            assert_full_coverage(large, &spans);
+            assert_eq!(
+                kind_at(&spans, large.find(": ").unwrap() + 2),
+                TokenKind::Plain
+            );
+        }
     }
 
     #[test]
