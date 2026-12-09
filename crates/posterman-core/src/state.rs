@@ -428,14 +428,14 @@ impl StateStore {
             }
         }
 
-        // Pass 3: ensure no unmatched/deleted pin keeps a block_index that another pin
-        // claimed (or shares an index with another unmatched pin in the same file).
+        // Pass 3: ensure no unmatched/deleted pin squats on a live block index (0..doc.blocks.len())
+        // or shares an index with another unmatched pin in the same file.
         if !still_unmatched.is_empty() {
             let mut used = claimed;
             let mut next_free = doc.blocks.len();
             for pos in still_unmatched {
                 let idx = self.pins[pos].block_index;
-                if !used.insert(idx) {
+                if idx < doc.blocks.len() || !used.insert(idx) {
                     while !used.insert(next_free) {
                         next_free += 1;
                     }
@@ -604,6 +604,7 @@ impl StateStore {
             }
         }
         save_disk_state(storage, &disk)?;
+        self.initial_disk = None;
         self.last_workspace_dirty = false;
         self.ui_dirty = false;
         self.pins_dirty = false;
@@ -1201,5 +1202,65 @@ mod tests {
         let final_store = StateStore::with_storage_path(Some(storage));
         assert!(!final_store.is_workspace_trusted(ws_a));
         assert!(final_store.is_workspace_trusted(ws_b));
+    }
+
+    #[test]
+    fn open_workspace_preserves_preferences_and_trust_flushed_before_first_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("state.json");
+        let ws = Path::new("/tmp/ws-pref");
+
+        // Seed state.json with default preferences (dark=true) and no trusted workspaces.
+        let mut seed = StateStore::with_storage_path(Some(storage.clone()));
+        seed.open_workspace(Path::new("/tmp/ws-old")).unwrap();
+
+        // Reload (populates `initial_disk`), then change UI prefs and trust BEFORE `open_workspace`.
+        let mut store = StateStore::with_storage_path(Some(storage.clone()));
+        let mut custom_ui = store.ui_preferences();
+        custom_ui.dark = false;
+        custom_ui.sidebar_open = false;
+        store.set_ui_preferences(custom_ui);
+        store.trust_workspace(ws);
+        store.flush().unwrap();
+
+        // Opening a workspace must not revert the flushed UI preferences or trust from stale `initial_disk`.
+        store.open_workspace(ws).unwrap();
+        assert!(store.is_workspace_trusted(ws));
+        assert_eq!(store.ui_preferences(), custom_ui);
+
+        let reloaded = StateStore::with_storage_path(Some(storage));
+        assert!(reloaded.is_workspace_trusted(ws));
+        assert_eq!(reloaded.ui_preferences(), custom_ui);
+    }
+
+    #[test]
+    fn unmatched_pin_does_not_squat_on_live_unpinned_block_index() {
+        let path = Path::new("api.http");
+        let mut store = StateStore::with_storage_path(None);
+        let original =
+            sample_doc("### Alpha\nGET https://api.test/a\n\n### Beta\nGET https://api.test/b\n");
+        // Pin ONLY Alpha (index 0); Beta (index 1) is unpinned.
+        store.toggle(path, 0, &original.blocks[0]);
+
+        // Deleting Alpha shifts Beta onto index 0.
+        let after_delete = sample_doc("### Beta\nGET https://api.test/b\n");
+        assert!(store.reconcile_file(path, &after_delete));
+
+        // Unmatched Alpha must be parked past live indices (>= 1), not squatting on Beta's index 0.
+        assert!(store.pins()[0].block_index >= after_delete.blocks.len());
+        assert!(!store.pinned_indices_for_file(path).contains(&0));
+
+        // Pinning Beta must add a second pin rather than removing Alpha's pin.
+        assert!(store.toggle(path, 0, &after_delete.blocks[0]));
+        assert_eq!(store.pins().len(), 2);
+        assert_eq!(store.pins()[0].name, "Alpha");
+        assert_eq!(store.pins()[1].name, "Beta");
+        assert_eq!(store.pins()[1].block_index, 0);
+
+        // Renaming Beta must only update Beta's pin, never Alpha's.
+        let renamed = sample_doc("### Beta v2\nGET https://api.test/b\n");
+        assert!(store.on_block_renamed(path, 0, &renamed.blocks[0]));
+        assert_eq!(store.pins()[0].name, "Alpha");
+        assert_eq!(store.pins()[1].name, "Beta v2");
     }
 }
