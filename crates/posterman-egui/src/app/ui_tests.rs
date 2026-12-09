@@ -3217,6 +3217,104 @@ fn hovering_variable_placeholders_shows_provenance_and_masks_local_secrets() {
 }
 
 #[test]
+fn hovering_variable_referencing_local_secret_masks_nested_secret_value() {
+    let dir = workspace(&[
+        (".env.local", "api_token=super-secret-value\n"),
+        (
+            "api.http",
+            "### Get users\n@auth = Bearer {{api_token}}\nGET https://api.test/users\nAuthorization: {{auth}}\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+
+    let mut inputs: Vec<_> = h
+        .get_all_by_role(Role::TextInput)
+        .map(|node| node.rect())
+        .collect();
+    inputs.sort_by(|a, b| {
+        a.min
+            .y
+            .total_cmp(&b.min.y)
+            .then_with(|| a.min.x.total_cmp(&b.min.x))
+    });
+
+    // Hover `{{auth}}` in the Authorization header value (4th input: preamble, URL, name, value).
+    let value_rect = inputs[3];
+    h.hover_at(egui::pos2(value_rect.min.x + 20.0, value_rect.center().y));
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("File variable · @var in this .http file")
+            .is_some()
+    );
+    assert!(h.query_by_label("••••••  masked").is_some());
+    assert!(
+        h.query_by_label("References a secret value and is masked in hover previews.")
+            .is_some()
+    );
+    assert!(h.query_by_label("Bearer super-secret-value").is_none());
+    assert!(h.query_by_label("super-secret-value").is_none());
+}
+
+#[test]
+fn typing_into_hovered_variable_field_in_cards_view_does_not_panic() {
+    let dir = workspace(&[(
+        "api.http",
+        "### Get users\n@base = https://api.test\nGET https://a\nX-Val: a\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+
+    let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    inputs.sort_by(|a, b| {
+        a.rect()
+            .min
+            .y
+            .total_cmp(&b.rect().min.y)
+            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
+    });
+
+    // Click and hover near the right side of the short URL, then extend it with a placeholder
+    // whose span lies beyond the pre-edit text length.
+    let url_rect = inputs[1].rect();
+    let val_rect = inputs[3].rect();
+    inputs[1].click();
+    drop(inputs);
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    let url_hover = egui::pos2(url_rect.min.x + 110.0, url_rect.center().y);
+    h.hover_at(url_hover);
+    h.event(egui::Event::Text("/{{base}}".into()));
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("File variable · @var in this .http file")
+            .is_some()
+    );
+
+    // Repeat on the existing header value input (`a` -> `a {{base}}`) while hovering past byte 1.
+    let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    inputs.sort_by(|a, b| {
+        a.rect()
+            .min
+            .y
+            .total_cmp(&b.rect().min.y)
+            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
+    });
+    inputs[3].click();
+    drop(inputs);
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    let val_hover = egui::pos2(val_rect.min.x + 40.0, val_rect.center().y);
+    h.hover_at(val_hover);
+    h.event(egui::Event::Text(" {{base}}".into()));
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("File variable · @var in this .http file")
+            .is_some()
+    );
+}
+
+#[test]
 fn response_panel_renders_xml_with_highlighting_folding_and_raw_toggle() {
     let payload = "<root><user id=\"1\"><name>Ada</name></user><tags><tag>rust</tag></tags></root>";
     let server = TestServer::start(200, "text/xml", payload).unwrap();
