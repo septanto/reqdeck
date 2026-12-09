@@ -467,7 +467,7 @@ pub fn rename_dir(root: &Path, ticket: &DirTicket, destination: &Path) -> Result
     if ticket.path == destination {
         return Ok(());
     }
-    if destination == ticket.path || destination.starts_with(&ticket.path) {
+    if destination.starts_with(&ticket.path) {
         bail!("Cannot move a folder into itself");
     }
     check_destination(root, destination)?;

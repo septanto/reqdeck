@@ -15,7 +15,6 @@ use std::{
     sync::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -55,44 +54,6 @@ pub struct HttpResponse {
     pub format: ResponseFormat,
     /// Prepared inspection artifacts for non-JSON formats (markup, YAML, CSV, SSE).
     pub prepared: Option<PreparedBody>,
-}
-
-/// Run HTTP work off the caller thread and invoke `on_done` once the channel is ready.
-pub fn spawn(
-    request: Request,
-    on_done: impl FnOnce() + Send + 'static,
-) -> Result<mpsc::Receiver<Result<HttpResponse>>> {
-    spawn_inner(request, true, on_done)
-}
-
-/// Run a request that has already been resolved by `env::Variables`, allowing literal `{{`
-/// sequences extracted from cached `# @name` responses.
-pub fn spawn_resolved(
-    request: Request,
-    on_done: impl FnOnce() + Send + 'static,
-) -> Result<mpsc::Receiver<Result<HttpResponse>>> {
-    spawn_inner(request, false, on_done)
-}
-
-fn spawn_inner(
-    request: Request,
-    reject_placeholders: bool,
-    on_done: impl FnOnce() + Send + 'static,
-) -> Result<mpsc::Receiver<Result<HttpResponse>>> {
-    let (sender, receiver) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("posterman-http".into())
-        .spawn(move || {
-            let _ = sender.send(execute_inner(
-                &request,
-                REQUEST_TIMEOUT,
-                reject_placeholders,
-                None,
-            ));
-            on_done();
-        })
-        .context("Could not start HTTP worker")?;
-    Ok(receiver)
 }
 
 /// Execute an already-resolved HTTP request synchronously on the calling worker thread,
@@ -342,24 +303,6 @@ mod tests {
     }
 
     #[test]
-    fn worker_delivers_response_through_channel() {
-        let (url, server) = serve(
-            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
-            Duration::ZERO,
-        );
-        let receiver = spawn(request(url), || {}).unwrap();
-        assert_eq!(
-            receiver
-                .recv_timeout(Duration::from_secs(5))
-                .unwrap()
-                .unwrap()
-                .body,
-            b"ok"
-        );
-        server.join().unwrap();
-    }
-
-    #[test]
     fn handles_empty_and_binary_responses() {
         for body in [Vec::new(), vec![0, 255, 1]] {
             let mut reply = format!(
@@ -449,11 +392,7 @@ mod tests {
         .into_bytes();
         reply.extend_from_slice(body);
         let (url, server) = serve(reply, Duration::ZERO);
-        let response = spawn(request(url), || {})
-            .unwrap()
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
+        let response = execute(&request(url), Duration::from_secs(5)).unwrap();
         assert_eq!(response.body, body);
         assert_eq!(
             response.pretty_json.as_deref(),
@@ -474,11 +413,7 @@ mod tests {
         .into_bytes();
         reply.extend_from_slice(body);
         let (url, server) = serve(reply, Duration::ZERO);
-        let response = spawn(request(url), || {})
-            .unwrap()
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
+        let response = execute(&request(url), Duration::from_secs(5)).unwrap();
         assert_eq!(response.format, ResponseFormat::Xml);
         assert_eq!(response.body, body);
         assert!(response.json_tree.is_none());
@@ -499,11 +434,7 @@ mod tests {
         .into_bytes();
         reply.extend_from_slice(body);
         let (url, server) = serve(reply, Duration::ZERO);
-        let response = spawn(request(url), || {})
-            .unwrap()
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
+        let response = execute(&request(url), Duration::from_secs(5)).unwrap();
         assert_eq!(response.format, ResponseFormat::Json);
         assert!(response.json_tree.is_some());
         assert!(response.prepared.is_none());
@@ -511,7 +442,7 @@ mod tests {
     }
 
     #[test]
-    fn spawn_resolved_allows_literal_braces_in_body_and_headers() {
+    fn execute_resolved_allows_literal_braces_in_body_and_headers() {
         let (url, server) = serve(
             b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_vec(),
             Duration::ZERO,
@@ -520,14 +451,11 @@ mod tests {
         req.method = "POST".into();
         req.headers.push(("X-Token".into(), "{{literal}}".into()));
         req.body = Some("payload {{kept}}".into());
-        // Raw spawn still rejects unresolved-looking placeholders.
+        // Raw execute still rejects unresolved-looking placeholders.
         assert!(execute(&req, Duration::from_secs(5)).is_err());
-        // Resolved spawn delivers literal `{{` values (e.g. from cached `# @name` responses).
-        let response = spawn_resolved(req, || {})
-            .unwrap()
-            .recv_timeout(Duration::from_secs(5))
-            .unwrap()
-            .unwrap();
+        // Resolved execute delivers literal `{{` values (e.g. from cached `# @name` responses).
+        let cancel = AtomicBool::new(false);
+        let response = execute_resolved(&req, Duration::from_secs(5), &cancel).unwrap();
         assert_eq!(response.status, 200);
         let captured = server.join().unwrap();
         assert!(captured.contains("x-token: {{literal}}\r\n"));

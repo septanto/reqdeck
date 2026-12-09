@@ -102,11 +102,6 @@ pub struct HighlightCache {
 }
 
 impl HighlightCache {
-    #[allow(dead_code)]
-    pub fn spans(&self) -> &[Span] {
-        &self.spans
-    }
-
     /// The exact text string that the cached galley and token spans were computed from.
     pub fn cached_text(&self) -> Option<&str> {
         self.galley.as_deref().map(|g| g.job.text.as_str())

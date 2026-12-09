@@ -154,7 +154,7 @@ impl FileCardState {
     }
 
     /// Remove the block at `index` and prune its associated per-card UI state.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn on_block_removed(&mut self, index: usize) {
         if index < self.block_ids.len() {
             let removed = self.block_ids.remove(index);
@@ -167,7 +167,7 @@ impl FileCardState {
     }
 
     /// Reorder a block from `from` to `to`, keeping all per-card state attached to its [`BlockId`].
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn on_block_moved(&mut self, from: usize, to: usize) {
         if from < self.block_ids.len() && to < self.block_ids.len() && from != to {
             let id = self.block_ids.remove(from);
