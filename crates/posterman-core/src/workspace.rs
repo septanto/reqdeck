@@ -1238,6 +1238,8 @@ paths:
             body: br#"{"access_token":"dev-jwt-123"}"#.to_vec(),
             pretty_json: None,
             json_tree: None,
+            format: crate::response_format::ResponseFormat::Plain,
+            prepared: None,
         };
         assert!(workspace.record_named_response(
             &login.workspace_root,

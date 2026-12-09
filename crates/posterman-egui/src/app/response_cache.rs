@@ -55,7 +55,12 @@ impl PanelResponseCache {
     fn state_bytes(state: &ResponseState) -> usize {
         state.body_text.len()
             + state.response.as_ref().map_or(0, |response| {
-                response.body.len() + response.pretty_json.as_ref().map_or(0, String::len)
+                response.body.len()
+                    + response.pretty_json.as_ref().map_or(0, String::len)
+                    + response
+                        .prepared
+                        .as_ref()
+                        .map_or(0, posterman_core::response::PreparedBody::approx_bytes)
             })
             + state
                 .script_report
@@ -216,6 +221,8 @@ mod tests {
             body: body.as_bytes().to_vec(),
             pretty_json: None,
             json_tree: None,
+            format: posterman_core::response_format::ResponseFormat::Plain,
+            prepared: None,
         }));
         state
     }

@@ -1,4 +1,13 @@
-use crate::{http::HttpResponse, json_tree::JsonTree, script::HookReport};
+use crate::{
+    csv_table::{self, CsvTable},
+    http::HttpResponse,
+    json_tree::JsonTree,
+    markup::{self, MarkupDocument, MarkupFlavor},
+    response_format::{ResponseFormat, header_format, sniff_format},
+    script::HookReport,
+    sse::{self, SseStream},
+    yaml,
+};
 use std::sync::Arc;
 
 #[derive(Default, PartialEq, Eq, Clone, Copy, Debug)]
@@ -7,6 +16,117 @@ pub enum ResponseTab {
     Body,
     Headers,
     Scripts,
+}
+
+/// Non-JSON response artifacts prepared once on the HTTP worker thread.
+#[derive(Clone, Debug)]
+pub enum PreparedBody {
+    /// Pretty-printed XML/HTML with fold regions.
+    Markup(Arc<MarkupDocument>),
+    /// YAML pretty text plus a foldable tree.
+    Yaml {
+        pretty: Option<String>,
+        tree: Option<Arc<JsonTree>>,
+    },
+    /// CSV/TSV table.
+    Table(Arc<CsvTable>),
+    /// Server-Sent Events.
+    Events(Arc<SseStream>),
+}
+
+impl PreparedBody {
+    /// Formatted text for copying, when the format has a text representation.
+    pub fn formatted_text(&self) -> Option<&str> {
+        match self {
+            PreparedBody::Markup(document) => Some(document.text.as_str()),
+            PreparedBody::Yaml { pretty, .. } => pretty.as_deref(),
+            PreparedBody::Table(_) | PreparedBody::Events(_) => None,
+        }
+    }
+
+    /// Approximate retained heap size, used by the bounded response cache.
+    pub fn approx_bytes(&self) -> usize {
+        match self {
+            PreparedBody::Markup(document) => {
+                document.text.len()
+                    + document.folds.len() * std::mem::size_of::<markup::MarkupFold>()
+            }
+            PreparedBody::Yaml { pretty, tree } => {
+                pretty.as_ref().map_or(0, String::len)
+                    + tree.as_ref().map_or(0, |tree| tree.total_lines() * 64)
+            }
+            PreparedBody::Table(table) => table
+                .rows
+                .iter()
+                .chain(std::iter::once(&table.headers))
+                .flatten()
+                .map(|cell| cell.len() + std::mem::size_of::<String>())
+                .sum(),
+            PreparedBody::Events(stream) => stream
+                .events
+                .iter()
+                .map(|event| {
+                    event.data.len()
+                        + event.event.as_ref().map_or(0, String::len)
+                        + event.id.as_ref().map_or(0, String::len)
+                        + event.comments.iter().map(String::len).sum::<usize>()
+                })
+                .sum(),
+        }
+    }
+}
+
+/// Prepare the inspection artifacts for a non-JSON response body.
+///
+/// Returns `None` when the format has no dedicated renderer, or when the body
+/// cannot be prepared (invalid UTF-8, malformed markup, oversized input) so the
+/// response panel can fall back to the raw view.
+pub fn prepare_body(
+    format: ResponseFormat,
+    body: &[u8],
+    content_type: Option<&str>,
+) -> Option<PreparedBody> {
+    match format {
+        ResponseFormat::Xml | ResponseFormat::Html => {
+            let text = std::str::from_utf8(body).ok()?;
+            let flavor = if format == ResponseFormat::Html {
+                MarkupFlavor::Html
+            } else {
+                MarkupFlavor::Xml
+            };
+            markup::pretty_print(text, flavor)
+                .map(|document| PreparedBody::Markup(Arc::new(document)))
+        }
+        ResponseFormat::Yaml => {
+            let (pretty, tree) = yaml::prepare_yaml(body);
+            (pretty.is_some() || tree.is_some()).then_some(PreparedBody::Yaml { pretty, tree })
+        }
+        ResponseFormat::Csv => {
+            let text = std::str::from_utf8(body).ok()?;
+            let delimiter = content_type.and_then(csv_table::delimiter_for_content_type);
+            csv_table::parse_table(text, delimiter)
+                .map(|table| PreparedBody::Table(Arc::new(table)))
+        }
+        ResponseFormat::Sse => {
+            let text = std::str::from_utf8(body).ok()?;
+            sse::parse_sse(text).map(|stream| PreparedBody::Events(Arc::new(stream)))
+        }
+        ResponseFormat::Json | ResponseFormat::Image(_) | ResponseFormat::Plain => None,
+    }
+}
+
+/// Format of a response body: the declared `Content-Type` when recognized,
+/// otherwise the JSON parse result, otherwise body sniffing.
+pub fn resolve_format(
+    headers: &[(String, String)],
+    body: &[u8],
+    parsed_json: bool,
+) -> ResponseFormat {
+    match header_format(headers) {
+        Some(format) => format,
+        None if parsed_json => ResponseFormat::Json,
+        None => sniff_format(body),
+    }
 }
 
 #[derive(Default)]
@@ -21,6 +141,8 @@ pub struct ResponseState {
     pub binary: bool,
     pub tab: ResponseTab,
     pub raw: bool,
+    /// Detected body format, used to pick the body renderer.
+    pub format: ResponseFormat,
 }
 
 impl ResponseState {
@@ -33,6 +155,7 @@ impl ResponseState {
         self.error = None;
         self.body_text.clear();
         self.binary = false;
+        self.format = ResponseFormat::Plain;
     }
 
     /// Record a local pre-send validation/preparation error without wiping a previous response
@@ -68,6 +191,7 @@ impl ResponseState {
                 } else {
                     String::from_utf8_lossy(&response.body).into_owned()
                 };
+                self.format = response.format;
                 self.response = Some(response);
                 // After-hook errors and failed tests stay in `script_report` without hiding the response.
                 self.error = None;
@@ -81,6 +205,7 @@ impl ResponseState {
                 self.cached_as = None;
                 self.body_text.clear();
                 self.binary = false;
+                self.format = ResponseFormat::Plain;
                 self.error = Some(format!("{error:#}"));
                 let auto_scripts_tab = report
                     .as_ref()
@@ -107,9 +232,15 @@ impl ResponseState {
                 } else {
                     response
                         .pretty_json
-                        .as_ref()
+                        .as_deref()
+                        .or_else(|| {
+                            response
+                                .prepared
+                                .as_ref()
+                                .and_then(PreparedBody::formatted_text)
+                        })
                         .unwrap_or(&self.body_text)
-                        .clone()
+                        .to_owned()
                 }
             }
             ResponseTab::Headers => response
@@ -184,6 +315,136 @@ pub fn hex_preview(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
 
+    fn response(headers: Vec<(String, String)>, body: &[u8]) -> HttpResponse {
+        let format = resolve_format(&headers, body, false);
+        HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            url: "http://localhost".into(),
+            elapsed: std::time::Duration::ZERO,
+            headers,
+            body: body.to_vec(),
+            pretty_json: None,
+            json_tree: None,
+            format,
+            prepared: prepare_body(format, body, None),
+        }
+    }
+
+    #[test]
+    fn prepares_each_non_json_format_and_reports_the_detected_format() {
+        let xml = response(
+            vec![("Content-Type".into(), "text/xml".into())],
+            b"<root><a>1</a></root>",
+        );
+        assert_eq!(xml.format, ResponseFormat::Xml);
+        assert!(matches!(xml.prepared, Some(PreparedBody::Markup(_))));
+        let Some(PreparedBody::Markup(document)) = &xml.prepared else {
+            unreachable!()
+        };
+        assert_eq!(document.text, "<root>\n  <a>1</a>\n</root>");
+        assert_eq!(document.folds.len(), 1);
+
+        let html = response(
+            vec![("content-type".into(), "text/html; charset=utf-8".into())],
+            b"<html><body>hi<br></body></html>",
+        );
+        assert_eq!(html.format, ResponseFormat::Html);
+        assert!(matches!(html.prepared, Some(PreparedBody::Markup(_))));
+
+        let yaml = response(
+            vec![("Content-Type".into(), "application/yaml".into())],
+            b"a: 1\nb:\n  - x\n",
+        );
+        assert_eq!(yaml.format, ResponseFormat::Yaml);
+        let Some(PreparedBody::Yaml { pretty, tree }) = &yaml.prepared else {
+            unreachable!()
+        };
+        assert!(pretty.as_deref().is_some_and(|text| text.contains("a: 1")));
+        assert!(tree.as_ref().is_some_and(|tree| tree.has_foldable_nodes()));
+
+        let csv = response(
+            vec![("Content-Type".into(), "text/csv".into())],
+            b"id,name\n1,Ada\n",
+        );
+        assert_eq!(csv.format, ResponseFormat::Csv);
+        let Some(PreparedBody::Table(table)) = &csv.prepared else {
+            unreachable!()
+        };
+        assert_eq!(table.headers, ["id", "name"]);
+        assert_eq!(table.rows.len(), 1);
+
+        let sse = response(
+            vec![("Content-Type".into(), "text/event-stream".into())],
+            b"event: ping\ndata: {}\n\n",
+        );
+        assert_eq!(sse.format, ResponseFormat::Sse);
+        let Some(PreparedBody::Events(stream)) = &sse.prepared else {
+            unreachable!()
+        };
+        assert_eq!(stream.events.len(), 1);
+        assert_eq!(stream.events[0].display_name(), "ping");
+
+        let image = response(
+            vec![("Content-Type".into(), "image/png".into())],
+            b"\x89PNG\r\n\x1a\n\x00",
+        );
+        assert!(image.format.is_image());
+        assert!(image.prepared.is_none());
+    }
+
+    #[test]
+    fn unparseable_bodies_stay_raw_and_formatted_text_is_copyable() {
+        // Malformed XML falls back to the raw view.
+        let broken = response(
+            vec![("Content-Type".into(), "text/xml".into())],
+            b"<root><a></root>",
+        );
+        assert_eq!(broken.format, ResponseFormat::Xml);
+        assert!(broken.prepared.is_none());
+
+        // Non-UTF-8 bodies cannot be prepared.
+        let binary = response(
+            vec![("Content-Type".into(), "text/csv".into())],
+            &[0xff, 0xfe, 0x00],
+        );
+        assert!(binary.prepared.is_none());
+
+        let xml = response(
+            vec![("Content-Type".into(), "text/xml".into())],
+            b"<root><a>1</a></root>",
+        );
+        let mut state = ResponseState::default();
+        state.begin("test".into());
+        state.finish(Ok(xml));
+        assert_eq!(state.format, ResponseFormat::Xml);
+        assert_eq!(
+            state.copy_text().as_deref(),
+            Some("<root>\n  <a>1</a>\n</root>")
+        );
+        state.raw = true;
+        assert_eq!(state.copy_text().as_deref(), Some("<root><a>1</a></root>"));
+    }
+
+    #[test]
+    fn format_resolution_prefers_headers_then_json_then_sniffing() {
+        let plain = vec![("Content-Type".into(), "text/plain".into())];
+        assert_eq!(
+            resolve_format(&plain, b"{\"a\":1}", true),
+            ResponseFormat::Json
+        );
+        assert_eq!(
+            resolve_format(&plain, b"words", false),
+            ResponseFormat::Plain
+        );
+        assert_eq!(resolve_format(&[], b"<root/>", false), ResponseFormat::Xml);
+        let declared = vec![("Content-Type".into(), "text/csv".into())];
+        assert_eq!(
+            resolve_format(&declared, b"{\"a\":1}", true),
+            ResponseFormat::Csv
+        );
+    }
+
     #[test]
     fn handles_binary_and_empty_bodies_without_losing_byte_count() {
         for body in [vec![0, 255, 1], Vec::new()] {
@@ -198,6 +459,8 @@ mod tests {
                 body: body.clone(),
                 pretty_json: None,
                 json_tree: None,
+                format: crate::response_format::ResponseFormat::Plain,
+                prepared: None,
             }));
             assert!(!state.pending);
             assert_eq!(state.response.as_ref().unwrap().body, body);
@@ -249,6 +512,8 @@ mod tests {
             headers: Vec::new(),
             pretty_json: pretty_json(&body),
             json_tree: None,
+            format: crate::response_format::ResponseFormat::Plain,
+            prepared: None,
             body: body.clone(),
         }));
         assert_eq!(state.body_text.as_bytes(), body);
@@ -286,6 +551,8 @@ mod tests {
             body: br#"{"ok":true}"#.to_vec(),
             pretty_json: pretty_json(br#"{"ok":true}"#),
             json_tree: None,
+            format: crate::response_format::ResponseFormat::Plain,
+            prepared: None,
         }));
         state.tab = ResponseTab::Headers;
         state.raw = true;

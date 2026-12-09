@@ -3215,3 +3215,416 @@ fn hovering_variable_placeholders_shows_provenance_and_masks_local_secrets() {
     assert!(h.query_by_label("••••••  masked").is_some());
     assert!(h.query_by_label("super-secret").is_none());
 }
+
+#[test]
+fn response_panel_renders_xml_with_highlighting_folding_and_raw_toggle() {
+    let payload = "<root><user id=\"1\"><name>Ada</name></user><tags><tag>rust</tag></tags></root>";
+    let server = TestServer::start(200, "text/xml", payload).unwrap();
+    let dir = workspace(&[(
+        "catalog.http",
+        &format!("### Catalog\nGET {}/catalog\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "catalog.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    // Detected format pill and pretty-printed, indented markup.
+    assert!(h.query_by_label("XML").is_some());
+    assert!(h.query_by_label("<root>").is_some());
+    assert!(h.query_by_label("<user id=\"1\">").is_some());
+    assert!(h.query_by_label("<name>Ada</name>").is_some());
+    assert!(h.query_by_label("</root>").is_some());
+
+    // Folding a nested element hides its interior and shows a line-count badge.
+    click(&mut h, "Fold line 2");
+    assert!(h.query_by_label("<name>Ada</name>").is_none());
+    assert!(h.query_by_label("</user>").is_none());
+    assert!(h.query_by_label("<tags>").is_some());
+    assert!(h.query_by_label("Fold line 2").is_some());
+    click(&mut h, "Fold line 2");
+    assert!(h.query_by_label("<name>Ada</name>").is_some());
+
+    // Collapse/expand all keeps the top-level element visible.
+    click(&mut h, "Collapse markup");
+    assert!(h.query_by_label("<root>").is_some());
+    assert!(h.query_by_label("<user id=\"1\">").is_none());
+    click(&mut h, "Expand markup");
+    assert!(h.query_by_label("<name>Ada</name>").is_some());
+
+    // The raw toggle shows the exact received text without fold controls.
+    click(&mut h, "Raw body");
+    assert!(h.state().response.raw);
+    assert!(h.query_by_label(payload).is_some());
+    assert!(h.query_by_label("Collapse markup").is_none());
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label("<root>").is_some());
+}
+
+#[test]
+fn response_panel_renders_csv_as_a_table_with_headers_and_raw_toggle() {
+    let payload = "id,name,note\n1,Ada,\"says \"\"hi\"\"\"\n2,Grace,ops\n";
+    let server = TestServer::start(200, "text/csv", payload).unwrap();
+    let dir = workspace(&[(
+        "people.http",
+        &format!("### People\nGET {}/people\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "people.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    assert!(h.query_by_label("CSV").is_some());
+    // Header row from the first record plus row numbers and cells.
+    assert!(h.query_by_label("id").is_some());
+    assert!(h.query_by_label("name").is_some());
+    assert!(h.query_by_label("note").is_some());
+    assert!(h.query_by_label("Ada").is_some());
+    assert!(h.query_by_label("says \"hi\"").is_some());
+    assert!(h.query_by_label("Grace").is_some());
+    // Row numbers and id cells share the same text, so both must be present.
+    assert!(h.query_all_by_label("1").count() >= 2);
+    assert!(h.query_all_by_label("2").count() >= 2);
+
+    // The raw toggle shows the exact received CSV text, one label per line.
+    click(&mut h, "Raw body");
+    assert!(h.state().response.raw);
+    assert!(h.query_by_label("id,name,note").is_some());
+    assert!(h.query_by_label("1,Ada,\"says \"\"hi\"\"\"").is_some());
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label("Ada").is_some());
+}
+
+#[test]
+fn response_panel_renders_server_sent_events_as_a_list() {
+    let payload = concat!(
+        ": keep-alive\n",
+        "event: update\n",
+        "id: 42\n",
+        "retry: 1500\n",
+        "data: {\"value\": 1}\n",
+        "\n",
+        "data: plain text\n",
+        "\n",
+    );
+    let server = TestServer::start(200, "text/event-stream", payload).unwrap();
+    let dir = workspace(&[(
+        "stream.http",
+        &format!("### Stream\nGET {}/stream\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "stream.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    assert!(h.query_by_label("SSE").is_some());
+    assert!(h.query_by_label("2 events").is_some());
+    // Event metadata pills, the keep-alive comment, and both payloads.
+    assert!(h.query_by_label("update").is_some());
+    assert!(h.query_by_label("message").is_some());
+    assert!(h.query_by_label("id 42").is_some());
+    assert!(h.query_by_label("retry 1500 ms").is_some());
+    assert!(h.query_by_label(": keep-alive").is_some());
+    assert!(h.query_by_label("{\"value\": 1}").is_some());
+    assert!(h.query_by_label("plain text").is_some());
+
+    // The raw toggle shows the exact event-stream text.
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label("event: update").is_some());
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label("2 events").is_some());
+}
+
+#[test]
+fn response_panel_previews_png_and_svg_images_and_falls_back_to_hex() {
+    // 1x1 red PNG encoded at test time.
+    let mut png = Vec::new();
+    image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+        1,
+        1,
+        image::Rgba([255, 0, 0, 255]),
+    ))
+    .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+    .unwrap();
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#ff0000"/></svg>"##;
+
+    let png_server = TestServer::start_bytes(200, "image/png", png.clone()).unwrap();
+    let svg_server = TestServer::start(200, "image/svg+xml", svg).unwrap();
+    let dir = workspace(&[
+        (
+            "logo.http",
+            &format!("### Logo\nGET {}/logo.png\n", png_server.url),
+        ),
+        (
+            "vector.http",
+            &format!("### Vector\nGET {}/vector.svg\n", svg_server.url),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    click(&mut h, "logo.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = png_server.received();
+
+    // Format pill plus the decoded size pill, and the Fit / 1:1 toggle.
+    assert!(h.query_by_label("PNG").is_some());
+    assert!(h.query_by_label("PNG · 1×1").is_some());
+    assert!(h.query_by_label("Fit").is_some());
+    assert!(h.query_by_label("1:1").is_some());
+
+    // Raw view shows the hex preview of the binary body.
+    click(&mut h, "Raw body");
+    assert!(h.state().response.raw);
+    assert!(
+        h.query_by_label("Binary/non-UTF-8 body · hex preview (first 4096 bytes)")
+            .is_some()
+    );
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label("PNG · 1×1").is_some());
+
+    click(&mut h, "vector.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = svg_server.received();
+
+    // SVG bodies are rasterized for preview and remain readable as source in raw view.
+    assert!(h.query_by_label("SVG").is_some());
+    assert!(h.query_by_label("SVG · 40×20").is_some());
+    click(&mut h, "Raw body");
+    assert!(h.query_by_label(svg).is_some());
+}
+
+#[test]
+fn response_filters_apply_to_markup_tables_and_events() {
+    let xml = "<root><user><name>Ada</name></user><user><name>Grace</name></user></root>";
+    let csv = "id,name\n1,Ada\n2,Grace\n";
+    let sse = "event: update\ndata: alpha\n\ndata: beta\n\n";
+
+    let xml_server = TestServer::start(200, "text/xml", xml).unwrap();
+    let csv_server = TestServer::start(200, "text/csv", csv).unwrap();
+    let sse_server = TestServer::start(200, "text/event-stream", sse).unwrap();
+    let dir = workspace(&[
+        (
+            "catalog.http",
+            &format!("### Catalog\nGET {}/catalog\n", xml_server.url),
+        ),
+        (
+            "people.http",
+            &format!("### People\nGET {}/people\n", csv_server.url),
+        ),
+        (
+            "stream.http",
+            &format!("### Stream\nGET {}/stream\n", sse_server.url),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Markup: filtering shows only matching lines and ignores folding.
+    click(&mut h, "catalog.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = xml_server.received();
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("grace".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("<name>Grace</name>").is_some());
+    assert!(h.query_by_label("<name>Ada</name>").is_none());
+    assert!(h.query_by_label("1 match").is_some());
+
+    // Table: only rows with a matching cell stay visible, keeping original row numbers.
+    click(&mut h, "people.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = csv_server.received();
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("grace".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("Grace").is_some());
+    assert!(h.query_by_label("Ada").is_none());
+    assert!(h.query_by_label("1 match").is_some());
+
+    // Events: only events whose fields match stay visible.
+    click(&mut h, "stream.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = sse_server.received();
+    click(&mut h, "Filter response");
+    h.event(egui::Event::Text("beta".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("1 event").is_some());
+    assert!(h.query_by_label("beta").is_some());
+    assert!(h.query_by_label("alpha").is_none());
+
+    // Escape closes the filter bar and restores every event.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("2 events").is_some());
+    assert!(h.query_by_label("alpha").is_some());
+}
+
+#[test]
+fn response_panel_renders_yaml_as_a_tree_and_highlights_unparseable_bodies() {
+    let yaml = "user:\n  name: Ada\n  tags:\n    - admin\n    - ops\n";
+    let broken = "<root><user></root>";
+    let yaml_server = TestServer::start(200, "application/yaml", yaml).unwrap();
+    let xml_server = TestServer::start(200, "text/xml", broken).unwrap();
+    let dir = workspace(&[
+        (
+            "profile.http",
+            &format!("### Profile\nGET {}/profile\n", yaml_server.url),
+        ),
+        (
+            "broken.http",
+            &format!("### Broken\nGET {}/broken\n", xml_server.url),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // YAML reuses the foldable tree with JSONPath copy.
+    click(&mut h, "profile.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = yaml_server.received();
+    assert!(h.query_by_label("YAML").is_some());
+    assert!(h.query_by_label("\"user\": {").is_some());
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
+    assert!(h.query_by_label("\"admin\",").is_some());
+    click(&mut h, "\"user\": {");
+    assert!(h.query_by_label("\"user\": { … 2 keys }").is_some());
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_none());
+    click(&mut h, "Expand JSON");
+    assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
+
+    // Malformed XML keeps its exact text with syntax highlighting instead of a tree.
+    click(&mut h, "broken.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = xml_server.received();
+    assert!(h.query_by_label("XML").is_some());
+    assert!(h.query_by_label(broken).is_some());
+    assert!(h.query_by_label("Collapse markup").is_none());
+}
+
+#[test]
+fn sse_word_wrap_recomputes_event_heights_and_yaml_response_refs_chain_end_to_end() {
+    let long_payload = format!("data: {}\n\ndata: tail\n\n", "word ".repeat(120));
+    let sse_server = TestServer::start(200, "text/event-stream", &long_payload).unwrap();
+    let yaml_server = TestServer::start(200, "application/yaml", "user:\n  id: ada-42\n").unwrap();
+    let echo_server = TestServer::start(200, "text/plain", "ok").unwrap();
+    let dir = workspace(&[
+        (
+            "stream.http",
+            &format!("### Stream\nGET {}/stream\n", sse_server.url),
+        ),
+        (
+            "profile.http",
+            &format!(
+                "### Profile\n# @name profile\nGET {}/profile\n",
+                yaml_server.url
+            ),
+        ),
+        (
+            "use_yaml.http",
+            &format!(
+                "### Use YAML ref\nGET {}/users/{{{{profile.http#profile.response.body.$.user.id}}}}\n",
+                echo_server.url
+            ),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Unwrapped SSE keeps single-line event height; enabling word wrap grows the measured height.
+    click(&mut h, "stream.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = sse_server.received();
+    let unwrapped_total = h
+        .state()
+        .response
+        .events_heights
+        .as_ref()
+        .and_then(|cache| cache.prefix_y.last().copied())
+        .expect("measured unwrapped sse heights");
+    click(&mut h, "Word wrap");
+    h.run_steps(2);
+    let wrapped_total = h
+        .state()
+        .response
+        .events_heights
+        .as_ref()
+        .and_then(|cache| cache.prefix_y.last().copied())
+        .expect("measured wrapped sse heights");
+    assert!(
+        wrapped_total > unwrapped_total + 20.0,
+        "expected wrapped SSE height ({wrapped_total}) > unwrapped ({unwrapped_total})"
+    );
+
+    // Named YAML request resolves `response.body.$.user.id` in a downstream request.
+    click(&mut h, "profile.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = yaml_server.received();
+
+    click(&mut h, "use_yaml.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let captured = echo_server.received();
+    assert_eq!(captured.method, "GET");
+    assert_eq!(captured.path, "/users/ada-42");
+}
+
+#[test]
+fn multiline_xml_tags_fold_aligned_lines_and_multiline_csv_cells_stay_single_line() {
+    let xml = "<root><item\n  id=\"1\"><name>Ada</name></item><tail><x>1</x></tail></root>";
+    let csv = "id,note\n1,\"first\nsecond\"\n2,plain\n";
+    let xml_server = TestServer::start(200, "text/xml", xml).unwrap();
+    let csv_server = TestServer::start(200, "text/csv", csv).unwrap();
+    let dir = workspace(&[
+        (
+            "items.http",
+            &format!("### Items\nGET {}/items\n", xml_server.url),
+        ),
+        (
+            "notes.http",
+            &format!("### Notes\nGET {}/notes\n", csv_server.url),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    click(&mut h, "items.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = xml_server.received();
+    assert!(h.query_by_label("<tail>").is_some());
+    assert!(h.query_by_label("<x>1</x>").is_some());
+    // `<tail>` starts on line 6 (after 2-line `<item\n  id="1">`, `<name>`, and `</item>`).
+    click(&mut h, "Fold line 6");
+    assert!(h.query_by_label("<x>1</x>").is_none());
+    assert!(h.query_by_label("<name>Ada</name>").is_some());
+
+    click(&mut h, "notes.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = csv_server.received();
+    assert!(h.query_by_label("first⏎second").is_some());
+    assert!(h.query_by_label("plain").is_some());
+}

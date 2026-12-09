@@ -3,7 +3,8 @@
 A local-only, file-based REST API client built with Rust and egui. **Milestones
 1–7** are implemented: collapsible per-request cards with a raw-text toggle,
 a syntax-highlighted editor with line numbers,
-request sending, variables/environments, pretty JSON responses, fuzzy navigation,
+request sending, variables/environments, pretty-printed responses (JSON, YAML,
+XML/HTML, CSV/TSV, SSE, and images), fuzzy navigation,
 safe explorer file actions, and OpenAPI 3.0 / 3.1 import. The interface uses a
 modern flat design (see `crates/posterman-egui/src/theme.rs`): a dark theme by
 default with an accent-colored wordmark, panels, badges, and a light-mode
@@ -230,10 +231,18 @@ Content-Type: application/json
   navigate elsewhere while sending. Only the latest response is kept in memory.
 - Redirects are shown, not followed automatically, and cookies are not persisted.
   TLS uses rustls with certificate verification; there is no OpenSSL dependency.
-- Response bodies are limited to 16 MiB. Valid JSON is automatically pretty-printed
-  and syntax-highlighted. **Raw** switches to the exact received text; **Copy** uses
-  the currently displayed form. Invalid/non-JSON text remains raw, and binary/non-UTF-8
-  content gets a bounded hex preview. The byte count always measures the original body.
+- Response bodies are limited to 16 MiB. The body renderer is chosen from the
+  response `Content-Type` (falling back to body sniffing): **JSON** and **YAML**
+  open as a foldable, filterable tree with JSONPath copy; **XML/HTML** are
+  pretty-printed with syntax highlighting and collapsible elements; **CSV/TSV**
+  render as a virtualized table; **Server-Sent Events** render as a per-event
+  list with comment, `id`, and `retry` metadata; **PNG/JPEG/WebP/SVG** get an
+  inline preview. **Raw** switches to the exact received text; **Copy** uses the
+  currently displayed form. A format pill next to the Body tab shows what was
+  detected. Invalid or non-UTF-8 markup stays raw/highlighted, and binary bodies
+  get a bounded hex preview. The byte count always measures the original body.
+- The inline filter (magnifier) narrows JSON/YAML keys and values, XML/HTML lines,
+  CSV/TSV rows, SSE events, and response headers, with a live match count.
 
 ## Variables and environments
 
@@ -457,6 +466,14 @@ Invalid, excessively deep, or excessively large pretty output falls back to raw
 text (pretty output is capped at 32 MiB). Formatting is a view, not a lossless JSON
 editor: duplicate object keys may collapse in the pretty view; Raw retains them.
 
+The same worker prepares the other response formats so the UI stays responsive:
+XML/HTML are pretty-printed only when well-formed (HTML is handled leniently),
+YAML is converted to the same foldable tree as JSON (multi-document streams become
+an array; non-string keys are stringified), CSV/TSV parsing is bounded to 20,000
+rows and 256 columns, and SSE parsing is bounded to 10,000 events. All preparation
+is display-only and never modifies the received bytes: the raw view and copied
+payloads always reflect the original response, and nothing is written to disk.
+
 ## OpenAPI import
 
 Click **Import…** in the toolbar to import a local OpenAPI 3.0 or 3.1 file
@@ -516,7 +533,11 @@ timeouts, redirects, error statuses, binary/empty responses, and response limits
 Tests also cover variable precedence, recursion/error cases, fresh environment
 loading, secret-safe autosave, environment switching, UTF-8-safe syntax coloring,
 unwrapped line-number alignment, hover provenance, secret-masked previews, and
-pretty/raw JSON fidelity.
+pretty/raw JSON fidelity. Response-format tests cover Content-Type mapping and
+sniffing, XML/HTML pretty printing and folds, YAML tree conversion, RFC 4180
+CSV/TSV parsing, SSE event parsing, and the markup/YAML/SSE highlighters; headless
+UI tests exercise each renderer, its raw toggle, filtering, folding, and the image
+preview (including an inline SVG).
 Milestone-5 tests live alongside the implementation in `crates/posterman-core/src/`
 and `crates/posterman-egui/src/` (`finder.rs`, `file_dialog.rs`, `file_ops.rs`,
 `explorer.rs`, `workspace.rs`, and `app.rs`). They

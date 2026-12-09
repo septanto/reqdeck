@@ -80,6 +80,23 @@ pub fn plain_layout(text: &str, font: FontId, dark: bool) -> LayoutJob {
     )
 }
 
+/// Color for a single token kind, for renderers that build their own [`LayoutJob`].
+pub fn token_color(dark: bool, kind: TokenKind) -> Color32 {
+    let palette = SyntaxPalette::new(dark);
+    match kind {
+        TokenKind::Plain => palette.plain,
+        TokenKind::Comment => palette.comment,
+        TokenKind::Separator => palette.separator,
+        TokenKind::Method => palette.method,
+        TokenKind::Url => palette.url,
+        TokenKind::Header => palette.header,
+        TokenKind::Variable => palette.variable,
+        TokenKind::MissingVariable => palette.missing,
+        TokenKind::String => palette.string,
+        TokenKind::Number => palette.number,
+    }
+}
+
 pub fn env_layout_with_spans(
     text: &str,
     font: FontId,
