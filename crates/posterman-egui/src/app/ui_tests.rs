@@ -138,7 +138,7 @@ fn opening_a_file_focuses_the_editor_and_autosaves_on_switch() {
     assert!(h.state().workspace.buffer().is_none());
     click(&mut h, "a.http");
     assert_eq!(
-        h.state().workspace.buffer().unwrap().path,
+        h.state().workspace.buffer().unwrap().path(),
         Path::new("a.http")
     );
     // Single-request card opens expanded and focuses the URL input immediately.
@@ -146,7 +146,7 @@ fn opening_a_file_focuses_the_editor_and_autosaves_on_switch() {
     h.run_steps(3);
     click(&mut h, "b.http");
     assert_eq!(
-        h.state().workspace.buffer().unwrap().path,
+        h.state().workspace.buffer().unwrap().path(),
         Path::new("b.http")
     );
     assert_eq!(
@@ -358,8 +358,8 @@ fn ctrl_p_opens_a_file_by_fuzzy_query() {
     let state = h.state();
     assert!(state.finder().is_none());
     let buffer = state.workspace.buffer().unwrap();
-    assert_eq!(buffer.path, Path::new("auth/nested/login.http"));
-    assert_eq!(buffer.text, "POST /login\nAuthorization: Bearer t\n");
+    assert_eq!(buffer.path(), Path::new("auth/nested/login.http"));
+    assert_eq!(buffer.text(), "POST /login\nAuthorization: Bearer t\n");
 }
 
 #[test]
@@ -412,7 +412,7 @@ paths:
         state.status
     );
     assert_eq!(
-        state.workspace.buffer().unwrap().path,
+        state.workspace.buffer().unwrap().path(),
         Path::new("petstore/pets.http")
     );
     assert_eq!(
@@ -708,7 +708,7 @@ fn card_filter_append_request_and_cards_raw_view_switching() {
     assert!(h.query_by_label("New request").is_some());
     assert!(h.query_by_label("3 requests").is_some());
     assert_eq!(h.query_all_by_label("HEADERS").count(), 1);
-    let expected_after_append = h.state().workspace.buffer().unwrap().text.clone();
+    let expected_after_append = h.state().workspace.buffer().unwrap().text().to_owned();
     assert!(expected_after_append.contains("### New request\nGET {{baseUrl}}/\n"));
 
     // Switch to Raw mode: full buffer is shown unchanged in one MultilineTextInput.
@@ -716,7 +716,7 @@ fn card_filter_append_request_and_cards_raw_view_switching() {
     assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
     assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
     assert_eq!(
-        h.state().workspace.buffer().unwrap().text,
+        h.state().workspace.buffer().unwrap().text(),
         expected_after_append
     );
 
@@ -725,7 +725,7 @@ fn card_filter_append_request_and_cards_raw_view_switching() {
     assert_eq!(h.state().cards.mode, EditorViewMode::Cards);
     assert!(h.query_by_label("3 requests").is_some());
     assert_eq!(
-        h.state().workspace.buffer().unwrap().text,
+        h.state().workspace.buffer().unwrap().text(),
         expected_after_append
     );
 }
@@ -857,7 +857,7 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
     // clears the hiding filter, and expands & activates card 1.
     click_leftmost(&mut h, "Login");
     assert_eq!(
-        h.state().workspace.buffer().unwrap().path,
+        h.state().workspace.buffer().unwrap().path(),
         Path::new("auth/login.http")
     );
     assert!(
@@ -908,7 +908,7 @@ fn jumping_to_pin_in_raw_view_stays_raw_moves_cursor_and_sends_pinned_request() 
     assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
     click(&mut h, "other.http");
     assert_eq!(
-        h.state().workspace.buffer().unwrap().path,
+        h.state().workspace.buffer().unwrap().path(),
         Path::new("other.http")
     );
 
@@ -916,11 +916,11 @@ fn jumping_to_pin_in_raw_view_stays_raw_moves_cursor_and_sends_pinned_request() 
     click_leftmost(&mut h, "Target");
     assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
     assert_eq!(
-        h.state().workspace.buffer().unwrap().path,
+        h.state().workspace.buffer().unwrap().path(),
         Path::new("users.http")
     );
     let cursor_line = parser::cursor_line(
-        &h.state().workspace.buffer().unwrap().text,
+        h.state().workspace.buffer().unwrap().text(),
         h.state().workspace.cursor_index(),
     );
     assert_eq!(cursor_line, 3, "cursor should land on ### Target line");
@@ -1054,7 +1054,7 @@ fn failed_autosave_blocks_jumping_to_pinned_request_in_another_file() {
     // Clicking pin B must abort the jump and keep a.http intact.
     click_leftmost(&mut h, "B");
     assert_eq!(
-        h.state().workspace.buffer().unwrap().path,
+        h.state().workspace.buffer().unwrap().path(),
         Path::new("a.http")
     );
     assert!(h.state().workspace.buffer().unwrap().is_dirty());
@@ -1281,7 +1281,7 @@ fn card_title_inline_rename_via_double_click_context_menu_escape_and_pin_sync() 
             .workspace
             .buffer()
             .unwrap()
-            .text
+            .text()
             .contains("### List users\n")
     );
 
@@ -1297,7 +1297,7 @@ fn card_title_inline_rename_via_double_click_context_menu_escape_and_pin_sync() 
     h.run_steps(3);
 
     assert_eq!(
-        h.state().workspace.buffer().unwrap().text,
+        h.state().workspace.buffer().unwrap().text(),
         "### Get user\nPOST https://api.test/graphql\n\n### All users\nPOST https://api.test/graphql\n"
     );
     assert_eq!(
@@ -1336,7 +1336,7 @@ fn card_title_inline_rename_via_double_click_context_menu_escape_and_pin_sync() 
     h.run_steps(2);
     click(&mut h, "Raw");
     assert_eq!(
-        h.state().workspace.buffer().unwrap().text,
+        h.state().workspace.buffer().unwrap().text(),
         "### Health check\nGET https://api.test/health\n"
     );
 
@@ -1397,7 +1397,7 @@ fn card_structured_method_url_headers_and_body_editing_roundtrip_and_send() {
             .workspace
             .buffer()
             .unwrap()
-            .text
+            .text()
             .contains(&format!("POST {}/items\n", server.url))
     );
     // Switching to POST automatically reveals the Request Body field.
@@ -1425,7 +1425,7 @@ fn card_structured_method_url_headers_and_body_editing_roundtrip_and_send() {
             .workspace
             .buffer()
             .unwrap()
-            .text
+            .text()
             .contains(&format!("POST {}/items/42\n", server.url))
     );
 
@@ -1439,7 +1439,7 @@ fn card_structured_method_url_headers_and_body_editing_roundtrip_and_send() {
             .workspace
             .buffer()
             .unwrap()
-            .text
+            .text()
             .contains("X-Remove")
     );
 
@@ -1468,7 +1468,7 @@ fn card_structured_method_url_headers_and_body_editing_roundtrip_and_send() {
             .workspace
             .buffer()
             .unwrap()
-            .text
+            .text()
             .contains("Authorization: Bearer {{tok}}\n")
     );
 
@@ -1477,7 +1477,7 @@ fn card_structured_method_url_headers_and_body_editing_roundtrip_and_send() {
 
     // Type a JSON body into the card's Body text field.
     type_into_focused_editor(&mut h, "{\"ok\":true}");
-    let buf_text = h.state().workspace.buffer().unwrap().text.clone();
+    let buf_text = h.state().workspace.buffer().unwrap().text().to_owned();
     assert!(
         buf_text.contains("\n\n{\"ok\":true}"),
         "unexpected buffer text after typing body: {buf_text:?}"
@@ -1515,7 +1515,7 @@ fn card_body_toggle_on_get_and_malformed_card_fallback_upgrade() {
             .workspace
             .buffer()
             .unwrap()
-            .text
+            .text()
             .contains("GET https://example.test/data\n\ncustom-payload\n### Broken\n")
     );
 
@@ -1532,7 +1532,7 @@ fn card_body_toggle_on_get_and_malformed_card_fallback_upgrade() {
     h.key_press(egui::Key::End);
     h.event(egui::Event::Text(" https://example.test/fixed".into()));
     h.run_steps(3);
-    let broken_buf = h.state().workspace.buffer().unwrap().text.clone();
+    let broken_buf = h.state().workspace.buffer().unwrap().text().to_owned();
     assert!(
         h.query_by_label("ERR").is_none(),
         "expected malformed block to become valid, buffer was: {broken_buf:?}"
@@ -1543,7 +1543,7 @@ fn card_body_toggle_on_get_and_malformed_card_fallback_upgrade() {
             .workspace
             .buffer()
             .unwrap()
-            .text
+            .text()
             .contains("### Broken\nGET https://example.test/fixed")
     );
 }
@@ -2170,7 +2170,7 @@ fn card_draft_validation_feedback_survives_blur_and_shifts_on_header_delete() {
             .workspace
             .buffer()
             .unwrap()
-            .text
+            .text()
             .contains("X-First")
     );
     assert!(
@@ -3163,7 +3163,7 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
     // 2. Click `users.http.js:3` -> opens sidecar at line 3 AND keeps Scripts report visible!
     click(&mut h, "users.http.js:3");
     assert_eq!(
-        h.state().workspace.buffer().unwrap().path,
+        h.state().workspace.buffer().unwrap().path(),
         Path::new("users.http.js")
     );
     assert_eq!(h.state().session.response.tab, ResponseTab::Scripts);
@@ -3173,8 +3173,7 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
     // 3. Fix the script right inside the open `.http.js` buffer and press Ctrl+Enter directly!
     {
         let buf = h.state_mut().workspace.buffer_mut().unwrap();
-        buf.text = "posterman.script({\n  after(req, res) {\n    test('ok', () => { expect(res.status).toBe(200); });\n    vars.set('token', res.json().token);\n    vars.set('last_id', res.json().id);\n  },\n});\n".into();
-        buf.mark_modified();
+        buf.set_text("posterman.script({\n  after(req, res) {\n    test('ok', () => { expect(res.status).toBe(200); });\n    vars.set('token', res.json().token);\n    vars.set('last_id', res.json().id);\n  },\n});\n");
     }
     h.run_steps(2);
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
@@ -3219,9 +3218,9 @@ fn plus_script_button_scaffolds_and_opens_sidecar_with_request_ids() {
     click(&mut h, "+ Script");
 
     let buffer = h.state().workspace.buffer().expect("sidecar opened");
-    assert_eq!(buffer.path, Path::new("orders.http.js"));
+    assert_eq!(buffer.path(), Path::new("orders.http.js"));
     assert_eq!(buffer.syntax_kind(), SyntaxKind::Js);
-    assert!(buffer.text.contains("list_orders: {"));
+    assert!(buffer.text().contains("list_orders: {"));
     assert!(ws.path().join("orders.http.js").is_file());
     assert!(h.query_by_label("← orders.http").is_some());
 }

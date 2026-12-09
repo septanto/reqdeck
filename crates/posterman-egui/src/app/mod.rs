@@ -192,7 +192,7 @@ impl PostermanApp {
     pub(super) fn paired_http_for_open_sidecar(&self) -> Option<PathBuf> {
         let root = self.workspace.root()?;
         let buffer = self.workspace.buffer()?;
-        let http_path = discover::http_path_for_sidecar(&buffer.path)?;
+        let http_path = discover::http_path_for_sidecar(buffer.path())?;
         matches!(
             fs_safe::resolve_regular_no_symlinks(root, &http_path),
             Ok(Some(_))
@@ -218,7 +218,7 @@ impl PostermanApp {
         let char_index = self
             .workspace
             .buffer()
-            .map(|buf| line_start_char_index(&buf.text, target_line))
+            .map(|buf| line_start_char_index(buf.text(), target_line))
             .unwrap_or(0);
         self.workspace.set_cursor_index(char_index);
         self.pending_raw_jump = Some(RawJump {
@@ -277,13 +277,13 @@ impl PostermanApp {
         let rev = buffer.revision();
         if let Some(cached) = &self.doc_cache
             && cached.buffer_revision == rev
-            && cached.path == buffer.path
+            && cached.path.as_path() == buffer.path()
         {
             return Some(Arc::clone(&cached.doc));
         }
-        let doc = Arc::new(parser::parse_document(&buffer.text));
+        let doc = Arc::new(parser::parse_document(buffer.text()));
         self.doc_cache = Some(CachedDocument {
-            path: buffer.path.clone(),
+            path: buffer.path().to_path_buf(),
             buffer_revision: rev,
             doc: Arc::clone(&doc),
             reconciled: false,
@@ -311,15 +311,16 @@ impl PostermanApp {
         if let Some(cached) = &self.known_vars_cache
             && cached.buffer_revision == buffer_rev
             && cached.env_revision == env_rev
-            && cached.path == buffer.path
+            && cached.path.as_path() == buffer.path()
         {
             return (cached.known.clone(), cached.revision);
         }
-        let known = editor::known_variables(&buffer.text, self.workspace.env_names()).map(Arc::new);
+        let known =
+            editor::known_variables(buffer.text(), self.workspace.env_names()).map(Arc::new);
         self.known_vars_seq = self.known_vars_seq.wrapping_add(1);
         let rev = self.known_vars_seq;
         self.known_vars_cache = Some(CachedKnownVars {
-            path: buffer.path.clone(),
+            path: buffer.path().to_path_buf(),
             buffer_revision: buffer_rev,
             env_revision: env_rev,
             known: known.clone(),
@@ -342,20 +343,20 @@ impl PostermanApp {
         if let Some(cached) = &self.variables_cache
             && cached.buffer_revision == buffer_rev
             && cached.env_revision == env_rev
-            && cached.path == buffer.path
+            && cached.path.as_path() == buffer.path()
         {
             return cached.variables.clone();
         }
         let variables = env::Variables::load_with_overlay(
             &root,
             self.workspace.selected_environment(),
-            &buffer.text,
+            buffer.text(),
             self.workspace.script_vars().as_values_ref(),
         )
         .ok()
         .map(Arc::new);
         self.variables_cache = Some(CachedVariables {
-            path: buffer.path.clone(),
+            path: buffer.path().to_path_buf(),
             buffer_revision: buffer_rev,
             env_revision: env_rev,
             variables: variables.clone(),
@@ -367,20 +368,18 @@ impl PostermanApp {
         let renamed = if let Some(buffer) = self.workspace.buffer_mut()
             && buffer.syntax_kind() == SyntaxKind::Http
         {
-            let idx = self
-                .cards
-                .commit_active_rename(&buffer.path, &mut buffer.text);
-            if idx.is_some() {
-                buffer.mark_modified();
-            }
-            idx
+            buffer.edit_text_if_changed(|path, text| {
+                let idx = self.cards.commit_active_rename(path, text);
+                let changed = idx.is_some();
+                (idx, changed)
+            })
         } else {
             None
         };
         if let Some(doc) = self.cached_document() {
             if let Some(index) = renamed
                 && let Some(block) = doc.blocks.get(index)
-                && let Some(path) = self.workspace.buffer().map(|b| b.path.clone())
+                && let Some(path) = self.workspace.buffer().map(|b| b.path().to_path_buf())
             {
                 self.state.on_block_renamed(&path, index, block);
             }
@@ -412,7 +411,7 @@ impl PostermanApp {
         let (path, is_http, cursor) = {
             let buffer = self.workspace.buffer()?;
             (
-                buffer.path.clone(),
+                buffer.path().to_path_buf(),
                 buffer.syntax_kind() == SyntaxKind::Http,
                 self.workspace.cursor_index(),
             )
@@ -426,7 +425,7 @@ impl PostermanApp {
             } else {
                 let doc = self.cached_document()?;
                 let buffer = self.workspace.buffer()?;
-                let line = parser::cursor_line(&buffer.text, cursor);
+                let line = parser::cursor_line(buffer.text(), cursor);
                 doc.blocks
                     .iter()
                     .position(|block| block.lines.contains(&line))?
@@ -467,14 +466,14 @@ impl PostermanApp {
             .workspace
             .buffer()
             .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)?
-            .path
-            .clone();
+            .path()
+            .to_path_buf();
         let doc = self.cached_document()?;
         let index = match block_index {
             Some(index) => index,
             None => {
                 let buffer = self.workspace.buffer()?;
-                let line = parser::cursor_line(&buffer.text, self.workspace.cursor_index());
+                let line = parser::cursor_line(buffer.text(), self.workspace.cursor_index());
                 doc.blocks
                     .iter()
                     .position(|block| block.lines.contains(&line))?
@@ -499,7 +498,7 @@ impl PostermanApp {
         let (path, is_http) = {
             let buffer = self.workspace.buffer()?;
             (
-                buffer.path.clone(),
+                buffer.path().to_path_buf(),
                 buffer.syntax_kind() == SyntaxKind::Http,
             )
         };
@@ -581,7 +580,7 @@ impl PostermanApp {
                     return;
                 };
                 let is_http = buffer.syntax_kind() == SyntaxKind::Http;
-                let doc = parser::parse_document(&buffer.text);
+                let doc = parser::parse_document(buffer.text());
                 let Some(block_index) = self.state.resolve_for_jump(index, &doc) else {
                     self.error = Some(format!(
                         "Pinned request \"{}\" no longer exists in {}",
@@ -591,9 +590,9 @@ impl PostermanApp {
                     return;
                 };
                 let block = &doc.blocks[block_index];
-                let char_index = buffer.text[..block.bytes.start].chars().count();
+                let char_index = buffer.text()[..block.bytes.start].chars().count();
                 let target_line = block.lines.start;
-                let path = buffer.path.clone();
+                let path = buffer.path().to_path_buf();
                 let block_name = block.name.clone();
 
                 self.workspace.set_cursor_index(char_index);
@@ -842,10 +841,15 @@ impl PostermanApp {
 
         let identity = self.request_identity(block_index);
         let origin_prefix = match (self.workspace.root(), self.workspace.buffer()) {
-            (Some(root), Some(buffer)) => format!("{} · {}", root.display(), buffer.path.display()),
+            (Some(root), Some(buffer)) => {
+                format!("{} · {}", root.display(), buffer.path().display())
+            }
             _ => "No selected request".into(),
         };
-        let buffer_path = self.workspace.buffer().map(|buffer| buffer.path.clone());
+        let buffer_path = self
+            .workspace
+            .buffer()
+            .map(|buffer| buffer.path().to_path_buf());
         let env_label = self.workspace.environment_label();
         let prepared = match block_index {
             Some(index) => self
@@ -1120,9 +1124,9 @@ impl PostermanApp {
                 .filter(|buffer| {
                     buffer.syntax_kind() == SyntaxKind::Http
                         && self.cards.mode == EditorViewMode::Cards
-                        && !self.cards.is_raw_fallback(&buffer.path)
+                        && !self.cards.is_raw_fallback(buffer.path())
                 })
-                .and_then(|buffer| self.cards.active_block(&buffer.path));
+                .and_then(|buffer| self.cards.active_block(buffer.path()));
             self.start_request(&ctx, block_index);
         }
 
@@ -1236,7 +1240,10 @@ mod tests {
     #[test]
     fn save_failure_prevents_spawning_http_worker() {
         let (dir, mut workspace) = workspace();
-        workspace.buffer_mut().unwrap().text = "GET http://127.0.0.1:1/never".into();
+        workspace
+            .buffer_mut()
+            .unwrap()
+            .set_text("GET http://127.0.0.1:1/never");
         fs::write(dir.path().join("a.http"), "external edit").unwrap();
         let mut app = PostermanApp::new(None);
         app.workspace = workspace;
@@ -1252,7 +1259,10 @@ mod tests {
         let (dir, workspace) = workspace();
         let mut app = PostermanApp::new(None);
         app.workspace = workspace;
-        app.workspace.buffer_mut().unwrap().text = "POST /saved-by-finder\n".into();
+        app.workspace
+            .buffer_mut()
+            .unwrap()
+            .set_text("POST /saved-by-finder\n");
         app.toggle_finder();
         app.finder_mut().unwrap().set_query("b.http".into());
         let ctx = egui::Context::default();
@@ -1267,7 +1277,7 @@ mod tests {
         .textures_delta
         .clear();
         assert!(app.finder().is_none());
-        assert_eq!(app.workspace.buffer().unwrap().path, Path::new("b.http"));
+        assert_eq!(app.workspace.buffer().unwrap().path(), Path::new("b.http"));
         assert_eq!(
             fs::read_to_string(dir.path().join("a.http")).unwrap(),
             "POST /saved-by-finder\n"
@@ -1279,7 +1289,10 @@ mod tests {
         let (dir, workspace) = workspace();
         let mut app = PostermanApp::new(None);
         app.workspace = workspace;
-        app.workspace.buffer_mut().unwrap().text = "POST /unsaved\n".into();
+        app.workspace
+            .buffer_mut()
+            .unwrap()
+            .set_text("POST /unsaved\n");
         app.toggle_finder();
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1293,7 +1306,7 @@ mod tests {
         .textures_delta
         .clear();
         assert!(app.finder().is_none());
-        assert_eq!(app.workspace.buffer().unwrap().text, "POST /unsaved\n");
+        assert_eq!(app.workspace.buffer().unwrap().text(), "POST /unsaved\n");
         assert!(app.workspace.buffer().unwrap().is_dirty());
         assert_eq!(
             fs::read_to_string(dir.path().join("a.http")).unwrap(),
@@ -1306,7 +1319,7 @@ mod tests {
         let (dir, workspace) = workspace();
         let mut app = PostermanApp::new(None);
         app.workspace = workspace;
-        app.workspace.buffer_mut().unwrap().text = "POST /mine\n".into();
+        app.workspace.buffer_mut().unwrap().set_text("POST /mine\n");
         fs::write(dir.path().join("a.http"), "external").unwrap();
         app.toggle_finder();
         app.finder_mut().unwrap().set_query("b.http".into());
@@ -1329,8 +1342,8 @@ mod tests {
                 .unwrap()
                 .contains("changed outside")
         );
-        assert_eq!(app.workspace.buffer().unwrap().path, Path::new("a.http"));
-        assert_eq!(app.workspace.buffer().unwrap().text, "POST /mine\n");
+        assert_eq!(app.workspace.buffer().unwrap().path(), Path::new("a.http"));
+        assert_eq!(app.workspace.buffer().unwrap().text(), "POST /mine\n");
         assert_eq!(
             fs::read_to_string(dir.path().join("a.http")).unwrap(),
             "external"
@@ -1365,7 +1378,7 @@ mod tests {
             .textures_delta
             .clear();
             assert!(app.finder().unwrap().error.is_some());
-            assert_eq!(app.workspace.buffer().unwrap().path, Path::new("a.http"));
+            assert_eq!(app.workspace.buffer().unwrap().path(), Path::new("a.http"));
         }
     }
 
@@ -1374,7 +1387,10 @@ mod tests {
         let (dir, workspace) = workspace();
         let mut app = PostermanApp::new(None);
         app.workspace = workspace;
-        app.workspace.buffer_mut().unwrap().text = "POST /saved-before-confirm\n".into();
+        app.workspace
+            .buffer_mut()
+            .unwrap()
+            .set_text("POST /saved-before-confirm\n");
         app.explorer_action(explorer::Action::Delete(PathBuf::from("a.http")));
         assert!(app.file_dialog().is_some());
         let ctx = egui::Context::default();
@@ -1393,7 +1409,7 @@ mod tests {
             fs::read_to_string(dir.path().join("a.http")).unwrap(),
             "POST /saved-before-confirm\n"
         );
-        assert_eq!(app.workspace.buffer().unwrap().path, Path::new("a.http"));
+        assert_eq!(app.workspace.buffer().unwrap().path(), Path::new("a.http"));
     }
 
     #[test]
@@ -1421,7 +1437,7 @@ mod tests {
         let (dir, workspace) = workspace();
         let mut app = PostermanApp::new(None);
         app.workspace = workspace;
-        app.workspace.buffer_mut().unwrap().text = "POST /mine".into();
+        app.workspace.buffer_mut().unwrap().set_text("POST /mine");
         fs::write(dir.path().join("a.http"), "external").unwrap();
         app.explorer_action(explorer::Action::Delete(PathBuf::from("b.http")));
         assert!(app.file_dialog().is_none());
@@ -1546,8 +1562,8 @@ mod tests {
             .textures_delta
             .clear();
         assert!(app.finder().is_none());
-        assert_eq!(app.workspace.buffer().unwrap().path, Path::new("b.http"));
-        assert_eq!(app.workspace.buffer().unwrap().text, "GET /b\n");
+        assert_eq!(app.workspace.buffer().unwrap().path(), Path::new("b.http"));
+        assert_eq!(app.workspace.buffer().unwrap().text(), "GET /b\n");
         assert!(!app.workspace.buffer().unwrap().is_dirty());
     }
 }

@@ -530,13 +530,16 @@ impl CardViewState {
             pinned_blocks,
         } = ctx;
 
-        self.ensure_cache_file(root, &buffer.path);
+        self.ensure_cache_file(root, buffer.path());
         let buffer_rev = buffer.revision();
 
-        let raw_id = egui::Id::new((root, &buffer.path));
+        let raw_id = egui::Id::new((root, buffer.path()));
         let raw_has_focus = ui.ctx().memory(|memory| memory.has_focus(raw_id));
 
-        let file_state = self.per_file.entry(buffer.path.clone()).or_default();
+        let file_state = self
+            .per_file
+            .entry(buffer.path().to_path_buf())
+            .or_default();
         if !file_state.initialized {
             file_state.initialized = true;
             file_state.sync_block_count(doc.blocks.len());
@@ -596,7 +599,7 @@ impl CardViewState {
             });
             ui.add_space(2.0);
             egui::ScrollArea::both()
-                .id_salt((root, &buffer.path))
+                .id_salt((root, buffer.path()))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let output = editor::show(
@@ -620,8 +623,7 @@ impl CardViewState {
                     }
                 });
             if append_clicked {
-                let new_idx = parser::append_request(&mut buffer.text, "New request");
-                buffer.mark_modified();
+                let new_idx = buffer.edit_text(|text| parser::append_request(text, "New request"));
                 file_state.filter.clear();
                 file_state.raw_fallback = false;
                 let new_id = file_state.ensure_id(new_idx);
@@ -655,7 +657,7 @@ impl CardViewState {
             .unwrap_or_default();
 
         if self.renaming.as_ref().is_some_and(|r| {
-            r.path != buffer.path
+            r.path.as_path() != buffer.path()
                 || file_state
                     .index_of(r.block_id)
                     .is_none_or(|idx| idx >= doc.blocks.len() || !matching.contains(&idx))
@@ -685,7 +687,7 @@ impl CardViewState {
             ui,
             &CardsToolbarCtx {
                 root,
-                buffer_path: &buffer.path,
+                buffer_path: buffer.path(),
                 has_preamble: doc.preamble.is_some(),
                 matching: &matching,
                 can_expand,
@@ -698,7 +700,7 @@ impl CardViewState {
         ui.add_space(4.0);
 
         let response_highlight = ResponseHighlightContext {
-            current_file: &buffer.path,
+            current_file: buffer.path(),
             cached_responses,
         };
 
@@ -721,7 +723,7 @@ impl CardViewState {
         let now = ui.input(|i| i.time);
 
         egui::ScrollArea::vertical()
-            .id_salt(("cards_vscroll", root, &buffer.path))
+            .id_salt(("cards_vscroll", root, buffer.path()))
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
                 let scroll_origin_y = ui.cursor().top();
@@ -731,8 +733,8 @@ impl CardViewState {
                         &p,
                         PreambleParams {
                             root,
-                            buffer_path: &buffer.path,
-                            source: &buffer.text,
+                            buffer_path: buffer.path(),
+                            source: buffer.text(),
                             preamble: preamble_doc,
                             known,
                             known_rev,
@@ -801,7 +803,7 @@ impl CardViewState {
                         let bg_idx = ui.painter().add(egui::Shape::Noop);
                         let card_scope = ui.scope_builder(
                             egui::UiBuilder::new()
-                                .id_salt(("card_box", root, &buffer.path, block_id))
+                                .id_salt(("card_box", root, buffer.path(), block_id))
                                 .sense(egui::Sense::hover()),
                             |ui| {
                                 theme::card_container_frame().show(ui, |ui| {
@@ -810,7 +812,7 @@ impl CardViewState {
                                         &p,
                                         CardHeaderParams {
                                             root,
-                                            buffer_path: &buffer.path,
+                                            buffer_path: buffer.path(),
                                             index,
                                             block_id,
                                             block,
@@ -852,9 +854,9 @@ impl CardViewState {
                                         ui.add_space(4.0);
                                         let body_ctx = CardBodyCtx {
                                             root,
-                                            buffer_path: &buffer.path,
+                                            buffer_path: buffer.path(),
                                             buffer_rev,
-                                            source: &buffer.text,
+                                            source: buffer.text(),
                                             index,
                                             block_id,
                                             block,
@@ -929,38 +931,39 @@ impl CardViewState {
 
         // Apply any slice edits, renames, or appends AFTER rendering all cards so byte ranges in
         // `doc` stay valid throughout the frame.
-        let (buffer_mutated, blocks_inserted, renamed_block) = apply_pending_edits(
-            buffer,
-            doc,
-            file_state,
-            pending_edits,
-            committed_rename,
-            &mut self.renaming,
-            &mut self.pending_focus_block,
-        );
+        let (buffer_mutated, blocks_inserted, renamed_block) =
+            buffer.edit_text_if_changed(|_, text| {
+                let (mutated, inserted, renamed) = apply_pending_edits(
+                    text,
+                    doc,
+                    file_state,
+                    pending_edits,
+                    committed_rename,
+                    &mut self.renaming,
+                    &mut self.pending_focus_block,
+                );
+                ((mutated, inserted, renamed), mutated)
+            });
 
-        if buffer_mutated {
-            buffer.mark_modified();
-        }
         if let Some((index, block_id)) = start_rename {
             let initial = if buffer_mutated {
-                let fresh = parser::parse_document(&buffer.text);
+                let fresh = parser::parse_document(buffer.text());
                 fresh
                     .blocks
                     .get(index)
-                    .and_then(|block| parser::explicit_block_title(&buffer.text, block))
+                    .and_then(|block| parser::explicit_block_title(buffer.text(), block))
                     .unwrap_or("")
                     .to_owned()
             } else {
                 doc.blocks
                     .get(index)
-                    .and_then(|block| parser::explicit_block_title(&buffer.text, block))
+                    .and_then(|block| parser::explicit_block_title(buffer.text(), block))
                     .unwrap_or("")
                     .to_owned()
             };
             file_state.set_active_id(Some(block_id));
             self.renaming = Some(RenameState {
-                path: buffer.path.clone(),
+                path: buffer.path().to_path_buf(),
                 block_id,
                 draft: initial.clone(),
                 initial,
@@ -980,7 +983,7 @@ impl CardViewState {
 }
 
 fn apply_pending_edits(
-    buffer: &mut EditorBuffer,
+    text: &mut String,
     doc: &Document,
     file_state: &mut FileCardState,
     pending_edits: Vec<PendingEdit>,
@@ -1000,15 +1003,15 @@ fn apply_pending_edits(
         match edit {
             PendingEdit::Preamble { new_preamble } => {
                 if let Some(preamble) = &active_doc.preamble {
-                    parser::replace_preamble(&mut buffer.text, preamble, &new_preamble);
+                    parser::replace_preamble(text, preamble, &new_preamble);
                     mutated = true;
                 }
             }
             PendingEdit::BlockRaw { index, new_body } => {
                 if let Some(block) = active_doc.blocks.get(index) {
                     let old_count = active_doc.blocks.len();
-                    parser::replace_block_body(&mut buffer.text, block, &new_body);
-                    let parsed = parser::parse_document(&buffer.text);
+                    parser::replace_block_body(text, block, &new_body);
+                    let parsed = parser::parse_document(text);
                     if parsed.blocks.len() > old_count {
                         let delta = parsed.blocks.len() - old_count;
                         file_state.on_blocks_inserted(index, delta);
@@ -1022,14 +1025,14 @@ fn apply_pending_edits(
             }
             PendingEdit::SetMethod { index, method } => {
                 if let Some(block) = active_doc.blocks.get(index)
-                    && parser::set_request_method(&mut buffer.text, block, &method)
+                    && parser::set_request_method(text, block, &method)
                 {
                     mutated = true;
                 }
             }
             PendingEdit::SetUrl { index, url } => {
                 if let Some(block) = active_doc.blocks.get(index)
-                    && parser::set_request_url(&mut buffer.text, block, &url)
+                    && parser::set_request_url(text, block, &url)
                 {
                     mutated = true;
                 }
@@ -1041,20 +1044,14 @@ fn apply_pending_edits(
                 value,
             } => {
                 if let Some(block) = active_doc.blocks.get(index)
-                    && parser::set_request_header(
-                        &mut buffer.text,
-                        block,
-                        header_index,
-                        &name,
-                        &value,
-                    )
+                    && parser::set_request_header(text, block, header_index, &name, &value)
                 {
                     mutated = true;
                 }
             }
             PendingEdit::AddHeader { index, name, value } => {
                 if let Some(block) = active_doc.blocks.get(index)
-                    && parser::add_request_header(&mut buffer.text, block, &name, &value)
+                    && parser::add_request_header(text, block, &name, &value)
                 {
                     mutated = true;
                 }
@@ -1064,7 +1061,7 @@ fn apply_pending_edits(
                 header_index,
             } => {
                 if let Some(block) = active_doc.blocks.get(index)
-                    && parser::remove_request_header(&mut buffer.text, block, header_index)
+                    && parser::remove_request_header(text, block, header_index)
                 {
                     mutated = true;
                 }
@@ -1072,8 +1069,8 @@ fn apply_pending_edits(
             PendingEdit::SetBody { index, new_body } => {
                 if let Some(block) = active_doc.blocks.get(index) {
                     let old_count = active_doc.blocks.len();
-                    if parser::set_request_body(&mut buffer.text, block, &new_body) {
-                        let parsed = parser::parse_document(&buffer.text);
+                    if parser::set_request_body(text, block, &new_body) {
+                        let parsed = parser::parse_document(text);
                         if parsed.blocks.len() > old_count {
                             let delta = parsed.blocks.len() - old_count;
                             file_state.on_blocks_inserted(index, delta);
@@ -1089,11 +1086,11 @@ fn apply_pending_edits(
             PendingEdit::Append => {
                 if let Some((index, new_name)) = committed_rename.take()
                     && let Some(block) = active_doc.blocks.get(index)
-                    && parser::rename_block(&mut buffer.text, block, &new_name)
+                    && parser::rename_block(text, block, &new_name)
                 {
                     renamed_block = Some(index);
                 }
-                let new_idx = parser::append_request(&mut buffer.text, "New request");
+                let new_idx = parser::append_request(text, "New request");
                 file_state.filter.clear();
                 file_state.raw_fallback = false;
                 let new_id = file_state.ensure_id(new_idx);
@@ -1106,22 +1103,22 @@ fn apply_pending_edits(
         if mutated {
             buffer_mutated = true;
             if edits_iter.peek().is_some() {
-                current_doc = Some(parser::parse_document(&buffer.text));
+                current_doc = Some(parser::parse_document(text));
             }
         }
     }
 
     if let Some((index, new_name)) = committed_rename {
         let changed = if buffer_mutated {
-            let fresh = parser::parse_document(&buffer.text);
+            let fresh = parser::parse_document(text);
             fresh
                 .blocks
                 .get(index)
-                .is_some_and(|block| parser::rename_block(&mut buffer.text, block, &new_name))
+                .is_some_and(|block| parser::rename_block(text, block, &new_name))
         } else {
             doc.blocks
                 .get(index)
-                .is_some_and(|block| parser::rename_block(&mut buffer.text, block, &new_name))
+                .is_some_and(|block| parser::rename_block(text, block, &new_name))
         };
         if changed {
             renamed_block = Some(index);

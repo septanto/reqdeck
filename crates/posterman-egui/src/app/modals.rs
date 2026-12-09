@@ -102,16 +102,16 @@ impl PostermanApp {
                     let old_id = self
                         .workspace
                         .buffer()
-                        .map(|buffer| egui::Id::new((self.workspace.root(), &buffer.path)));
+                        .map(|buffer| egui::Id::new((self.workspace.root(), buffer.path())));
                     let renaming_active = match &dialog.operation {
                         FileOperation::Rename(ticket) => self
                             .workspace
                             .buffer()
-                            .is_some_and(|buffer| buffer.path == ticket.path),
+                            .is_some_and(|buffer| buffer.path() == ticket.path),
                         FileOperation::RenameDir(ticket) => self
                             .workspace
                             .buffer()
-                            .is_some_and(|buffer| buffer.path.starts_with(&ticket.path)),
+                            .is_some_and(|buffer| buffer.path().starts_with(&ticket.path)),
                         _ => false,
                     };
                     let session_gen_before = self.workspace.session_generation();
@@ -150,7 +150,7 @@ impl PostermanApp {
                             {
                                 state.store(
                                     ctx,
-                                    egui::Id::new((self.workspace.root(), &buffer.path)),
+                                    egui::Id::new((self.workspace.root(), buffer.path())),
                                 );
                             }
                             self.status = message.into();
@@ -402,7 +402,7 @@ impl PostermanApp {
                         if ui.button("Copy buffer to clipboard").clicked()
                             && let Some(buffer) = self.workspace.buffer()
                         {
-                            ctx.copy_text(buffer.text.clone());
+                            ctx.copy_text(buffer.text().to_owned());
                         }
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {

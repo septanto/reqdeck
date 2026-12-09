@@ -47,8 +47,8 @@ impl SyntaxKind {
 
 /// The only editor buffer. Its path is always relative to the workspace.
 pub struct EditorBuffer {
-    pub path: PathBuf,
-    pub text: String,
+    path: PathBuf,
+    text: String,
     saved_text: String,
     original_bytes: Vec<u8>,
     endings: Vec<&'static str>,
@@ -103,13 +103,56 @@ impl EditorBuffer {
         })
     }
 
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.path = path;
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Replace the buffer contents, advancing `revision` and refreshing `dirty_cached`
+    /// when the text changes.
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        let next = text.into();
+        if self.text != next {
+            self.text = next;
+            self.mark_modified();
+        }
+    }
+
+    /// Mutate the buffer text in place and record the modification.
+    pub fn edit_text<R>(&mut self, f: impl FnOnce(&mut String) -> R) -> R {
+        let result = f(&mut self.text);
+        self.mark_modified();
+        result
+    }
+
+    /// Mutate the buffer text in place and record the modification only when the closure
+    /// reports `changed == true`. Passes `&Path` so callers can read the buffer path without
+    /// cloning while mutating text.
+    pub fn edit_text_if_changed<R>(
+        &mut self,
+        f: impl FnOnce(&Path, &mut String) -> (R, bool),
+    ) -> R {
+        let (result, changed) = f(&self.path, &mut self.text);
+        if changed {
+            self.mark_modified();
+        }
+        result
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
 
     /// Record that `self.text` was modified, advancing the monotonic revision counter
     /// and refreshing the cached dirty flag.
-    pub fn mark_modified(&mut self) {
+    fn mark_modified(&mut self) {
         self.revision = next_buffer_revision();
         self.dirty_cached = self.text != self.saved_text;
     }
