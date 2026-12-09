@@ -76,7 +76,7 @@ where
     )?;
     let (resolved, accessed_process_vars) =
         variables.resolve_request_with_responses_tracking(request, file_path, cached_responses)?;
-    let script = if load_scripts {
+    let script = if cfg!(feature = "scripting") && load_scripts {
         script::discover::load(root, file_path)?
     } else {
         None
@@ -1538,20 +1538,29 @@ paths:
 
         workspace.select(Path::new("users.http")).unwrap();
         let with_script = workspace.prepare_request().unwrap();
-        let plan = with_script.script.expect("sidecar plan should attach");
-        assert_eq!(plan.path, PathBuf::from("users.http.js"));
-        assert_eq!(plan.limits.timeout, std::time::Duration::from_millis(750));
+        #[cfg(feature = "scripting")]
+        {
+            let plan = with_script.script.expect("sidecar plan should attach");
+            assert_eq!(plan.path, PathBuf::from("users.http.js"));
+            assert_eq!(plan.limits.timeout, std::time::Duration::from_millis(750));
 
-        // Disabling scripts bypasses sidecar loading and validation even for invalid sidecars.
-        fs::write(dir.path().join("users.http.js"), [0xff, 0xfe]).unwrap();
-        assert!(workspace.prepare_request().is_err());
-        assert!(
-            workspace
-                .prepare_request_with_scripts(false)
-                .unwrap()
-                .script
-                .is_none()
-        );
+            // Disabling scripts bypasses sidecar loading and validation even for invalid sidecars.
+            fs::write(dir.path().join("users.http.js"), [0xff, 0xfe]).unwrap();
+            assert!(workspace.prepare_request().is_err());
+            assert!(
+                workspace
+                    .prepare_request_with_scripts(false)
+                    .unwrap()
+                    .script
+                    .is_none()
+            );
+        }
+        #[cfg(not(feature = "scripting"))]
+        {
+            assert!(with_script.script.is_none());
+            fs::write(dir.path().join("users.http.js"), [0xff, 0xfe]).unwrap();
+            assert!(workspace.prepare_request().unwrap().script.is_none());
+        }
     }
 
     #[test]

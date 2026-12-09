@@ -86,23 +86,17 @@ impl DetachedWorkerTracker {
 static DETACHED_WORKERS: DetachedWorkerTracker =
     DetachedWorkerTracker::new(MAX_DETACHED_CANCELLED_WORKERS);
 
-/// Spawn the request + script worker thread (`posterman-script`, 8 MiB stack) and invoke
+/// Spawn the scripted request worker thread (`posterman-script`, 8 MiB stack) and invoke
 /// `on_done` once the [`ScriptOutcome`] has been sent over the channel.
-///
-/// When `prepared.script` is `None`, executes HTTP directly without creating a QuickJS runtime.
-pub fn spawn(
+pub(crate) fn spawn_scripted(
     prepared: PreparedRequest,
     cancel: Arc<AtomicBool>,
     on_done: impl FnOnce() + Send + 'static,
 ) -> Result<mpsc::Receiver<ScriptOutcome>> {
     // Keep a dedicated worker-owned cancel handle for the tracker so its `Weak` lives
     // exactly as long as the worker thread (even if the caller drops its own `Arc`).
-    let worker_cancel = if prepared.script.is_some() {
-        DETACHED_WORKERS.register(&cancel)?;
-        Some(Arc::clone(&cancel))
-    } else {
-        None
-    };
+    DETACHED_WORKERS.register(&cancel)?;
+    let worker_cancel = Arc::clone(&cancel);
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("posterman-script".into())
@@ -1319,7 +1313,7 @@ mod tests {
     use std::{fs, path::Path, time::Duration};
 
     fn run_outcome(prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> ScriptOutcome {
-        spawn(prepared, cancel, || {})
+        crate::script::spawn(prepared, cancel, || {})
             .expect("spawn script worker")
             .recv_timeout(Duration::from_secs(10))
             .expect("receive outcome")
