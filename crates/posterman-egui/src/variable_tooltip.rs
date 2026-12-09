@@ -7,7 +7,7 @@
 use crate::{editor::HighlightCache, theme::Palette};
 use eframe::egui;
 use posterman_core::{
-    env::{self, ResolvedVar, VarLayer, Variables},
+    env::{self, VarLayer, Variables},
     highlight::TokenKind,
     response_ref::{self, ResponseRef},
 };
@@ -25,29 +25,6 @@ pub struct VariableTooltip<'a> {
     pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
 }
 
-/// Pure, testable result of resolving one placeholder for display.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Inspection {
-    pub value: String,
-    pub layer: VarLayer,
-    /// `false` when the stored value could not be fully expanded (for example it contains
-    /// a response reference, which has no response context in this preview).
-    pub expanded: bool,
-}
-
-/// Resolve `name` for a hover preview. Uses [`Variables::interpolate`] so nested `{{...}}`
-/// placeholders are expanded; response references inside a value are left unexpanded and
-/// reported through [`Inspection::expanded`].
-pub(crate) fn inspect(variables: &Variables, name: &str) -> Option<Inspection> {
-    let ResolvedVar { value, layer } = variables.get(name)?;
-    let expanded = variables.interpolate(&format!("{{{{{name}}}}}")).ok();
-    Some(Inspection {
-        value: expanded.clone().unwrap_or_else(|| value.clone()),
-        layer: layer.clone(),
-        expanded: expanded.is_some(),
-    })
-}
-
 /// Human-readable layer description used in the tooltip heading.
 pub(crate) fn layer_label(layer: &VarLayer) -> String {
     match layer {
@@ -62,10 +39,14 @@ pub(crate) fn layer_label(layer: &VarLayer) -> String {
     }
 }
 
-/// Whether the value must be hidden in the preview.
-pub(crate) fn is_masked(layer: &VarLayer, name: &str) -> bool {
-    layer.is_secret()
-        || (matches!(layer, VarLayer::Process | VarLayer::Script) && env::is_secret_name(name))
+fn masked_caption(layer: &VarLayer, name: &str) -> &'static str {
+    if layer.is_secret() {
+        "Secret values from .env.local are never shown in hover previews."
+    } else if env::is_masked_var(layer, name) {
+        "Secret-named values are never shown in hover previews."
+    } else {
+        "References a secret value and is masked in hover previews."
+    }
 }
 
 /// Compact one-line preview for a value (newlines become `⏎`).
@@ -234,7 +215,7 @@ fn tooltip_frame(ui: &mut egui::Ui, open: &str, name: &str, close: &str) {
 fn show_variable(ui: &mut egui::Ui, name: &str, ctx: &VariableTooltip<'_>) {
     let p = Palette::of(ui.ctx());
     tooltip_frame(ui, "{{", name, "}}");
-    let Some(info) = inspect(ctx.variables, name) else {
+    let Some(info) = ctx.variables.inspect(name) else {
         ui.label(
             egui::RichText::new("Undefined variable")
                 .small()
@@ -257,7 +238,7 @@ fn show_variable(ui: &mut egui::Ui, name: &str, ctx: &VariableTooltip<'_>) {
             .strong()
             .color(p.text),
     );
-    if is_masked(&info.layer, name) {
+    let Some(value) = info.value.as_deref() else {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Value").small().color(p.weak));
             ui.label(
@@ -268,17 +249,17 @@ fn show_variable(ui: &mut egui::Ui, name: &str, ctx: &VariableTooltip<'_>) {
             );
         });
         ui.label(
-            egui::RichText::new("Secret values from .env.local are never shown in hover previews.")
+            egui::RichText::new(masked_caption(&info.layer, name))
                 .small()
                 .color(p.weak),
         );
         return;
-    }
+    };
 
-    let preview = value_preview(&info.value);
+    let preview = value_preview(value);
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new("Value").small().color(p.weak));
-        if info.value.is_empty() {
+        if value.is_empty() {
             ui.label(
                 egui::RichText::new("⟨empty⟩")
                     .monospace()
@@ -294,8 +275,8 @@ fn show_variable(ui: &mut egui::Ui, name: &str, ctx: &VariableTooltip<'_>) {
             )
             .truncate();
             let response = ui.add(label);
-            if preview != info.value {
-                response.on_hover_text(info.value.clone());
+            if preview != value {
+                response.on_hover_text(value.to_owned());
             }
         }
     });
@@ -385,10 +366,11 @@ mod tests {
             Values::new(),
             Values::new(),
         );
-        let info = inspect(&variables, "base").unwrap();
-        assert_eq!(info.value, "https://api.test");
+        let info = variables.inspect("base").unwrap();
+        assert_eq!(info.value.as_deref(), Some("https://api.test"));
         assert_eq!(info.layer, VarLayer::File);
         assert!(info.expanded);
+        assert!(!info.masked);
         assert_eq!(
             layer_label(&VarLayer::Environment(PathBuf::from("env/dev.env"))),
             "Environment · env/dev.env"
@@ -396,21 +378,38 @@ mod tests {
     }
 
     #[test]
-    fn local_values_are_masked_and_secret_process_or_script_names_are_masked() {
+    fn local_values_and_nested_secret_references_are_masked() {
         let variables = vars(
-            values(&[("base", "file")]),
+            values(&[
+                ("base", "file"),
+                ("auth", "Bearer {{local_secret}}"),
+                ("proc_wrapped", "Key {{PROC_KEY}}"),
+            ]),
             values(&[("env_only", "env")]),
             values(&[("local_secret", "super-secret")]),
             values(&[("PROC_KEY", "process-secret"), ("USER", "ordinary-user")]),
         );
-        assert!(is_masked(&VarLayer::Local, "local_secret"));
-        assert!(is_masked(&VarLayer::Process, "PROC_KEY"));
-        assert!(!is_masked(&VarLayer::Process, "USER"));
-        assert!(!is_masked(&VarLayer::File, "local_secret"));
+        assert!(env::is_masked_var(&VarLayer::Local, "local_secret"));
+        assert!(env::is_masked_var(&VarLayer::Process, "PROC_KEY"));
+        assert!(!env::is_masked_var(&VarLayer::Process, "USER"));
+        assert!(!env::is_masked_var(&VarLayer::File, "local_secret"));
+
+        let local = variables.inspect("local_secret").unwrap();
+        assert!(local.masked);
+        assert!(local.value.is_none());
+
+        let auth = variables.inspect("auth").unwrap();
+        assert_eq!(auth.layer, VarLayer::File);
+        assert!(auth.masked);
+        assert!(auth.value.is_none());
         assert_eq!(
-            inspect(&variables, "local_secret").unwrap().value,
-            "super-secret"
+            masked_caption(&auth.layer, "auth"),
+            "References a secret value and is masked in hover previews."
         );
+
+        let proc_wrapped = variables.inspect("proc_wrapped").unwrap();
+        assert!(proc_wrapped.masked);
+        assert!(proc_wrapped.value.is_none());
     }
 
     #[test]
@@ -433,12 +432,15 @@ mod tests {
             Values::new(),
             Values::new(),
         );
-        assert!(inspect(&variables, "nope").is_none());
-        let broken = inspect(&variables, "nested").unwrap();
+        assert!(variables.inspect("nope").is_none());
+        let broken = variables.inspect("nested").unwrap();
         assert!(!broken.expanded);
-        assert_eq!(broken.value, "{{missing}}");
-        let response = inspect(&variables, "response").unwrap();
+        assert_eq!(broken.value.as_deref(), Some("{{missing}}"));
+        let response = variables.inspect("response").unwrap();
         assert!(!response.expanded);
-        assert_eq!(response.value, "{{login.response.body.token}}");
+        assert_eq!(
+            response.value.as_deref(),
+            Some("{{login.response.body.token}}")
+        );
     }
 }

@@ -3217,6 +3217,46 @@ fn hovering_variable_placeholders_shows_provenance_and_masks_local_secrets() {
 }
 
 #[test]
+fn hovering_variable_referencing_local_secret_masks_nested_secret_value() {
+    let dir = workspace(&[
+        (".env.local", "api_token=super-secret-value\n"),
+        (
+            "api.http",
+            "### Get users\n@auth = Bearer {{api_token}}\nGET https://api.test/users\nAuthorization: {{auth}}\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+
+    let mut inputs: Vec<_> = h
+        .get_all_by_role(Role::TextInput)
+        .map(|node| node.rect())
+        .collect();
+    inputs.sort_by(|a, b| {
+        a.min
+            .y
+            .total_cmp(&b.min.y)
+            .then_with(|| a.min.x.total_cmp(&b.min.x))
+    });
+
+    // Hover `{{auth}}` in the Authorization header value (4th input: preamble, URL, name, value).
+    let value_rect = inputs[3];
+    h.hover_at(egui::pos2(value_rect.min.x + 20.0, value_rect.center().y));
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("File variable · @var in this .http file")
+            .is_some()
+    );
+    assert!(h.query_by_label("••••••  masked").is_some());
+    assert!(
+        h.query_by_label("References a secret value and is masked in hover previews.")
+            .is_some()
+    );
+    assert!(h.query_by_label("Bearer super-secret-value").is_none());
+    assert!(h.query_by_label("super-secret-value").is_none());
+}
+
+#[test]
 fn typing_into_hovered_variable_field_in_cards_view_does_not_panic() {
     let dir = workspace(&[(
         "api.http",

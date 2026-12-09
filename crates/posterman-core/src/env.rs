@@ -46,6 +46,29 @@ pub fn is_secret_name(name: &str) -> bool {
         .any(|needle| upper.contains(needle))
 }
 
+/// Returns `true` when a variable from `layer` with `name` must be masked in UI previews:
+/// all `.env.local` values and secret-named process/script variables.
+pub fn is_masked_var(layer: &VarLayer, name: &str) -> bool {
+    layer.is_secret()
+        || (matches!(layer, VarLayer::Process | VarLayer::Script) && is_secret_name(name))
+}
+
+/// Result of inspecting a single variable for UI hover previews.
+///
+/// Any variable that is itself secret or transitively expands a secret variable has
+/// `masked = true` and `value = None` so plaintext secrets are never exposed to preview UIs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VarInspection {
+    /// Expanded value (or raw stored value if expansion failed), or `None` when `masked`.
+    pub value: Option<String>,
+    pub layer: VarLayer,
+    /// `false` when the stored value could not be fully expanded (for example, it contains
+    /// a response reference or an undefined variable).
+    pub expanded: bool,
+    /// `true` when the variable itself or any transitively expanded variable is secret.
+    pub masked: bool,
+}
+
 /// A resolved variable together with the layer that provided its winning value.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedVar {
@@ -508,6 +531,7 @@ impl Variables {
             &mut HashMap::new(),
             None,
             None,
+            None,
         )
     }
 
@@ -525,7 +549,62 @@ impl Variables {
             &mut HashMap::new(),
             None,
             None,
+            None,
         )
+    }
+
+    /// Resolve a single variable for UI hover inspection, tracking transitive secret
+    /// dependencies across nested `{{...}}` placeholders.
+    pub fn inspect(&self, name: &str) -> Option<VarInspection> {
+        let entry = self.entries.get(name)?;
+        if is_masked_var(&entry.layer, name) {
+            return Some(VarInspection {
+                value: None,
+                layer: entry.layer.clone(),
+                expanded: false,
+                masked: true,
+            });
+        }
+        if entry.layer == VarLayer::Script {
+            return Some(VarInspection {
+                value: Some(entry.value.clone()),
+                layer: entry.layer.clone(),
+                expanded: true,
+                masked: false,
+            });
+        }
+        let mut stack = vec![name.to_owned()];
+        let mut cache = Values::new();
+        let mut json_cache = HashMap::new();
+        let mut touched_secret = false;
+        let expanded = self.expand(
+            &entry.value,
+            &mut stack,
+            &mut cache,
+            None,
+            &mut json_cache,
+            None,
+            None,
+            Some(&mut touched_secret),
+        );
+        if touched_secret {
+            return Some(VarInspection {
+                value: None,
+                layer: entry.layer.clone(),
+                expanded: expanded.is_ok(),
+                masked: true,
+            });
+        }
+        let (value, is_expanded) = match expanded {
+            Ok(value) => (value, true),
+            Err(_) => (entry.value.clone(), false),
+        };
+        Some(VarInspection {
+            value: Some(value),
+            layer: entry.layer.clone(),
+            expanded: is_expanded,
+            masked: false,
+        })
     }
 
     /// Resolve a single variable by name (expanding nested `{{...}}` and `# @name` response
@@ -590,6 +669,7 @@ impl Variables {
             &mut json_cache,
             Some(&mut accessed_process),
             script_overlay,
+            None,
         )?;
         Ok(Some((expanded, entry.layer.clone(), accessed_process)))
     }
@@ -604,6 +684,7 @@ impl Variables {
         json_cache: &mut HashMap<(PathBuf, String), serde_json::Value>,
         mut accessed_process: Option<&mut BTreeSet<String>>,
         script_overlay: Option<&Values>,
+        mut touched_secret: Option<&mut bool>,
     ) -> Result<String> {
         let mut output = String::new();
         let mut rest = text;
@@ -673,6 +754,11 @@ impl Variables {
                 {
                     set.insert(name.to_owned());
                 }
+                if let Some(secret_flag) = touched_secret.as_deref_mut()
+                    && is_masked_var(&layer, name)
+                {
+                    *secret_flag = true;
+                }
                 let expanded = if layer == VarLayer::Script {
                     // Script-set variables are inserted literally and never re-expanded.
                     raw_value.to_owned()
@@ -686,6 +772,7 @@ impl Variables {
                         json_cache,
                         accessed_process.as_deref_mut(),
                         script_overlay,
+                        touched_secret.as_deref_mut(),
                     )?;
                     stack.pop();
                     value
@@ -743,6 +830,7 @@ impl Variables {
                 response_ctx,
                 &mut json_cache,
                 Some(&mut accessed_process),
+                None,
                 None,
             )
         };
@@ -1146,6 +1234,80 @@ mod tests {
         // Sorted longest-first.
         for pair in secrets.windows(2) {
             assert!(pair[0].len() >= pair[1].len());
+        }
+    }
+
+    #[test]
+    fn inspect_masks_direct_and_transitively_referenced_secrets() {
+        let vars = Variables::from_layers_with_overlay(
+            values(&[
+                ("public_url", "https://{{host}}"),
+                ("file_auth", "Bearer {{local_secret}}"),
+                ("deep_chain", "{{mid}}"),
+                ("mid", "prefix-{{PROC_TOKEN}}"),
+                ("script_wrapped", "Bearer {{script_api_key}}"),
+                ("partial_secret", "{{local_secret}} {{missing}}"),
+                ("literal_script_ref", "{{plain_script}}"),
+                ("local_override", "plain-file-value"),
+            ]),
+            values(&[
+                ("script_api_key", "script-secret-xyz"),
+                ("plain_script", "{{local_secret}}"),
+            ]),
+            values(&[("host", "api.test"), ("env_auth", "Token {{local_secret}}")]),
+            Some(PathBuf::from("env/dev.env")),
+            values(&[
+                ("local_secret", "super-local-secret"),
+                ("local_override", "shadowed-local-secret"),
+            ]),
+            values(&[("PROC_TOKEN", "proc-secret-123"), ("USER", "ordinary-user")]),
+        );
+
+        // Non-secret variables expand normally.
+        let public = vars.inspect("public_url").unwrap();
+        assert_eq!(public.value.as_deref(), Some("https://api.test"));
+        assert_eq!(public.layer, VarLayer::File);
+        assert!(public.expanded);
+        assert!(!public.masked);
+
+        let user = vars.inspect("USER").unwrap();
+        assert_eq!(user.value.as_deref(), Some("ordinary-user"));
+        assert!(!user.masked);
+
+        // A file variable shadowing a .env.local name with a literal non-secret value is not masked.
+        let overridden = vars.inspect("local_override").unwrap();
+        assert_eq!(overridden.value.as_deref(), Some("plain-file-value"));
+        assert_eq!(overridden.layer, VarLayer::File);
+        assert!(!overridden.masked);
+
+        // A non-secret script variable containing literal `{{local_secret}}` is never expanded,
+        // so it does not leak any secret and stays unmasked.
+        let literal_script = vars.inspect("literal_script_ref").unwrap();
+        assert_eq!(literal_script.value.as_deref(), Some("{{local_secret}}"));
+        assert!(!literal_script.masked);
+
+        // Direct secrets are masked and never return plaintext values.
+        for name in ["local_secret", "PROC_TOKEN", "script_api_key"] {
+            let info = vars.inspect(name).unwrap();
+            assert!(info.masked, "{name} should be masked");
+            assert!(info.value.is_none(), "{name} must not expose value");
+        }
+
+        // File and environment variables that transitively expand any secret are masked too.
+        for (name, expected_layer) in [
+            ("file_auth", VarLayer::File),
+            ("deep_chain", VarLayer::File),
+            ("script_wrapped", VarLayer::File),
+            ("partial_secret", VarLayer::File),
+            (
+                "env_auth",
+                VarLayer::Environment(PathBuf::from("env/dev.env")),
+            ),
+        ] {
+            let info = vars.inspect(name).unwrap();
+            assert_eq!(info.layer, expected_layer);
+            assert!(info.masked, "{name} should be transitively masked");
+            assert!(info.value.is_none(), "{name} must not expose value");
         }
     }
 }
