@@ -204,10 +204,24 @@ pub fn write_atomic(path: &Path, bytes: &[u8], preserve_permissions: bool) -> Re
 
 /// Format a path using forward slashes (`/`), suitable for display and cross-platform keys.
 pub fn format_posix_path(path: &Path) -> String {
-    path.components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>()
-        .join("/")
+    let mut out = String::new();
+    for component in path.components() {
+        match component {
+            // A root already supplies its separator; treating it as a regular component
+            // would turn `/home` into `//home` on Unix.
+            Component::RootDir => out.push('/'),
+            Component::Prefix(prefix) => {
+                out.push_str(&prefix.as_os_str().to_string_lossy().replace('\\', "/"));
+            }
+            Component::CurDir | Component::ParentDir | Component::Normal(_) => {
+                if !out.is_empty() && !out.ends_with('/') {
+                    out.push('/');
+                }
+                out.push_str(&component.as_os_str().to_string_lossy());
+            }
+        }
+    }
+    out
 }
 
 /// Encode a strict workspace-relative path (normal UTF-8 components only) with `/` separators.
@@ -266,6 +280,20 @@ mod tests {
                 "unexpected device name: {name}"
             );
         }
+    }
+
+    #[test]
+    fn posix_path_formatting_preserves_root_and_relative_separators() {
+        assert_eq!(
+            format_posix_path(Path::new("/home/me/api/users.http")),
+            "/home/me/api/users.http"
+        );
+        assert_eq!(format_posix_path(Path::new("/")), "/");
+        assert_eq!(
+            format_posix_path(Path::new("auth/login.http")),
+            "auth/login.http"
+        );
+        assert_eq!(format_posix_path(Path::new(".")), ".");
     }
 
     #[test]
