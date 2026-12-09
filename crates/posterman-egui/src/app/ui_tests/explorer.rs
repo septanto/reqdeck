@@ -1,0 +1,485 @@
+use super::*;
+
+#[test]
+fn opening_a_file_focuses_the_editor_and_autosaves_on_switch() {
+    let dir = workspace(&[("a.http", "GET /a\n"), ("b.http", "GET /b\n")]);
+    let mut h = harness(dir.path());
+    assert!(h.state().workspace.buffer().is_none());
+    click(&mut h, "a.http");
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().path(),
+        Path::new("a.http")
+    );
+    // Single-request card opens expanded and focuses the URL input immediately.
+    h.event(egui::Event::Text("/edited".into()));
+    h.run_steps(3);
+    click(&mut h, "b.http");
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().path(),
+        Path::new("b.http")
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.http")).unwrap(),
+        "GET /a/edited\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dir.path().join("b.http")).unwrap(),
+        "GET /b\n"
+    );
+}
+
+#[test]
+fn ctrl_enter_sends_query_continuations_and_a_bare_url_file() {
+    let (continuation_server, bare_server) = (
+        TestServer::start(200, "text/plain", "ok").unwrap(),
+        TestServer::start(200, "text/plain", "ok").unwrap(),
+    );
+    let dir = workspace(&[
+        (
+            "flow.http",
+            &format!(
+                "GET {}/posted\n  ?q=hello\n  &x=1\n\nliteral? not sent\n",
+                continuation_server.url
+            ),
+        ),
+        ("bare.http", &format!("{}\n", bare_server.url)),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "flow.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    wait_for_response(&mut h);
+    let received = continuation_server.received();
+    assert_eq!(received.method, "GET");
+    assert_eq!(received.path, "/posted?q=hello&x=1");
+    assert_eq!(
+        received.header("user-agent"),
+        Some(concat!("posterman/", env!("CARGO_PKG_VERSION")))
+    );
+
+    click(&mut h, "bare.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    wait_for_response(&mut h);
+    let received = bare_server.received();
+    assert_eq!(received.method, "GET");
+    assert_eq!(received.path, "/");
+    assert!(received.body.is_empty());
+}
+
+#[test]
+fn unresolved_placeholders_are_never_sent() {
+    let server = TestServer::start(200, "text/plain", "ok").unwrap();
+    let dir = workspace(&[("flow.http", "")]);
+    let mut h = harness(dir.path());
+    click(&mut h, "flow.http");
+    type_into_focused_editor(&mut h, "GET {{missing}}/users\n");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(4);
+    let state = h.state();
+    assert!(
+        state.session.http_worker.is_none(),
+        "must not spawn a worker"
+    );
+    let error_message = state
+        .session
+        .response
+        .error
+        .as_deref()
+        .unwrap_or(state.error.as_deref().unwrap_or(state.status.as_str()));
+    assert!(
+        error_message.contains("missing"),
+        "the error should name the variable, got {error_message}"
+    );
+    // The one-shot server would have been consumed by a real request.
+    drop(server);
+}
+
+#[test]
+fn split_direction_switches_between_horizontal_and_vertical_layout() {
+    let dir = workspace(&[("a.http", "GET /a\n")]);
+    let mut h = harness(dir.path());
+    click(&mut h, "a.http");
+    assert_eq!(h.state().split, SplitDirection::Horizontal);
+
+    let editor_rect = h.get_by_label("HEADERS").rect();
+    let response_rect = h.get_by_label("RESPONSE").rect();
+    assert!(
+        editor_rect.center().y < response_rect.min.y,
+        "horizontal split should place request above response: editor={editor_rect:?}, response={response_rect:?}"
+    );
+
+    click(&mut h, "Vertical");
+    assert_eq!(h.state().split, SplitDirection::Vertical);
+
+    let editor_rect = h.get_by_label("HEADERS").rect();
+    let response_rect = h.get_by_label("RESPONSE").rect();
+    assert!(
+        editor_rect.max.x < response_rect.min.x,
+        "vertical split should place request to the left of response: editor={editor_rect:?}, response={response_rect:?}"
+    );
+    assert!(
+        response_rect.min.y < 80.0,
+        "vertical split response header should be at the top of the right pane: {response_rect:?}"
+    );
+
+    click(&mut h, "Horizontal");
+    assert_eq!(h.state().split, SplitDirection::Horizontal);
+
+    let editor_rect = h.get_by_label("HEADERS").rect();
+    let response_rect = h.get_by_label("RESPONSE").rect();
+    assert!(
+        editor_rect.center().y < response_rect.min.y,
+        "switching back to horizontal should place request above response: editor={editor_rect:?}, response={response_rect:?}"
+    );
+}
+
+#[test]
+fn workspace_chip_keeps_name_and_offers_path_actions() {
+    // A deep workspace path: the chip keeps the folder name and elides the
+    // parent, while the full path stays available for actions and tooltips.
+    let dir = workspace(&[("nested/deep/a.http", "GET /a\n")]);
+    let nested = dir.path().join("nested/deep");
+    let mut h = harness(&nested);
+
+    let root = h.state().workspace.root().unwrap().display().to_string();
+    let chip = h.get_by_label(&root).rect();
+    let send = h.get_by_label("Send").rect();
+    assert!(
+        chip.min.x >= send.max.x,
+        "workspace chip must not overlap the toolbar buttons: chip={chip:?} send={send:?}"
+    );
+    assert!(
+        chip.max.x <= 1000.0,
+        "workspace chip should stay inside the window: {chip:?}"
+    );
+
+    h.get_by_label(&root).click();
+    h.run_steps(3);
+
+    assert!(
+        h.query_by_label("Copy path").is_some(),
+        "clicking the workspace chip should open its actions menu"
+    );
+}
+
+#[test]
+fn explorer_collapse_expand_header_actions_and_filter_bar() {
+    let dir = workspace(&[
+        ("auth/login.http", "POST https://api.test/login\n"),
+        ("env/dev.env", "baseUrl=https://api.test\n"),
+        ("users.http", "GET https://api.test/users\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Folders start expanded, so nested files are visible.
+    assert!(h.query_by_label("login.http").is_some());
+    assert!(h.query_by_label("dev.env").is_some());
+
+    // Clicking a single folder row collapses and re-expands it.
+    click(&mut h, "auth");
+    assert!(h.query_by_label("login.http").is_none());
+    assert!(h.query_by_label("dev.env").is_some());
+    click(&mut h, "auth");
+    assert!(h.query_by_label("login.http").is_some());
+
+    // Collapse all folders hides all nested files and switches button to Expand all folders.
+    click(&mut h, "Collapse all folders");
+    assert!(h.query_by_label("login.http").is_none());
+    assert!(h.query_by_label("dev.env").is_none());
+    assert!(h.query_by_label("users.http").is_some());
+    assert!(h.query_by_label("Expand all folders").is_some());
+
+    // Filtering auto-expands matching branches even while folders are collapsed.
+    click(&mut h, "Filter files");
+    h.event(egui::Event::Text("login".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("login.http").is_some());
+    assert!(h.query_by_label("users.http").is_none());
+
+    // Non-matching query (including "http", which must ignore `.http` extensions) shows empty filter state;
+    // Clear filter clears query, Close filter closes bar.
+    click(&mut h, "Close filter");
+    click(&mut h, "Filter files");
+    h.event(egui::Event::Text("http".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("No matching files").is_some());
+    assert!(h.query_by_label("users.http").is_none());
+    assert!(h.query_by_label("login.http").is_none());
+    click(&mut h, "Clear filter");
+    assert!(h.state().explorer_ui.filter_open);
+    assert!(h.state().explorer_ui.filter_query.is_empty());
+    assert!(h.query_by_label("users.http").is_some());
+    click(&mut h, "Close filter");
+    assert!(!h.state().explorer_ui.filter_open);
+
+    // Expand all folders restores nested files.
+    click(&mut h, "Expand all folders");
+    assert!(h.query_by_label("login.http").is_some());
+    assert!(h.query_by_label("dev.env").is_some());
+
+    // Header New folder… icon button creates a folder at workspace root.
+    click(&mut h, "New folder…");
+    h.event(egui::Event::Text("billing".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(4);
+    assert!(dir.path().join("billing").is_dir());
+    assert!(h.query_by_label("billing").is_some());
+}
+
+#[test]
+fn sidebar_toggles_via_ctrl_b_and_toolbar_button() {
+    let dir = workspace(&[("users.http", "GET https://api.test/users\n")]);
+    let mut h = harness(dir.path());
+
+    assert!(h.state().sidebar_open);
+    assert!(h.query_by_label("users.http").is_some());
+
+    // Ctrl+B collapses the sidebar.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
+    h.run_steps(3);
+    assert!(!h.state().sidebar_open);
+    assert!(h.query_by_label("users.http").is_none());
+
+    // Toolbar icon button reopens it.
+    click(&mut h, "Toggle sidebar");
+    assert!(h.state().sidebar_open);
+    assert!(h.query_by_label("users.http").is_some());
+}
+
+#[test]
+fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
+    let dir = workspace(&[
+        ("api.http", "### Ping\nGET https://example.test/ping\n"),
+        ("env/dev.env", "baseUrl=https://dev.test\n"),
+        ("env/prod.env", "baseUrl=https://prod.test\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // All primary toolbar items share a crisp 26px height and sit left-to-right without overlap.
+    let menu_rect = h.get_by_label("Main menu").rect();
+    let sidebar_rect = h.get_by_label("Toggle sidebar").rect();
+    let find_rect = h.get_by_label("Find…").rect();
+    let save_rect = h.get_by_label("Save").rect();
+    let env_rect = h.get_by_label("Environment").rect();
+    let send_rect = h.get_by_label("Send").rect();
+    let root = h.state().workspace.root().unwrap().display().to_string();
+    let chip_rect = h.get_by_label(&root).rect();
+    let theme_rect = h.get_by_label("Light").rect();
+    for (name, rect) in [
+        ("Main menu", menu_rect),
+        ("Toggle sidebar", sidebar_rect),
+        ("Find…", find_rect),
+        ("Save", save_rect),
+        ("Environment", env_rect),
+        ("Send", send_rect),
+        ("workspace chip", chip_rect),
+        ("Light", theme_rect),
+    ] {
+        assert!(
+            (rect.height() - 26.0).abs() <= 1.0,
+            "{name} should match the 26px toolbar grid: {rect:?}"
+        );
+    }
+    assert!(
+        menu_rect.max.x < sidebar_rect.min.x
+            && sidebar_rect.max.x < find_rect.min.x
+            && find_rect.max.x < save_rect.min.x
+            && save_rect.max.x < env_rect.min.x
+            && env_rect.max.x < send_rect.min.x
+            && send_rect.max.x < chip_rect.min.x
+            && chip_rect.max.x < theme_rect.min.x
+            && theme_rect.max.x <= 1000.0,
+        "toolbar items should lay out left-to-right inside 1000px: menu={menu_rect:?}, find={find_rect:?}, env={env_rect:?}, send={send_rect:?}, chip={chip_rect:?}, theme={theme_rect:?}"
+    );
+
+    // Main menu dropdown opens on click, shows grouped items + version footer, and toggles View actions.
+    click(&mut h, "Main menu");
+    assert!(h.query_by_label("Open folder…").is_some());
+    assert!(h.query_by_label("Open path…").is_some());
+    assert!(h.query_by_label("Import…").is_some());
+    assert!(h.query_by_label("Hide sidebar").is_some());
+    assert!(h.query_by_label("Vertical split").is_some());
+    assert!(h.query_by_label("Light theme").is_some());
+    assert!(
+        h.query_by_label(&format!("v{}", env!("CARGO_PKG_VERSION")))
+            .is_some()
+    );
+
+    // Clicking a menu item performs the action and closes the dropdown.
+    click(&mut h, "Hide sidebar");
+    assert!(!h.state().sidebar_open);
+    assert!(h.query_by_label("Open folder…").is_none());
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Show sidebar");
+    assert!(h.state().sidebar_open);
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Vertical split");
+    assert_eq!(h.state().split, SplitDirection::Vertical);
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Light theme");
+    assert!(!h.state().dark);
+    // Toolbar theme button updates to Dark and toggles back cleanly.
+    click(&mut h, "Dark");
+    assert!(h.state().dark);
+
+    // Open path… modal launches from the Main menu dropdown.
+    click(&mut h, "Main menu");
+    click(&mut h, "Open path…");
+    assert!(h.state().has_open_path_modal());
+    click(&mut h, "Cancel");
+    assert!(!h.state().has_open_path_modal());
+
+    // Quick-find pill in the toolbar opens the fuzzy file finder.
+    click(&mut h, "Find…");
+    assert!(h.state().finder().is_some());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.state().finder().is_none());
+
+    // Custom Environment dropdown switches between environments and None.
+    assert_eq!(h.state().workspace.selected_environment(), None);
+    click(&mut h, "Environment");
+    assert!(h.query_by_label("None").is_some());
+    assert!(h.query_by_label("dev").is_some());
+    assert!(h.query_by_label("prod").is_some());
+    click(&mut h, "dev");
+    assert_eq!(
+        h.state().workspace.selected_environment(),
+        Some(Path::new("env/dev.env"))
+    );
+    assert!(
+        h.query_by_label("prod").is_none(),
+        "env dropdown should close after selection"
+    );
+
+    click(&mut h, "Environment");
+    click(&mut h, "None");
+    assert_eq!(h.state().workspace.selected_environment(), None);
+
+    // Quick-save toolbar button saves dirty changes cleanly.
+    click(&mut h, "api.http");
+    h.event(egui::Event::Text("/v2".into()));
+    h.run_steps(3);
+    assert!(h.state().workspace.buffer().unwrap().is_dirty());
+    click(&mut h, "Save");
+    assert!(!h.state().workspace.buffer().unwrap().is_dirty());
+    assert!(
+        fs::read_to_string(dir.path().join("api.http"))
+            .unwrap()
+            .contains("/ping/v2")
+    );
+}
+
+#[test]
+fn persists_ui_preferences_across_restarts() {
+    let dir = workspace(&[("api.http", "### Ping\nGET https://api.test/ping\n")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+
+    {
+        let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
+        click(&mut h, "api.http");
+        // Toggle theme -> Light, split -> Vertical, sidebar -> Hidden, editor mode -> Raw.
+        click(&mut h, "Light");
+        click(&mut h, "Vertical");
+        click(&mut h, "Raw");
+        click(&mut h, "Toggle sidebar");
+        assert!(!h.state().dark);
+        assert_eq!(h.state().split, SplitDirection::Vertical);
+        assert!(!h.state().sidebar_open);
+        assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+    }
+
+    // Restart with the same state.json: all 4 preferences are restored.
+    let h = harness_with_state(Some(dir.path()), Some(&state_path));
+    assert!(!h.state().dark);
+    assert_eq!(h.state().split, SplitDirection::Vertical);
+    assert!(!h.state().sidebar_open);
+    assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+}
+
+#[test]
+fn compact_toolbar_fits_at_720px_and_cached_popover_closes_on_outside_click() {
+    let server = TestServer::start(200, "application/json", r#"{"tok":"1"}"#).unwrap();
+    let dir = workspace(&[
+        (
+            "nested/very-long-workspace-name/auth.http",
+            &format!("### Login\n# @name auth\nGET {}/login\n", server.url),
+        ),
+        (
+            "nested/very-long-workspace-name/env/production-environment.env",
+            "host=example.test\n",
+        ),
+    ]);
+    let root = dir.path().join("nested/very-long-workspace-name");
+    let mut h = Harness::builder()
+        .with_size([720.0, 460.0])
+        .with_max_steps(60)
+        .build_eframe(move |cc| {
+            crate::icons::install(&cc.egui_ctx);
+            PostermanApp::new(Some(root))
+        });
+    h.run_steps(4);
+
+    // Select environment and run named request so Session (1) appears in the toolbar.
+    click(&mut h, "Environment");
+    click(&mut h, "production-environment");
+    click(&mut h, "auth.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    // Every toolbar control must fit cleanly inside 720px without overlapping.
+    let send_rect = h
+        .get_all_by_label("Send")
+        .map(|n| n.rect())
+        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
+        .expect("toolbar Send button");
+    let session_rect = h.get_by_label("Session (1)").rect();
+    let root_label = h.state().workspace.root().unwrap().display().to_string();
+    let chip_rect = h.get_by_label(&root_label).rect();
+    let theme_rect = h.get_by_label("Light").rect();
+    assert!(
+        session_rect.max.x < send_rect.min.x
+            && send_rect.max.x < chip_rect.min.x
+            && chip_rect.max.x < theme_rect.min.x
+            && theme_rect.max.x <= 720.0,
+        "compact 720px toolbar must not overflow or overlap: session={session_rect:?}, send={send_rect:?}, chip={chip_rect:?}, theme={theme_rect:?}"
+    );
+
+    // Open anchored Session (1) popover -> verify it sits below Session (1) button and closes on outside click.
+    click(&mut h, "Session (1)");
+    let entry_rect = h.get_by_label("auth.http#auth").rect();
+    assert!(
+        entry_rect.min.y >= session_rect.max.y,
+        "session popover should anchor below toolbar button: btn={session_rect:?}, entry={entry_rect:?}"
+    );
+
+    // Click outside the popover (near bottom-right corner) -> popover dismisses!
+    let outside = egui::pos2(700.0, 430.0);
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(outside));
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: outside,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(1);
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: outside,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("auth.http#auth").is_none(),
+        "clicking outside should dismiss the anchored Cached popover"
+    );
+}
