@@ -327,9 +327,15 @@ impl<'a> Parser<'a> {
                 self.open.push(id);
                 i = end;
             } else {
-                let next = rest.find('<').map_or(source.len(), |offset| i + offset);
+                let next = if rest.starts_with('<') {
+                    source[i + 1..]
+                        .find('<')
+                        .map_or(source.len(), |offset| i + 1 + offset)
+                } else {
+                    rest.find('<').map_or(source.len(), |offset| i + offset)
+                };
                 self.push(NodeKind::Text(source[i..next].to_owned()));
-                i = next.max(i + 1).min(source.len());
+                i = next;
             }
         }
         if self.flavor == MarkupFlavor::Xml && !self.open.is_empty() {
@@ -497,18 +503,29 @@ impl Renderer<'_> {
                     .copied()
                     .filter(|&child| is_block_child(&self.nodes[child]))
                     .collect();
+                let mixed_content = has_element_child(self.nodes, &node.children)
+                    && has_meaningful_text(self.nodes, &node.children);
                 let inline = block_children.is_empty()
                     || (!has_element_child(self.nodes, &node.children)
                         && !contains_newline(self.nodes, &node.children))
-                    || (has_element_child(self.nodes, &node.children)
-                        && has_meaningful_text(self.nodes, &node.children));
+                    || mixed_content;
                 if inline {
                     let mut line = Self::indent(depth);
                     line.push_str(&element.open_tag);
-                    for &child in &node.children {
-                        // Whitespace-only text between tags is dropped.
-                        if matches!(&self.nodes[child].kind, NodeKind::Text(text) if text.trim().is_empty())
+                    let child_count = node.children.len();
+                    for (idx, &child) in node.children.iter().enumerate() {
+                        if let NodeKind::Text(text) = &self.nodes[child].kind
+                            && text.trim().is_empty()
                         {
+                            if text.contains('\n') {
+                                // Drop structural indentation at boundaries or inside empty tags;
+                                // collapse inter-tag line breaks in mixed content to a single space.
+                                if mixed_content && idx > 0 && idx + 1 < child_count {
+                                    line.push(' ');
+                                }
+                                continue;
+                            }
+                            line.push_str(text);
                             continue;
                         }
                         render_compact(self.nodes, child, &mut line);
@@ -660,6 +677,20 @@ mod tests {
             nested.text,
             "<root>\n  <p>a <i>b</i> c</p>\n  <p>d</p>\n</root>"
         );
+
+        // Spaces between inline sibling tags and inside inline-space elements are preserved.
+        let sibling_space = html("<p>Hello <b>bold</b> <i>italic</i></p>");
+        assert_eq!(sibling_space.text, "<p>Hello <b>bold</b> <i>italic</i></p>");
+        let space_only = html("<span> </span>");
+        assert_eq!(space_only.text, "<span> </span>");
+        // Formatting-only newlines inside an empty container still collapse cleanly.
+        let empty_indented = xml("<a>\n  </a>");
+        assert_eq!(empty_indented.text, "<a></a>");
+        // Stray '<' characters that do not open a tag are preserved verbatim.
+        let stray_lt = html("<p>a < 5 and b <= c</p>");
+        assert_eq!(stray_lt.text, "<p>a < 5 and b <= c</p>");
+        let trailing_lt = html("<p>x <");
+        assert_eq!(trailing_lt.text, "<p>x <");
     }
 
     #[test]
