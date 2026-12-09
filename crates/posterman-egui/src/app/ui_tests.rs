@@ -3217,6 +3217,64 @@ fn hovering_variable_placeholders_shows_provenance_and_masks_local_secrets() {
 }
 
 #[test]
+fn typing_into_hovered_variable_field_in_cards_view_does_not_panic() {
+    let dir = workspace(&[(
+        "api.http",
+        "### Get users\n@base = https://api.test\nGET https://a\nX-Val: a\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+
+    let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    inputs.sort_by(|a, b| {
+        a.rect()
+            .min
+            .y
+            .total_cmp(&b.rect().min.y)
+            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
+    });
+
+    // Click and hover near the right side of the short URL, then extend it with a placeholder
+    // whose span lies beyond the pre-edit text length.
+    let url_rect = inputs[1].rect();
+    let val_rect = inputs[3].rect();
+    inputs[1].click();
+    drop(inputs);
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    let url_hover = egui::pos2(url_rect.min.x + 110.0, url_rect.center().y);
+    h.hover_at(url_hover);
+    h.event(egui::Event::Text("/{{base}}".into()));
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("File variable · @var in this .http file")
+            .is_some()
+    );
+
+    // Repeat on the existing header value input (`a` -> `a {{base}}`) while hovering past byte 1.
+    let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    inputs.sort_by(|a, b| {
+        a.rect()
+            .min
+            .y
+            .total_cmp(&b.rect().min.y)
+            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
+    });
+    inputs[3].click();
+    drop(inputs);
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    let val_hover = egui::pos2(val_rect.min.x + 40.0, val_rect.center().y);
+    h.hover_at(val_hover);
+    h.event(egui::Event::Text(" {{base}}".into()));
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("File variable · @var in this .http file")
+            .is_some()
+    );
+}
+
+#[test]
 fn response_panel_renders_xml_with_highlighting_folding_and_raw_toggle() {
     let payload = "<root><user id=\"1\"><name>Ada</name></user><tags><tag>rust</tag></tags></root>";
     let server = TestServer::start(200, "text/xml", payload).unwrap();

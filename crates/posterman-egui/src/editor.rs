@@ -20,6 +20,10 @@ impl<'a> EditBuffer<'a> {
         }
     }
 
+    pub fn as_str(&self) -> &str {
+        self.edited.as_deref().unwrap_or(self.original)
+    }
+
     /// Returns `Some(new_text)` if the buffer was modified to differ from `original`.
     pub fn into_changed(self) -> Option<String> {
         self.edited.filter(|s| s != self.original)
@@ -101,6 +105,11 @@ impl HighlightCache {
     #[allow(dead_code)]
     pub fn spans(&self) -> &[Span] {
         &self.spans
+    }
+
+    /// The exact text string that the cached galley and token spans were computed from.
+    pub fn cached_text(&self) -> Option<&str> {
+        self.galley.as_deref().map(|g| g.job.text.as_str())
     }
 
     /// Binary-search the retained highlight span covering `byte_offset`, if any.

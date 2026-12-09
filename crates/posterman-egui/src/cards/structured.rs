@@ -244,11 +244,12 @@ pub(super) fn show_structured_card_body(
         };
 
         if let Some(vars) = variables {
+            let current_url = url_changed.as_deref().unwrap_or(&initial_url);
             variable_tooltip::show(
                 ui,
                 &url_output,
                 url_cache,
-                &initial_url,
+                current_url,
                 VariableTooltip {
                     variables: vars,
                     current_file: buffer_path,
@@ -420,7 +421,7 @@ pub(super) fn show_structured_card_body(
                 ui,
                 &output,
                 cache,
-                initial_body,
+                body_buf.as_str(),
                 VariableTooltip {
                     variables: vars,
                     current_file: buffer_path,
@@ -635,7 +636,7 @@ fn show_headers_table(
                                 ui,
                                 &val_output,
                                 val_cache,
-                                initial_val,
+                                val_buf.as_str(),
                                 VariableTooltip {
                                     variables: vars,
                                     current_file: buffer_path,
@@ -1067,7 +1068,7 @@ pub(super) fn show_malformed_card_body(
             ui,
             &output,
             cache,
-            initial_slice,
+            edit_buf.as_str(),
             VariableTooltip {
                 variables: vars,
                 current_file: buffer_path,

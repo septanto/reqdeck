@@ -217,7 +217,7 @@ pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: Preambl
                             ui,
                             &output,
                             cache,
-                            initial_slice,
+                            edit_buf.as_str(),
                             VariableTooltip {
                                 variables: vars,
                                 current_file: buffer_path,

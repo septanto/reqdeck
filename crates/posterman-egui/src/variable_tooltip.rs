@@ -133,6 +133,9 @@ pub fn show(
     if !output.response.hovered() {
         return;
     }
+    if output.galley.job.text != text || cache.cached_text() != Some(text) {
+        return;
+    }
     let Some(pointer) = ui.ctx().pointer_hover_pos() else {
         return;
     };
@@ -147,7 +150,9 @@ pub fn show(
     if !matches!(span.kind, TokenKind::Variable | TokenKind::MissingVariable) {
         return;
     }
-    let raw = &text[span.range.clone()];
+    let Some(raw) = text.get(span.range.clone()) else {
+        return;
+    };
     let Some(inner) = raw.strip_prefix("{{") else {
         return;
     };
