@@ -101,9 +101,11 @@ pub fn scaffold_sidecar(http_path: &Path, request_ids: &[String]) -> String {
                 continue;
             }
             let key = format_js_property_key(id);
+            let test_name = serde_json::to_string(&format!("{id} succeeds"))
+                .unwrap_or_else(|_| format!("\"{id} succeeds\""));
             let _ = writeln!(out, "    {key}: {{");
             out.push_str("      after(req, res, ctx) {\n");
-            let _ = writeln!(out, "        test(\"{id} succeeds\", () => {{");
+            let _ = writeln!(out, "        test({test_name}, () => {{");
             out.push_str("          expect(res.status).toBe(200);\n");
             out.push_str("        });\n");
             out.push_str("      },\n");
@@ -327,11 +329,17 @@ mod tests {
     fn scaffolds_sidecar_with_named_requests_and_quoted_non_identifier_ids() {
         let with_ids = scaffold_sidecar(
             Path::new("api/users.http"),
-            &["login".into(), "create-user".into(), "login".into()],
+            &[
+                "login".into(),
+                "create-user".into(),
+                "login".into(),
+                "quote\"and\\slash".into(),
+            ],
         );
         assert!(with_ids.contains("// Scripts for api/users.http"));
         assert!(with_ids.contains("    login: {"));
         assert!(with_ids.contains("    \"create-user\": {"));
+        assert!(with_ids.contains("test(\"quote\\\"and\\\\slash succeeds\", () => {"));
         assert_eq!(with_ids.matches("login: {").count(), 1);
 
         let empty = scaffold_sidecar(Path::new("plain.http"), &[]);

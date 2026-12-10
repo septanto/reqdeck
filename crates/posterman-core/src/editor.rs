@@ -30,7 +30,9 @@ impl SyntaxKind {
         } else if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("env"))
-            || path.file_name().is_some_and(|name| name == ".env.local")
+            || path.file_name().is_some_and(|name| {
+                name.eq_ignore_ascii_case(".env") || name.eq_ignore_ascii_case(".env.local")
+            })
         {
             Self::Env
         } else if path.extension().is_some_and(|ext| {

@@ -439,6 +439,15 @@ impl ResponseView {
         ui: &mut egui::Ui,
         split: &mut SplitDirection,
     ) -> Option<ResponseAction> {
+        ui.push_id(self.instance_id, |ui| self.show_inner(ui, split))
+            .inner
+    }
+
+    fn show_inner(
+        &mut self,
+        ui: &mut egui::Ui,
+        split: &mut SplitDirection,
+    ) -> Option<ResponseAction> {
         let p = Palette::of(ui.ctx());
         let now = ui.input(|i| i.time);
         let copied_recently = match self.copied_until {

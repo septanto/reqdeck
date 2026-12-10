@@ -95,7 +95,13 @@ fn masked_caption(layer: &VarLayer, name: &str) -> &'static str {
     if layer.is_secret() {
         "Secret values from .env.local are never shown in hover previews."
     } else if env::is_masked_var(layer, name) {
-        "Secret-named values are never shown in hover previews."
+        match layer {
+            VarLayer::Process => {
+                "Secret-named process environment values are never shown in hover previews."
+            }
+            VarLayer::Script => "Secret-named script variables are never shown in hover previews.",
+            _ => "Secret-named values are never shown in hover previews.",
+        }
     } else {
         "References a secret value and is masked in hover previews."
     }
@@ -329,16 +335,13 @@ fn show_variable(ui: &mut egui::Ui, name: &str, variables: &Variables) {
                     .color(p.text),
             )
             .truncate();
-            let response = ui.add(label);
-            if preview != value {
-                response.on_hover_text(value.to_owned());
-            }
+            ui.add(label);
         }
     });
     if !info.expanded {
         ui.label(
             egui::RichText::new(
-                "Value contains a response reference; run the request to expand it.",
+                "Showing raw value (contains an unresolved placeholder, response reference, or cycle).",
             )
             .small()
             .color(p.warning),

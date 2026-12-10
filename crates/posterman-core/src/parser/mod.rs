@@ -3,12 +3,9 @@ mod format;
 mod parse;
 
 pub use edit::{
-    TextEdit, add_request_header, add_request_header_edit, append_request, append_request_edit,
-    apply_edits, editable_request_body, explicit_block_title, remove_request_header,
-    remove_request_header_edit, rename_block, rename_block_edit, replace_block_body,
-    replace_block_body_edit, replace_preamble, replace_preamble_edit, set_request_body,
-    set_request_body_edit, set_request_header, set_request_header_edit, set_request_method,
-    set_request_method_edit, set_request_url, set_request_url_edits, validate_header_name,
+    add_request_header, append_request, editable_request_body, explicit_block_title,
+    remove_request_header, rename_block, replace_block_body, replace_preamble, set_request_body,
+    set_request_header, set_request_method, set_request_url, validate_header_name,
     validate_request_url,
 };
 pub use format::HttpBlockFormat;

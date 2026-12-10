@@ -5,26 +5,26 @@ use std::ops::Range;
 
 /// A single byte-range patch into a `.http` document source string.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TextEdit {
-    pub range: Range<usize>,
-    pub replacement: String,
+struct TextEdit {
+    range: Range<usize>,
+    replacement: String,
 }
 
 impl TextEdit {
-    pub fn new(range: Range<usize>, replacement: impl Into<String>) -> Self {
+    fn new(range: Range<usize>, replacement: impl Into<String>) -> Self {
         Self {
             range,
             replacement: replacement.into(),
         }
     }
 
-    pub fn apply(&self, source: &mut String) {
+    fn apply(&self, source: &mut String) {
         source.replace_range(self.range.clone(), &self.replacement);
     }
 }
 
 /// Apply non-overlapping text edits in reverse byte order so earlier ranges stay valid.
-pub fn apply_edits(source: &mut String, edits: &[TextEdit]) {
+fn apply_edits(source: &mut String, edits: &[TextEdit]) {
     let mut ordered: Vec<&TextEdit> = edits.iter().collect();
     ordered.sort_by(|a, b| {
         b.range
@@ -52,7 +52,7 @@ pub fn explicit_block_title<'a>(source: &'a str, block: &RequestBlock) -> Option
 
 /// Compute a [`TextEdit`] to rename a request block's `###` heading in place.
 /// Returns `None` if no change is needed.
-pub fn rename_block_edit(source: &str, block: &RequestBlock, new_name: &str) -> Option<TextEdit> {
+fn rename_block_edit(source: &str, block: &RequestBlock, new_name: &str) -> Option<TextEdit> {
     let title = sanitize_block_title(new_name);
     if block.has_separator {
         let sep_range = block.bytes.start..block.body_bytes.start;
@@ -109,7 +109,7 @@ fn sanitize_block_title(raw: &str) -> String {
 }
 
 /// Compute a [`TextEdit`] replacing the editable body slice of `block` inside `source`.
-pub fn replace_block_body_edit(source: &str, block: &RequestBlock, new_body: &str) -> TextEdit {
+fn replace_block_body_edit(source: &str, block: &RequestBlock, new_body: &str) -> TextEdit {
     let has_following = block.body_bytes.end < source.len();
     let needs_leading_newline = block.has_separator
         && !source[..block.body_bytes.start].ends_with('\n')
@@ -215,7 +215,7 @@ pub fn editable_request_body<'a>(source: &'a str, block: &RequestBlock) -> Optio
 }
 
 /// Compute a [`TextEdit`] updating the HTTP method of a valid request block in place.
-pub fn set_request_method_edit(
+fn set_request_method_edit(
     source: &str,
     block: &RequestBlock,
     new_method: &str,
@@ -268,7 +268,7 @@ pub fn set_request_method(source: &mut String, block: &RequestBlock, new_method:
 
 /// Compute [`TextEdit`]s updating the URL of a valid request block in place, folding any
 /// active `?`/`&` query continuation lines.
-pub fn set_request_url_edits(
+fn set_request_url_edits(
     source: &str,
     block: &RequestBlock,
     new_url: &str,
@@ -324,7 +324,7 @@ fn is_valid_header_name(name: &str) -> bool {
 }
 
 /// Compute a [`TextEdit`] updating header `header_index` of a valid request block in place.
-pub fn set_request_header_edit(
+fn set_request_header_edit(
     source: &str,
     block: &RequestBlock,
     header_index: usize,
@@ -367,7 +367,7 @@ pub fn set_request_header(
 }
 
 /// Compute a [`TextEdit`] appending a new header line to a valid request block.
-pub fn add_request_header_edit(
+fn add_request_header_edit(
     source: &str,
     block: &RequestBlock,
     name: &str,
@@ -414,7 +414,7 @@ pub fn add_request_header(
 }
 
 /// Compute a [`TextEdit`] removing header `header_index` from a valid request block.
-pub fn remove_request_header_edit(block: &RequestBlock, header_index: usize) -> Option<TextEdit> {
+fn remove_request_header_edit(block: &RequestBlock, header_index: usize) -> Option<TextEdit> {
     let layout = block.layout.as_ref()?;
     let header = layout.headers.get(header_index)?;
     Some(TextEdit::new(header.line_bytes.clone(), ""))
@@ -436,11 +436,7 @@ pub fn remove_request_header(
 
 /// Compute a [`TextEdit`] replacing, adding, or clearing the literal request body of a valid
 /// request block in place.
-pub fn set_request_body_edit(
-    source: &str,
-    block: &RequestBlock,
-    new_body: &str,
-) -> Option<TextEdit> {
+fn set_request_body_edit(source: &str, block: &RequestBlock, new_body: &str) -> Option<TextEdit> {
     let layout = block.layout.as_ref()?;
     let eol = detect_eol(source);
     let has_following = block.body_bytes.end < source.len();
@@ -514,7 +510,7 @@ pub fn set_request_body(source: &mut String, block: &RequestBlock, new_body: &st
 }
 
 /// Compute a [`TextEdit`] replacing the leading preamble slice inside `source`.
-pub fn replace_preamble_edit(source: &str, preamble: &Preamble, new_preamble: &str) -> TextEdit {
+fn replace_preamble_edit(source: &str, preamble: &Preamble, new_preamble: &str) -> TextEdit {
     let has_following = preamble.bytes.end < source.len();
     let needs_trailing_newline =
         has_following && !new_preamble.is_empty() && !new_preamble.ends_with('\n');
@@ -535,7 +531,7 @@ pub fn replace_preamble(source: &mut String, preamble: &Preamble, new_preamble: 
 }
 
 /// Compute a [`TextEdit`] appending a new `### <name>` starter request block at the end of `source`.
-pub fn append_request_edit(source: &str, name: &str) -> TextEdit {
+fn append_request_edit(source: &str, name: &str) -> TextEdit {
     let heading = name.trim();
     let heading = if heading.is_empty() {
         "New request"

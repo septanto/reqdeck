@@ -632,10 +632,29 @@ pub fn dropdown_item(
         icon_color,
     );
 
+    let key_layout = shortcut.map(|shortcut| {
+        let key_font = FontId::monospace(10.5);
+        let key_color = if enabled { p.weak } else { p.tint(p.weak, 90) };
+        let key_galley = galley(ui, shortcut, &key_font, key_color);
+        let pad = Vec2::new(5.0, 2.0);
+        let key_size = key_galley.size() + pad * 2.0;
+        let key_rect = egui::Rect::from_min_size(
+            egui::pos2(rect.right() - 8.0 - key_size.x, cy - key_size.y / 2.0),
+            key_size,
+        );
+        (key_rect, pad, key_galley, key_color)
+    });
+
+    let label_x = rect.left() + 32.0;
+    let right_limit = key_layout
+        .as_ref()
+        .map_or(rect.right() - 8.0, |(key_rect, ..)| key_rect.left() - 8.0);
+    let dot_reserve = if enabled && dot.is_some() { 14.0 } else { 0.0 };
+    let label_max_w = (right_limit - dot_reserve - label_x).max(16.0);
+
     let text_color = if enabled { p.text } else { p.tint(p.weak, 105) };
     let label_font = FontId::proportional(12.5);
-    let label_galley = galley(ui, label, &label_font, text_color);
-    let label_x = rect.left() + 32.0;
+    let label_galley = galley_truncated(ui, label, label_max_w, &label_font, text_color);
     let label_w = label_galley.size().x;
     painter.galley(
         egui::pos2(label_x, cy - label_galley.size().y / 2.0),
@@ -647,16 +666,7 @@ pub fn dropdown_item(
         painter.circle_filled(egui::pos2(label_x + label_w + 8.0, cy), 3.0, dot_color);
     }
 
-    if let Some(shortcut) = shortcut {
-        let key_font = FontId::monospace(10.5);
-        let key_color = if enabled { p.weak } else { p.tint(p.weak, 90) };
-        let key_galley = galley(ui, shortcut, &key_font, key_color);
-        let pad = Vec2::new(5.0, 2.0);
-        let key_size = key_galley.size() + pad * 2.0;
-        let key_rect = egui::Rect::from_min_size(
-            egui::pos2(rect.right() - 8.0 - key_size.x, cy - key_size.y / 2.0),
-            key_size,
-        );
+    if let Some((key_rect, pad, key_galley, key_color)) = key_layout {
         painter.rect_filled(
             key_rect,
             CornerRadius::same(4),

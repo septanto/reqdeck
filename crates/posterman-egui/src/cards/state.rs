@@ -39,9 +39,12 @@ pub struct FileCardState {
     cached_char_offset: Option<(u64, usize, usize)>,
     /// Cached matching block indices keyed by `(buffer_revision, filter_text)`.
     pub(super) cached_matching: Option<(u64, String, Vec<usize>)>,
-    /// Measured card heights (including trailing gap) for off-screen culling in large files.
+    /// Measured collapsed card heights (including trailing gap) for off-screen culling in large files.
     pub(super) card_heights: HashMap<BlockId, f32>,
     pub(super) collapsed_card_height: f32,
+    /// Measured expanded card heights (including trailing gap) for off-screen culling in large files.
+    pub(super) expanded_card_heights: HashMap<BlockId, f32>,
+    pub(super) expanded_card_height: f32,
 }
 
 impl FileCardState {
@@ -70,6 +73,7 @@ impl FileCardState {
         self.body_shown_blocks.remove(&id);
         self.drafts.remove(&id);
         self.card_heights.remove(&id);
+        self.expanded_card_heights.remove(&id);
         if self.active_block == Some(id) {
             self.active_block = None;
         }
@@ -154,7 +158,7 @@ impl FileCardState {
     }
 
     /// Remove the block at `index` and prune its associated per-card UI state.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn on_block_removed(&mut self, index: usize) {
         if index < self.block_ids.len() {
             let removed = self.block_ids.remove(index);
@@ -167,7 +171,7 @@ impl FileCardState {
     }
 
     /// Reorder a block from `from` to `to`, keeping all per-card state attached to its [`BlockId`].
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn on_block_moved(&mut self, from: usize, to: usize) {
         if from < self.block_ids.len() && to < self.block_ids.len() && from != to {
             let id = self.block_ids.remove(from);
