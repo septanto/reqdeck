@@ -77,7 +77,7 @@ impl PostermanApp {
     ) -> Self {
         let mut state = StateStore::with_storage_path(storage_path);
         let load_warning = state.take_load_warning();
-        let prefs = state.ui_preferences();
+        let prefs = state.ui_preferences().clone();
         let mut cards = CardViewState::default();
         cards.mode = match prefs.editor_mode {
             EditorModePreference::Cards => EditorViewMode::Cards,
@@ -238,6 +238,7 @@ impl PostermanApp {
                 EditorViewMode::Cards => EditorModePreference::Cards,
                 EditorViewMode::Raw => EditorModePreference::Raw,
             },
+            fonts: self.state.ui_preferences().fonts.clone(),
         };
         if self.state.set_ui_preferences(prefs) {
             self.flush_state();

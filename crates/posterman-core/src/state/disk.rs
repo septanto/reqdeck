@@ -202,7 +202,7 @@ pub(super) fn load_disk_state(path: &Path) -> Result<LoadOutcome> {
 
     Ok(LoadOutcome::Loaded(DiskState {
         last_workspace,
-        ui: raw.ui,
+        ui: raw.ui.sanitized(),
         workspaces,
         trusted_workspaces,
     }))
@@ -229,7 +229,7 @@ pub(super) fn save_disk_state(path: &Path, state: &DiskState) -> Result<()> {
             .last_workspace
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned()),
-        ui: state.ui,
+        ui: state.ui.clone(),
         workspaces,
         trusted_workspaces: state.trusted_workspaces.clone(),
     };
