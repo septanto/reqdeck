@@ -3,6 +3,16 @@
 (function initPostermanPrelude(host) {
   delete globalThis.__posterman_host;
 
+  // Capture primordial built-ins before user scripts can override them.
+  const jsonParse = JSON.parse;
+  const jsonStringify = JSON.stringify;
+  const objectFreeze = Object.freeze;
+  const objectKeys = Object.keys;
+  const objectEntries = Object.entries;
+  const objectCreate = Object.create;
+  const hasOwn = Object.prototype.hasOwnProperty;
+  const arrayIsArray = Array.isArray;
+
   class AssertionError extends Error {
     constructor(message) {
       super(message);
@@ -47,8 +57,23 @@
     ) {
       return false;
     }
-    const aArr = Array.isArray(a);
-    const bArr = Array.isArray(b);
+    if (a instanceof Date || b instanceof Date) {
+      return (
+        a instanceof Date &&
+        b instanceof Date &&
+        Object.is(a.getTime(), b.getTime())
+      );
+    }
+    if (a instanceof RegExp || b instanceof RegExp) {
+      return (
+        a instanceof RegExp &&
+        b instanceof RegExp &&
+        a.source === b.source &&
+        a.flags === b.flags
+      );
+    }
+    const aArr = arrayIsArray(a);
+    const bArr = arrayIsArray(b);
     if (aArr !== bArr) return false;
     if (aArr) {
       if (a.length !== b.length) return false;
@@ -57,12 +82,12 @@
       }
       return true;
     }
-    const keysA = Object.keys(a);
-    const keysB = Object.keys(b);
+    const keysA = objectKeys(a);
+    const keysB = objectKeys(b);
     if (keysA.length !== keysB.length) return false;
     for (let i = 0; i < keysA.length; i += 1) {
       const k = keysA[i];
-      if (!Object.prototype.hasOwnProperty.call(b, k)) return false;
+      if (!hasOwn.call(b, k)) return false;
       if (!deepEqual(a[k], b[k])) return false;
     }
     return true;
@@ -249,11 +274,21 @@
   }
 
   function isPromiseLike(val) {
-    return (
-      val !== null &&
-      (typeof val === "object" || typeof val === "function") &&
-      typeof val.then === "function"
-    );
+    if (val instanceof Promise) return true;
+    if (val === null || (typeof val !== "object" && typeof val !== "function")) {
+      return false;
+    }
+    const then = val.then;
+    if (typeof then !== "function") return false;
+    // Ignore monkey-patched Object.prototype.then unless overridden on the value.
+    if (
+      !hasOwn.call(val, "then") &&
+      Object.prototype.then !== undefined &&
+      then === Object.prototype.then
+    ) {
+      return false;
+    }
+    return true;
   }
 
   function assertSyncFunction(fn, label) {
@@ -280,7 +315,7 @@
         );
       }
       host.recordTest(
-        JSON.stringify({ name, passed: true, error: null, stack: null })
+        jsonStringify({ name, passed: true, error: null, stack: null })
       );
     } catch (err) {
       if (isResourceError(err)) {
@@ -295,7 +330,7 @@
           ? err.stack
           : null;
       host.recordTest(
-        JSON.stringify({ name, passed: false, error: message, stack })
+        jsonStringify({ name, passed: false, error: message, stack })
       );
     }
   }
@@ -330,7 +365,7 @@
         throw new TypeError("vars.get() expects a variable name string");
       }
       const raw = host.varGet(name);
-      const parsed = JSON.parse(raw);
+      const parsed = jsonParse(raw);
       return parsed === null ? undefined : parsed;
     },
     require(name) {
@@ -480,11 +515,7 @@
         if (body === null || body.length === 0) {
           throw new Error("Request body is empty");
         }
-        if (!parsedJsonReady) {
-          parsedJsonCache = JSON.parse(body);
-          parsedJsonReady = true;
-        }
-        return parsedJsonCache;
+        return jsonParse(body);
       },
       header(name) {
         const lower = requireString(name, "req.header(name)").toLowerCase();
@@ -544,9 +575,9 @@
       query(name) {
         const k = requireString(name, "req.query(name)");
         const raw = host.urlQuery(
-          JSON.stringify({ op: "get", url, name: k, value: null })
+          jsonStringify({ op: "get", url, name: k, value: null })
         );
-        const parsed = JSON.parse(raw);
+        const parsed = jsonParse(raw);
         return parsed === null ? undefined : parsed;
       },
       setQuery(name, value) {
@@ -563,17 +594,17 @@
                 );
               })();
         const raw = host.urlQuery(
-          JSON.stringify({ op: "set", url, name: k, value: v })
+          jsonStringify({ op: "set", url, name: k, value: v })
         );
-        url = JSON.parse(raw);
+        url = jsonParse(raw);
       },
       removeQuery(name) {
         assertMutable("req.removeQuery()");
         const k = requireString(name, "req.removeQuery(name)");
         const raw = host.urlQuery(
-          JSON.stringify({ op: "remove", url, name: k, value: null })
+          jsonStringify({ op: "remove", url, name: k, value: null })
         );
-        url = JSON.parse(raw);
+        url = jsonParse(raw);
       },
       setBody(text) {
         assertMutable("req.setBody()");
@@ -614,7 +645,7 @@
         frozenForAfter = true;
       },
       snapshotJson() {
-        return JSON.stringify({ method, url, headers, body });
+        return jsonStringify({ method, url, headers, body });
       },
     };
   }
@@ -636,11 +667,7 @@
     }
 
     function json() {
-      if (!jsonLoaded) {
-        jsonCache = JSON.parse(text());
-        jsonLoaded = true;
-      }
-      return jsonCache;
+      return jsonParse(text());
     }
 
     function header(name) {
@@ -697,25 +724,34 @@
       if (definition.after !== undefined) {
         assertSyncFunction(definition.after, "after hook");
       }
+      const frozenRequests = objectCreate(null);
       if (definition.requests !== undefined) {
         if (!isPlainObject(definition.requests)) {
           throw new TypeError("posterman.script().requests must be an object");
         }
-        for (const [id, entry] of Object.entries(definition.requests)) {
+        for (const [id, entry] of objectEntries(definition.requests)) {
           if (!isPlainObject(entry)) {
             throw new TypeError(
-              `posterman.script().requests[${JSON.stringify(id)}] must be an object`
+              `posterman.script().requests[${jsonStringify(id)}] must be an object`
             );
           }
           if (entry.before !== undefined) {
-            assertSyncFunction(entry.before, `requests[${JSON.stringify(id)}].before hook`);
+            assertSyncFunction(entry.before, `requests[${jsonStringify(id)}].before hook`);
           }
           if (entry.after !== undefined) {
-            assertSyncFunction(entry.after, `requests[${JSON.stringify(id)}].after hook`);
+            assertSyncFunction(entry.after, `requests[${jsonStringify(id)}].after hook`);
           }
+          frozenRequests[id] = objectFreeze({
+            before: entry.before,
+            after: entry.after,
+          });
         }
       }
-      registered = definition;
+      registered = objectFreeze({
+        before: definition.before,
+        after: definition.after,
+        requests: objectFreeze(frozenRequests),
+      });
     },
   });
 
@@ -738,9 +774,9 @@
 
   return {
     inspect(requestIdJson) {
-      const requestId = JSON.parse(requestIdJson);
+      const requestId = jsonParse(requestIdJson);
       if (!registered) {
-        return JSON.stringify({
+        return jsonStringify({
           registered: false,
           hasFileBefore: false,
           hasFileAfter: false,
@@ -749,13 +785,13 @@
           requestKeys: [],
         });
       }
-      const reqMap = registered.requests || {};
-      const requestKeys = Object.keys(reqMap);
+      const reqMap = registered.requests || objectCreate(null);
+      const requestKeys = objectKeys(reqMap);
       const reqEntry =
-        requestId !== null && Object.prototype.hasOwnProperty.call(reqMap, requestId)
+        requestId !== null && hasOwn.call(reqMap, requestId)
           ? reqMap[requestId]
           : null;
-      return JSON.stringify({
+      return jsonStringify({
         registered: true,
         hasFileBefore: typeof registered.before === "function",
         hasFileAfter: typeof registered.after === "function",
@@ -765,7 +801,7 @@
       });
     },
     init(ctxJson, reqJson) {
-      const meta = JSON.parse(ctxJson);
+      const meta = jsonParse(ctxJson);
       currentCtx = {
         run: {},
         file: meta.file,
@@ -774,14 +810,14 @@
         env: meta.env,
         error: null,
       };
-      currentReq = createRequestWrapper(JSON.parse(reqJson));
+      currentReq = createRequestWrapper(jsonParse(reqJson));
       currentRes = null;
     },
     runBefore(scope, requestIdJson) {
       const fn =
         scope === "file"
           ? registered.before
-          : registered.requests[JSON.parse(requestIdJson)].before;
+          : registered.requests[jsonParse(requestIdJson)].before;
       const out = fn(currentReq.publicObj, currentCtx);
       if (isPromiseLike(out)) {
         throw new TypeError(
@@ -794,8 +830,8 @@
     },
     setResponse(resMetaJson, errorJson) {
       currentReq.freezeForAfter();
-      const resMeta = JSON.parse(resMetaJson);
-      const errMsg = JSON.parse(errorJson);
+      const resMeta = jsonParse(resMetaJson);
+      const errMsg = jsonParse(errorJson);
       currentCtx.error = errMsg;
       currentRes = resMeta === null ? null : createResponseWrapper(resMeta);
     },
@@ -803,7 +839,7 @@
       const fn =
         scope === "file"
           ? registered.after
-          : registered.requests[JSON.parse(requestIdJson)].after;
+          : registered.requests[jsonParse(requestIdJson)].after;
       const out = fn(currentReq.publicObj, currentRes, currentCtx);
       if (isPromiseLike(out)) {
         throw new TypeError(
