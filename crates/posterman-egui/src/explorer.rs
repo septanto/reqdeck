@@ -382,25 +382,29 @@ pub fn show_panel(
                 }
             });
     } else {
-        egui::ScrollArea::vertical()
-            .id_salt("explorer_tree")
-            .auto_shrink([false, false])
-            .show_rows(ui, ROW_HEIGHT, total_rows, |ui, row_range| {
-                ui.spacing_mut().item_spacing.y = ROW_GAP;
-                for row in &state.cached_rows[row_range] {
-                    if row.is_directory {
-                        let (row_action, toggled) = show_folder_row(ui, row, filtering, &p);
-                        if let Some(core_action) = row_action {
-                            action = Some(ExplorerUiAction::Core(core_action));
-                        }
-                        if toggled {
-                            toggle_dir = Some((row.path.clone(), row.expanded));
-                        }
-                    } else if let Some(core_action) = show_file_row(ui, row, ctx, &p) {
-                        action = Some(ExplorerUiAction::Core(core_action));
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = ROW_GAP;
+            egui::ScrollArea::vertical()
+                .id_salt("explorer_tree")
+                .auto_shrink([false, false])
+                .show_rows(ui, ROW_HEIGHT, total_rows, |ui, row_range| {
+                    for row in &state.cached_rows[row_range] {
+                        ui.push_id(&row.path, |ui| {
+                            if row.is_directory {
+                                let (row_action, toggled) = show_folder_row(ui, row, filtering, &p);
+                                if let Some(core_action) = row_action {
+                                    action = Some(ExplorerUiAction::Core(core_action));
+                                }
+                                if toggled {
+                                    toggle_dir = Some((row.path.clone(), row.expanded));
+                                }
+                            } else if let Some(core_action) = show_file_row(ui, row, ctx, &p) {
+                                action = Some(ExplorerUiAction::Core(core_action));
+                            }
+                        });
                     }
-                }
-            });
+                });
+        });
     }
 
     if let Some((path, was_expanded)) = toggle_dir {

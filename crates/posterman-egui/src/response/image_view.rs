@@ -66,8 +66,10 @@ fn unpremultiply(data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Rasterize an SVG body at `scale`, returning unmultiplied RGBA pixels.
-fn rasterize_svg(body: &[u8], scale: f32) -> Result<(Vec<u8>, u32, u32), String> {
+/// Rasterize an SVG body at `scale`, returning `(rgba, pixel_w, pixel_h, logical_w, logical_h)`.
+///
+/// SVGs larger than [`MAX_SVG_EDGE`] are scaled down proportionally instead of cropped.
+fn rasterize_svg(body: &[u8], scale: f32) -> Result<(Vec<u8>, u32, u32, u32, u32), String> {
     let options = resvg::usvg::Options::default();
     let mut resolvers = resvg::usvg::Resolvers::default();
     // Never read local files or network/UNC paths referenced by untrusted HTTP SVG responses.
@@ -75,16 +77,28 @@ fn rasterize_svg(body: &[u8], scale: f32) -> Result<(Vec<u8>, u32, u32), String>
     let tree = resvg::usvg::Tree::from_data(body, &options, &resolvers)
         .map_err(|error| format!("Could not parse SVG: {error}"))?;
     let size = tree.size();
-    let width = (size.width() * scale).ceil().clamp(1.0, MAX_SVG_EDGE) as u32;
-    let height = (size.height() * scale).ceil().clamp(1.0, MAX_SVG_EDGE) as u32;
+    let logical_w = size.width().ceil().max(1.0) as u32;
+    let logical_h = size.height().ceil().max(1.0) as u32;
+    let eff_scale = scale
+        .max(1.0)
+        .min(MAX_SVG_EDGE / size.width().max(1.0))
+        .min(MAX_SVG_EDGE / size.height().max(1.0));
+    let width = (size.width() * eff_scale).ceil().clamp(1.0, MAX_SVG_EDGE) as u32;
+    let height = (size.height() * eff_scale).ceil().clamp(1.0, MAX_SVG_EDGE) as u32;
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| "SVG is too large to rasterize".to_owned())?;
     resvg::render(
         &tree,
-        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        resvg::tiny_skia::Transform::from_scale(eff_scale, eff_scale),
         &mut pixmap.as_mut(),
     );
-    Ok((unpremultiply(pixmap.data()), width, height))
+    Ok((
+        unpremultiply(pixmap.data()),
+        width,
+        height,
+        logical_w,
+        logical_h,
+    ))
 }
 
 /// Decode `body` for inline preview, choosing the decoder from the detected format.
@@ -95,17 +109,22 @@ pub(super) fn decode_image(
     name: &str,
 ) -> ImageState {
     let decoded = match format {
-        ImageFormat::Svg => rasterize_svg(body, 1.0),
-        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Webp => decode_raster(body),
+        ImageFormat::Svg => {
+            let scale = ctx.pixels_per_point().clamp(1.0, 4.0);
+            rasterize_svg(body, scale)
+        }
+        ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Webp => {
+            decode_raster(body).map(|(pixels, w, h)| (pixels, w, h, w, h))
+        }
     };
     match decoded {
-        Ok((pixels, width, height)) => {
+        Ok((pixels, pixel_w, pixel_h, logical_w, logical_h)) => {
             let image =
-                ColorImage::from_rgba_unmultiplied([width as usize, height as usize], &pixels);
+                ColorImage::from_rgba_unmultiplied([pixel_w as usize, pixel_h as usize], &pixels);
             ImageState::Ready(Box::new(DecodedImage {
                 texture: ctx.load_texture(name.to_owned(), image, TextureOptions::LINEAR),
-                width,
-                height,
+                width: logical_w,
+                height: logical_h,
                 format,
             }))
         }
@@ -286,11 +305,17 @@ mod tests {
     #[test]
     fn rasterizes_svg_and_reports_its_size() {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#ff0000"/></svg>"##;
-        let (pixels, width, height) = rasterize_svg(svg, 1.0).expect("svg");
-        assert_eq!((width, height), (40, 20));
+        let (pixels, width, height, logical_w, logical_h) = rasterize_svg(svg, 1.0).expect("svg");
+        assert_eq!((width, height, logical_w, logical_h), (40, 20, 40, 20));
         assert_eq!(pixels.len(), 40 * 20 * 4);
         // The opaque red rectangle is not premultiplied away.
         assert_eq!(&pixels[0..4], &[255, 0, 0, 255]);
+
+        // Oversized SVGs scale down proportionally instead of cropping.
+        let wide = br##"<svg xmlns="http://www.w3.org/2000/svg" width="8192" height="2048"><rect width="8192" height="2048" fill="#00ff00"/></svg>"##;
+        let (_, pw, ph, lw, lh) = rasterize_svg(wide, 1.0).expect("wide svg");
+        assert_eq!((pw, ph), (4096, 1024));
+        assert_eq!((lw, lh), (8192, 2048));
     }
 
     #[test]
@@ -298,7 +323,7 @@ mod tests {
         assert!(decode_raster(b"not an image").is_err());
         assert!(rasterize_svg(b"<svg", 1.0).is_err());
         // A root node without a size falls back to the SVG default of 100×100.
-        let (_, width, height) =
+        let (_, width, height, _, _) =
             rasterize_svg(b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>", 1.0).expect("svg");
         assert_eq!((width, height), (100, 100));
     }
@@ -326,7 +351,8 @@ mod tests {
         let outer = format!(
             r##"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="{href}" width="10" height="10"/></svg>"##
         );
-        let (pixels, width, height) = rasterize_svg(outer.as_bytes(), 1.0).expect("rasterize svg");
+        let (pixels, width, height, _, _) =
+            rasterize_svg(outer.as_bytes(), 1.0).expect("rasterize svg");
         assert_eq!((width, height), (10, 10));
         // If `resolve_string` had loaded `secret.svg`, the pixels would be opaque red.
         assert!(

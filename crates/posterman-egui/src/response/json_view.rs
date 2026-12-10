@@ -581,10 +581,16 @@ fn show_json_row(
             PreLaidRow::Collapsed {
                 prefix_galley,
                 close_galley,
+                stacked,
                 ..
             } => {
                 let prefix_len = prefix_galley.text().chars().count();
-                if pos.x < close_pos.x && pos.y <= prefix_pos.y + prefix_galley.size().y + 2.0 {
+                let on_prefix = if *stacked {
+                    pos.y <= prefix_pos.y + prefix_galley.size().y + 2.0
+                } else {
+                    pos.x < close_pos.x
+                };
+                if on_prefix {
                     usize::from(prefix_galley.cursor_from_pos(pos - prefix_pos).index)
                 } else {
                     prefix_len
@@ -816,7 +822,13 @@ fn show_json_row(
     });
 
     let mut action = None;
-    if is_container_open && response.clicked() {
+    if is_container_open
+        && response.clicked()
+        && !response.double_clicked()
+        && !response.triple_clicked()
+        && !shift_down
+        && !selection.has_selection()
+    {
         action = Some(JsonRowAction::Toggle(row.node_id));
     }
 
