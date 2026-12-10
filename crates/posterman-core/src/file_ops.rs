@@ -285,14 +285,39 @@ pub fn check_ticket(root: &Path, ticket: &FileTicket) -> Result<()> {
     Ok(())
 }
 
+fn is_case_only_rename(source: &Path, destination: &Path) -> bool {
+    #[cfg(any(windows, target_os = "macos"))]
+    {
+        source != destination
+            && source
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&destination.to_string_lossy())
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        let _ = (source, destination);
+        false
+    }
+}
+
 pub fn rename(root: &Path, ticket: &FileTicket, destination: &Path) -> Result<()> {
     check_ticket(root, ticket)?;
     let source = checked_path(root, &ticket.path)?;
     if ticket.path == destination {
         return Ok(());
     }
-    check_destination(root, destination)?;
     let destination_path = checked_path(root, destination)?;
+    if is_case_only_rename(&ticket.path, destination) {
+        fs::rename(&source, &destination_path).with_context(|| {
+            format!(
+                "Could not rename {} to {}",
+                ticket.path.display(),
+                destination.display()
+            )
+        })?;
+        return Ok(());
+    }
+    check_destination(root, destination)?;
     rename_noclobber(&source, &destination_path).with_context(|| {
         format!(
             "Could not rename {} to {}",
@@ -470,9 +495,19 @@ pub fn rename_dir(root: &Path, ticket: &DirTicket, destination: &Path) -> Result
     if destination.starts_with(&ticket.path) {
         bail!("Cannot move a folder into itself");
     }
-    check_destination(root, destination)?;
     let source = checked_path(root, &ticket.path)?;
     let destination_path = checked_path(root, destination)?;
+    if is_case_only_rename(&ticket.path, destination) {
+        fs::rename(&source, &destination_path).with_context(|| {
+            format!(
+                "Could not rename {} to {}",
+                ticket.path.display(),
+                destination.display()
+            )
+        })?;
+        return Ok(());
+    }
+    check_destination(root, destination)?;
     rename_dir_noclobber(&source, &destination_path).with_context(|| {
         format!(
             "Could not rename {} to {}",

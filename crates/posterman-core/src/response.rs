@@ -125,7 +125,12 @@ pub fn resolve_format(
     match header_format(headers) {
         Some(format) => format,
         None if parsed_json => ResponseFormat::Json,
-        None => sniff_format(body),
+        None => match sniff_format(body) {
+            // `prepare_json` already failed (or was skipped), so don't mislabel
+            // plain-text logs like `[INFO] started` as JSON.
+            ResponseFormat::Json => ResponseFormat::Plain,
+            other => other,
+        },
     }
 }
 

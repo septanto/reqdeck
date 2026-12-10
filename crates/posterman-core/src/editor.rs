@@ -1,7 +1,6 @@
 use crate::fs_safe;
 use anyhow::{Context, Result, bail};
 use std::{
-    fs,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
@@ -173,7 +172,13 @@ impl EditorBuffer {
 
     pub fn ensure_unchanged(&self, root: &Path) -> Result<()> {
         let path = fs_safe::resolve_existing_in_workspace(root, &self.path)?;
-        if fs::read(path).context("Could not check the current file")? != self.original_bytes {
+        let disk_bytes = fs_safe::read_bytes_bounded(
+            &path,
+            fs_safe::MAX_TEXT_FILE_BYTES,
+            &self.path.display().to_string(),
+            "8 MiB editor limit",
+        )?;
+        if disk_bytes != self.original_bytes {
             bail!(
                 "{} changed outside Posterman. Reopen it after reviewing the changes before renaming or deleting it.",
                 self.path.display()
@@ -187,7 +192,12 @@ impl EditorBuffer {
             return Ok(false);
         }
         let path = fs_safe::resolve_existing_in_workspace(root, &self.path)?;
-        let disk_bytes = fs::read(&path).context("Could not read the file before saving")?;
+        let disk_bytes = fs_safe::read_bytes_bounded(
+            &path,
+            fs_safe::MAX_TEXT_FILE_BYTES,
+            &self.path.display().to_string(),
+            "8 MiB editor limit",
+        )?;
         if disk_bytes != self.original_bytes {
             bail!(
                 "{} changed outside Posterman. Your edits are kept in the buffer; save a copy elsewhere before reopening it.",
@@ -210,7 +220,7 @@ impl EditorBuffer {
         }
         for (i, part) in self.text.split_inclusive('\n').enumerate() {
             if let Some(line) = part.strip_suffix('\n') {
-                output.push_str(line);
+                output.push_str(line.strip_suffix('\r').unwrap_or(line));
                 output.push_str(
                     self.endings
                         .get(i)
@@ -228,6 +238,7 @@ impl EditorBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn preserves_line_endings_bom_and_missing_final_newline() {

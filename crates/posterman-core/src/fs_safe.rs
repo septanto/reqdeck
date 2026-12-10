@@ -16,6 +16,7 @@ pub fn is_windows_device_name(name: &str) -> bool {
         .split('.')
         .next()
         .unwrap_or_default()
+        .trim_end_matches(' ')
         .to_ascii_uppercase();
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
         || ["COM", "LPT"].iter().any(|prefix| {
@@ -209,7 +210,10 @@ pub fn read_bytes_bounded(
 /// Atomically replace `path` using a sibling `NamedTempFile`, optionally preserving existing
 /// file permissions. Syncs file contents before persisting so interrupted writes never truncate.
 pub fn write_atomic(path: &Path, bytes: &[u8], preserve_permissions: bool) -> Result<()> {
-    let parent = path.parent().context("Path has no parent directory")?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     let mut temp =
         tempfile::NamedTempFile::new_in(parent).context("Could not create temporary file")?;
     if preserve_permissions {
