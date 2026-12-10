@@ -13,6 +13,10 @@ pub struct ScriptVarRow {
     pub shadowed_by_file_var: bool,
 }
 
+pub fn session_popup_id() -> egui::Id {
+    egui::Id::new("toolbar_session_menu")
+}
+
 pub struct ToolbarContext<'a> {
     pub workspace_root: Option<&'a Path>,
     pub environments: &'a [PathBuf],
@@ -23,6 +27,7 @@ pub struct ToolbarContext<'a> {
     pub folder_picker_busy: bool,
     pub can_send: bool,
     pub send_tooltip: &'a str,
+    pub session_count: usize,
     pub cached_entries: &'a [(PathBuf, String, u16)],
     pub script_vars: &'a [ScriptVarRow],
     pub scripts_enabled: bool,
@@ -418,8 +423,8 @@ fn show_session_popover(
     p: &Palette,
     action: &mut Option<ToolbarAction>,
 ) {
-    let session_popup_id = ui.make_persistent_id("toolbar_session_menu");
-    let total_session = ctx.cached_entries.len() + ctx.script_vars.len();
+    let session_popup_id = session_popup_id();
+    let total_session = ctx.session_count;
     if total_session == 0 {
         if egui::Popup::is_id_open(ui.ctx(), session_popup_id) {
             egui::Popup::close_id(ui.ctx(), session_popup_id);

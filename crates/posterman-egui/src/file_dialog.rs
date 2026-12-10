@@ -192,7 +192,7 @@ impl FileDialog {
                     if deleting && self.focus {
                         cancel.request_focus();
                     }
-                    if cancel.clicked() {
+                    if cancel.clicked() || (enter && !deleting && cancel.has_focus()) {
                         action = Some(DialogAction::Cancel);
                     }
                     let apply = if deleting {
@@ -200,7 +200,7 @@ impl FileDialog {
                     } else {
                         ui.add(crate::theme::primary(p, button))
                     };
-                    if apply.clicked() || (enter && !deleting) {
+                    if apply.clicked() || (enter && !deleting && !cancel.has_focus()) {
                         action = Some(DialogAction::Apply(PathBuf::from(self.path.as_str())));
                     }
                 });
