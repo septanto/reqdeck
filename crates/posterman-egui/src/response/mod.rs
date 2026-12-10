@@ -18,7 +18,7 @@ use eframe::egui::{self, Margin, Stroke, Vec2};
 use posterman_core::{
     csv_table::CsvTable,
     http::HttpResponse,
-    json_tree::{JsonRow, JsonTree, contains_ascii_case_insensitive},
+    json_tree::{JsonRow, JsonTree},
     markup::MarkupDocument,
     response::{PreparedBody, ResponseState, ResponseTab},
     response_format::ResponseFormat,
@@ -301,7 +301,8 @@ impl ResponseView {
     /// Rebuild the derived caches (raw line index, JSON tree, prepared artifacts, row dirty
     /// flag) from [`ResponseState`].
     fn derive_from_state(&mut self) {
-        let (raw_lines, max_raw_line_chars) = raw::index_raw_lines(&self.state.body_text);
+        let (raw_lines, max_raw_line_chars) =
+            posterman_core::response::index_lines(&self.state.body_text);
         self.raw_lines = raw_lines;
         self.max_raw_line_chars = max_raw_line_chars;
         let response = self.state.response.as_ref();
@@ -765,23 +766,6 @@ impl ResponseView {
             self.state.dismiss_error();
         }
     }
-}
-
-/// Whether an SSE event contains `query` in any of its fields.
-pub(super) fn event_matches(event: &posterman_core::sse::SseEvent, query: &str) -> bool {
-    contains_ascii_case_insensitive(event.data.as_str(), query)
-        || event
-            .event
-            .as_deref()
-            .is_some_and(|name| contains_ascii_case_insensitive(name, query))
-        || event
-            .id
-            .as_deref()
-            .is_some_and(|id| contains_ascii_case_insensitive(id, query))
-        || event
-            .comments
-            .iter()
-            .any(|comment| contains_ascii_case_insensitive(comment, query))
 }
 
 #[cfg(test)]

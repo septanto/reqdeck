@@ -113,7 +113,7 @@ impl ResponseView {
             self.code_wrapped_heights = None;
             return;
         };
-        let (lines, max_chars) = super::raw::index_raw_lines(&text);
+        let (lines, max_chars) = posterman_core::response::index_lines(&text);
         self.code_lines = lines;
         self.code_max_line_chars = max_chars;
         let query = self.body_filter_query.trim();

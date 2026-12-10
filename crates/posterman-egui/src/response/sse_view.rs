@@ -145,7 +145,7 @@ impl ResponseView {
                 .events
                 .iter()
                 .enumerate()
-                .filter(|(_, event)| super::event_matches(event, query))
+                .filter(|(_, event)| event.matches_query(query))
                 .map(|(index, _)| index)
                 .collect(),
             None => Vec::new(),

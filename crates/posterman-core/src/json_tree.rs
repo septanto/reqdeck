@@ -791,6 +791,137 @@ impl TreeBuilder {
     }
 }
 
+/// Character position within a rendered [`JsonRow`] list, used for text extraction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct JsonTextCursor {
+    pub row_idx: usize,
+    pub char_offset: usize,
+}
+
+fn close_token(is_object: bool, trailing_comma: bool) -> &'static str {
+    match (is_object, trailing_comma) {
+        (true, true) => "},",
+        (true, false) => "}",
+        (false, true) => "],",
+        (false, false) => "]",
+    }
+}
+
+fn slice_chars(s: &str, start_char: usize, end_char: usize) -> &str {
+    if start_char >= end_char {
+        return "";
+    }
+    let mut start_byte = s.len();
+    let mut end_byte = s.len();
+    for (ci, (bi, _)) in s.char_indices().enumerate() {
+        if ci == start_char {
+            start_byte = bi;
+        }
+        if ci == end_char {
+            end_byte = bi;
+            break;
+        }
+    }
+    if start_byte >= end_byte {
+        ""
+    } else {
+        &s[start_byte..end_byte]
+    }
+}
+
+/// Find the `[start, end)` character range of the identifier/word (or single punctuation char)
+/// at `char_offset` within `text`.
+pub fn word_range_at(text: &str, char_offset: usize) -> (usize, usize) {
+    let chars: Vec<char> = text.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let idx = char_offset.min(chars.len().saturating_sub(1));
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    if is_word(chars[idx]) {
+        let mut start = idx;
+        while start > 0 && is_word(chars[start - 1]) {
+            start -= 1;
+        }
+        let mut end = idx + 1;
+        while end < chars.len() && is_word(chars[end]) {
+            end += 1;
+        }
+        (start, end)
+    } else {
+        (idx, (idx + 1).min(chars.len()))
+    }
+}
+
+impl JsonTree {
+    fn row_text_for_copy(&self, row: &JsonRow) -> String {
+        if matches!(row.kind, JsonRowKind::ContainerOpen { collapsed: true })
+            && let Some(node) = self.node(row.node_id)
+        {
+            let mut out = String::new();
+            if let Some(key) = node.quoted_key() {
+                out.push_str(key);
+                out.push_str(": ");
+            }
+            out.push(if node.is_object() { '{' } else { '[' });
+            out.push(' ');
+            out.push_str(close_token(node.is_object(), node.has_trailing_comma));
+            return out;
+        }
+        self.row_display_text(row)
+    }
+
+    /// Extract plain text between `start` and `end` across `rows`, preserving indentation
+    /// for multi-line selections.
+    pub fn extract_text_range(
+        &self,
+        rows: &[JsonRow],
+        start: JsonTextCursor,
+        end: JsonTextCursor,
+    ) -> String {
+        if start.row_idx >= rows.len() || start > end {
+            return String::new();
+        }
+        let end_row = end.row_idx.min(rows.len() - 1);
+        if start.row_idx == end_row {
+            let text = self.row_text_for_copy(&rows[start.row_idx]);
+            return slice_chars(&text, start.char_offset, end.char_offset).to_owned();
+        }
+
+        let mut out = String::new();
+        for (i, row) in rows[start.row_idx..=end_row].iter().enumerate() {
+            let row_idx = start.row_idx + i;
+            let text = self.row_text_for_copy(row);
+            let char_len = text.chars().count();
+            if i > 0 {
+                out.push('\n');
+            }
+            if row_idx == start.row_idx {
+                if start.char_offset == 0 {
+                    for _ in 0..row.depth {
+                        out.push_str("  ");
+                    }
+                }
+                out.push_str(slice_chars(&text, start.char_offset, char_len));
+            } else if row_idx == end_row {
+                let slice = slice_chars(&text, 0, end.char_offset);
+                if !slice.is_empty() {
+                    for _ in 0..row.depth {
+                        out.push_str("  ");
+                    }
+                    out.push_str(slice);
+                }
+            } else {
+                for _ in 0..row.depth {
+                    out.push_str("  ");
+                }
+                out.push_str(&text);
+            }
+        }
+        out
+    }
+}
+
 fn is_bare_json_path_key(key: &str) -> bool {
     !key.is_empty()
         && !key.bytes().any(|b| {

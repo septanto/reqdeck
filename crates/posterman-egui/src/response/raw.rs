@@ -183,35 +183,6 @@ fn paint_binary_banner(ui: &mut egui::Ui, p: &Palette) {
     ui.add_space(6.0);
 }
 
-pub(super) fn index_raw_lines(text: &str) -> (Vec<Range<usize>>, usize) {
-    if text.is_empty() {
-        return (Vec::new(), 0);
-    }
-    let mut lines = Vec::new();
-    let mut max_chars = 0usize;
-    let mut start = 0usize;
-    let bytes = text.as_bytes();
-    for (idx, &byte) in bytes.iter().enumerate() {
-        if byte == b'\n' {
-            let end = if idx > start && bytes[idx - 1] == b'\r' {
-                idx - 1
-            } else {
-                idx
-            };
-            max_chars = max_chars.max(text[start..end].chars().count());
-            lines.push(start..end);
-            start = idx + 1;
-        }
-    }
-    if start < bytes.len() {
-        max_chars = max_chars.max(text[start..].chars().count());
-        lines.push(start..bytes.len());
-    } else if bytes.last() == Some(&b'\n') {
-        lines.push(start..start);
-    }
-    (lines, max_chars)
-}
-
 fn estimate_raw_wrapped_prefix_y(ctx: &RawMeasureCtx<'_>) -> Vec<f32> {
     let mut prefix = Vec::with_capacity(ctx.lines.len() + 1);
     prefix.push(0.0);

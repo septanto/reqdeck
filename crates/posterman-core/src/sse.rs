@@ -32,6 +32,24 @@ impl SseEvent {
             && !self.comments.is_empty()
     }
 
+    /// Whether any field of this event contains `query` (ASCII case-insensitive).
+    pub fn matches_query(&self, query: &str) -> bool {
+        use crate::json_tree::contains_ascii_case_insensitive;
+        contains_ascii_case_insensitive(self.data.as_str(), query)
+            || self
+                .event
+                .as_deref()
+                .is_some_and(|name| contains_ascii_case_insensitive(name, query))
+            || self
+                .id
+                .as_deref()
+                .is_some_and(|id| contains_ascii_case_insensitive(id, query))
+            || self
+                .comments
+                .iter()
+                .any(|comment| contains_ascii_case_insensitive(comment, query))
+    }
+
     /// Event name for display, applying the `message` default.
     pub fn display_name(&self) -> &str {
         self.event.as_deref().unwrap_or("message")

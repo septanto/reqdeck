@@ -14,6 +14,7 @@ pub enum FinderAction {
 pub struct FileFinder {
     inner: posterman_core::finder::FileFinder,
     focus_query: bool,
+    pub error: Option<String>,
 }
 
 impl Deref for FileFinder {
@@ -35,6 +36,7 @@ impl FileFinder {
         Self {
             inner: posterman_core::finder::FileFinder::new(paths),
             focus_query: true,
+            error: None,
         }
     }
 
@@ -70,6 +72,9 @@ impl FileFinder {
                     self.focus_query = false;
                 }
                 let changed = response.changed();
+                if changed {
+                    self.error = None;
+                }
                 self.inner.set_query(query);
                 if up {
                     self.inner.move_selection(-1);
@@ -77,7 +82,7 @@ impl FileFinder {
                 if down {
                     self.inner.move_selection(1);
                 }
-                if let Some(error) = &self.inner.error {
+                if let Some(error) = &self.error {
                     ui.colored_label(p.danger, error);
                 }
                 ui.label(
