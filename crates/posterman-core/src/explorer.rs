@@ -46,7 +46,7 @@ fn collect_directory_paths(entries: &[Entry], out: &mut Vec<PathBuf>) {
 
 /// Filter a workspace tree by a case-insensitive substring query against relative paths.
 pub fn filter_tree(entries: &[Entry], query: &str) -> Vec<Entry> {
-    let needle = query.trim().replace('\\', "/").to_ascii_lowercase();
+    let needle = query.trim().replace('\\', "/").to_lowercase();
     if needle.is_empty() {
         return entries.to_vec();
     }
@@ -82,13 +82,13 @@ fn entry_matches(entry: &Entry, needle: &str) -> bool {
         .path
         .to_string_lossy()
         .replace('\\', "/")
-        .to_ascii_lowercase();
+        .to_lowercase();
     let has_http_ext = !entry.is_directory
         && entry
             .path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("http"));
-    let keep_http_ext = needle.contains(".http");
+    let keep_http_ext = needle.contains('.');
     let candidate = if has_http_ext && !keep_http_ext {
         path.strip_suffix(".http").unwrap_or(&path)
     } else {
@@ -281,6 +281,18 @@ mod tests {
         assert_eq!(
             file_paths(&filter_tree(&tree_with_http, "http")),
             vec![PathBuf::from("auth/httpbin.http")]
+        );
+        // Partial extension queries like `login.h` still match `login.http`.
+        assert_eq!(
+            file_paths(&filter_tree(&tree_with_http, "login.h")),
+            vec![PathBuf::from("auth/login.http")]
+        );
+        // Non-ASCII filenames match case-insensitively.
+        fs::write(dir.path().join("auth/café.http"), "").unwrap();
+        let tree_with_unicode = scan(dir.path()).unwrap();
+        assert_eq!(
+            file_paths(&filter_tree(&tree_with_unicode, "CAFÉ")),
+            vec![PathBuf::from("auth/café.http")]
         );
         // Explicit `filename.http` queries still match that specific file.
         assert_eq!(

@@ -582,15 +582,21 @@ impl PostermanApp {
         let (sender, receiver) = mpsc::channel();
         let directory = self.workspace.root().map(Path::to_path_buf);
         let ctx = ctx.clone();
-        self.folder_picker = Some(receiver);
-        std::thread::spawn(move || {
-            let mut dialog = rfd::FileDialog::new().set_title("Open Posterman workspace");
-            if let Some(directory) = directory {
-                dialog = dialog.set_directory(directory);
+        match std::thread::Builder::new()
+            .name("posterman-folder-picker".into())
+            .spawn(move || {
+                let mut dialog = rfd::FileDialog::new().set_title("Open Posterman workspace");
+                if let Some(directory) = directory {
+                    dialog = dialog.set_directory(directory);
+                }
+                let _ = sender.send(dialog.pick_folder());
+                ctx.request_repaint();
+            }) {
+            Ok(_) => self.folder_picker = Some(receiver),
+            Err(err) => {
+                self.error = Some(format!("Could not open folder picker: {err}"));
             }
-            let _ = sender.send(dialog.pick_folder());
-            ctx.request_repaint();
-        });
+        }
     }
 
     fn poll_folder_picker(&mut self) {

@@ -58,6 +58,10 @@ impl PanelResponseCache {
                 response.body.len()
                     + response.pretty_json.as_ref().map_or(0, String::len)
                     + response
+                        .json_tree
+                        .as_ref()
+                        .map_or(0, |tree| tree.approx_bytes())
+                    + response
                         .prepared
                         .as_ref()
                         .map_or(0, posterman_core::response::PreparedBody::approx_bytes)

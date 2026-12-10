@@ -177,6 +177,25 @@ impl JsonTree {
         }
     }
 
+    /// Approximate heap footprint of this tree in bytes, used by bounded response caches.
+    pub fn approx_bytes(&self) -> usize {
+        let mut bytes = self.nodes.len() * std::mem::size_of::<JsonNode>()
+            + self.foldable_ids.len() * std::mem::size_of::<usize>();
+        for node in &self.nodes {
+            bytes += node.key.as_ref().map_or(0, String::len);
+            bytes += node.quoted_key_cache.get().map_or(0, String::len);
+            bytes += node.scalar_display_cache.get().map_or(0, String::len);
+            bytes += match &node.kind {
+                JsonNodeKind::Object { children } | JsonNodeKind::Array { children } => {
+                    children.len() * std::mem::size_of::<usize>()
+                }
+                JsonNodeKind::String(s) | JsonNodeKind::Number(s) => s.len(),
+                JsonNodeKind::Bool(_) | JsonNodeKind::Null => 0,
+            };
+        }
+        bytes
+    }
+
     pub fn total_lines(&self) -> usize {
         self.total_lines
     }
