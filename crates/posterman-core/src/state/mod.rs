@@ -6,7 +6,7 @@ pub use disk::default_storage_path;
 pub use pins::PinnedRequest;
 pub use prefs::{
     DEFAULT_EDITOR_FONT_SIZE, EditorModePreference, FontPreferences, MAX_EDITOR_FONT_SIZE,
-    MIN_EDITOR_FONT_SIZE, SplitPreference, UiPreferences, clamp_editor_font_size,
+    MIN_EDITOR_FONT_SIZE, SplitPreference, UiFontPreset, UiPreferences, clamp_editor_font_size,
 };
 
 use anyhow::Result;
@@ -496,7 +496,7 @@ mod tests {
             sidebar_open: false,
             editor_mode: EditorModePreference::Raw,
             fonts: FontPreferences {
-                main_family: Some("Inter".into()),
+                ui_font: UiFontPreset::Inter,
                 mono_family: Some("JetBrains Mono".into()),
                 editor_font_size: 16.0,
             },
@@ -517,14 +517,14 @@ mod tests {
 
         let dirty = UiPreferences {
             fonts: FontPreferences {
-                main_family: Some("   ".into()),
+                ui_font: UiFontPreset::NotoSans,
                 mono_family: Some("  Fira Code  ".into()),
                 editor_font_size: 99.0,
             },
             ..UiPreferences::default()
         };
         assert!(store.set_ui_preferences(dirty));
-        assert_eq!(store.ui_preferences().fonts.main_family, None);
+        assert_eq!(store.ui_preferences().fonts.ui_font, UiFontPreset::NotoSans);
         assert_eq!(
             store.ui_preferences().fonts.mono_family.as_deref(),
             Some("Fira Code")
@@ -533,6 +533,17 @@ mod tests {
             store.ui_preferences().fonts.editor_font_size,
             MAX_EDITOR_FONT_SIZE
         );
+
+        let blank_mono = UiPreferences {
+            fonts: FontPreferences {
+                ui_font: UiFontPreset::Geist,
+                mono_family: Some("   ".into()),
+                editor_font_size: 14.0,
+            },
+            ..UiPreferences::default()
+        };
+        assert!(store.set_ui_preferences(blank_mono));
+        assert_eq!(store.ui_preferences().fonts.mono_family, None);
 
         assert_eq!(clamp_editor_font_size(f32::NAN), DEFAULT_EDITOR_FONT_SIZE);
         assert_eq!(clamp_editor_font_size(4.0), MIN_EDITOR_FONT_SIZE);

@@ -230,8 +230,8 @@ impl PostermanApp {
                 let catalog = fonts::poll_system_catalog(ctx);
                 let outcome = dialog.show(ctx, &mut self.fonts, catalog);
                 if outcome.family_changed {
-                    if self.fonts.main_family.is_none() && self.fonts.mono_family.is_none() {
-                        fonts::apply_default(ctx);
+                    if self.fonts.mono_family.is_none() {
+                        let _ = fonts::apply(ctx, &self.fonts, None);
                         self.pending_custom_fonts = false;
                         self.record_font_warning(None);
                         dialog.warning = None;
@@ -242,7 +242,12 @@ impl PostermanApp {
                         self.record_font_warning(warning.clone());
                         dialog.warning = warning;
                     } else {
-                        fonts::apply_default(ctx);
+                        let interim = posterman_core::state::FontPreferences {
+                            ui_font: self.fonts.ui_font,
+                            mono_family: None,
+                            editor_font_size: self.fonts.editor_font_size,
+                        };
+                        let _ = fonts::apply(ctx, &interim, None);
                         self.pending_custom_fonts = true;
                     }
                 } else if !self.pending_custom_fonts && dialog.warning != self.font_warning {

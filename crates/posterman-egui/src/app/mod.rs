@@ -233,8 +233,8 @@ impl PostermanApp {
     }
 
     pub fn init_context(&mut self, ctx: &egui::Context) {
-        if self.fonts.main_family.is_none() && self.fonts.mono_family.is_none() {
-            crate::fonts::apply_default(ctx);
+        if self.fonts.mono_family.is_none() {
+            let _ = crate::fonts::apply(ctx, &self.fonts, None);
             self.pending_custom_fonts = false;
             self.record_font_warning(None);
         } else if let Some(catalog) = crate::fonts::poll_system_catalog(ctx) {
@@ -242,7 +242,12 @@ impl PostermanApp {
             self.pending_custom_fonts = false;
             self.record_font_warning(report.warning_message());
         } else {
-            crate::fonts::apply_default(ctx);
+            let interim = FontPreferences {
+                ui_font: self.fonts.ui_font,
+                mono_family: None,
+                editor_font_size: self.fonts.editor_font_size,
+            };
+            let _ = crate::fonts::apply(ctx, &interim, None);
             self.pending_custom_fonts = true;
         }
         self.apply_theme(ctx);

@@ -1,12 +1,12 @@
-//! System font discovery and runtime font configuration for `egui`.
+//! Bundled UI typefaces, system monospace font discovery, and runtime `egui` font stacks.
 //!
-//! Manages Posterman's proportional (main UI), monospace (editor/response),
-//! and embedded Lucide icon font stacks in one place so fonts can be swapped
-//! live without losing icon or arrow fallbacks.
+//! Interface chrome uses one of six curated bundled proportional fonts (`UiFontPreset`)
+//! so metrics, punctuation, and arrow/icon fallbacks are guaranteed across platforms.
+//! Editor and response views use bundled `Hack` by default or any installed monospace font.
 
 use crate::icons;
 use eframe::egui::{self, FontData, FontFamily, epaint::text::Blob};
-use posterman_core::state::FontPreferences;
+use posterman_core::state::{FontPreferences, UiFontPreset};
 use std::{
     collections::BTreeMap,
     fs,
@@ -14,30 +14,72 @@ use std::{
     sync::{Arc, Condvar, Mutex, Once, OnceLock},
 };
 
-const USER_MAIN_FONT_KEY: &str = "posterman_user_main";
 const USER_MONO_FONT_KEY: &str = "posterman_user_mono";
 const MAX_CACHED_FONT_FILES: usize = 4;
 
+const GEIST_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
+const INTER_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const IBM_PLEX_SANS_TTF: &[u8] = include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf");
+const NOTO_SANS_TTF: &[u8] = include_bytes!("../assets/fonts/NotoSans-Regular.ttf");
+const PLUS_JAKARTA_SANS_TTF: &[u8] = include_bytes!("../assets/fonts/PlusJakartaSans-Regular.ttf");
+const UBUNTU_TTF: &[u8] = include_bytes!("../assets/fonts/Ubuntu-Regular.ttf");
+
+const fn ui_font_key(preset: UiFontPreset) -> &'static str {
+    match preset {
+        UiFontPreset::Geist => "posterman_ui_geist",
+        UiFontPreset::Inter => "posterman_ui_inter",
+        UiFontPreset::IbmPlexSans => "posterman_ui_ibm_plex",
+        UiFontPreset::NotoSans => "posterman_ui_noto_sans",
+        UiFontPreset::PlusJakartaSans => "posterman_ui_jakarta",
+        UiFontPreset::Ubuntu => "posterman_ui_ubuntu",
+    }
+}
+
+const fn ui_font_bytes(preset: UiFontPreset) -> &'static [u8] {
+    match preset {
+        UiFontPreset::Geist => GEIST_TTF,
+        UiFontPreset::Inter => INTER_TTF,
+        UiFontPreset::IbmPlexSans => IBM_PLEX_SANS_TTF,
+        UiFontPreset::NotoSans => NOTO_SANS_TTF,
+        UiFontPreset::PlusJakartaSans => PLUS_JAKARTA_SANS_TTF,
+        UiFontPreset::Ubuntu => UBUNTU_TTF,
+    }
+}
+
+/// Dedicated `egui::FontFamily` for rendering a specific [`UiFontPreset`] (e.g. on its own
+/// selector pill in the Fonts dialog) regardless of which UI font is currently active.
+pub fn ui_preset_family(preset: UiFontPreset) -> FontFamily {
+    static FAMILIES: [OnceLock<FontFamily>; 6] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    let slot = match preset {
+        UiFontPreset::Geist => 0,
+        UiFontPreset::Inter => 1,
+        UiFontPreset::IbmPlexSans => 2,
+        UiFontPreset::NotoSans => 3,
+        UiFontPreset::PlusJakartaSans => 4,
+        UiFontPreset::Ubuntu => 5,
+    };
+    FAMILIES[slot]
+        .get_or_init(|| FontFamily::Name(ui_font_key(preset).into()))
+        .clone()
+}
+
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FontApplyResult {
-    pub main_missing: Option<String>,
     pub mono_missing: Option<String>,
 }
 
 impl FontApplyResult {
     pub fn warning_message(&self) -> Option<String> {
-        match (&self.main_missing, &self.mono_missing) {
-            (Some(main), Some(mono)) => Some(format!(
-                "Could not load system fonts \"{main}\" and \"{mono}\"; using defaults."
-            )),
-            (Some(main), None) => Some(format!(
-                "Could not load system font \"{main}\"; using default."
-            )),
-            (None, Some(mono)) => Some(format!(
-                "Could not load monospace font \"{mono}\"; using default."
-            )),
-            (None, None) => None,
-        }
+        self.mono_missing
+            .as_ref()
+            .map(|mono| format!("Could not load monospace font \"{mono}\"; using default."))
     }
 }
 
@@ -48,13 +90,13 @@ pub struct FontFamilyEntry {
     pub lower: String,
 }
 
-/// Discovered system fonts grouped for main and monospace pickers.
+/// Discovered system fonts for the editor monospace picker.
 pub struct SystemFontCatalog {
     db: fontdb::Database,
     all_entries: Vec<FontFamilyEntry>,
     mono_entries: Vec<FontFamilyEntry>,
-    /// Bounded LRU cache of recently loaded font files so sharing a `.ttc` across
-    /// main/mono or toggling one font does not re-read or duplicate large font files.
+    /// Bounded LRU cache of recently loaded font files so toggling fonts does not
+    /// repeatedly read or duplicate large `.ttc` files in memory.
     file_cache: Mutex<Vec<(PathBuf, Blob)>>,
 }
 
@@ -76,7 +118,7 @@ impl SystemFontCatalog {
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 continue;
-            };
+            }
             let key = trimmed.to_ascii_lowercase();
             families
                 .entry(key)
@@ -261,13 +303,13 @@ pub fn revision(ctx: &egui::Context) -> u64 {
     ctx.data(|data| data.get_temp::<u64>(revision_id()).unwrap_or(0))
 }
 
-/// Install the bundled default fonts + Lucide icons without scanning system fonts.
+#[cfg(test)]
 pub fn apply_default(ctx: &egui::Context) {
     let _ = apply(ctx, &FontPreferences::default(), None);
 }
 
-/// Rebuild and install `egui::FontDefinitions` for `prefs` while preserving Lucide icons
-/// and bundled arrow/symbol fallbacks.
+/// Rebuild and install `egui::FontDefinitions` for `prefs` while preserving all six
+/// bundled UI preset families, arrow/symbol fallbacks, and Lucide icons.
 pub fn apply(
     ctx: &egui::Context,
     prefs: &FontPreferences,
@@ -275,33 +317,39 @@ pub fn apply(
 ) -> FontApplyResult {
     let mut result = FontApplyResult::default();
     let mut defs = egui::FontDefinitions::default();
+    let has_hack = defs.font_data.contains_key("Hack");
 
-    // `Ubuntu-Light` (the default proportional font) lacks arrows like `←`, `→`, and `↵`,
-    // whereas bundled `Hack` includes them. Keep `Hack` as a proportional fallback so UI
-    // labels always render arrows regardless of the chosen system font.
-    if defs.font_data.contains_key("Hack") {
-        let proportional = defs.families.entry(FontFamily::Proportional).or_default();
-        if !proportional.iter().any(|name| name == "Hack") {
-            let insert_at = proportional
-                .iter()
-                .position(|name| name == "Ubuntu-Light")
-                .map_or(0, |idx| idx + 1);
-            proportional.insert(insert_at, "Hack".to_owned());
+    defs.font_data.insert(
+        icons::FONT_NAME.to_owned(),
+        Arc::new(FontData::from_static(icons::LUCIDE_TTF)),
+    );
+    defs.families
+        .insert(icons::family(), vec![icons::FONT_NAME.to_owned()]);
+
+    for preset in UiFontPreset::ALL {
+        let key = ui_font_key(preset);
+        defs.font_data.insert(
+            key.to_owned(),
+            Arc::new(FontData::from_static(ui_font_bytes(preset))),
+        );
+        let mut stack = vec![key.to_owned()];
+        if has_hack {
+            stack.push("Hack".to_owned());
         }
+        stack.push(icons::FONT_NAME.to_owned());
+        defs.families.insert(ui_preset_family(preset), stack);
     }
 
-    if let Some(main_family) = prefs.main_family.as_deref() {
-        if let Some(data) = catalog.and_then(|cat| cat.load_family(main_family)) {
-            defs.font_data
-                .insert(USER_MAIN_FONT_KEY.to_owned(), Arc::new(data));
-            defs.families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, USER_MAIN_FONT_KEY.to_owned());
-        } else {
-            result.main_missing = Some(main_family.to_owned());
-        }
+    // Set the active bundled UI font at the top of Proportional, followed by `Hack`
+    // so arrows like `←`, `→`, and `↵` always resolve cleanly, then egui's built-in
+    // emoji/symbol fallbacks and Lucide icons at the tail.
+    let active_ui_key = ui_font_key(prefs.ui_font);
+    let proportional = defs.families.entry(FontFamily::Proportional).or_default();
+    if has_hack && !proportional.iter().any(|name| name == "Hack") {
+        proportional.insert(0, "Hack".to_owned());
     }
+    proportional.insert(0, active_ui_key.to_owned());
+    proportional.push(icons::FONT_NAME.to_owned());
 
     if let Some(mono_family) = prefs.mono_family.as_deref() {
         if let Some(data) = catalog.and_then(|cat| cat.load_family(mono_family)) {
@@ -316,17 +364,6 @@ pub fn apply(
         }
     }
 
-    defs.font_data.insert(
-        icons::FONT_NAME.to_owned(),
-        Arc::new(FontData::from_static(icons::LUCIDE_TTF)),
-    );
-    defs.families
-        .insert(icons::family(), vec![icons::FONT_NAME.to_owned()]);
-    defs.families
-        .entry(FontFamily::Proportional)
-        .or_default()
-        .push(icons::FONT_NAME.to_owned());
-
     ctx.set_fonts(defs);
     ctx.data_mut(|data| {
         let next = data.get_temp::<u64>(revision_id()).unwrap_or(0) + 1;
@@ -339,71 +376,70 @@ pub fn apply(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::FontId;
 
     #[test]
-    fn apply_bumps_revision_and_preserves_lucide_family() {
+    fn all_bundled_ui_presets_resolve_ui_glyphs_arrows_and_lucide_icons() {
+        for preset in UiFontPreset::ALL {
+            let ctx = egui::Context::default();
+            let prefs = FontPreferences {
+                ui_font: preset,
+                ..FontPreferences::default()
+            };
+            let report = apply(&ctx, &prefs, None);
+            assert_eq!(report, FontApplyResult::default());
+
+            ctx.run_ui(egui::RawInput::default(), |_| {})
+                .textures_delta
+                .clear();
+
+            let prop = FontId::proportional(13.5);
+            let preset_font = FontId::new(12.5, ui_preset_family(preset));
+            ctx.fonts_mut(|fonts| {
+                assert!(
+                    fonts.has_glyphs(&prop, "Workspace · Headers (3) … − + 200 OK ← → ↵"),
+                    "missing UI or arrow glyphs for {preset:?}"
+                );
+                assert!(
+                    fonts.has_glyphs(&prop, icons::SEND),
+                    "missing Lucide fallback for {preset:?}"
+                );
+                assert!(
+                    fonts.has_glyphs(&preset_font, preset.label()),
+                    "missing label glyphs in dedicated family for {preset:?}"
+                );
+            });
+        }
+    }
+
+    #[test]
+    fn apply_bumps_revision_and_reports_missing_monospace_font() {
         let ctx = egui::Context::default();
         assert_eq!(revision(&ctx), 0);
 
         apply_default(&ctx);
         assert_eq!(revision(&ctx), 1);
 
-        ctx.run_ui(egui::RawInput::default(), |_| {})
-            .textures_delta
-            .clear();
-        let has_lucide =
-            ctx.fonts(|fonts| fonts.definitions().families.contains_key(&icons::family()));
-        assert!(has_lucide);
-
         let missing_prefs = FontPreferences {
-            main_family: Some("Nonexistent Font 12345".into()),
+            ui_font: UiFontPreset::Inter,
             mono_family: Some("Nonexistent Mono 12345".into()),
             ..FontPreferences::default()
         };
         let empty = SystemFontCatalog::from_database(fontdb::Database::new());
         let report = apply(&ctx, &missing_prefs, Some(&empty));
         assert_eq!(
-            report.main_missing.as_deref(),
-            Some("Nonexistent Font 12345")
-        );
-        assert_eq!(
             report.mono_missing.as_deref(),
             Some("Nonexistent Mono 12345")
         );
         assert_eq!(
             report.warning_message().as_deref(),
-            Some(
-                "Could not load system fonts \"Nonexistent Font 12345\" and \"Nonexistent Mono 12345\"; using defaults."
-            )
+            Some("Could not load monospace font \"Nonexistent Mono 12345\"; using default.")
         );
         assert_eq!(revision(&ctx), 2);
     }
 
     #[test]
-    fn warning_message_formats_single_and_combined_missing_fonts() {
-        assert_eq!(FontApplyResult::default().warning_message(), None);
-        assert_eq!(
-            FontApplyResult {
-                main_missing: Some("Inter".into()),
-                mono_missing: None,
-            }
-            .warning_message()
-            .as_deref(),
-            Some("Could not load system font \"Inter\"; using default.")
-        );
-        assert_eq!(
-            FontApplyResult {
-                main_missing: None,
-                mono_missing: Some("Fira Code".into()),
-            }
-            .warning_message()
-            .as_deref(),
-            Some("Could not load monospace font \"Fira Code\"; using default.")
-        );
-    }
-
-    #[test]
-    fn catalog_loads_embedded_font_shares_blob_and_applies_to_families() {
+    fn catalog_loads_embedded_font_shares_blob_and_applies_to_monospace() {
         let mut db = fontdb::Database::new();
         db.load_font_data(icons::LUCIDE_TTF.to_vec());
         let catalog = SystemFontCatalog::from_database(db);
@@ -416,7 +452,7 @@ mod tests {
 
         let ctx = egui::Context::default();
         let prefs = FontPreferences {
-            main_family: Some(family.clone()),
+            ui_font: UiFontPreset::PlusJakartaSans,
             mono_family: Some(family),
             ..FontPreferences::default()
         };
@@ -432,19 +468,13 @@ mod tests {
                 defs.families[&FontFamily::Proportional]
                     .first()
                     .map(String::as_str),
-                Some(USER_MAIN_FONT_KEY)
+                Some("posterman_ui_jakarta")
             );
             assert_eq!(
                 defs.families[&FontFamily::Monospace]
                     .first()
                     .map(String::as_str),
                 Some(USER_MONO_FONT_KEY)
-            );
-            assert_eq!(
-                defs.families[&FontFamily::Proportional]
-                    .last()
-                    .map(String::as_str),
-                Some(icons::FONT_NAME)
             );
         });
     }
