@@ -358,7 +358,11 @@ pub fn show_slice<T: egui::TextBuffer>(
         )
     };
 
-    let line_count = text.as_str().bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let line_count = if config.show_line_numbers {
+        text.as_str().bytes().filter(|&byte| byte == b'\n').count() + 1
+    } else {
+        0
+    };
 
     let mut edit = egui::TextEdit::multiline(text)
         .id(config.id)
@@ -395,11 +399,12 @@ pub fn show_slice<T: egui::TextBuffer>(
             .partition_point(|row| galley_y + row.rect().bottom() < clip_y.min);
         let gutter_color = crate::theme::Palette::of(ui.ctx()).gutter_line_number();
         for (index, row) in output.galley.rows.iter().enumerate().skip(first_visible) {
-            let y = galley_y + row.rect().center().y;
-            if y > clip_y.max {
+            let row_rect = row.rect();
+            if galley_y + row_rect.top() > clip_y.max {
                 break;
             }
-            if clip_y.contains(y) {
+            if galley_y + row_rect.bottom() >= clip_y.min {
+                let y = galley_y + row_rect.center().y;
                 ui.painter().text(
                     egui::pos2(gutter.right() - 6.0, y),
                     egui::Align2::RIGHT_CENTER,
