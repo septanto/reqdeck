@@ -184,7 +184,6 @@ pub(super) struct CardBodyCtx<'a> {
     pub buffer_path: &'a Path,
     pub buffer_rev: u64,
     pub source: &'a str,
-    pub index: usize,
     pub block_id: BlockId,
     pub block: &'a RequestBlock,
     pub is_active: bool,
@@ -221,7 +220,6 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
         buffer_path,
         buffer_rev,
         source,
-        index,
         block_id,
         block,
         is_active,
@@ -242,7 +240,6 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
     let buffer_path = *buffer_path;
     let buffer_rev = *buffer_rev;
     let source = *source;
-    let index = *index;
     let block_id = *block_id;
     let is_active = *is_active;
     let known = *known;
@@ -308,7 +305,7 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
             file_state.set_active_id(Some(block_id));
             *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
             pending_edits.push(PendingEdit::SetMethod {
-                index,
+                block_id,
                 method: selected_method,
             });
         }
@@ -409,7 +406,7 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
                     draft.url = None;
                 }
                 pending_edits.push(PendingEdit::SetUrl {
-                    index,
+                    block_id,
                     url: trimmed.to_owned(),
                 });
             }
@@ -440,7 +437,6 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
         buffer_path,
         buffer_rev,
         source,
-        index,
         block_id,
         block,
         known,
@@ -459,7 +455,6 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
     let buffer_path = *buffer_path;
     let buffer_rev = *buffer_rev;
     let source = *source;
-    let index = *index;
     let block_id = *block_id;
     let block = *block;
     let known = *known;
@@ -539,7 +534,7 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
                 body_text.push('\n');
             }
             pending_edits.push(PendingEdit::SetBody {
-                index,
+                block_id,
                 new_body: body_text,
             });
         }
@@ -595,7 +590,6 @@ pub(super) fn show_malformed_card_body(
         buffer_path,
         buffer_rev,
         source,
-        index,
         block_id,
         block,
         is_active,
@@ -664,7 +658,7 @@ pub(super) fn show_malformed_card_body(
             edit_text.push('\n');
         }
         pending_edits.push(PendingEdit::BlockRaw {
-            index,
+            block_id,
             new_body: edit_text,
         });
     }

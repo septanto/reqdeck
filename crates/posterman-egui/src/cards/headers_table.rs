@@ -29,7 +29,6 @@ pub(super) fn show_headers_table(
         buffer_path,
         buffer_rev,
         source,
-        index,
         block_id,
         block,
         known,
@@ -48,7 +47,6 @@ pub(super) fn show_headers_table(
     let buffer_path = *buffer_path;
     let buffer_rev = *buffer_rev;
     let source = *source;
-    let index = *index;
     let block_id = *block_id;
     let block_byte_start = block.body_bytes.start;
     let known = *known;
@@ -204,7 +202,7 @@ pub(super) fn show_headers_table(
                             draft.remove_header_at(h_idx);
                         }
                         pending_edits.push(PendingEdit::RemoveHeader {
-                            index,
+                            block_id,
                             header_index: h_idx,
                         });
                     } else if escape_revert {
@@ -252,7 +250,7 @@ pub(super) fn show_headers_table(
                                 draft.header_values.remove(&h_idx);
                             }
                             pending_edits.push(PendingEdit::SetHeader {
-                                index,
+                                block_id,
                                 header_index: h_idx,
                                 name: trimmed_name.to_owned(),
                                 value: trimmed_val.to_owned(),
@@ -357,7 +355,7 @@ pub(super) fn show_headers_table(
                             draft.header_values.insert(slot, p_val.clone());
                         }
                         pending_edits.push(PendingEdit::AddHeader {
-                            index,
+                            block_id,
                             name: trimmed_name.to_owned(),
                             value: trimmed_val.to_owned(),
                         });

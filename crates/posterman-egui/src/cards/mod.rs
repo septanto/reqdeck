@@ -544,6 +544,11 @@ impl CardViewState {
                     } else {
                         44.0
                     };
+                    let default_expanded_h = if file_state.expanded_card_height > 0.0 {
+                        file_state.expanded_card_height
+                    } else {
+                        180.0
+                    };
                     let overscan = 250.0_f32;
                     for &index in &matching {
                         let block = &doc.blocks[index];
@@ -555,17 +560,25 @@ impl CardViewState {
                         let is_renaming = renaming.as_ref().is_some_and(|r| r.block_id == block_id);
 
                         if enable_culling
-                            && !is_expanded
                             && !is_renaming
                             && *pending_scroll_block != Some(block_id)
                             && *pending_focus_block != Some(block_id)
                             && !(*focus_editor && is_active)
+                            && (!is_expanded || !is_active)
                         {
-                            let est_h = file_state
-                                .card_heights
-                                .get(&block_id)
-                                .copied()
-                                .unwrap_or(default_collapsed_h);
+                            let est_h = if is_expanded {
+                                file_state
+                                    .expanded_card_heights
+                                    .get(&block_id)
+                                    .copied()
+                                    .unwrap_or(default_expanded_h)
+                            } else {
+                                file_state
+                                    .card_heights
+                                    .get(&block_id)
+                                    .copied()
+                                    .unwrap_or(default_collapsed_h)
+                            };
                             let rel_y = ui.cursor().top() - scroll_origin_y;
                             if rel_y + est_h < viewport.min.y - overscan
                                 || rel_y > viewport.max.y + overscan
@@ -632,7 +645,6 @@ impl CardViewState {
                                             buffer_path: buffer.path(),
                                             buffer_rev,
                                             source: buffer.text(),
-                                            index,
                                             block_id,
                                             block,
                                             is_active,
@@ -671,7 +683,12 @@ impl CardViewState {
                             &p,
                         );
                         let measured_h = card_resp.rect.height() + 5.0;
-                        if !is_expanded {
+                        if is_expanded {
+                            file_state
+                                .expanded_card_heights
+                                .insert(block_id, measured_h);
+                            file_state.expanded_card_height = measured_h;
+                        } else {
                             file_state.card_heights.insert(block_id, measured_h);
                             file_state.collapsed_card_height = measured_h;
                         }
@@ -696,10 +713,8 @@ impl CardViewState {
             self.renaming = None;
             ui.ctx().request_repaint();
         } else if commit_rename && let Some(state) = self.renaming.take() {
-            if state.draft != state.initial
-                && let Some(idx) = file_state.index_of(state.block_id)
-            {
-                committed_rename = Some((idx, state.draft));
+            if state.draft != state.initial && file_state.index_of(state.block_id).is_some() {
+                committed_rename = Some((state.block_id, state.draft));
             }
             ui.ctx().request_repaint();
         }
@@ -720,7 +735,9 @@ impl CardViewState {
                 ((mutated, inserted, renamed), mutated)
             });
 
-        if let Some((index, block_id)) = start_rename {
+        if let Some((_, block_id)) = start_rename
+            && let Some(index) = file_state.index_of(block_id)
+        {
             let initial = if buffer_mutated {
                 let fresh = parser::parse_document(buffer.text());
                 fresh

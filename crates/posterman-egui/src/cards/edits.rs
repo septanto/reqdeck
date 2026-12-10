@@ -6,37 +6,57 @@ pub(super) enum PendingEdit {
         new_preamble: String,
     },
     BlockRaw {
-        index: usize,
+        block_id: BlockId,
         new_body: String,
     },
     SetMethod {
-        index: usize,
+        block_id: BlockId,
         method: String,
     },
     SetUrl {
-        index: usize,
+        block_id: BlockId,
         url: String,
     },
     SetHeader {
-        index: usize,
+        block_id: BlockId,
         header_index: usize,
         name: String,
         value: String,
     },
     AddHeader {
-        index: usize,
+        block_id: BlockId,
         name: String,
         value: String,
     },
     RemoveHeader {
-        index: usize,
+        block_id: BlockId,
         header_index: usize,
     },
     SetBody {
-        index: usize,
+        block_id: BlockId,
         new_body: String,
     },
     Append,
+}
+
+fn adjust_header_index(
+    removed: &[(BlockId, usize)],
+    block_id: BlockId,
+    orig_header_index: usize,
+) -> Option<usize> {
+    let mut shifted = orig_header_index;
+    for &(bid, rem_idx) in removed {
+        if bid != block_id {
+            continue;
+        }
+        if orig_header_index == rem_idx {
+            return None;
+        }
+        if orig_header_index > rem_idx {
+            shifted = shifted.saturating_sub(1);
+        }
+    }
+    Some(shifted)
 }
 
 pub(super) fn apply_pending_edits(
@@ -44,7 +64,7 @@ pub(super) fn apply_pending_edits(
     doc: &Document,
     file_state: &mut FileCardState,
     pending_edits: Vec<PendingEdit>,
-    mut committed_rename: Option<(usize, String)>,
+    mut committed_rename: Option<(BlockId, String)>,
     renaming: &mut Option<RenameState>,
     pending_focus_block: &mut Option<BlockId>,
 ) -> (bool, Option<(usize, usize)>, Option<usize>) {
@@ -52,6 +72,7 @@ pub(super) fn apply_pending_edits(
     let mut renamed_block = None;
     let mut buffer_mutated = false;
     let mut current_doc: Option<Document> = None;
+    let mut removed_headers: Vec<(BlockId, usize)> = Vec::new();
     let mut edits_iter = pending_edits.into_iter().peekable();
 
     while let Some(edit) = edits_iter.next() {
@@ -64,8 +85,10 @@ pub(super) fn apply_pending_edits(
                     mutated = true;
                 }
             }
-            PendingEdit::BlockRaw { index, new_body } => {
-                if let Some(block) = active_doc.blocks.get(index) {
+            PendingEdit::BlockRaw { block_id, new_body } => {
+                if let Some(index) = file_state.index_of(block_id)
+                    && let Some(block) = active_doc.blocks.get(index)
+                {
                     let old_count = active_doc.blocks.len();
                     parser::replace_block_body(text, block, &new_body);
                     let parsed = parser::parse_document(text);
@@ -80,51 +103,67 @@ pub(super) fn apply_pending_edits(
                     continue;
                 }
             }
-            PendingEdit::SetMethod { index, method } => {
-                if let Some(block) = active_doc.blocks.get(index)
+            PendingEdit::SetMethod { block_id, method } => {
+                if let Some(index) = file_state.index_of(block_id)
+                    && let Some(block) = active_doc.blocks.get(index)
                     && parser::set_request_method(text, block, &method)
                 {
                     mutated = true;
                 }
             }
-            PendingEdit::SetUrl { index, url } => {
-                if let Some(block) = active_doc.blocks.get(index)
+            PendingEdit::SetUrl { block_id, url } => {
+                if let Some(index) = file_state.index_of(block_id)
+                    && let Some(block) = active_doc.blocks.get(index)
                     && parser::set_request_url(text, block, &url)
                 {
                     mutated = true;
                 }
             }
             PendingEdit::SetHeader {
-                index,
+                block_id,
                 header_index,
                 name,
                 value,
             } => {
-                if let Some(block) = active_doc.blocks.get(index)
-                    && parser::set_request_header(text, block, header_index, &name, &value)
+                if let Some(adj_header_index) =
+                    adjust_header_index(&removed_headers, block_id, header_index)
+                    && let Some(index) = file_state.index_of(block_id)
+                    && let Some(block) = active_doc.blocks.get(index)
+                    && parser::set_request_header(text, block, adj_header_index, &name, &value)
                 {
                     mutated = true;
                 }
             }
-            PendingEdit::AddHeader { index, name, value } => {
-                if let Some(block) = active_doc.blocks.get(index)
+            PendingEdit::AddHeader {
+                block_id,
+                name,
+                value,
+            } => {
+                if let Some(index) = file_state.index_of(block_id)
+                    && let Some(block) = active_doc.blocks.get(index)
                     && parser::add_request_header(text, block, &name, &value)
                 {
                     mutated = true;
                 }
             }
             PendingEdit::RemoveHeader {
-                index,
+                block_id,
                 header_index,
             } => {
-                if let Some(block) = active_doc.blocks.get(index)
-                    && parser::remove_request_header(text, block, header_index)
+                if let Some(adj_header_index) =
+                    adjust_header_index(&removed_headers, block_id, header_index)
+                    && let Some(index) = file_state.index_of(block_id)
+                    && let Some(block) = active_doc.blocks.get(index)
+                    && parser::remove_request_header(text, block, adj_header_index)
                 {
+                    removed_headers.push((block_id, header_index));
                     mutated = true;
                 }
             }
-            PendingEdit::SetBody { index, new_body } => {
-                if let Some(block) = active_doc.blocks.get(index) {
+            PendingEdit::SetBody { block_id, new_body } => {
+                if let Some(index) = file_state.index_of(block_id)
+                    && let Some(block) = active_doc.blocks.get(index)
+                {
                     let old_count = active_doc.blocks.len();
                     if parser::set_request_body(text, block, &new_body) {
                         let parsed = parser::parse_document(text);
@@ -141,7 +180,8 @@ pub(super) fn apply_pending_edits(
                 }
             }
             PendingEdit::Append => {
-                if let Some((index, new_name)) = committed_rename.take()
+                if let Some((rename_id, new_name)) = committed_rename.take()
+                    && let Some(index) = file_state.index_of(rename_id)
                     && let Some(block) = active_doc.blocks.get(index)
                     && parser::rename_block(text, block, &new_name)
                 {
@@ -165,7 +205,9 @@ pub(super) fn apply_pending_edits(
         }
     }
 
-    if let Some((index, new_name)) = committed_rename {
+    if let Some((rename_id, new_name)) = committed_rename
+        && let Some(index) = file_state.index_of(rename_id)
+    {
         let changed = if buffer_mutated {
             let fresh = parser::parse_document(text);
             fresh

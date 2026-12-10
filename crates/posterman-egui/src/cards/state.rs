@@ -39,9 +39,12 @@ pub struct FileCardState {
     cached_char_offset: Option<(u64, usize, usize)>,
     /// Cached matching block indices keyed by `(buffer_revision, filter_text)`.
     pub(super) cached_matching: Option<(u64, String, Vec<usize>)>,
-    /// Measured card heights (including trailing gap) for off-screen culling in large files.
+    /// Measured collapsed card heights (including trailing gap) for off-screen culling in large files.
     pub(super) card_heights: HashMap<BlockId, f32>,
     pub(super) collapsed_card_height: f32,
+    /// Measured expanded card heights (including trailing gap) for off-screen culling in large files.
+    pub(super) expanded_card_heights: HashMap<BlockId, f32>,
+    pub(super) expanded_card_height: f32,
 }
 
 impl FileCardState {
@@ -70,6 +73,7 @@ impl FileCardState {
         self.body_shown_blocks.remove(&id);
         self.drafts.remove(&id);
         self.card_heights.remove(&id);
+        self.expanded_card_heights.remove(&id);
         if self.active_block == Some(id) {
             self.active_block = None;
         }
