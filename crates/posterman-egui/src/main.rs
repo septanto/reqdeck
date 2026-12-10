@@ -7,6 +7,7 @@ mod explorer;
 mod file_dialog;
 mod finder;
 mod fonts;
+mod fonts_dialog;
 mod highlight;
 mod icons;
 mod import_dialog;

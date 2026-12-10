@@ -125,6 +125,7 @@ pub fn revision(ctx: &egui::Context) -> u64 {
 }
 
 /// Install the bundled default fonts + Lucide icons without scanning system fonts.
+#[cfg(test)]
 pub fn apply_default(ctx: &egui::Context) {
     let _ = apply(ctx, &FontPreferences::default(), None);
 }

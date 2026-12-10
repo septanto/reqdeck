@@ -152,6 +152,11 @@ impl PostermanApp {
                     self.apply_theme(ctx);
                     self.persist_ui_preferences();
                 }
+                ToolbarAction::OpenFonts => {
+                    self.modal = Some(ActiveModal::Fonts(Box::new(
+                        crate::fonts_dialog::FontsDialog::new(),
+                    )));
+                }
                 ToolbarAction::ToggleScripts => {
                     self.scripts_enabled = !self.scripts_enabled;
                     self.status = if self.scripts_enabled {

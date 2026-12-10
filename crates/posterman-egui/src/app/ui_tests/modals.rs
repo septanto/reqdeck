@@ -250,3 +250,52 @@ fn escape_closes_explorer_filter_and_open_path_modal() {
     h.run_steps(3);
     assert!(!h.state().has_open_path_modal());
 }
+
+#[test]
+fn fonts_modal_adjusts_editor_font_size_and_persists_across_restarts() {
+    let dir = workspace(&[("api.http", "### Ping\nGET https://api.test/ping\n")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+
+    {
+        let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
+        click(&mut h, "Main menu");
+        click(&mut h, "Fonts…");
+
+        assert!(h.query_by_label("Main font (UI)").is_some());
+        assert!(h.query_by_label("Monospace font (Editor)").is_some());
+        assert!(h.query_all_by_label("Editor font size").next().is_some());
+
+        // Increase editor font size twice: 13.5 -> 14.0 -> 14.5.
+        click(&mut h, "+");
+        click(&mut h, "+");
+        assert_eq!(h.state().fonts.editor_font_size, 14.5);
+
+        let style = h.ctx.global_style();
+        assert_eq!(egui::TextStyle::Monospace.resolve(&style).size, 14.5);
+        assert_eq!(egui::TextStyle::Body.resolve(&style).size, 13.5);
+
+        click(&mut h, "Done");
+        assert!(h.query_by_label("Main font (UI)").is_none());
+    }
+
+    // Restart with the same state.json: custom editor font size is restored.
+    let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
+    assert_eq!(h.state().fonts.editor_font_size, 14.5);
+    let mono_size = egui::TextStyle::Monospace
+        .resolve(&h.ctx.global_style())
+        .size;
+    assert_eq!(mono_size, 14.5);
+
+    // Reset all restores the default editor font size.
+    click(&mut h, "Main menu");
+    click(&mut h, "Fonts…");
+    click(&mut h, "Reset all");
+    assert_eq!(
+        h.state().fonts.editor_font_size,
+        posterman_core::state::DEFAULT_EDITOR_FONT_SIZE
+    );
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Main font (UI)").is_none());
+}

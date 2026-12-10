@@ -2,6 +2,8 @@ use super::{PostermanApp, response_cache::RequestIdentity};
 use crate::{
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FileFinder, FinderAction},
+    fonts,
+    fonts_dialog::FontsDialog,
     import_dialog::{ImportAction, ImportDialog},
     theme,
 };
@@ -22,6 +24,7 @@ pub(super) enum ActiveModal {
     Finder(Box<FileFinder>),
     FileDialog(FileDialog),
     Import(Box<ImportDialog>),
+    Fonts(Box<FontsDialog>),
     TrustScripts(Box<PendingTrustRequest>),
     OpenPath {
         path: String,
@@ -223,6 +226,36 @@ impl PostermanApp {
                 Some(ImportAction::Cancel) => self.focus_editor = true,
                 None => self.modal = Some(ActiveModal::Import(dialog)),
             },
+            ActiveModal::Fonts(mut dialog) => {
+                let catalog = fonts::system_catalog();
+                let outcome = dialog.show(ctx, &mut self.fonts, catalog);
+                if outcome.family_changed {
+                    let report = self.apply_fonts(ctx);
+                    dialog.warning = match (report.main_missing, report.mono_missing) {
+                        (Some(main), Some(mono)) => Some(format!(
+                            "Could not load system fonts \"{main}\" and \"{mono}\"; using defaults."
+                        )),
+                        (Some(main), None) => Some(format!(
+                            "Could not load system font \"{main}\"; using default."
+                        )),
+                        (None, Some(mono)) => Some(format!(
+                            "Could not load monospace font \"{mono}\"; using default."
+                        )),
+                        (None, None) => None,
+                    };
+                }
+                if outcome.size_changed {
+                    self.apply_theme(ctx);
+                }
+                if outcome.family_changed || outcome.size_changed {
+                    self.persist_ui_preferences();
+                }
+                if outcome.close {
+                    self.focus_editor = true;
+                } else {
+                    self.modal = Some(ActiveModal::Fonts(dialog));
+                }
+            }
             ActiveModal::TrustScripts(mut pending) => {
                 enum TrustChoice {
                     Trust,

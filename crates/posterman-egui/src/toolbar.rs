@@ -45,6 +45,7 @@ pub enum ToolbarAction {
     Import,
     ToggleSidebar,
     ToggleTheme,
+    OpenFonts,
     ToggleScripts,
     RevokeScriptTrust,
     SetSplit(SplitDirection),
@@ -313,6 +314,13 @@ fn show_main_menu_popover(
             };
             if theme::dropdown_item(ui, theme_icon, theme_text, None, true, None, p).clicked() {
                 *action = Some(ToolbarAction::ToggleTheme);
+                ui.close();
+            }
+            if theme::dropdown_item(ui, icons::FILE_TEXT, "Fonts…", None, true, None, p)
+                .on_hover_text("Customize main font, monospace font, and editor font size")
+                .clicked()
+            {
+                *action = Some(ToolbarAction::OpenFonts);
                 ui.close();
             }
 
