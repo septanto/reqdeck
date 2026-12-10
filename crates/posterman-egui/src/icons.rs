@@ -64,7 +64,7 @@ pub fn family() -> FontFamily {
 /// Safe to call before the first frame (e.g. on `eframe::CreationContext::egui_ctx`)
 /// as well as inside a frame pass.
 pub fn install(ctx: &egui::Context) {
-    let marker = egui::Id::new("posterman_lucide_installed");
+    let marker = egui::Id::unique("posterman_lucide_installed");
     let already_queued = ctx.data_mut(|data| {
         if data.get_temp::<bool>(marker).unwrap_or(false) {
             true

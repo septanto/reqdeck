@@ -25,7 +25,7 @@ pub fn show(
     let p = Palette::of(ui.ctx());
     let mut action = None;
 
-    let open_id = egui::Id::new("pinned_requests_open");
+    let open_id = egui::Id::unique("pinned_requests_open");
     let mut is_open = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(open_id).unwrap_or(true));
@@ -80,7 +80,7 @@ pub fn show(
         p.weak,
     );
     header_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &header_label)
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &header_label)
     });
     if header_resp.clicked() {
         is_open = !is_open;
@@ -185,7 +185,7 @@ pub fn show(
                     let row_resp = row_scope.response.on_hover_text(&tooltip);
                     row_resp.widget_info(|| {
                         egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
+                            egui::Role::Button,
                             ui.is_enabled(),
                             &pin.name,
                         )

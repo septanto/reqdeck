@@ -437,7 +437,7 @@ fn show_folder_row(
     let plus_resp = ui.interact(plus_rect, plus_id, Sense::click());
     let plus_label = format!("New file in {name}…");
     plus_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &plus_label)
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &plus_label)
     });
 
     let plus_hovered = plus_resp.hovered();
@@ -528,7 +528,7 @@ fn show_folder_row(
     }
 
     response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
 
     if plus_resp.clicked() {
         action = Some(Action::Create(row.path.clone()));
@@ -645,7 +645,7 @@ fn show_file_row(
     );
 
     response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), name));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
 
     if response.clicked() {
         action = Some(Action::Open(row.path.clone()));

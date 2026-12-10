@@ -168,8 +168,8 @@ pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: Preambl
                         p,
                         caches,
                         CardMultilineField {
-                            editor_id: egui::Id::new(("preamble_editor", root, buffer_path)),
-                            hscroll_id: egui::Id::new(("preamble_hscroll", root, buffer_path)),
+                            editor_id: egui::Id::unique(("preamble_editor", root, buffer_path)),
+                            hscroll_id: egui::Id::unique(("preamble_hscroll", root, buffer_path)),
                             syntax: SliceSyntax::File(SyntaxKind::Http),
                             initial: initial_slice,
                             first_line_number: 1,

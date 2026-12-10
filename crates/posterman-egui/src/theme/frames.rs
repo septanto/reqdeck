@@ -222,7 +222,7 @@ pub fn show_modal<R>(
     content: impl FnOnce(&mut egui::Ui, &Palette) -> R,
 ) -> (egui::ModalResponse<R>, bool) {
     let p = Palette::of(ctx);
-    let modal = egui::Modal::new(egui::Id::new(id))
+    let modal = egui::Modal::new(egui::Id::unique(id))
         .frame(modal_frame(&p))
         .show(ctx, |ui| {
             let width = max_width.min((ctx.content_rect().width() - 40.0).max(min_width));

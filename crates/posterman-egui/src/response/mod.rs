@@ -220,7 +220,7 @@ pub struct ResponseView {
 impl Default for ResponseView {
     fn default() -> Self {
         Self {
-            instance_id: egui::Id::new(("response_view", next_response_view_id())),
+            instance_id: egui::Id::unique(("response_view", next_response_view_id())),
             state: ResponseState::default(),
             body_view: BodyViewState::Empty,
             raw_view: RawViewState::default(),

@@ -407,9 +407,9 @@ fn show_code_row(
             gutter_response.widget_info(|| {
                 egui::WidgetInfo::labeled(
                     if has_fold {
-                        egui::WidgetType::Button
+                        egui::Role::Button
                     } else {
-                        egui::WidgetType::Label
+                        egui::Role::Label
                     },
                     ui.is_enabled(),
                     if has_fold {

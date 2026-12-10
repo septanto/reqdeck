@@ -814,9 +814,9 @@ fn show_json_row(
         let row_label = ctx.tree.row_display_text(row);
         egui::WidgetInfo::labeled(
             if is_container_open {
-                egui::WidgetType::Button
+                egui::Role::Button
             } else {
-                egui::WidgetType::Label
+                egui::Role::Label
             },
             ui.is_enabled(),
             &row_label,

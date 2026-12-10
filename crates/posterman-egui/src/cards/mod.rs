@@ -317,7 +317,7 @@ impl CardViewState {
         self.ensure_cache_file(root, buffer.path());
         let buffer_rev = buffer.revision();
 
-        let raw_id = egui::Id::new((root, buffer.path()));
+        let raw_id = egui::Id::unique((root, buffer.path()));
         let raw_has_focus = ui.ctx().memory(|memory| memory.has_focus(raw_id));
 
         let file_state = self
@@ -821,7 +821,7 @@ fn show_cards_toolbar(
         can_collapse,
     } = *ctx;
     ui.horizontal(|ui| {
-        let filter_id = egui::Id::new(("card_filter", root, buffer_path));
+        let filter_id = egui::Id::unique(("card_filter", root, buffer_path));
         let icons_reserve = 92.0;
         let bar_width = (ui.available_width() - icons_reserve).clamp(110.0, 340.0);
         theme::inline_filter_bar(

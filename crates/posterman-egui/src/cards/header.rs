@@ -150,7 +150,7 @@ pub(super) fn show_card_header(
                         if is_renaming {
                             if let Some(rename) = renaming.as_mut() {
                                 let rename_id =
-                                    egui::Id::new(("card_rename", root, buffer_path, block_id));
+                                    egui::Id::unique(("card_rename", root, buffer_path, block_id));
                                 match show_inline_rename_field(ui, rename_id, rename, p) {
                                     RenameOutcome::None => {}
                                     RenameOutcome::Commit => out.commit_rename = true,

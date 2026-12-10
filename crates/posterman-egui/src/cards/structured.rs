@@ -310,7 +310,7 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
             });
         }
 
-        let url_id = egui::Id::new(("card_url", root, buffer_path, block_id));
+        let url_id = egui::Id::unique(("card_url", root, buffer_path, block_id));
         let url_focused = ui.ctx().memory(|mem| mem.has_focus(url_id));
         let url_outer_w = ui.available_width().max(120.0);
         let url_cache_entry = caches.entry(url_id).or_default();
@@ -493,8 +493,8 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
             p,
             caches,
             CardMultilineField {
-                editor_id: egui::Id::new(("card_body_editor", root, buffer_path, block_id)),
-                hscroll_id: egui::Id::new(("card_body_hscroll", root, buffer_path, block_id)),
+                editor_id: egui::Id::unique(("card_body_editor", root, buffer_path, block_id)),
+                hscroll_id: egui::Id::unique(("card_body_hscroll", root, buffer_path, block_id)),
                 syntax: SliceSyntax::Body { json_content_type },
                 initial: initial_body,
                 first_line_number: 1,
@@ -616,8 +616,8 @@ pub(super) fn show_malformed_card_body(
         p,
         caches,
         CardMultilineField {
-            editor_id: egui::Id::new(("card_editor", root, buffer_path, block_id)),
-            hscroll_id: egui::Id::new(("card_hscroll", root, buffer_path, block_id)),
+            editor_id: egui::Id::unique(("card_editor", root, buffer_path, block_id)),
+            hscroll_id: egui::Id::unique(("card_hscroll", root, buffer_path, block_id)),
             syntax: SliceSyntax::File(SyntaxKind::Http),
             initial: initial_slice,
             first_line_number: block.body_start_line + 1,

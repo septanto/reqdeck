@@ -431,14 +431,14 @@ impl HeaderRowEnv<'_> {
         val_buf: &mut V,
         opts: HeaderRowOpts<'_>,
     ) -> HeaderRowOutput {
-        let name_id = egui::Id::new((
+        let name_id = egui::Id::unique((
             "card_hdr_name",
             self.root,
             self.buffer_path,
             self.block_id,
             slot,
         ));
-        let val_id = egui::Id::new((
+        let val_id = egui::Id::unique((
             "card_hdr_val",
             self.root,
             self.buffer_path,
