@@ -5,16 +5,18 @@
 //! live without losing icon or arrow fallbacks.
 
 use crate::icons;
-use eframe::egui::{self, FontData, FontFamily};
+use eframe::egui::{self, FontData, FontFamily, epaint::text::Blob};
 use posterman_core::state::FontPreferences;
 use std::{
     collections::BTreeMap,
     fs,
-    sync::{Arc, OnceLock},
+    path::{Path, PathBuf},
+    sync::{Arc, Condvar, Mutex, Once, OnceLock},
 };
 
 const USER_MAIN_FONT_KEY: &str = "posterman_user_main";
 const USER_MONO_FONT_KEY: &str = "posterman_user_mono";
+const MAX_CACHED_FONT_FILES: usize = 4;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct FontApplyResult {
@@ -22,11 +24,38 @@ pub struct FontApplyResult {
     pub mono_missing: Option<String>,
 }
 
+impl FontApplyResult {
+    pub fn warning_message(&self) -> Option<String> {
+        match (&self.main_missing, &self.mono_missing) {
+            (Some(main), Some(mono)) => Some(format!(
+                "Could not load system fonts \"{main}\" and \"{mono}\"; using defaults."
+            )),
+            (Some(main), None) => Some(format!(
+                "Could not load system font \"{main}\"; using default."
+            )),
+            (None, Some(mono)) => Some(format!(
+                "Could not load monospace font \"{mono}\"; using default."
+            )),
+            (None, None) => None,
+        }
+    }
+}
+
+/// A discovered system font family along with its precomputed ASCII-lowercase key.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontFamilyEntry {
+    pub name: String,
+    pub lower: String,
+}
+
 /// Discovered system fonts grouped for main and monospace pickers.
 pub struct SystemFontCatalog {
     db: fontdb::Database,
-    all_families: Vec<String>,
-    mono_families: Vec<String>,
+    all_entries: Vec<FontFamilyEntry>,
+    mono_entries: Vec<FontFamilyEntry>,
+    /// Bounded LRU cache of recently loaded font files so sharing a `.ttc` across
+    /// main/mono or toggling one font does not re-read or duplicate large font files.
+    file_cache: Mutex<Vec<(PathBuf, Blob)>>,
 }
 
 impl SystemFontCatalog {
@@ -47,7 +76,7 @@ impl SystemFontCatalog {
             let trimmed = name.trim();
             if trimmed.is_empty() {
                 continue;
-            }
+            };
             let key = trimmed.to_ascii_lowercase();
             families
                 .entry(key)
@@ -55,32 +84,71 @@ impl SystemFontCatalog {
                 .or_insert_with(|| (trimmed.to_owned(), face.monospaced));
         }
 
-        let mut all_families = Vec::with_capacity(families.len());
-        let mut mono_families = Vec::new();
-        for (_, (name, is_mono)) in families {
+        let mut all_entries = Vec::with_capacity(families.len());
+        let mut mono_entries = Vec::new();
+        for (lower, (name, is_mono)) in families {
+            let entry = FontFamilyEntry { name, lower };
             if is_mono {
-                mono_families.push(name.clone());
+                mono_entries.push(entry.clone());
             }
-            all_families.push(name);
+            all_entries.push(entry);
         }
 
         Self {
             db,
-            all_families,
-            mono_families,
+            all_entries,
+            mono_entries,
+            file_cache: Mutex::new(Vec::with_capacity(MAX_CACHED_FONT_FILES)),
         }
     }
 
-    pub fn all_families(&self) -> &[String] {
-        &self.all_families
+    pub fn all_entries(&self) -> &[FontFamilyEntry] {
+        &self.all_entries
     }
 
-    pub fn mono_families(&self) -> &[String] {
-        &self.mono_families
+    pub fn mono_entries(&self) -> &[FontFamilyEntry] {
+        &self.mono_entries
     }
 
-    /// Load font file bytes and TTC face index for `family`, preferring Regular/Normal.
-    pub fn load_family(&self, family: &str) -> Option<(Vec<u8>, u32)> {
+    fn load_file_blob(&self, path: &Path) -> Option<Blob> {
+        {
+            let mut cache = self
+                .file_cache
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(pos) = cache
+                .iter()
+                .position(|(cached_path, _)| cached_path == path)
+            {
+                let entry = cache.remove(pos);
+                let blob = Arc::clone(&entry.1);
+                cache.push(entry);
+                return Some(blob);
+            }
+        }
+
+        let bytes = fs::read(path).ok()?;
+        let blob: Blob = Arc::new(bytes);
+
+        let mut cache = self
+            .file_cache
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(pos) = cache
+            .iter()
+            .position(|(cached_path, _)| cached_path == path)
+        {
+            return Some(Arc::clone(&cache[pos].1));
+        }
+        if cache.len() >= MAX_CACHED_FONT_FILES {
+            cache.remove(0);
+        }
+        cache.push((path.to_path_buf(), Arc::clone(&blob)));
+        Some(blob)
+    }
+
+    /// Resolve `family` to shared [`FontData`], preferring Regular/Normal weight and style.
+    pub fn load_family(&self, family: &str) -> Option<FontData> {
         let id = self
             .db
             .query(&fontdb::Query {
@@ -99,20 +167,89 @@ impl SystemFontCatalog {
             })?;
 
         let (source, face_index) = self.db.face_source(id)?;
-        let bytes = match source {
-            fontdb::Source::Binary(data) | fontdb::Source::SharedFile(_, data) => {
-                (*data).as_ref().to_vec()
-            }
-            fontdb::Source::File(path) => fs::read(path).ok()?,
+        let blob: Blob = match source {
+            fontdb::Source::Binary(data) | fontdb::Source::SharedFile(_, data) => Arc::clone(&data),
+            fontdb::Source::File(path) => self.load_file_blob(&path)?,
         };
-        Some((bytes, face_index))
+        Some(FontData::from_blob(blob, face_index))
     }
 }
 
-/// Process-wide lazily scanned system font catalog.
-pub fn system_catalog() -> &'static SystemFontCatalog {
-    static CATALOG: OnceLock<SystemFontCatalog> = OnceLock::new();
-    CATALOG.get_or_init(SystemFontCatalog::load)
+static CATALOG: OnceLock<SystemFontCatalog> = OnceLock::new();
+static CATALOG_SYNC: (Mutex<Option<Vec<egui::Context>>>, Condvar) =
+    (Mutex::new(Some(Vec::new())), Condvar::new());
+static CATALOG_SPAWN: Once = Once::new();
+
+fn waiter_marker_id() -> egui::Id {
+    egui::Id::unique("posterman_font_catalog_waiter")
+}
+
+/// Return the cached system font catalog if ready; otherwise start scanning on a
+/// background thread and request a repaint on `ctx` once finished.
+pub fn poll_system_catalog(ctx: &egui::Context) -> Option<&'static SystemFontCatalog> {
+    if let Some(catalog) = CATALOG.get() {
+        return Some(catalog);
+    }
+
+    let already_registered = ctx.data_mut(|data| {
+        if data.get_temp::<bool>(waiter_marker_id()).unwrap_or(false) {
+            true
+        } else {
+            data.insert_temp(waiter_marker_id(), true);
+            false
+        }
+    });
+
+    if !already_registered {
+        let (lock, _) = &CATALOG_SYNC;
+        let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        match guard.as_mut() {
+            Some(waiters) => waiters.push(ctx.clone()),
+            None => return CATALOG.get(),
+        }
+    }
+
+    CATALOG_SPAWN.call_once(|| {
+        let scan = || {
+            let catalog = SystemFontCatalog::load();
+            let _ = CATALOG.set(catalog);
+            let (lock, cvar) = &CATALOG_SYNC;
+            let waiters = lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            cvar.notify_all();
+            if let Some(waiters) = waiters {
+                for waiter in waiters {
+                    waiter.request_repaint();
+                }
+            }
+        };
+        if std::thread::Builder::new()
+            .name("posterman-font-scan".into())
+            .spawn(scan)
+            .is_err()
+        {
+            scan();
+        }
+    });
+
+    CATALOG.get()
+}
+
+#[cfg(test)]
+pub fn wait_for_system_catalog(ctx: &egui::Context) -> &'static SystemFontCatalog {
+    if let Some(catalog) = poll_system_catalog(ctx) {
+        return catalog;
+    }
+    let (lock, cvar) = &CATALOG_SYNC;
+    let mut guard = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    while guard.is_some() {
+        guard = cvar
+            .wait(guard)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+    }
+    CATALOG.get().expect("system font catalog initialized")
 }
 
 fn revision_id() -> egui::Id {
@@ -125,22 +262,8 @@ pub fn revision(ctx: &egui::Context) -> u64 {
 }
 
 /// Install the bundled default fonts + Lucide icons without scanning system fonts.
-#[cfg(test)]
 pub fn apply_default(ctx: &egui::Context) {
     let _ = apply(ctx, &FontPreferences::default(), None);
-}
-
-/// Apply `prefs` onto `ctx`, lazily scanning system fonts only when a custom family is set.
-pub fn apply_with_system_catalog(
-    ctx: &egui::Context,
-    prefs: &FontPreferences,
-) -> FontApplyResult {
-    let catalog = if prefs.main_family.is_some() || prefs.mono_family.is_some() {
-        Some(system_catalog())
-    } else {
-        None
-    };
-    apply(ctx, prefs, catalog)
 }
 
 /// Rebuild and install `egui::FontDefinitions` for `prefs` while preserving Lucide icons
@@ -168,9 +291,7 @@ pub fn apply(
     }
 
     if let Some(main_family) = prefs.main_family.as_deref() {
-        if let Some((bytes, index)) = catalog.and_then(|cat| cat.load_family(main_family)) {
-            let mut data = FontData::from_owned(bytes);
-            data.index = index;
+        if let Some(data) = catalog.and_then(|cat| cat.load_family(main_family)) {
             defs.font_data
                 .insert(USER_MAIN_FONT_KEY.to_owned(), Arc::new(data));
             defs.families
@@ -183,9 +304,7 @@ pub fn apply(
     }
 
     if let Some(mono_family) = prefs.mono_family.as_deref() {
-        if let Some((bytes, index)) = catalog.and_then(|cat| cat.load_family(mono_family)) {
-            let mut data = FontData::from_owned(bytes);
-            data.index = index;
+        if let Some(data) = catalog.and_then(|cat| cat.load_family(mono_family)) {
             defs.font_data
                 .insert(USER_MONO_FONT_KEY.to_owned(), Arc::new(data));
             defs.families
@@ -232,12 +351,8 @@ mod tests {
         ctx.run_ui(egui::RawInput::default(), |_| {})
             .textures_delta
             .clear();
-        let has_lucide = ctx.fonts(|fonts| {
-            fonts
-                .definitions()
-                .families
-                .contains_key(&icons::family())
-        });
+        let has_lucide =
+            ctx.fonts(|fonts| fonts.definitions().families.contains_key(&icons::family()));
         assert!(has_lucide);
 
         let missing_prefs = FontPreferences {
@@ -255,17 +370,50 @@ mod tests {
             report.mono_missing.as_deref(),
             Some("Nonexistent Mono 12345")
         );
+        assert_eq!(
+            report.warning_message().as_deref(),
+            Some(
+                "Could not load system fonts \"Nonexistent Font 12345\" and \"Nonexistent Mono 12345\"; using defaults."
+            )
+        );
         assert_eq!(revision(&ctx), 2);
     }
 
     #[test]
-    fn catalog_loads_embedded_font_and_applies_to_families() {
+    fn warning_message_formats_single_and_combined_missing_fonts() {
+        assert_eq!(FontApplyResult::default().warning_message(), None);
+        assert_eq!(
+            FontApplyResult {
+                main_missing: Some("Inter".into()),
+                mono_missing: None,
+            }
+            .warning_message()
+            .as_deref(),
+            Some("Could not load system font \"Inter\"; using default.")
+        );
+        assert_eq!(
+            FontApplyResult {
+                main_missing: None,
+                mono_missing: Some("Fira Code".into()),
+            }
+            .warning_message()
+            .as_deref(),
+            Some("Could not load monospace font \"Fira Code\"; using default.")
+        );
+    }
+
+    #[test]
+    fn catalog_loads_embedded_font_shares_blob_and_applies_to_families() {
         let mut db = fontdb::Database::new();
         db.load_font_data(icons::LUCIDE_TTF.to_vec());
         let catalog = SystemFontCatalog::from_database(db);
-        assert!(!catalog.all_families().is_empty());
+        assert!(!catalog.all_entries().is_empty());
 
-        let family = catalog.all_families()[0].clone();
+        let family = catalog.all_entries()[0].name.clone();
+        let d1 = catalog.load_family(&family).expect("first load");
+        let d2 = catalog.load_family(&family).expect("second load");
+        assert!(Arc::ptr_eq(&d1.font, &d2.font));
+
         let ctx = egui::Context::default();
         let prefs = FontPreferences {
             main_family: Some(family.clone()),
@@ -299,5 +447,28 @@ mod tests {
                 Some(icons::FONT_NAME)
             );
         });
+    }
+
+    #[test]
+    fn catalog_file_cache_shares_blob_and_evicts_oldest() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for idx in 0..=MAX_CACHED_FONT_FILES {
+            let path = dir.path().join(format!("font_{idx}.ttf"));
+            fs::write(&path, icons::LUCIDE_TTF).unwrap();
+            paths.push(path);
+        }
+
+        let catalog = SystemFontCatalog::from_database(fontdb::Database::new());
+        let first_a = catalog.load_file_blob(&paths[0]).unwrap();
+        let first_b = catalog.load_file_blob(&paths[0]).unwrap();
+        assert!(Arc::ptr_eq(&first_a, &first_b));
+
+        for path in &paths[1..] {
+            let _ = catalog.load_file_blob(path).unwrap();
+        }
+        let cache = catalog.file_cache.lock().unwrap();
+        assert_eq!(cache.len(), MAX_CACHED_FONT_FILES);
+        assert!(!cache.iter().any(|(p, _)| p == &paths[0]));
     }
 }

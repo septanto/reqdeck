@@ -259,6 +259,7 @@ fn fonts_modal_adjusts_editor_font_size_and_persists_across_restarts() {
 
     {
         let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
+        assert_eq!(crate::fonts::revision(&h.ctx), 1);
         click(&mut h, "Main menu");
         click(&mut h, "Fonts…");
 
@@ -298,4 +299,39 @@ fn fonts_modal_adjusts_editor_font_size_and_persists_across_restarts() {
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
     assert!(h.query_by_label("Main font (UI)").is_none());
+}
+
+#[test]
+fn missing_saved_font_surfaces_warning_on_startup_and_clears_on_reset() {
+    let dir = workspace(&[("api.http", "### Ping\nGET https://api.test/ping\n")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    {
+        let mut seed =
+            posterman_core::state::StateStore::with_storage_path(Some(state_path.clone()));
+        let mut prefs = seed.ui_preferences().clone();
+        prefs.fonts.main_family = Some("Uninstalled Test Font 9999".into());
+        seed.set_ui_preferences(prefs);
+        seed.flush().unwrap();
+    }
+
+    let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
+    if h.state().pending_custom_fonts {
+        crate::fonts::wait_for_system_catalog(&h.ctx);
+        h.run_steps(2);
+    }
+    assert!(!h.state().pending_custom_fonts);
+
+    let expected = "Could not load system font \"Uninstalled Test Font 9999\"; using default.";
+    assert_eq!(h.state().error.as_deref(), Some(expected));
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Fonts…");
+    // Warning appears in both the status bar and the Fonts modal; resetting clears both.
+    assert_eq!(h.query_all_by_label(expected).count(), 2);
+
+    click(&mut h, "Reset all");
+    assert!(h.state().error.is_none());
+    assert!(h.state().font_warning.is_none());
+    assert_eq!(h.query_all_by_label(expected).count(), 0);
 }

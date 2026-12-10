@@ -46,6 +46,7 @@ pub const SEARCH: &str = "\u{e151}";
 pub const SEND: &str = "\u{e152}";
 pub const SUN: &str = "\u{e178}";
 pub const TEXT_WRAP: &str = "\u{e248}";
+pub const TYPE: &str = "\u{e198}";
 pub const VARIABLE: &str = "\u{e473}";
 pub const X: &str = "\u{e1b2}";
 
@@ -72,7 +73,7 @@ pub fn rich(ctx: &egui::Context, icon: &str) -> RichText {
 ///
 /// Falls back to the proportional family (where the icon font is registered as a
 /// lowest-priority fallback) while the dedicated family is not bound yet, e.g.
-/// when [`install`] ran earlier in the same frame.
+/// when [`crate::fonts::apply`] ran earlier in the same frame.
 pub fn font(ctx: &egui::Context, size: f32) -> eframe::egui::FontId {
     let lucide_family = family();
     let has_family = ctx.fonts(|fonts| fonts.definitions().families.contains_key(&lucide_family));
@@ -141,6 +142,7 @@ mod tests {
                 SEND,
                 SUN,
                 TEXT_WRAP,
+                TYPE,
                 VARIABLE,
                 X,
             ] {

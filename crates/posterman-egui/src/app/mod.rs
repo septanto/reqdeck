@@ -23,9 +23,7 @@ use posterman_core::{
     explorer, parser,
     response::{ResponseState, ResponseTab},
     script::{self, ScriptLocation, ScriptOutcome, discover},
-    state::{
-        EditorModePreference, FontPreferences, SplitPreference, StateStore, UiPreferences,
-    },
+    state::{EditorModePreference, FontPreferences, SplitPreference, StateStore, UiPreferences},
     workspace::Workspace,
 };
 use request_session::{InFlightRequest, RequestSession};
@@ -61,7 +59,8 @@ pub struct PostermanApp {
     caches: EditorCaches,
     dark: bool,
     fonts: FontPreferences,
-    fonts_applied: bool,
+    pending_custom_fonts: bool,
+    font_warning: Option<String>,
     styled: bool,
     split: SplitDirection,
 }
@@ -111,7 +110,8 @@ impl PostermanApp {
             caches: EditorCaches::default(),
             dark: prefs.dark,
             fonts: prefs.fonts,
-            fonts_applied: false,
+            pending_custom_fonts: false,
+            font_warning: None,
             styled: false,
             split,
         };
@@ -232,9 +232,33 @@ impl PostermanApp {
         }
     }
 
-    pub fn apply_fonts(&mut self, ctx: &egui::Context) -> crate::fonts::FontApplyResult {
-        self.fonts_applied = true;
-        crate::fonts::apply_with_system_catalog(ctx, &self.fonts)
+    pub fn init_context(&mut self, ctx: &egui::Context) {
+        if self.fonts.main_family.is_none() && self.fonts.mono_family.is_none() {
+            crate::fonts::apply_default(ctx);
+            self.pending_custom_fonts = false;
+            self.record_font_warning(None);
+        } else if let Some(catalog) = crate::fonts::poll_system_catalog(ctx) {
+            let report = crate::fonts::apply(ctx, &self.fonts, Some(catalog));
+            self.pending_custom_fonts = false;
+            self.record_font_warning(report.warning_message());
+        } else {
+            crate::fonts::apply_default(ctx);
+            self.pending_custom_fonts = true;
+        }
+        self.apply_theme(ctx);
+        self.styled = true;
+    }
+
+    pub(super) fn record_font_warning(&mut self, warning: Option<String>) {
+        let prev = self.font_warning.take();
+        if let Some(msg) = &warning {
+            if self.error.is_none() || self.error.as_deref() == prev.as_deref() {
+                self.error = Some(msg.clone());
+            }
+        } else if prev.is_some() && self.error == prev {
+            self.error = None;
+        }
+        self.font_warning = warning;
     }
 
     pub(super) fn apply_theme(&self, ctx: &egui::Context) {
@@ -970,12 +994,15 @@ impl PostermanApp {
 
     fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
-        if !self.fonts_applied {
-            self.apply_fonts(&ctx);
-        }
         if !self.styled {
-            self.apply_theme(&ctx);
-            self.styled = true;
+            self.init_context(&ctx);
+        }
+        if self.pending_custom_fonts
+            && let Some(catalog) = crate::fonts::poll_system_catalog(&ctx)
+        {
+            self.pending_custom_fonts = false;
+            let report = crate::fonts::apply(&ctx, &self.fonts, Some(catalog));
+            self.record_font_warning(report.warning_message());
         }
         let p = Palette::of(&ctx);
         self.poll_folder_picker();

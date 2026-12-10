@@ -31,7 +31,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let mut app = app::PostermanApp::new(workspace);
-            app.apply_fonts(&cc.egui_ctx);
+            app.init_context(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )

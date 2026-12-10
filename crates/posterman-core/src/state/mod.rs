@@ -326,7 +326,7 @@ mod tests {
         fs::write(
             &storage,
             serde_json::to_string(&json!({
-                "version": 1,
+                "ui": UiPreferences::default(),
                 "workspaces": {
                     "/tmp/ws-safe": {
                         "pins": [
@@ -483,25 +483,10 @@ mod tests {
     }
 
     #[test]
-    fn flush_refuses_to_overwrite_unsupported_state_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = dir.path().join("state.json");
-        let future_json = r#"{"version":99,"workspaces":{"/other":{"pins":[]}}}"#;
-        fs::write(&storage, future_json).unwrap();
-
-        let mut store = StateStore::with_storage_path(Some(storage.clone()));
-        assert!(store.take_load_warning().is_some());
-        let ws = Path::new("/tmp/ws-v1");
-        assert!(store.open_workspace(ws).is_err());
-        assert_eq!(fs::read_to_string(&storage).unwrap(), future_json);
-    }
-
-    #[test]
-    fn round_trips_ui_preferences_and_defaults_when_missing() {
+    fn round_trips_ui_preferences() {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path().join("state.json");
 
-        fs::write(&storage, r#"{"version":1,"workspaces":{}}"#).unwrap();
         let mut store = StateStore::with_storage_path(Some(storage.clone()));
         assert_eq!(store.ui_preferences(), &UiPreferences::default());
 
@@ -599,14 +584,12 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_trusted_workspaces_and_defaults_empty_for_legacy_state() {
+    fn round_trips_trusted_workspaces() {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path().join("state.json");
         let ws_a = Path::new("/tmp/ws-a");
         let ws_b = Path::new("/tmp/ws-b");
 
-        // Legacy state.json without `trusted_workspaces` loads with an empty set.
-        fs::write(&storage, r#"{"version":1,"workspaces":{}}"#).unwrap();
         let mut store = StateStore::with_storage_path(Some(storage.clone()));
         assert!(!store.is_workspace_trusted(ws_a));
         assert!(store.trust_workspace(ws_a));

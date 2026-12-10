@@ -39,8 +39,9 @@ fn harness(root: &Path) -> Harness<'static, PostermanApp> {
         .with_size([1000.0, 700.0])
         .with_max_steps(60)
         .build_eframe(move |cc| {
-            crate::fonts::apply_default(&cc.egui_ctx);
-            PostermanApp::new(Some(root))
+            let mut app = PostermanApp::new(Some(root));
+            app.init_context(&cc.egui_ctx);
+            app
         });
     harness.run_steps(3);
     harness
@@ -159,8 +160,9 @@ fn harness_with_state(
         .with_size([1000.0, 700.0])
         .with_max_steps(60)
         .build_eframe(move |cc| {
-            crate::fonts::apply_default(&cc.egui_ctx);
-            PostermanApp::new_with_state_path(root, state_path)
+            let mut app = PostermanApp::new_with_state_path(root, state_path);
+            app.init_context(&cc.egui_ctx);
+            app
         });
     harness.run_steps(3);
     harness

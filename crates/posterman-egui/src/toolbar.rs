@@ -316,7 +316,7 @@ fn show_main_menu_popover(
                 *action = Some(ToolbarAction::ToggleTheme);
                 ui.close();
             }
-            if theme::dropdown_item(ui, icons::FILE_TEXT, "Fonts…", None, true, None, p)
+            if theme::dropdown_item(ui, icons::TYPE, "Fonts…", None, true, None, p)
                 .on_hover_text("Customize main font, monospace font, and editor font size")
                 .clicked()
             {

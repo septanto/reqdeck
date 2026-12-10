@@ -227,27 +227,31 @@ impl PostermanApp {
                 None => self.modal = Some(ActiveModal::Import(dialog)),
             },
             ActiveModal::Fonts(mut dialog) => {
-                let catalog = fonts::system_catalog();
+                let catalog = fonts::poll_system_catalog(ctx);
                 let outcome = dialog.show(ctx, &mut self.fonts, catalog);
                 if outcome.family_changed {
-                    let report = self.apply_fonts(ctx);
-                    dialog.warning = match (report.main_missing, report.mono_missing) {
-                        (Some(main), Some(mono)) => Some(format!(
-                            "Could not load system fonts \"{main}\" and \"{mono}\"; using defaults."
-                        )),
-                        (Some(main), None) => Some(format!(
-                            "Could not load system font \"{main}\"; using default."
-                        )),
-                        (None, Some(mono)) => Some(format!(
-                            "Could not load monospace font \"{mono}\"; using default."
-                        )),
-                        (None, None) => None,
-                    };
+                    if self.fonts.main_family.is_none() && self.fonts.mono_family.is_none() {
+                        fonts::apply_default(ctx);
+                        self.pending_custom_fonts = false;
+                        self.record_font_warning(None);
+                        dialog.warning = None;
+                    } else if let Some(cat) = catalog {
+                        let report = fonts::apply(ctx, &self.fonts, Some(cat));
+                        let warning = report.warning_message();
+                        self.pending_custom_fonts = false;
+                        self.record_font_warning(warning.clone());
+                        dialog.warning = warning;
+                    } else {
+                        fonts::apply_default(ctx);
+                        self.pending_custom_fonts = true;
+                    }
+                } else if !self.pending_custom_fonts && dialog.warning != self.font_warning {
+                    dialog.warning = self.font_warning.clone();
                 }
                 if outcome.size_changed {
                     self.apply_theme(ctx);
                 }
-                if outcome.family_changed || outcome.size_changed {
+                if outcome.persist {
                     self.persist_ui_preferences();
                 }
                 if outcome.close {

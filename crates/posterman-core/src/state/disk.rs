@@ -8,7 +8,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const STATE_VERSION: u64 = 1;
 const MAX_STATE_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Resolve the default OS user-local state file (`state.json`) outside any workspace.
@@ -61,57 +60,46 @@ pub(super) fn workspace_key(root: &Path) -> String {
     root.to_string_lossy().into_owned()
 }
 
-#[derive(Deserialize)]
-struct VersionHeader {
-    version: Option<u64>,
-}
-
 #[derive(Serialize, Deserialize)]
-struct StateFileV1 {
-    version: u64,
+struct StateFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_workspace: Option<String>,
-    #[serde(default)]
     ui: UiPreferences,
-    #[serde(default)]
-    workspaces: BTreeMap<String, WorkspacePinsV1>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    workspaces: BTreeMap<String, WorkspacePins>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     trusted_workspaces: BTreeSet<String>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct WorkspacePinsV1 {
-    #[serde(default)]
-    pins: Vec<RawPinV1>,
+#[derive(Serialize, Deserialize)]
+struct WorkspacePins {
+    pins: Vec<RawPin>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct RawPinV1 {
-    #[serde(default)]
-    path: Option<String>,
-    #[serde(default)]
-    block_index: Option<usize>,
-    #[serde(default)]
-    name: Option<String>,
+#[derive(Serialize, Deserialize)]
+struct RawPin {
+    path: String,
+    block_index: usize,
+    name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     method: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     url: Option<String>,
 }
 
-impl RawPinV1 {
+impl RawPin {
     fn into_pin(self) -> Option<PinnedRequest> {
-        let path = fs_safe::decode_posix_relative(self.path.as_deref()?)?;
-        let block_index = self.block_index?;
-        let name = self
-            .name
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| UNNAMED_REQUEST.to_owned());
+        let path = fs_safe::decode_posix_relative(&self.path)?;
+        let name = if self.name.is_empty() {
+            UNNAMED_REQUEST.to_owned()
+        } else {
+            self.name
+        };
         let method = self.method.filter(|s| !s.is_empty());
         let url = self.url.filter(|s| !s.is_empty());
         Some(PinnedRequest {
             path,
-            block_index,
+            block_index: self.block_index,
             name,
             method,
             url,
@@ -121,9 +109,9 @@ impl RawPinV1 {
     fn from_pin(pin: &PinnedRequest) -> Option<Self> {
         let path = fs_safe::encode_posix_relative(&pin.path)?;
         Some(Self {
-            path: Some(path),
-            block_index: Some(pin.block_index),
-            name: Some(pin.name.clone()),
+            path,
+            block_index: pin.block_index,
+            name: pin.name.clone(),
             method: pin.method.clone(),
             url: pin.url.clone(),
         })
@@ -133,7 +121,7 @@ impl RawPinV1 {
 pub(super) enum LoadOutcome {
     Missing,
     Loaded(DiskState),
-    /// Unparseable JSON or malformed v1 structure; safe to replace on next save.
+    /// Unparseable JSON or invalid state structure; safe to replace on next save.
     Corrupt(String),
 }
 
@@ -149,25 +137,11 @@ pub(super) fn load_disk_state(path: &Path) -> Result<LoadOutcome> {
         bail!("State file is not a regular file within size limits");
     }
     let bytes = fs_safe::read_bytes_bounded(path, MAX_STATE_BYTES, "State file", "4 MiB limit")?;
-    let header: VersionHeader = match serde_json::from_slice(&bytes) {
-        Ok(header) => header,
-        Err(error) => {
-            return Ok(LoadOutcome::Corrupt(format!(
-                "State file is not valid JSON: {error}"
-            )));
-        }
-    };
-    let Some(version) = header.version else {
-        return Ok(LoadOutcome::Corrupt("State file is missing version".into()));
-    };
-    if version != STATE_VERSION {
-        bail!("Unsupported state file version: {version}");
-    }
-    let raw: StateFileV1 = match serde_json::from_slice(&bytes) {
+    let raw: StateFile = match serde_json::from_slice(&bytes) {
         Ok(raw) => raw,
         Err(error) => {
             return Ok(LoadOutcome::Corrupt(format!(
-                "State file structure is invalid: {error}"
+                "State file is invalid: {error}"
             )));
         }
     };
@@ -217,14 +191,13 @@ pub(super) fn save_disk_state(path: &Path, state: &DiskState) -> Result<()> {
 
     let mut workspaces = BTreeMap::new();
     for (ws_key, pins) in &state.workspaces {
-        let encoded_pins: Vec<RawPinV1> = pins.iter().filter_map(RawPinV1::from_pin).collect();
+        let encoded_pins: Vec<RawPin> = pins.iter().filter_map(RawPin::from_pin).collect();
         if !encoded_pins.is_empty() {
-            workspaces.insert(ws_key.clone(), WorkspacePinsV1 { pins: encoded_pins });
+            workspaces.insert(ws_key.clone(), WorkspacePins { pins: encoded_pins });
         }
     }
 
-    let file = StateFileV1 {
-        version: STATE_VERSION,
+    let file = StateFile {
         last_workspace: state
             .last_workspace
             .as_ref()

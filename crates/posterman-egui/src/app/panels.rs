@@ -154,7 +154,7 @@ impl PostermanApp {
                 }
                 ToolbarAction::OpenFonts => {
                     self.modal = Some(ActiveModal::Fonts(Box::new(
-                        crate::fonts_dialog::FontsDialog::new(),
+                        crate::fonts_dialog::FontsDialog::new(self.font_warning.clone()),
                     )));
                 }
                 ToolbarAction::ToggleScripts => {

@@ -11,17 +11,12 @@ pub fn clamp_editor_font_size(size: f32) -> f32 {
     ((size * 2.0).round() / 2.0).clamp(MIN_EDITOR_FONT_SIZE, MAX_EDITOR_FONT_SIZE)
 }
 
-fn default_editor_font_size() -> f32 {
-    DEFAULT_EDITOR_FONT_SIZE
-}
-
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FontPreferences {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mono_family: Option<String>,
-    #[serde(default = "default_editor_font_size")]
     pub editor_font_size: f32,
 }
 
@@ -66,22 +61,13 @@ pub enum EditorModePreference {
     Raw,
 }
 
-fn default_true() -> bool {
-    true
-}
-
-/// Basic user-level UI preferences persisted in `state.json`.
+/// User-level UI preferences persisted in `state.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UiPreferences {
-    #[serde(default = "default_true")]
     pub dark: bool,
-    #[serde(default)]
     pub split: SplitPreference,
-    #[serde(default = "default_true")]
     pub sidebar_open: bool,
-    #[serde(default)]
     pub editor_mode: EditorModePreference,
-    #[serde(default)]
     pub fonts: FontPreferences,
 }
 
