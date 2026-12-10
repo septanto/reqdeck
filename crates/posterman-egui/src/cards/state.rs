@@ -34,6 +34,9 @@ pub struct FileCardState {
     /// newly opened empty/preamble-only file so typing `### Name` never loses focus.
     pub raw_fallback: bool,
     pub(super) drafts: HashMap<BlockId, BlockEditDraft>,
+    /// Last `EditorBuffer::revision()` observed/produced by Cards view; if the buffer revision
+    /// changes externally (e.g. Raw mode edit or reload), stale `drafts` are cleared.
+    pub(super) last_cards_rev: Option<u64>,
     /// Cached `(buffer_revision, byte_offset, char_offset)` to avoid O(file_len)
     /// `chars().count()` scans on every frame while a card field is focused.
     cached_char_offset: Option<(u64, usize, usize)>,
@@ -155,6 +158,21 @@ impl FileCardState {
         if let Some(split_id) = self.block_id(after_index) {
             self.drafts.remove(&split_id);
         }
+    }
+
+    /// Prepend `delta` newly created blocks before index 0 (e.g. typing `###` in the preamble)
+    /// so all existing blocks keep their stable [`BlockId`]s, drafts, expansion, and heights.
+    pub(super) fn on_blocks_prepended(&mut self, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        let mut new_ids = Vec::with_capacity(delta);
+        for _ in 0..delta {
+            let id = BlockId::next();
+            self.expanded_blocks.insert(id);
+            new_ids.push(id);
+        }
+        self.block_ids.splice(0..0, new_ids);
     }
 
     /// Remove the block at `index` and prune its associated per-card UI state.

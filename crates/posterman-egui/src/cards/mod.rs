@@ -60,10 +60,19 @@ pub enum CardAction {
     TogglePin(usize),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BlocksInserted {
+    /// Block index after which new blocks were inserted, or `None` if prepended before index 0.
+    pub after_index: Option<usize>,
+    pub delta: usize,
+}
+
 #[derive(Default)]
 pub struct CardShowOutput {
     pub action: Option<CardAction>,
-    pub blocks_inserted: Option<(usize, usize)>,
+    /// If a card body or preamble edit inserted new `###` blocks.
+    pub blocks_inserted: Option<BlocksInserted>,
+    /// If an inline card title rename committed this frame, the renamed block index.
     pub renamed_block: Option<usize>,
 }
 
@@ -315,6 +324,12 @@ impl CardViewState {
             .per_file
             .entry(buffer.path().to_path_buf())
             .or_default();
+        if file_state
+            .last_cards_rev
+            .is_some_and(|rev| rev != buffer_rev)
+        {
+            file_state.drafts.clear();
+        }
         if !file_state.initialized {
             file_state.initialized = true;
             file_state.sync_block_count(doc.blocks.len());
@@ -407,6 +422,8 @@ impl CardViewState {
                 self.pending_focus_block = Some(new_id);
                 ui.ctx().request_repaint();
             }
+            file_state.drafts.clear();
+            file_state.last_cards_rev = Some(buffer.revision());
             return CardShowOutput::default();
         }
 
@@ -721,19 +738,22 @@ impl CardViewState {
 
         // Apply any slice edits, renames, or appends AFTER rendering all cards so byte ranges in
         // `doc` stay valid throughout the frame.
-        let (buffer_mutated, blocks_inserted, renamed_block) =
-            buffer.edit_text_if_changed(|_, text| {
-                let (mutated, inserted, renamed) = apply_pending_edits(
-                    text,
-                    doc,
-                    file_state,
-                    pending_edits,
-                    committed_rename,
-                    &mut self.renaming,
-                    &mut self.pending_focus_block,
-                );
-                ((mutated, inserted, renamed), mutated)
-            });
+        let edit_outcome = buffer.edit_text_if_changed(|_, text| {
+            let outcome = apply_pending_edits(
+                text,
+                doc,
+                file_state,
+                pending_edits,
+                committed_rename,
+                &mut self.renaming,
+                &mut self.pending_focus_block,
+            );
+            let mutated = outcome.buffer_mutated;
+            (outcome, mutated)
+        });
+        let buffer_mutated = edit_outcome.buffer_mutated;
+        let blocks_inserted = edit_outcome.blocks_inserted;
+        let renamed_block = edit_outcome.renamed_block;
 
         if let Some((_, block_id)) = start_rename
             && let Some(index) = file_state.index_of(block_id)
@@ -765,6 +785,8 @@ impl CardViewState {
         } else if buffer_mutated {
             ui.ctx().request_repaint();
         }
+
+        file_state.last_cards_rev = Some(buffer.revision());
 
         CardShowOutput {
             action,

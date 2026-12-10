@@ -482,9 +482,17 @@ impl PostermanApp {
                                 pinned_blocks: &pinned_blocks,
                             },
                         );
-                        if let Some((after_index, delta)) = card_output.blocks_inserted {
-                            self.state
-                                .on_blocks_inserted(buffer.path(), after_index, delta);
+                        if let Some(inserted) = card_output.blocks_inserted {
+                            match inserted.after_index {
+                                Some(idx) => self.state.on_blocks_inserted(
+                                    buffer.path(),
+                                    idx,
+                                    inserted.delta,
+                                ),
+                                None => self
+                                    .state
+                                    .on_blocks_prepended(buffer.path(), inserted.delta),
+                            }
                         }
                         if let Some(index) = card_output.renamed_block {
                             let updated_doc = parser::parse_document(buffer.text());

@@ -249,6 +249,23 @@ impl StateStore {
         }
     }
 
+    /// Shift all pin indices for `path` forward when new `###` blocks are inserted in the preamble.
+    pub fn on_blocks_prepended(&mut self, path: &Path, delta: usize) {
+        if delta == 0 {
+            return;
+        }
+        let mut changed = false;
+        for pin in &mut self.pins {
+            if pin.path == path {
+                pin.block_index += delta;
+                changed = true;
+            }
+        }
+        if changed {
+            self.pins_dirty = true;
+        }
+    }
+
     pub fn on_file_renamed(&mut self, old: &Path, new: &Path) {
         if old == new {
             return;
