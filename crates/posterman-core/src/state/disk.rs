@@ -209,9 +209,10 @@ pub(super) fn load_disk_state(path: &Path) -> Result<LoadOutcome> {
 }
 
 pub(super) fn save_disk_state(path: &Path, state: &DiskState) -> Result<()> {
-    let parent = path
-        .parent()
-        .context("State path has no parent directory")?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     fs::create_dir_all(parent).context("Could not create Posterman state directory")?;
 
     let mut workspaces = BTreeMap::new();

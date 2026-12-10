@@ -826,13 +826,15 @@ posterman.script({
     #[test]
     fn detached_worker_cap_refuses_excess_cancelled_script_workers() {
         let tracker = DetachedWorkerTracker::new(MAX_DETACHED_CANCELLED_WORKERS);
-        let mut live_flags = Vec::new();
+        let mut live_tokens = Vec::new();
+        let mut retained_flags = Vec::new();
         for _ in 0..MAX_DETACHED_CANCELLED_WORKERS {
             let flag = Arc::new(AtomicBool::new(false));
-            tracker.register(&flag).expect("slot available");
+            let token = tracker.register(&flag).expect("slot available");
             // Simulate cancelling the worker while it is still stuck terminating.
             flag.store(true, Ordering::Relaxed);
-            live_flags.push(flag);
+            live_tokens.push(token);
+            retained_flags.push(flag);
         }
         let next = Arc::new(AtomicBool::new(false));
         let err = tracker.register(&next).unwrap_err();
@@ -840,9 +842,11 @@ posterman.script({
             format!("{err:#}").contains("Too many cancelled scripts"),
             "err={err:#}"
         );
-        // Once one cancelled worker finishes (drops its flag), registration succeeds again.
-        live_flags.pop();
+        // Once one cancelled worker finishes (drops its liveness token), registration succeeds
+        // even though the caller still retains its cancelled `flag`.
+        live_tokens.pop();
         assert!(tracker.register(&next).is_ok());
+        drop(retained_flags);
     }
 
     #[test]

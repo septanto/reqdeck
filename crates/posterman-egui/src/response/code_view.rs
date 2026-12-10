@@ -88,44 +88,40 @@ fn line_job(
 
 impl ResponseView {
     pub(super) fn has_code_folds(&self) -> bool {
-        !self.code_folds.is_empty()
+        matches!(&self.body_view, super::BodyViewState::Code(code) if !code.folds.is_empty())
     }
 
     pub(super) fn can_collapse_code(&self) -> bool {
-        self.code_collapse_targets
+        let super::BodyViewState::Code(code) = &self.body_view else {
+            return false;
+        };
+        code.collapse_targets
             .iter()
-            .any(|open| !self.code_collapsed.contains(open))
+            .any(|open| !code.collapsed.contains(open))
     }
 
     pub(super) fn can_expand_code(&self) -> bool {
-        !self.code_collapsed.is_empty()
+        matches!(&self.body_view, super::BodyViewState::Code(code) if !code.collapsed.is_empty())
     }
 
     pub(super) fn ensure_code_rows(&mut self) {
-        if !self.code_rows_dirty {
-            return;
-        }
-        self.code_rows_dirty = false;
-        let Some(text) = self.code_text.clone() else {
-            self.code_lines.clear();
-            self.code_rows.clear();
-            self.code_max_line_chars = 0;
-            self.code_wrapped_heights = None;
+        let super::BodyViewState::Code(code) = &mut self.body_view else {
             return;
         };
-        let (lines, max_chars) = super::raw::index_raw_lines(&text);
-        self.code_lines = lines;
-        self.code_max_line_chars = max_chars;
+        if !code.rows_dirty {
+            return;
+        }
+        code.rows_dirty = false;
+        let text = Arc::clone(&code.text);
+        let (lines, max_chars) = posterman_core::response::index_lines(&text);
+        code.lines = lines;
+        code.max_line_chars = max_chars;
         let query = self.body_filter_query.trim();
-        self.code_rows = if query.is_empty() {
-            visible_code_rows(
-                &self.code_folds,
-                self.code_lines.len(),
-                &self.code_collapsed,
-            )
+        code.rows = if query.is_empty() {
+            visible_code_rows(&code.folds, code.lines.len(), &code.collapsed)
         } else {
             // Filtering ignores folding so matches inside collapsed elements stay visible.
-            self.code_lines
+            code.lines
                 .iter()
                 .enumerate()
                 .filter(|(_, range)| {
@@ -141,41 +137,41 @@ impl ResponseView {
                 })
                 .collect()
         };
-        self.code_wrapped_heights = None;
+        code.wrapped_heights = None;
     }
 
     pub(super) fn show_code_body_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         self.ensure_code_rows();
-        let Some(text) = self.code_text.clone() else {
+        let word_wrap = self.word_wrap;
+        let filtering = !self.body_filter_query.trim().is_empty();
+        let format = self.state.format;
+        let empty_scroll_id = self.scoped_id("response_code_empty");
+        let wrapped_scroll_id = self.scoped_id("response_code_wrapped");
+        let scroll_id = self.scoped_id("response_code");
+        let super::BodyViewState::Code(code) = &mut self.body_view else {
             self.show_raw_body_card(ui, p);
             return;
         };
-        if self.code_spans.is_none() {
-            self.code_spans = Some(Arc::new(code_spans(self.state.format, &text)));
-        }
-        let Some(spans) = self.code_spans.clone() else {
-            return;
-        };
+        let text = Arc::clone(&code.text);
+        let spans = Arc::clone(
+            code.spans
+                .get_or_insert_with(|| Arc::new(code_spans(format, &text))),
+        );
 
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
         let palette = SyntaxPalette::new(p.dark);
         let char_w = ui
             .ctx()
             .fonts_mut(|f| f.glyph_width(&mono_font, '0').max(7.0));
-        let gutter = GutterMetrics::new(self.code_lines.len(), &mono_font, char_w);
-        let content_min_w = gutter.gutter_w + (self.code_max_line_chars as f32) * char_w + 24.0;
-        let total_rows = self.code_rows.len();
-        let word_wrap = self.word_wrap;
-        let filtering = !self.body_filter_query.trim().is_empty();
-        let empty_scroll_id = self.scoped_id("response_code_empty");
-        let wrapped_scroll_id = self.scoped_id("response_code_wrapped");
-        let scroll_id = self.scoped_id("response_code");
+        let gutter = GutterMetrics::new(code.lines.len(), &mono_font, char_w);
+        let content_min_w = gutter.gutter_w + (code.max_line_chars as f32) * char_w + 24.0;
+        let total_rows = code.rows.len();
         let mut action: Option<CodeAction> = None;
         let mut clear_filter_clicked = false;
 
-        let rows = &self.code_rows;
-        let lines = &self.code_lines;
-        let wrapped_heights = &mut self.code_wrapped_heights;
+        let rows = &code.rows;
+        let lines = &code.lines;
+        let wrapped_heights = &mut code.wrapped_heights;
 
         theme::response_card_frame(p).show(ui, |ui| {
             if rows.is_empty() {
@@ -296,11 +292,13 @@ impl ResponseView {
             }
         });
 
-        if let Some(CodeAction::Toggle(line)) = action {
-            if !self.code_collapsed.remove(&line) {
-                self.code_collapsed.insert(line);
+        if let Some(CodeAction::Toggle(line)) = action
+            && let super::BodyViewState::Code(code) = &mut self.body_view
+        {
+            if !code.collapsed.remove(&line) {
+                code.collapsed.insert(line);
             }
-            self.code_rows_dirty = true;
+            code.rows_dirty = true;
         }
         if clear_filter_clicked {
             self.body_filter_query.clear();

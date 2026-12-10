@@ -157,15 +157,15 @@ pub fn map_caught_error(
             let raw_message = ex.message().unwrap_or_default();
             let lower_msg = raw_message.to_ascii_lowercase();
 
-            if lower_msg.contains("out of memory") {
+            if name == "InternalError" && lower_msg.contains("out of memory") {
                 return ScriptError::new(
                     ScriptErrorKind::OutOfMemory,
                     "Script exceeded its memory limit",
                 )
                 .with_location(location);
             }
-            if lower_msg.contains("stack overflow")
-                || lower_msg.contains("maximum call stack size exceeded")
+            if (name == "InternalError" && lower_msg.contains("stack overflow"))
+                || (name == "RangeError" && lower_msg.contains("maximum call stack size exceeded"))
             {
                 return ScriptError::new(
                     ScriptErrorKind::StackOverflow,
@@ -173,7 +173,7 @@ pub fn map_caught_error(
                 )
                 .with_location(location);
             }
-            if lower_msg == "interrupted" {
+            if name == "InternalError" && lower_msg == "interrupted" {
                 return ScriptError::new(
                     ScriptErrorKind::Timeout,
                     format!(
@@ -217,25 +217,17 @@ pub fn map_caught_error(
             ScriptError::new(ScriptErrorKind::Runtime, msg).with_location(location)
         }
         CaughtError::Value(val) => {
-            // QuickJS can signal OOM with a null/exception value when it cannot allocate an Error.
-            if val.is_null() || val.is_undefined() {
-                return ScriptError::new(
-                    ScriptErrorKind::OutOfMemory,
-                    "Script exceeded its memory limit",
-                )
-                .with_location(location);
+            if val.is_null() {
+                return ScriptError::new(ScriptErrorKind::Runtime, "null").with_location(location);
+            }
+            if val.is_undefined() {
+                return ScriptError::new(ScriptErrorKind::Runtime, "undefined")
+                    .with_location(location);
             }
             let text = val
                 .as_string()
                 .and_then(|s| s.to_string().ok())
                 .unwrap_or_else(|| format!("{val:?}"));
-            if text.to_ascii_lowercase().contains("out of memory") {
-                return ScriptError::new(
-                    ScriptErrorKind::OutOfMemory,
-                    "Script exceeded its memory limit",
-                )
-                .with_location(location);
-            }
             ScriptError::new(ScriptErrorKind::Runtime, text).with_location(location)
         }
         CaughtError::Error(err) => {
@@ -307,10 +299,10 @@ pub(crate) fn parse_stack_location(
         let Some(rest) = trimmed.strip_prefix("at ") else {
             continue;
         };
-        let target = if let Some(open) = rest.rfind('(')
-            && let Some(close) = rest[open + 1..].find(')')
+        let target = if let Some(stripped) = rest.strip_suffix(')')
+            && let Some((_, inside)) = stripped.split_once(" (")
         {
-            &rest[open + 1..open + 1 + close]
+            inside
         } else {
             rest
         };

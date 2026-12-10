@@ -532,11 +532,11 @@ pub fn replace_preamble(source: &mut String, preamble: &Preamble, new_preamble: 
 
 /// Compute a [`TextEdit`] appending a new `### <name>` starter request block at the end of `source`.
 fn append_request_edit(source: &str, name: &str) -> TextEdit {
-    let heading = name.trim();
-    let heading = if heading.is_empty() {
+    let sanitized = sanitize_block_title(name);
+    let heading = if sanitized.is_empty() {
         "New request"
     } else {
-        heading
+        sanitized.as_str()
     };
     let eol = detect_eol(source);
     let mut prefix = String::new();

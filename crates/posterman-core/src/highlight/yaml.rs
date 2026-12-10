@@ -266,6 +266,12 @@ fn yaml_key_end(line: &str) -> Option<usize> {
             Some(open) if byte == open => quote = None,
             Some(_) => {}
             None if byte == b'"' || byte == b'\'' => quote = Some(byte),
+            None if byte == b'#'
+                && depth == 0
+                && (index == 0 || bytes[index - 1].is_ascii_whitespace()) =>
+            {
+                return None;
+            }
             None if byte == b'[' || byte == b'{' => depth += 1,
             None if byte == b']' || byte == b'}' => depth = depth.saturating_sub(1),
             None if byte == b':' && depth == 0 => return Some(index),

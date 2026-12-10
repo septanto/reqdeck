@@ -27,11 +27,11 @@ use std::{
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const MAX_DETACHED_CANCELLED_WORKERS: usize = 4;
 
-/// Tracks live scripted workers via weak references to their `cancel` flags so we can
-/// count how many cancelled workers are still stuck terminating without blocking
-/// normal concurrent callers (such as parallel tests).
+/// Tracks live scripted workers via worker-owned liveness tokens paired with their `cancel` flags
+/// so we can count how many cancelled workers are still terminating without being fooled by callers
+/// retaining their `cancel` handle after a worker exits.
 pub(super) struct DetachedWorkerTracker {
-    live: Mutex<Vec<Weak<AtomicBool>>>,
+    live: Mutex<Vec<(Weak<()>, Arc<AtomicBool>)>>,
     max_detached: usize,
 }
 
@@ -43,26 +43,28 @@ impl DetachedWorkerTracker {
         }
     }
 
-    pub(super) fn register(&self, cancel: &Arc<AtomicBool>) -> Result<()> {
+    pub(super) fn register(&self, cancel: &Arc<AtomicBool>) -> Result<Arc<()>> {
         let mut live = self
             .live
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let mut detached_cancelled = 0usize;
-        live.retain(|weak| match weak.upgrade() {
-            Some(flag) => {
+        live.retain(|(liveness, flag)| {
+            if liveness.upgrade().is_some() {
                 if flag.load(Ordering::Relaxed) {
                     detached_cancelled += 1;
                 }
                 true
+            } else {
+                false
             }
-            None => false,
         });
         if detached_cancelled >= self.max_detached {
             bail!("Too many cancelled scripts are still terminating; wait a moment and try again");
         }
-        live.push(Arc::downgrade(cancel));
-        Ok(())
+        let liveness = Arc::new(());
+        live.push((Arc::downgrade(&liveness), Arc::clone(cancel)));
+        Ok(liveness)
     }
 }
 
@@ -76,16 +78,15 @@ pub(crate) fn spawn_scripted(
     cancel: Arc<AtomicBool>,
     on_done: impl FnOnce() + Send + 'static,
 ) -> Result<mpsc::Receiver<ScriptOutcome>> {
-    // Keep a dedicated worker-owned cancel handle for the tracker so its `Weak` lives
-    // exactly as long as the worker thread (even if the caller drops its own `Arc`).
-    DETACHED_WORKERS.register(&cancel)?;
-    let worker_cancel = Arc::clone(&cancel);
+    // Keep a dedicated worker-owned liveness token so the tracker reflects actual thread
+    // lifetime even if the caller retains its `cancel` handle after the worker exits.
+    let liveness = DETACHED_WORKERS.register(&cancel)?;
     let (sender, receiver) = mpsc::channel();
     std::thread::Builder::new()
         .name("posterman-script".into())
         .stack_size(WORKER_STACK_BYTES)
         .spawn(move || {
-            let _tracked = worker_cancel;
+            let _liveness = liveness;
             let outcome = execute_pipeline(prepared, cancel);
             let _ = sender.send(outcome);
             on_done();

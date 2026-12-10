@@ -32,7 +32,6 @@ pub struct Finder<T: SearchableItem> {
     normalized_texts: Vec<String>,
     matches: Vec<(i64, usize)>,
     selected: usize,
-    pub error: Option<String>,
 }
 
 impl<T: SearchableItem> Finder<T> {
@@ -47,7 +46,6 @@ impl<T: SearchableItem> Finder<T> {
             normalized_texts,
             matches: Vec::new(),
             selected: 0,
-            error: None,
         };
         finder.rebuild("");
         finder
@@ -71,7 +69,6 @@ impl<T: SearchableItem> Finder<T> {
             self.matches.truncate(MAX_RESULTS);
         }
         self.selected = 0;
-        self.error = None;
     }
 
     pub fn query(&self) -> &str {

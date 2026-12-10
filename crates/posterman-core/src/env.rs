@@ -301,8 +301,17 @@ fn extend_process_names(out: &mut BTreeSet<String>) {
 }
 
 pub(crate) fn is_env_file_path(path: &Path) -> bool {
-    path.parent()
-        .is_some_and(|parent| parent.as_os_str().eq_ignore_ascii_case("env"))
+    let in_env_dir = path.parent().is_some_and(|parent| {
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            parent.as_os_str().eq_ignore_ascii_case("env")
+        }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            parent == Path::new("env")
+        }
+    });
+    in_env_dir
         && path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("env"))

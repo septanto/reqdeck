@@ -79,14 +79,19 @@ pub(super) fn column_labels(table: &CsvTable) -> Vec<String> {
 
 impl ResponseView {
     pub(super) fn ensure_table_rows(&mut self) {
-        if !self.table_rows_dirty {
+        let super::BodyViewState::Table(state) = &mut self.body_view else {
+            return;
+        };
+        if !state.rows_dirty {
             return;
         }
-        self.table_rows_dirty = false;
+        state.rows_dirty = false;
         let query = self.body_filter_query.trim();
-        self.table_visible_rows = match &self.table {
-            Some(table) if query.is_empty() => (0..table.rows.len()).collect(),
-            Some(table) => table
+        state.visible_rows = if query.is_empty() {
+            (0..state.table.rows.len()).collect()
+        } else {
+            state
+                .table
                 .rows
                 .iter()
                 .enumerate()
@@ -95,26 +100,27 @@ impl ResponseView {
                         .any(|cell| contains_ascii_case_insensitive(cell, query))
                 })
                 .map(|(index, _)| index)
-                .collect(),
-            None => Vec::new(),
+                .collect()
         };
     }
 
     pub(super) fn show_table_body_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
         self.ensure_table_rows();
-        let Some(table) = self.table.clone() else {
+        let scroll_id = self.scoped_id("response_table");
+        let row_salt = self.scoped_id("response_table_row");
+        let filtering = !self.body_filter_query.trim().is_empty();
+        let super::BodyViewState::Table(state) = &self.body_view else {
             self.show_raw_body_card(ui, p);
             return;
         };
+        let table = &state.table;
         let mut copy_text: Option<String> = None;
         let mut clear_filter_clicked = false;
-        let scroll_id = self.scoped_id("response_table");
-        let row_salt = self.scoped_id("response_table_row");
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
         let char_w = ui
             .ctx()
             .fonts_mut(|f| f.glyph_width(&mono_font, '0').max(7.0));
-        let widths = column_widths_from_chars(&self.table_col_max_chars, char_w);
+        let widths = column_widths_from_chars(&state.col_max_chars, char_w);
         let row_num_w = ROW_NUMBER_CHARS as f32 * char_w + CELL_PADDING;
         let item_gap = ui.spacing().item_spacing.x;
         let total_w: f32 = row_num_w
@@ -122,10 +128,9 @@ impl ResponseView {
             + (widths.len() as f32) * item_gap
             + TABLE_ROW_MARGIN_X
             + 2.0;
-        let labels = &self.table_labels;
-        let visible_rows = &self.table_visible_rows;
+        let labels = &state.labels;
+        let visible_rows = &state.visible_rows;
         let total_rows = visible_rows.len();
-        let filtering = !self.body_filter_query.trim().is_empty();
         let key_color = crate::highlight::json_colors(p.dark).key;
 
         theme::response_card_frame(p).show(ui, |ui| {

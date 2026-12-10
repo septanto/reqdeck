@@ -23,7 +23,11 @@ pub(super) enum ActiveModal {
     FileDialog(FileDialog),
     Import(Box<ImportDialog>),
     TrustScripts(Box<PendingTrustRequest>),
-    OpenPath(String),
+    OpenPath {
+        path: String,
+        needs_focus: bool,
+        error: Option<String>,
+    },
     CloseFailed,
 }
 
@@ -324,7 +328,11 @@ impl PostermanApp {
                     }
                 }
             }
-            ActiveModal::OpenPath(mut path) => {
+            ActiveModal::OpenPath {
+                mut path,
+                mut needs_focus,
+                mut error,
+            } => {
                 let mut open = false;
                 let mut cancel = ctx
                     .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -332,7 +340,7 @@ impl PostermanApp {
                     ctx,
                     "open_workspace_path",
                     480.0,
-                    200.0,
+                    220.0,
                     "Open workspace path",
                     false,
                     |ui, p| {
@@ -347,12 +355,19 @@ impl PostermanApp {
                                 .id_salt("open_workspace_path_input")
                                 .desired_width(f32::INFINITY),
                         );
-                        if !response.has_focus() && ctx.memory(|memory| memory.focused().is_none())
-                        {
+                        if needs_focus {
                             response.request_focus();
+                            needs_focus = false;
+                        }
+                        if response.changed() {
+                            error = None;
                         }
                         open = response.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if let Some(err) = &error {
+                            ui.add_space(4.0);
+                            ui.colored_label(p.danger, err);
+                        }
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             open |= ui.add(theme::primary(p, "Open")).clicked();
@@ -370,12 +385,22 @@ impl PostermanApp {
                     } else {
                         self.open_workspace(&target)
                     };
-                    if result.is_err() {
-                        self.modal = Some(ActiveModal::OpenPath(path));
+                    match result {
+                        Ok(()) => self.report(Ok(()), "Workspace opened"),
+                        Err(err) => {
+                            self.modal = Some(ActiveModal::OpenPath {
+                                path,
+                                needs_focus: true,
+                                error: Some(format!("{err:#}")),
+                            });
+                        }
                     }
-                    self.report(result, "Workspace opened");
                 } else if !cancel {
-                    self.modal = Some(ActiveModal::OpenPath(path));
+                    self.modal = Some(ActiveModal::OpenPath {
+                        path,
+                        needs_focus,
+                        error,
+                    });
                 }
             }
             ActiveModal::CloseFailed => {

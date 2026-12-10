@@ -48,6 +48,7 @@ pub struct PostermanApp {
     sidebar_open: bool,
     scripts_enabled: bool,
     error: Option<String>,
+    error_from_flush: bool,
     status: String,
     folder_picker: Option<mpsc::Receiver<Option<PathBuf>>>,
     modal: Option<ActiveModal>,
@@ -95,6 +96,7 @@ impl PostermanApp {
             sidebar_open: prefs.sidebar_open,
             scripts_enabled: true,
             error: None,
+            error_from_flush: false,
             status: "Open a workspace to get started".into(),
             folder_picker: None,
             modal: None,
@@ -157,7 +159,7 @@ impl PostermanApp {
 
     #[cfg(test)]
     pub(crate) fn has_open_path_modal(&self) -> bool {
-        matches!(self.modal, Some(ActiveModal::OpenPath(_)))
+        matches!(self.modal, Some(ActiveModal::OpenPath { .. }))
     }
 
     /// Returns the paired `.http` path when the open buffer is a `.http.js` sidecar whose
@@ -202,10 +204,16 @@ impl PostermanApp {
     fn report<T>(&mut self, result: Result<T>, success: &str) {
         match result {
             Ok(_) => {
-                self.error = None;
+                if !self.error_from_flush {
+                    self.error = None;
+                }
+                self.error_from_flush = false;
                 self.status = success.into();
             }
-            Err(error) => self.error = Some(format!("{error:#}")),
+            Err(error) => {
+                self.error_from_flush = false;
+                self.error = Some(format!("{error:#}"));
+            }
         }
     }
 
@@ -214,6 +222,7 @@ impl PostermanApp {
             && self.error.is_none()
         {
             self.error = Some(format!("Could not save state: {error:#}"));
+            self.error_from_flush = true;
         }
     }
 
@@ -512,6 +521,7 @@ impl PostermanApp {
     }
 
     fn explorer_action(&mut self, action: explorer_ui::Action) {
+        self.reconcile_active_buffer();
         let deleting = matches!(
             &action,
             explorer_ui::Action::Delete(_) | explorer_ui::Action::DeleteDir(_)
@@ -965,7 +975,12 @@ impl PostermanApp {
         self.show_sidebar(ui, &ctx, modal_open, buffer_dirty, &p);
         self.sync_response_panel();
         self.show_response_panel(ui, modal_open, &p);
+        let cursor_before = self.workspace.cursor_index();
         let card_send_index = self.show_editor_panel(ui, &ctx, modal_open, &p);
+        if self.workspace.cursor_index() != cursor_before {
+            self.sync_response_panel();
+            ctx.request_repaint();
+        }
 
         // Consume Ctrl+Enter before TextEdit, but send after rendering so the cursor
         // and buffer are current. A toolbar click uses the editor's remembered cursor

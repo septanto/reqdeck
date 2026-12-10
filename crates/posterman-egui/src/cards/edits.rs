@@ -1,5 +1,11 @@
-use super::{BlockId, FileCardState, RenameState};
+use super::{BlockId, BlocksInserted, FileCardState, RenameState};
 use posterman_core::parser::{self, Document};
+
+pub(super) struct ApplyEditsOutcome {
+    pub buffer_mutated: bool,
+    pub blocks_inserted: Option<BlocksInserted>,
+    pub renamed_block: Option<usize>,
+}
 
 pub(super) enum PendingEdit {
     Preamble {
@@ -67,7 +73,7 @@ pub(super) fn apply_pending_edits(
     mut committed_rename: Option<(BlockId, String)>,
     renaming: &mut Option<RenameState>,
     pending_focus_block: &mut Option<BlockId>,
-) -> (bool, Option<(usize, usize)>, Option<usize>) {
+) -> ApplyEditsOutcome {
     let mut blocks_inserted = None;
     let mut renamed_block = None;
     let mut buffer_mutated = false;
@@ -81,8 +87,21 @@ pub(super) fn apply_pending_edits(
         match edit {
             PendingEdit::Preamble { new_preamble } => {
                 if let Some(preamble) = &active_doc.preamble {
+                    let old_count = active_doc.blocks.len();
                     parser::replace_preamble(text, preamble, &new_preamble);
-                    mutated = true;
+                    let parsed = parser::parse_document(text);
+                    if parsed.blocks.len() > old_count {
+                        let delta = parsed.blocks.len() - old_count;
+                        file_state.on_blocks_prepended(delta);
+                        blocks_inserted = Some(BlocksInserted {
+                            after_index: None,
+                            delta,
+                        });
+                        *renaming = None;
+                    }
+                    current_doc = Some(parsed);
+                    buffer_mutated = true;
+                    continue;
                 }
             }
             PendingEdit::BlockRaw { block_id, new_body } => {
@@ -95,7 +114,10 @@ pub(super) fn apply_pending_edits(
                     if parsed.blocks.len() > old_count {
                         let delta = parsed.blocks.len() - old_count;
                         file_state.on_blocks_inserted(index, delta);
-                        blocks_inserted = Some((index, delta));
+                        blocks_inserted = Some(BlocksInserted {
+                            after_index: Some(index),
+                            delta,
+                        });
                         *renaming = None;
                     }
                     current_doc = Some(parsed);
@@ -170,7 +192,10 @@ pub(super) fn apply_pending_edits(
                         if parsed.blocks.len() > old_count {
                             let delta = parsed.blocks.len() - old_count;
                             file_state.on_blocks_inserted(index, delta);
-                            blocks_inserted = Some((index, delta));
+                            blocks_inserted = Some(BlocksInserted {
+                                after_index: Some(index),
+                                delta,
+                            });
                             *renaming = None;
                         }
                         current_doc = Some(parsed);
@@ -225,5 +250,9 @@ pub(super) fn apply_pending_edits(
         }
     }
 
-    (buffer_mutated, blocks_inserted, renamed_block)
+    ApplyEditsOutcome {
+        buffer_mutated,
+        blocks_inserted,
+        renamed_block,
+    }
 }

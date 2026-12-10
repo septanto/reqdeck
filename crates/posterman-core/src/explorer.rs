@@ -98,6 +98,8 @@ fn entry_matches(entry: &Entry, needle: &str) -> bool {
 }
 
 pub fn scan(root: &Path) -> Result<Vec<Entry>> {
+    // Verify the workspace root itself is readable before walking subdirectories.
+    std::fs::read_dir(root).context("Could not read the workspace folder")?;
     let mut raw_entries = Vec::new();
     let mut known_dirs = HashSet::new();
     let walker = WalkBuilder::new(root)
@@ -112,7 +114,19 @@ pub fn scan(root: &Path) -> Result<Vec<Entry>> {
         })
         .build();
     for result in walker {
-        let entry = result.context("Could not read the workspace tree")?;
+        let entry = match result {
+            Ok(entry) => entry,
+            Err(err)
+                if err
+                    .io_error()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+            {
+                // Skip unreadable subdirectories (e.g. root-owned Docker volumes)
+                // instead of aborting the entire workspace scan.
+                continue;
+            }
+            Err(err) => return Err(err).context("Could not read the workspace tree"),
+        };
         if entry.depth() == 0 {
             continue;
         }

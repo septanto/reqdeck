@@ -32,29 +32,40 @@ impl PostermanApp {
         send_requested: &mut bool,
         p: &Palette,
     ) {
-        let cached_entries: Vec<(PathBuf, String, u16)> = self
-            .workspace
-            .cached_responses()
-            .iter()
-            .map(|(path, id, response)| (path.to_path_buf(), id.to_owned(), response.status))
-            .collect();
-        let open_file_vars = self
-            .workspace
-            .buffer()
-            .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
-            .map(|buffer| env::file_variable_names_lossy(buffer.text()))
-            .unwrap_or_default();
-        let script_vars: Vec<ScriptVarRow> = self
-            .workspace
-            .script_vars()
-            .iter()
-            .map(|(name, value)| ScriptVarRow {
-                name: name.to_owned(),
-                value: value.to_owned(),
-                is_secret: env::is_secret_name(name),
-                shadowed_by_file_var: open_file_vars.contains(name),
-            })
-            .collect();
+        let session_count =
+            self.workspace.cached_responses().len() + self.workspace.script_vars().len();
+        let session_open =
+            session_count > 0 && egui::Popup::is_id_open(ctx, toolbar::session_popup_id());
+        let cached_entries: Vec<(PathBuf, String, u16)> = if session_open {
+            self.workspace
+                .cached_responses()
+                .iter()
+                .map(|(path, id, response)| (path.to_path_buf(), id.to_owned(), response.status))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let script_vars: Vec<ScriptVarRow> =
+            if session_open && !self.workspace.script_vars().is_empty() {
+                let open_file_vars = self
+                    .workspace
+                    .buffer()
+                    .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
+                    .map(|buffer| env::file_variable_names_lossy(buffer.text()))
+                    .unwrap_or_default();
+                self.workspace
+                    .script_vars()
+                    .iter()
+                    .map(|(name, value)| ScriptVarRow {
+                        name: name.to_owned(),
+                        value: value.to_owned(),
+                        is_secret: env::is_secret_name(name),
+                        shadowed_by_file_var: open_file_vars.contains(name),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let workspace_trusted = self
             .workspace
             .root()
@@ -100,6 +111,7 @@ impl PostermanApp {
                     folder_picker_busy: self.folder_picker.is_some(),
                     can_send,
                     send_tooltip: &send_tooltip,
+                    session_count,
                     cached_entries: &cached_entries,
                     script_vars: &script_vars,
                     scripts_enabled: self.scripts_enabled,
@@ -119,11 +131,16 @@ impl PostermanApp {
                         .root()
                         .map(|path| path.display().to_string())
                         .unwrap_or_default();
-                    self.modal = Some(ActiveModal::OpenPath(initial));
+                    self.modal = Some(ActiveModal::OpenPath {
+                        path: initial,
+                        needs_focus: true,
+                        error: None,
+                    });
                 }
                 ToolbarAction::Save => self.save(),
                 ToolbarAction::ToggleFinder => self.toggle_finder(),
                 ToolbarAction::Import => {
+                    self.reconcile_active_buffer();
                     self.modal = Some(ActiveModal::Import(Box::new(ImportDialog::new())));
                 }
                 ToolbarAction::ToggleSidebar => {
@@ -159,6 +176,7 @@ impl PostermanApp {
                     ctx.request_repaint();
                 }
                 ToolbarAction::SelectEnvironment(selected_environment) => {
+                    self.reconcile_active_buffer();
                     let had_session = !self.workspace.cached_responses().is_empty()
                         || !self.workspace.script_vars().is_empty();
                     let session_gen_before = self.workspace.session_generation();
@@ -482,9 +500,17 @@ impl PostermanApp {
                                 pinned_blocks: &pinned_blocks,
                             },
                         );
-                        if let Some((after_index, delta)) = card_output.blocks_inserted {
-                            self.state
-                                .on_blocks_inserted(buffer.path(), after_index, delta);
+                        if let Some(inserted) = card_output.blocks_inserted {
+                            match inserted.after_index {
+                                Some(idx) => self.state.on_blocks_inserted(
+                                    buffer.path(),
+                                    idx,
+                                    inserted.delta,
+                                ),
+                                None => self
+                                    .state
+                                    .on_blocks_prepended(buffer.path(), inserted.delta),
+                            }
                         }
                         if let Some(index) = card_output.renamed_block {
                             let updated_doc = parser::parse_document(buffer.text());

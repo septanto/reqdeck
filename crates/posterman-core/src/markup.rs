@@ -171,6 +171,24 @@ fn is_html_void(name: &str) -> bool {
     )
 }
 
+fn is_self_closing_tag(body: &str, name_len: usize) -> bool {
+    let trimmed = body.trim_end();
+    let Some(before_slash) = trimmed.strip_suffix('/') else {
+        return false;
+    };
+    if before_slash.len() == name_len
+        || before_slash.ends_with(|ch: char| ch.is_whitespace() || ch == '"' || ch == '\'')
+    {
+        return true;
+    }
+    // Unquoted attribute values like `href=https://example.com/` end with `/` and are NOT self-closing.
+    let last_token = before_slash
+        .rsplit(|ch: char| ch.is_whitespace())
+        .next()
+        .unwrap_or("");
+    !last_token.contains('=')
+}
+
 fn is_html_raw_text(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
@@ -364,7 +382,7 @@ pub(crate) fn next_markup_token(source: &str, start: usize) -> MarkupToken {
 /// Start offset of the matching `</name…>` end tag for an HTML raw-text element,
 /// requiring a tag-name boundary (`>`, `/`, or ASCII whitespace) without allocating
 /// a lowercased copy of the remaining document.
-fn find_raw_text_close(source: &str, name: &str, from: usize) -> Option<usize> {
+pub(crate) fn find_raw_text_close(source: &str, name: &str, from: usize) -> Option<usize> {
     let bytes = source.as_bytes();
     let name_bytes = name.as_bytes();
     let mut i = from;
@@ -468,7 +486,7 @@ impl<'a> Parser<'a> {
                         .find(|ch: char| ch.is_whitespace() || ch == '/')
                         .unwrap_or(body.len());
                     let name = &body[..name_len];
-                    let self_closing = body.trim_end().ends_with('/');
+                    let self_closing = is_self_closing_tag(body, name_len);
                     let leaf =
                         self_closing || (self.flavor == MarkupFlavor::Html && is_html_void(name));
                     if !leaf && self.open.len() >= MAX_MARKUP_DEPTH {
@@ -488,7 +506,10 @@ impl<'a> Parser<'a> {
                         }
                     }
                     let preserve_whitespace = self.flavor == MarkupFlavor::Html
-                        && matches!(name.to_ascii_lowercase().as_str(), "pre" | "textarea");
+                        && matches!(
+                            name.to_ascii_lowercase().as_str(),
+                            "pre" | "textarea" | "script" | "style"
+                        );
                     let id = self.push(NodeKind::Element(Element {
                         name: name.to_owned(),
                         open_tag: raw.to_owned(),

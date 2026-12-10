@@ -32,6 +32,24 @@ impl SseEvent {
             && !self.comments.is_empty()
     }
 
+    /// Whether any field of this event contains `query` (ASCII case-insensitive).
+    pub fn matches_query(&self, query: &str) -> bool {
+        use crate::json_tree::contains_ascii_case_insensitive;
+        contains_ascii_case_insensitive(self.data.as_str(), query)
+            || self
+                .event
+                .as_deref()
+                .is_some_and(|name| contains_ascii_case_insensitive(name, query))
+            || self
+                .id
+                .as_deref()
+                .is_some_and(|id| contains_ascii_case_insensitive(id, query))
+            || self
+                .comments
+                .iter()
+                .any(|comment| contains_ascii_case_insensitive(comment, query))
+    }
+
     /// Event name for display, applying the `message` default.
     pub fn display_name(&self) -> &str {
         self.event.as_deref().unwrap_or("message")
@@ -55,6 +73,7 @@ pub struct SseStream {
 struct Pending {
     event: Option<String>,
     data: String,
+    has_data: bool,
     id: Option<String>,
     retry: Option<u64>,
     comments: Vec<String>,
@@ -63,13 +82,14 @@ struct Pending {
 impl Pending {
     fn is_empty(&self) -> bool {
         self.event.is_none()
-            && self.data.is_empty()
+            && !self.has_data
             && self.id.is_none()
             && self.retry.is_none()
             && self.comments.is_empty()
     }
 
     fn take(&mut self) -> SseEvent {
+        self.has_data = false;
         SseEvent {
             event: self.event.take(),
             data: std::mem::take(&mut self.data),
@@ -109,9 +129,10 @@ pub fn parse_sse(text: &str) -> Option<SseStream> {
         match field {
             "event" => pending.event = Some(value.to_owned()),
             "data" => {
-                if !pending.data.is_empty() {
+                if pending.has_data {
                     pending.data.push('\n');
                 }
+                pending.has_data = true;
                 pending.data.push_str(value);
             }
             "id" if !value.contains('\0') => pending.id = Some(value.to_owned()),

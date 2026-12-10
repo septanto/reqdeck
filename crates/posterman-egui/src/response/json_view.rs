@@ -57,19 +57,25 @@ impl ResponseView {
     pub(super) fn show_json_body_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
         self.ensure_visible_rows();
 
-        let mut action: Option<JsonRowAction> = None;
-        let mut clear_filter_clicked = false;
-        let mut any_row_pressed = false;
-        let mut json_selection = std::mem::take(&mut self.json_selection);
         let cached_as = self.state.cached_as.clone();
+        let word_wrap = self.word_wrap;
         let colors = highlight::json_colors(p.dark);
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
         let empty_scroll_id = self.scoped_id("response_content_empty_filter");
         let wrapped_scroll_id = self.scoped_id("response_content_wrapped");
         let content_scroll_id = self.scoped_id("response_content");
 
+        let super::BodyViewState::Json(json) = &mut self.body_view else {
+            return;
+        };
+
+        let mut action: Option<JsonRowAction> = None;
+        let mut clear_filter_clicked = false;
+        let mut any_row_pressed = false;
+        let mut json_selection = std::mem::take(&mut json.selection);
+
         theme::response_card_frame(p).show(ui, |ui| {
-            if self.visible_rows.is_empty() {
+            if json.visible_rows.is_empty() {
                 egui::ScrollArea::vertical()
                     .id_salt(empty_scroll_id)
                     .auto_shrink([false, false])
@@ -90,9 +96,7 @@ impl ResponseView {
                 return;
             }
 
-            let Some(tree) = &self.json_tree else {
-                return;
-            };
+            let tree = &json.tree;
 
             let char_w = ui.ctx().fonts_mut(|f| {
                 f.layout_no_wrap("0".to_owned(), mono_font.clone(), p.text)
@@ -101,12 +105,12 @@ impl ResponseView {
                     .max(7.0)
             });
             let gutter = GutterMetrics::new(tree.total_lines(), &mono_font, char_w);
-            let content_min_w = gutter.gutter_w + (self.max_row_chars as f32) * char_w + 24.0;
-            let total_rows = self.visible_rows.len();
-            let visible_rows = &self.visible_rows;
-            let wrapped_heights = &mut self.wrapped_heights;
+            let content_min_w = gutter.gutter_w + (json.max_row_chars as f32) * char_w + 24.0;
+            let total_rows = json.visible_rows.len();
+            let visible_rows = &json.visible_rows;
+            let wrapped_heights = &mut json.wrapped_heights;
 
-            if self.word_wrap {
+            if word_wrap {
                 let font_bits = mono_font.size.to_bits();
                 egui::ScrollArea::vertical()
                     .id_salt(wrapped_scroll_id)
@@ -230,66 +234,64 @@ impl ResponseView {
 
         let copy_shortcut = !ui.ctx().egui_wants_keyboard_input()
             && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+        let mut copy_text: Option<String> = None;
         if (copy_shortcut || matches!(action, Some(JsonRowAction::CopySelection)))
             && let Some((start, end)) = json_selection.range()
-            && let Some(tree) = &self.json_tree
         {
-            let text = extract_selected_text(tree, &self.visible_rows, start, end);
+            let text = extract_selected_text(&json.tree, &json.visible_rows, start, end);
             if !text.is_empty() {
-                self.copy_to_clipboard(ui.ctx(), text, now);
+                copy_text = Some(text);
             }
         }
-        self.json_selection = json_selection;
+        json.selection = json_selection;
+
+        if let Some(action) = action {
+            match action {
+                JsonRowAction::Toggle(id) => {
+                    if !json.collapsed.remove(&id) {
+                        json.collapsed.insert(id);
+                    }
+                    json.rows_dirty = true;
+                }
+                JsonRowAction::CollapseChildren(id) => {
+                    json.collapsed.remove(&id);
+                    for desc in json.tree.foldable_descendants(id) {
+                        json.collapsed.insert(desc);
+                    }
+                    json.rows_dirty = true;
+                }
+                JsonRowAction::ExpandSubtree(id) => {
+                    json.collapsed.remove(&id);
+                    for desc in json.tree.foldable_descendants(id) {
+                        json.collapsed.remove(&desc);
+                    }
+                    json.rows_dirty = true;
+                }
+                JsonRowAction::CollapseAll => {
+                    for id in json.tree.collapse_all_targets() {
+                        json.collapsed.insert(id);
+                    }
+                    json.rows_dirty = true;
+                }
+                JsonRowAction::ExpandAll => {
+                    json.collapsed.clear();
+                    json.rows_dirty = true;
+                }
+                JsonRowAction::CopyText(text) => {
+                    copy_text = Some(text);
+                }
+                JsonRowAction::CopySelection => {}
+            }
+        }
+
+        if let Some(text) = copy_text {
+            self.copy_to_clipboard(ui.ctx(), text, now);
+        }
 
         if clear_filter_clicked {
             self.body_filter_query.clear();
             self.focus_filter = true;
             self.mark_body_filter_dirty();
-        }
-
-        if let Some(action) = action {
-            match action {
-                JsonRowAction::Toggle(id) => {
-                    if !self.collapsed.remove(&id) {
-                        self.collapsed.insert(id);
-                    }
-                    self.rows_dirty = true;
-                }
-                JsonRowAction::CollapseChildren(id) => {
-                    if let Some(tree) = &self.json_tree {
-                        self.collapsed.remove(&id);
-                        for desc in tree.foldable_descendants(id) {
-                            self.collapsed.insert(desc);
-                        }
-                        self.rows_dirty = true;
-                    }
-                }
-                JsonRowAction::ExpandSubtree(id) => {
-                    if let Some(tree) = &self.json_tree {
-                        self.collapsed.remove(&id);
-                        for desc in tree.foldable_descendants(id) {
-                            self.collapsed.remove(&desc);
-                        }
-                        self.rows_dirty = true;
-                    }
-                }
-                JsonRowAction::CollapseAll => {
-                    if let Some(tree) = &self.json_tree {
-                        for id in tree.collapse_all_targets() {
-                            self.collapsed.insert(id);
-                        }
-                        self.rows_dirty = true;
-                    }
-                }
-                JsonRowAction::ExpandAll => {
-                    self.collapsed.clear();
-                    self.rows_dirty = true;
-                }
-                JsonRowAction::CopyText(text) => {
-                    self.copy_to_clipboard(ui.ctx(), text, now);
-                }
-                JsonRowAction::CopySelection => {}
-            }
         }
     }
 }
@@ -581,10 +583,16 @@ fn show_json_row(
             PreLaidRow::Collapsed {
                 prefix_galley,
                 close_galley,
+                stacked,
                 ..
             } => {
                 let prefix_len = prefix_galley.text().chars().count();
-                if pos.x < close_pos.x && pos.y <= prefix_pos.y + prefix_galley.size().y + 2.0 {
+                let on_prefix = if *stacked {
+                    pos.y <= prefix_pos.y + prefix_galley.size().y + 2.0
+                } else {
+                    pos.x < close_pos.x
+                };
+                if on_prefix {
                     usize::from(prefix_galley.cursor_from_pos(pos - prefix_pos).index)
                 } else {
                     prefix_len
@@ -816,7 +824,13 @@ fn show_json_row(
     });
 
     let mut action = None;
-    if is_container_open && response.clicked() {
+    if is_container_open
+        && response.clicked()
+        && !response.double_clicked()
+        && !response.triple_clicked()
+        && !shift_down
+        && !selection.has_selection()
+    {
         action = Some(JsonRowAction::Toggle(row.node_id));
     }
 

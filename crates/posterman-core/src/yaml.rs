@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 /// Upper bound on YAML bodies prepared for inspection; larger bodies stay raw.
 pub const MAX_YAML_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_YAML_PRETTY_BYTES: usize = 32 * 1024 * 1024;
 
 fn key_to_string(value: &YamlValue) -> String {
     match value {
@@ -31,7 +32,8 @@ fn number_to_json(number: &serde_yaml_ng::Number) -> JsonValue {
     } else if let Some(value) = number.as_u64() {
         JsonValue::from(value)
     } else if let Some(value) = number.as_f64() {
-        serde_json::Number::from_f64(value).map_or(JsonValue::Null, JsonValue::Number)
+        serde_json::Number::from_f64(value)
+            .map_or_else(|| JsonValue::String(number.to_string()), JsonValue::Number)
     } else {
         JsonValue::String(number.to_string())
     }
@@ -107,9 +109,18 @@ pub fn prepare_yaml(body: &[u8]) -> (Option<String>, Option<Arc<JsonTree>>) {
             };
             text.push_str("---\n");
             text.push_str(&rendered);
+            if text.len() > MAX_YAML_PRETTY_BYTES {
+                return (None, None);
+            }
         }
         Some(text)
     };
+    if pretty
+        .as_ref()
+        .is_some_and(|text| text.len() > MAX_YAML_PRETTY_BYTES)
+    {
+        return (None, None);
+    }
 
     let json = if documents.len() == 1 {
         yaml_to_json(documents.into_iter().next().unwrap_or(YamlValue::Null))

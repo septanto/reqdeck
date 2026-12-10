@@ -26,56 +26,63 @@ impl Default for HttpBlockFormat<'_> {
     }
 }
 
+fn sanitize_single_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ").trim().to_owned()
+}
+
 impl Request {
     /// Serialize this request as a canonical `.http` block.
     pub fn format_http_block(&self, fmt: &HttpBlockFormat<'_>) -> String {
         let eol = if fmt.eol.is_empty() { "\n" } else { fmt.eol };
         let mut out = String::new();
         if let Some(title) = fmt.title {
-            let trimmed = title.trim();
-            if trimmed.is_empty() {
+            let clean = sanitize_single_line(title);
+            let clean = clean.strip_prefix("###").map_or(clean.as_str(), str::trim);
+            if clean.is_empty() {
                 out.push_str("###");
             } else {
                 out.push_str("### ");
-                out.push_str(trimmed);
+                out.push_str(clean);
             }
             out.push_str(eol);
         }
         for comment in fmt.comments {
             out.push_str("# ");
-            out.push_str(comment);
+            out.push_str(&sanitize_single_line(comment));
             out.push_str(eol);
         }
         if let Some(id) = fmt.request_id {
             out.push_str("# @name ");
-            out.push_str(id);
+            out.push_str(&sanitize_single_line(id));
             out.push_str(eol);
         }
-        out.push_str(&self.method);
+        out.push_str(&sanitize_single_line(&self.method));
         out.push(' ');
-        out.push_str(&self.url);
+        out.push_str(&sanitize_single_line(&self.url));
         if let Some(version) = &self.version {
             out.push(' ');
-            out.push_str(version);
+            out.push_str(&sanitize_single_line(version));
         }
         out.push_str(eol);
         for line in fmt.query_lines {
             out.push_str("  ");
-            out.push_str(line);
+            out.push_str(&sanitize_single_line(line));
             out.push_str(eol);
         }
         for line in fmt.commented_query_lines {
             out.push_str("  # ");
-            out.push_str(line);
+            out.push_str(&sanitize_single_line(line));
             out.push_str(eol);
         }
         for (name, value) in &self.headers {
-            out.push_str(name);
-            if value.is_empty() {
+            let clean_name = sanitize_single_line(name);
+            let clean_val = sanitize_single_line(value);
+            out.push_str(&clean_name);
+            if clean_val.is_empty() {
                 out.push(':');
             } else {
                 out.push_str(": ");
-                out.push_str(value);
+                out.push_str(&clean_val);
             }
             out.push_str(eol);
         }

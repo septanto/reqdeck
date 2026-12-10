@@ -7,6 +7,7 @@ pub fn js_spans(text: &str) -> Vec<Span> {
     let bytes = content.as_bytes();
     let len = bytes.len();
     let mut i = 0;
+    let mut expect_expr = true;
 
     while i < len {
         let b = bytes[i];
@@ -35,6 +36,21 @@ pub fn js_spans(text: &str) -> Vec<Span> {
             push_span(&mut spans, offset + start, offset + i, TokenKind::Comment);
             continue;
         }
+        // Regex literal `/pattern/flags` when in expression position
+        if b == b'/'
+            && expect_expr
+            && let Some(regex_end) = scan_js_regex(content, i)
+        {
+            push_span(
+                &mut spans,
+                offset + i,
+                offset + regex_end,
+                TokenKind::String,
+            );
+            i = regex_end;
+            expect_expr = false;
+            continue;
+        }
         // Strings (`"..."`, `'...'`, `` `...` ``)
         if matches!(b, b'"' | b'\'' | b'`') {
             let quote = b;
@@ -55,6 +71,7 @@ pub fn js_spans(text: &str) -> Vec<Span> {
                 }
             }
             push_span(&mut spans, offset + start, offset + i, TokenKind::String);
+            expect_expr = false;
             continue;
         }
         // Numbers
@@ -65,6 +82,7 @@ pub fn js_spans(text: &str) -> Vec<Span> {
                 i += 1;
             }
             push_span(&mut spans, offset + start, offset + i, TokenKind::Number);
+            expect_expr = false;
             continue;
         }
         // Identifiers & keywords
@@ -83,6 +101,21 @@ pub fn js_spans(text: &str) -> Vec<Span> {
                 TokenKind::Plain
             };
             push_span(&mut spans, offset + start, offset + i, kind);
+            expect_expr = matches!(
+                word,
+                "return"
+                    | "throw"
+                    | "case"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "new"
+                    | "await"
+                    | "yield"
+                    | "else"
+            );
             continue;
         }
         // Any other UTF-8 character
@@ -93,9 +126,73 @@ pub fn js_spans(text: &str) -> Vec<Span> {
             offset + i + ch_len,
             TokenKind::Plain,
         );
+        if !b.is_ascii_whitespace() {
+            expect_expr = matches!(
+                b,
+                b'(' | b'['
+                    | b'{'
+                    | b','
+                    | b';'
+                    | b':'
+                    | b'='
+                    | b'!'
+                    | b'?'
+                    | b'&'
+                    | b'|'
+                    | b'^'
+                    | b'~'
+                    | b'+'
+                    | b'-'
+                    | b'*'
+                    | b'%'
+                    | b'<'
+                    | b'>'
+            );
+        }
         i += ch_len;
     }
     spans
+}
+
+/// Scan a JavaScript regex literal `/pattern/flags` starting at `start` (where `bytes[start] == b'/'`).
+/// Returns `Some(end)` if a closing `/` is found on the same line, else `None`.
+fn scan_js_regex(content: &str, start: usize) -> Option<usize> {
+    let bytes = content.as_bytes();
+    let len = bytes.len();
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < len {
+        let c = bytes[i];
+        if c == b'\n' || c == b'\r' {
+            return None;
+        }
+        if c == b'\\' && i + 1 < len {
+            i += 1;
+            let ch_len = content[i..].chars().next().map_or(1, char::len_utf8);
+            i += ch_len;
+            continue;
+        }
+        if c == b'[' {
+            in_class = true;
+            i += 1;
+            continue;
+        }
+        if c == b']' {
+            in_class = false;
+            i += 1;
+            continue;
+        }
+        if c == b'/' && !in_class {
+            i += 1;
+            while i < len && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            return Some(i);
+        }
+        let ch_len = content[i..].chars().next().map_or(1, char::len_utf8);
+        i += ch_len;
+    }
+    None
 }
 
 fn is_js_ident_continue(b: u8) -> bool {

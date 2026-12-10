@@ -64,6 +64,9 @@ pub(super) fn render_http_file(
     let mut blocks: Vec<String> = Vec::with_capacity(entries.len());
 
     let mut declare_var = |name: String, value: String| {
+        if matches!(name.as_str(), "baseUrl" | "token" | "basicAuth" | "apiKey") {
+            return;
+        }
         if seen_vars.insert(name.clone()) {
             file_vars.push((name, value));
         }
@@ -90,6 +93,11 @@ pub(super) fn render_http_file(
         out.push('\n');
         for (name, value) in &file_vars {
             let safe_value = collapse_whitespace(value);
+            if safe_value.contains("{{") {
+                resolver.warn(format!(
+                    "Variable '@{name}' in tag '{tag_display}' contains '{{{{' which Posterman treats as a variable placeholder"
+                ));
+            }
             out.push_str(&format!("@{name} = {safe_value}\n"));
         }
     }
@@ -222,7 +230,8 @@ where
     }
 
     // Build URL with {{baseUrl}} and {{pathParam}} substitutions.
-    let rendered_path = replace_path_templates(&entry.path, &path_param_examples, declare_var);
+    let clean_path = collapse_whitespace(&entry.path).replace(' ', "%20");
+    let rendered_path = replace_path_templates(&clean_path, &path_param_examples, declare_var);
     let url = format!("{{{{baseUrl}}}}{rendered_path}");
 
     // Required query parameters (active continuation lines).
@@ -231,11 +240,14 @@ where
         .enumerate()
         .map(|(idx, (name, value))| {
             let prefix = if idx == 0 { '?' } else { '&' };
-            format!(
-                "{prefix}{}={}",
-                collapse_whitespace(name),
-                collapse_whitespace(value)
-            )
+            let encoded_name = query_urlencode(&collapse_whitespace(name));
+            let clean_val = collapse_whitespace(value);
+            let encoded_val = if clean_val.starts_with("{{") && clean_val.ends_with("}}") {
+                clean_val
+            } else {
+                query_urlencode(&clean_val)
+            };
+            format!("{prefix}{encoded_name}={encoded_val}")
         })
         .collect();
 
@@ -249,11 +261,14 @@ where
             } else {
                 '&'
             };
-            format!(
-                "{prefix}{}={}",
-                collapse_whitespace(name),
-                collapse_whitespace(value)
-            )
+            let encoded_name = query_urlencode(&collapse_whitespace(name));
+            let clean_val = collapse_whitespace(value);
+            let encoded_val = if clean_val.starts_with("{{") && clean_val.ends_with("}}") {
+                clean_val
+            } else {
+                query_urlencode(&clean_val)
+            };
+            format!("{prefix}{encoded_name}={encoded_val}")
         })
         .collect();
 
@@ -531,12 +546,29 @@ fn extract_request_body(
 
     if chosen_mt.eq_ignore_ascii_case("text/plain") {
         let value = synthesize_media_value(resolver, media_type_obj, context);
-        let text = match value {
+        let raw_text = match value {
             Some(Value::String(s)) => s,
             Some(other) => other.to_string(),
             None => "text".into(),
         };
-        return (Some(chosen_mt), Some(text));
+        let mut had_separator = false;
+        let sanitized: Vec<String> = raw_text
+            .split('\n')
+            .map(|line| {
+                if line.trim_start().starts_with("###") {
+                    had_separator = true;
+                    line.replacen("###", "## #", 1)
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect();
+        if had_separator {
+            resolver.warn(format!(
+                "Example text/plain body in {context} contained a '###' line that was escaped to avoid splitting the .http block"
+            ));
+        }
+        return (Some(chosen_mt), Some(sanitized.join("\n")));
     }
 
     if chosen_mt.eq_ignore_ascii_case("multipart/form-data") {
@@ -590,6 +622,17 @@ const FORM_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPH
     .remove(b'.')
     .remove(b'~')
     .remove(b' ');
+
+/// Bytes left unencoded in URL query parameter names and values.
+const QUERY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+fn query_urlencode(input: &str) -> String {
+    percent_encoding::utf8_percent_encode(input, QUERY_ENCODE_SET).to_string()
+}
 
 fn form_urlencode(input: &str) -> String {
     percent_encoding::utf8_percent_encode(input, FORM_ENCODE_SET)

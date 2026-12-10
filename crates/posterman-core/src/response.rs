@@ -115,6 +115,36 @@ pub fn prepare_body(
     }
 }
 
+/// Index line byte ranges (excluding trailing `\r`/`\n`) and maximum line length in chars.
+pub fn index_lines(text: &str) -> (Vec<std::ops::Range<usize>>, usize) {
+    if text.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let mut lines = Vec::new();
+    let mut max_chars = 0usize;
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if byte == b'\n' {
+            let end = if idx > start && bytes[idx - 1] == b'\r' {
+                idx - 1
+            } else {
+                idx
+            };
+            max_chars = max_chars.max(text[start..end].chars().count());
+            lines.push(start..end);
+            start = idx + 1;
+        }
+    }
+    if start < bytes.len() {
+        max_chars = max_chars.max(text[start..].chars().count());
+        lines.push(start..bytes.len());
+    } else if bytes.last() == Some(&b'\n') {
+        lines.push(start..start);
+    }
+    (lines, max_chars)
+}
+
 /// Format of a response body: the declared `Content-Type` when recognized,
 /// otherwise the JSON parse result, otherwise body sniffing.
 pub fn resolve_format(
@@ -125,7 +155,12 @@ pub fn resolve_format(
     match header_format(headers) {
         Some(format) => format,
         None if parsed_json => ResponseFormat::Json,
-        None => sniff_format(body),
+        None => match sniff_format(body) {
+            // `prepare_json` already failed (or was skipped), so don't mislabel
+            // plain-text logs like `[INFO] started` as JSON.
+            ResponseFormat::Json => ResponseFormat::Plain,
+            other => other,
+        },
     }
 }
 
