@@ -419,7 +419,7 @@ fn compact_toolbar_fits_at_720px_and_cached_popover_closes_on_outside_click() {
         .with_size([720.0, 460.0])
         .with_max_steps(60)
         .build_eframe(move |cc| {
-            crate::icons::install(&cc.egui_ctx);
+            crate::fonts::apply_default(&cc.egui_ctx);
             PostermanApp::new(Some(root))
         });
     h.run_steps(4);

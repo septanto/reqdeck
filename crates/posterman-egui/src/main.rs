@@ -6,6 +6,7 @@ mod editor;
 mod explorer;
 mod file_dialog;
 mod finder;
+mod fonts;
 mod highlight;
 mod icons;
 mod import_dialog;
@@ -28,8 +29,9 @@ fn main() -> eframe::Result {
         "Posterman",
         options,
         Box::new(move |cc| {
-            icons::install(&cc.egui_ctx);
-            Ok(Box::new(app::PostermanApp::new(workspace)))
+            let mut app = app::PostermanApp::new(workspace);
+            app.apply_fonts(&cc.egui_ctx);
+            Ok(Box::new(app))
         }),
     )
 }

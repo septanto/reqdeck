@@ -23,7 +23,9 @@ use posterman_core::{
     explorer, parser,
     response::{ResponseState, ResponseTab},
     script::{self, ScriptLocation, ScriptOutcome, discover},
-    state::{EditorModePreference, SplitPreference, StateStore, UiPreferences},
+    state::{
+        EditorModePreference, FontPreferences, SplitPreference, StateStore, UiPreferences,
+    },
     workspace::Workspace,
 };
 use request_session::{InFlightRequest, RequestSession};
@@ -58,6 +60,8 @@ pub struct PostermanApp {
     session: RequestSession,
     caches: EditorCaches,
     dark: bool,
+    fonts: FontPreferences,
+    fonts_applied: bool,
     styled: bool,
     split: SplitDirection,
 }
@@ -106,6 +110,8 @@ impl PostermanApp {
             session: RequestSession::default(),
             caches: EditorCaches::default(),
             dark: prefs.dark,
+            fonts: prefs.fonts,
+            fonts_applied: false,
             styled: false,
             split,
         };
@@ -226,6 +232,15 @@ impl PostermanApp {
         }
     }
 
+    pub fn apply_fonts(&mut self, ctx: &egui::Context) -> crate::fonts::FontApplyResult {
+        self.fonts_applied = true;
+        crate::fonts::apply_with_system_catalog(ctx, &self.fonts)
+    }
+
+    pub(super) fn apply_theme(&self, ctx: &egui::Context) {
+        theme::apply(ctx, self.dark, self.fonts.editor_font_size);
+    }
+
     fn persist_ui_preferences(&mut self) {
         let prefs = UiPreferences {
             dark: self.dark,
@@ -238,7 +253,7 @@ impl PostermanApp {
                 EditorViewMode::Cards => EditorModePreference::Cards,
                 EditorViewMode::Raw => EditorModePreference::Raw,
             },
-            fonts: self.state.ui_preferences().fonts.clone(),
+            fonts: self.fonts.clone(),
         };
         if self.state.set_ui_preferences(prefs) {
             self.flush_state();
@@ -955,9 +970,11 @@ impl PostermanApp {
 
     fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        if !self.fonts_applied {
+            self.apply_fonts(&ctx);
+        }
         if !self.styled {
-            crate::icons::install(&ctx);
-            theme::apply(&ctx, self.dark);
+            self.apply_theme(&ctx);
             self.styled = true;
         }
         let p = Palette::of(&ctx);

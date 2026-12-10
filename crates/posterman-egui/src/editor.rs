@@ -90,6 +90,7 @@ pub struct HighlightCache {
     /// (e.g. variable provenance tooltips) without re-lexing the buffer.
     spans: Vec<Span>,
     font: Option<FontId>,
+    font_revision: u64,
     pixels_per_point_bits: u32,
     dark: bool,
     syntax: SliceSyntax,
@@ -136,6 +137,7 @@ impl HighlightCache {
             responses_rev,
         } = req;
         let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        let font_revision = crate::fonts::revision(ui.ctx());
         let trust_known = known.is_some();
         let known_changed = match (known_rev, self.known_rev) {
             (Some(rev), Some(cached_rev)) => rev != cached_rev || self.trust_known != trust_known,
@@ -163,6 +165,7 @@ impl HighlightCache {
         if let Some(galley) = &self.galley
             && galley.job.text == content
             && self.font.as_ref() == Some(font)
+            && self.font_revision == font_revision
             && self.pixels_per_point_bits == ppp_bits
             && self.dark == dark
             && self.syntax == syntax
@@ -211,6 +214,7 @@ impl HighlightCache {
         self.galley = Some(Arc::clone(&galley));
         self.spans = spans;
         self.font = Some(font.clone());
+        self.font_revision = font_revision;
         self.pixels_per_point_bits = ppp_bits;
         self.dark = dark;
         self.syntax = syntax;
