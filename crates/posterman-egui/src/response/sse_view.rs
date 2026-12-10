@@ -134,31 +134,41 @@ fn estimate_event(event: &SseEvent, ctx: &EventCtx<'_>, char_w: f32) -> (f32, f3
 
 impl ResponseView {
     pub(super) fn ensure_events_rows(&mut self) {
-        if !self.events_rows_dirty {
+        let super::BodyViewState::Sse(sse) = &mut self.body_view else {
+            return;
+        };
+        if !sse.rows_dirty {
             return;
         }
-        self.events_rows_dirty = false;
+        sse.rows_dirty = false;
         let query = self.body_filter_query.trim();
-        self.events_visible = match &self.events {
-            Some(stream) if query.is_empty() => (0..stream.events.len()).collect(),
-            Some(stream) => stream
+        sse.visible = if query.is_empty() {
+            (0..sse.events.events.len()).collect()
+        } else {
+            sse.events
                 .events
                 .iter()
                 .enumerate()
                 .filter(|(_, event)| event.matches_query(query))
                 .map(|(index, _)| index)
-                .collect(),
-            None => Vec::new(),
+                .collect()
         };
-        self.events_heights = None;
+        sse.heights = None;
     }
 
     pub(super) fn show_events_body_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
         self.ensure_events_rows();
-        let Some(stream) = self.events.clone() else {
+        let word_wrap = self.word_wrap;
+        let scroll_id = self.scoped_id(if word_wrap {
+            "response_events_wrapped"
+        } else {
+            "response_events"
+        });
+        let super::BodyViewState::Sse(sse) = &mut self.body_view else {
             self.show_raw_body_card(ui, p);
             return;
         };
+        let stream = std::sync::Arc::clone(&sse.events);
         let mut copy_text: Option<String> = None;
         let mut clear_filter_clicked = false;
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
@@ -166,22 +176,16 @@ impl ResponseView {
         let char_w = ui
             .ctx()
             .fonts_mut(|f| f.glyph_width(&mono_font, '0').max(7.0));
-        let word_wrap = self.word_wrap;
-        let scroll_id = self.scoped_id(if word_wrap {
-            "response_events_wrapped"
-        } else {
-            "response_events"
-        });
         let scroll_area = if word_wrap {
             egui::ScrollArea::vertical()
         } else {
             egui::ScrollArea::both()
         };
 
-        let visible = &self.events_visible;
+        let visible = &sse.visible;
         let total = visible.len();
-        let events_heights = &mut self.events_heights;
-        let events_content_width = &mut self.events_content_width;
+        let events_heights = &mut sse.heights;
+        let events_content_width = &mut sse.content_width;
 
         theme::response_card_frame(p).show(ui, |ui| {
             scroll_area

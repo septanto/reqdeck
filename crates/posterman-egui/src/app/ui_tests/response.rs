@@ -795,7 +795,7 @@ fn response_pretty_mode_allows_selecting_and_copying_text() {
 
     // Dragging across `"user": {` must select text without collapsing the object.
     assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
-    assert!(h.state().session.response.json_selection.has_selection());
+    assert!(h.state().session.response.has_json_selection());
 
     // Pressing Copy copies the selected text.
     h.input_mut().events.push(egui::Event::Copy);
@@ -821,7 +821,7 @@ fn response_pretty_mode_allows_selecting_and_copying_text() {
     // Escape clears the selection.
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
-    assert!(!h.state().session.response.json_selection.has_selection());
+    assert!(!h.state().session.response.has_json_selection());
 }
 
 #[test]
@@ -1165,7 +1165,7 @@ fn sse_word_wrap_recomputes_event_heights_and_yaml_response_refs_chain_end_to_en
         .state()
         .session
         .response
-        .events_heights
+        .events_heights()
         .as_ref()
         .and_then(|cache| cache.prefix_y.last().copied())
         .expect("measured unwrapped sse heights");
@@ -1175,7 +1175,7 @@ fn sse_word_wrap_recomputes_event_heights_and_yaml_response_refs_chain_end_to_en
         .state()
         .session
         .response
-        .events_heights
+        .events_heights()
         .as_ref()
         .and_then(|cache| cache.prefix_y.last().copied())
         .expect("measured wrapped sse heights");

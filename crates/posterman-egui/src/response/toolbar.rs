@@ -4,10 +4,7 @@ use crate::{
     theme::{self, Palette},
 };
 use eframe::egui;
-use posterman_core::{
-    json_tree::{JsonTree, contains_ascii_case_insensitive},
-    response::ResponseTab,
-};
+use posterman_core::{json_tree::contains_ascii_case_insensitive, response::ResponseTab};
 
 impl ResponseView {
     pub(super) fn toggle_filter(&mut self) {
@@ -139,15 +136,14 @@ impl ResponseView {
         let wrap_supported = !matches!(renderer, BodyRenderer::Table | BodyRenderer::Image);
 
         let (has_foldables, can_collapse, can_expand) = if showing_json_tree {
-            (
-                self.json_tree
-                    .as_deref()
-                    .is_some_and(JsonTree::has_foldable_nodes),
-                self.json_tree
-                    .as_ref()
-                    .is_some_and(|tree| tree.can_collapse_all(&self.collapsed)),
-                !self.collapsed.is_empty(),
-            )
+            match &self.body_view {
+                super::BodyViewState::Json(json) => (
+                    json.tree.has_foldable_nodes(),
+                    json.tree.can_collapse_all(&json.collapsed),
+                    !json.collapsed.is_empty(),
+                ),
+                _ => (false, false, false),
+            }
         } else if showing_code {
             (
                 self.has_code_folds(),
@@ -279,10 +275,8 @@ impl ResponseView {
                         .clicked()
                         {
                             self.word_wrap = !self.word_wrap;
-                            self.wrapped_heights = None;
-                            self.raw_wrapped_heights = None;
-                            self.code_wrapped_heights = None;
-                            self.events_heights = None;
+                            self.body_view.invalidate_wrapped_heights();
+                            self.raw_view.wrapped_heights = None;
                         }
                     }
 
@@ -314,16 +308,20 @@ impl ResponseView {
                         .on_hover_text(collapse_tip)
                         .clicked()
                         {
-                            if showing_code {
-                                for &open in &self.code_collapse_targets {
-                                    self.code_collapsed.insert(open);
+                            match &mut self.body_view {
+                                super::BodyViewState::Code(code) if showing_code => {
+                                    for &open in &code.collapse_targets {
+                                        code.collapsed.insert(open);
+                                    }
+                                    code.rows_dirty = true;
                                 }
-                                self.code_rows_dirty = true;
-                            } else if let Some(tree) = &self.json_tree {
-                                for id in tree.collapse_all_targets() {
-                                    self.collapsed.insert(id);
+                                super::BodyViewState::Json(json) if !showing_code => {
+                                    for id in json.tree.collapse_all_targets() {
+                                        json.collapsed.insert(id);
+                                    }
+                                    json.rows_dirty = true;
                                 }
-                                self.rows_dirty = true;
+                                _ => {}
                             }
                         }
 
@@ -338,12 +336,16 @@ impl ResponseView {
                         .on_hover_text(expand_tip)
                         .clicked()
                         {
-                            if showing_code {
-                                self.code_collapsed.clear();
-                                self.code_rows_dirty = true;
-                            } else {
-                                self.collapsed.clear();
-                                self.rows_dirty = true;
+                            match &mut self.body_view {
+                                super::BodyViewState::Code(code) if showing_code => {
+                                    code.collapsed.clear();
+                                    code.rows_dirty = true;
+                                }
+                                super::BodyViewState::Json(json) if !showing_code => {
+                                    json.collapsed.clear();
+                                    json.rows_dirty = true;
+                                }
+                                _ => {}
                             }
                         }
                     }
@@ -409,19 +411,33 @@ impl ResponseView {
             let count = match kind {
                 FilterTarget::JsonTree => {
                     self.ensure_visible_rows();
-                    self.visible_rows.iter().filter(|row| row.matched).count()
+                    match &self.body_view {
+                        super::BodyViewState::Json(json) => {
+                            json.visible_rows.iter().filter(|row| row.matched).count()
+                        }
+                        _ => 0,
+                    }
                 }
                 FilterTarget::Code => {
                     self.ensure_code_rows();
-                    self.code_rows.len()
+                    match &self.body_view {
+                        super::BodyViewState::Code(code) => code.rows.len(),
+                        _ => 0,
+                    }
                 }
                 FilterTarget::Table => {
                     self.ensure_table_rows();
-                    self.table_visible_rows.len()
+                    match &self.body_view {
+                        super::BodyViewState::Table(table) => table.visible_rows.len(),
+                        _ => 0,
+                    }
                 }
                 FilterTarget::Events => {
                     self.ensure_events_rows();
-                    self.events_visible.len()
+                    match &self.body_view {
+                        super::BodyViewState::Sse(sse) => sse.visible.len(),
+                        _ => 0,
+                    }
                 }
                 FilterTarget::Headers => self.state.response.as_ref().map_or(0, |response| {
                     response

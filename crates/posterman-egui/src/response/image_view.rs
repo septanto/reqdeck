@@ -174,7 +174,10 @@ fn paint_checkerboard(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
 impl ResponseView {
     /// Decode the image body once per response, caching the texture.
     fn ensure_image(&mut self, ctx: &egui::Context) {
-        if self.image.is_some() {
+        let super::BodyViewState::Image(slot) = &mut self.body_view else {
+            return;
+        };
+        if slot.is_some() {
             return;
         }
         let Some(response) = self.state.response.as_ref() else {
@@ -184,12 +187,12 @@ impl ResponseView {
             return;
         };
         let name = format!("posterman-response-image-{}", self.instance_id.value());
-        self.image = Some(decode_image(ctx, format, &response.body, &name));
+        *slot = Some(decode_image(ctx, format, &response.body, &name));
     }
 
     pub(super) fn show_image_body_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         self.ensure_image(ui.ctx());
-        let Some(state) = self.image.as_ref() else {
+        let super::BodyViewState::Image(Some(state)) = &self.body_view else {
             self.show_raw_body_card(ui, p);
             return;
         };

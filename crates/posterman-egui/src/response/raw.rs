@@ -49,9 +49,9 @@ impl ResponseView {
                 return;
             }
 
-            let total_lines = self.raw_lines.len();
+            let total_lines = self.raw_view.lines.len();
             let body_text = self.state.body_text.as_str();
-            let raw_lines = &self.raw_lines;
+            let raw_lines = &self.raw_view.lines;
             let binary = self.state.binary;
 
             if self.word_wrap {
@@ -77,7 +77,7 @@ impl ResponseView {
                         });
                 } else {
                     let font_bits = mono_font.size.to_bits();
-                    let raw_wrapped_heights = &mut self.raw_wrapped_heights;
+                    let raw_wrapped_heights = &mut self.raw_view.wrapped_heights;
                     egui::ScrollArea::vertical()
                         .id_salt(wrapped_scroll_id)
                         .auto_shrink([false, false])
@@ -131,7 +131,7 @@ impl ResponseView {
                         });
                 }
             } else {
-                let content_min_w = (self.max_raw_line_chars as f32) * char_w + 16.0;
+                let content_min_w = (self.raw_view.max_line_chars as f32) * char_w + 16.0;
                 egui::ScrollArea::both()
                     .id_salt(raw_scroll_id)
                     .auto_shrink([false, false])

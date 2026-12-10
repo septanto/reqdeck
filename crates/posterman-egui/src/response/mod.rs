@@ -19,7 +19,6 @@ use posterman_core::{
     csv_table::CsvTable,
     http::HttpResponse,
     json_tree::{JsonRow, JsonTree},
-    markup::MarkupDocument,
     response::{PreparedBody, ResponseState, ResponseTab},
     response_format::ResponseFormat,
     script::{HookReport, ScriptLocation},
@@ -75,63 +74,140 @@ pub enum BodyRenderer {
     Plain,
 }
 
+#[derive(Default)]
+pub(super) struct RawViewState {
+    pub lines: Vec<Range<usize>>,
+    pub max_line_chars: usize,
+    pub wrapped_heights: Option<WrappedHeightCache>,
+}
+
+pub(super) struct JsonViewState {
+    pub tree: Arc<JsonTree>,
+    pub collapsed: HashSet<usize>,
+    pub visible_rows: Vec<JsonRow>,
+    pub max_row_chars: usize,
+    pub rows_dirty: bool,
+    pub selection: selection::JsonSelection,
+    pub wrapped_heights: Option<WrappedHeightCache>,
+}
+
+impl JsonViewState {
+    fn new(tree: Arc<JsonTree>) -> Self {
+        Self {
+            tree,
+            collapsed: HashSet::new(),
+            visible_rows: Vec::new(),
+            max_row_chars: 0,
+            rows_dirty: true,
+            selection: selection::JsonSelection::default(),
+            wrapped_heights: None,
+        }
+    }
+}
+
+pub(super) struct CodeViewState {
+    pub text: Arc<str>,
+    pub lines: Vec<Range<usize>>,
+    pub max_line_chars: usize,
+    pub folds: HashMap<usize, usize>,
+    pub collapse_targets: Vec<usize>,
+    pub rows: Vec<posterman_core::markup::CodeRow>,
+    pub rows_dirty: bool,
+    pub collapsed: HashSet<usize>,
+    pub spans: Option<Arc<Vec<posterman_core::highlight::Span>>>,
+    pub wrapped_heights: Option<WrappedHeightCache>,
+}
+
+impl CodeViewState {
+    fn new(text: Arc<str>, folds: HashMap<usize, usize>, collapse_targets: Vec<usize>) -> Self {
+        Self {
+            text,
+            lines: Vec::new(),
+            max_line_chars: 0,
+            folds,
+            collapse_targets,
+            rows: Vec::new(),
+            rows_dirty: true,
+            collapsed: HashSet::new(),
+            spans: None,
+            wrapped_heights: None,
+        }
+    }
+}
+
+pub(super) struct TableViewState {
+    pub table: Arc<CsvTable>,
+    pub col_max_chars: Vec<usize>,
+    pub labels: Vec<String>,
+    pub visible_rows: Vec<usize>,
+    pub rows_dirty: bool,
+}
+
+impl TableViewState {
+    fn new(table: Arc<CsvTable>) -> Self {
+        let col_max_chars = table_view::column_max_chars(&table);
+        let labels = table_view::column_labels(&table);
+        Self {
+            table,
+            col_max_chars,
+            labels,
+            visible_rows: Vec::new(),
+            rows_dirty: true,
+        }
+    }
+}
+
+pub(super) struct SseViewState {
+    pub events: Arc<SseStream>,
+    pub visible: Vec<usize>,
+    pub rows_dirty: bool,
+    pub heights: Option<WrappedHeightCache>,
+    pub content_width: f32,
+}
+
+impl SseViewState {
+    fn new(events: Arc<SseStream>) -> Self {
+        Self {
+            events,
+            visible: Vec::new(),
+            rows_dirty: true,
+            heights: None,
+            content_width: 0.0,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) enum BodyViewState {
+    #[default]
+    Empty,
+    Json(Box<JsonViewState>),
+    Code(Box<CodeViewState>),
+    Table(TableViewState),
+    Sse(SseViewState),
+    Image(Option<image_view::ImageState>),
+}
+
+impl BodyViewState {
+    pub(super) fn invalidate_wrapped_heights(&mut self) {
+        match self {
+            Self::Json(json) => json.wrapped_heights = None,
+            Self::Code(code) => code.wrapped_heights = None,
+            Self::Sse(sse) => sse.heights = None,
+            Self::Empty | Self::Table(_) | Self::Image(_) => {}
+        }
+    }
+}
+
 pub struct ResponseView {
     /// Instance-scoped ID salt so multiple response panels (e.g. response history/diff)
     /// never collide on scroll areas or filter inputs.
     pub(super) instance_id: egui::Id,
     pub(super) state: ResponseState,
-    pub(super) json_tree: Option<Arc<JsonTree>>,
-    pub(super) collapsed: HashSet<usize>,
-    pub(super) visible_rows: Vec<JsonRow>,
-    pub(super) max_row_chars: usize,
-    pub(super) rows_dirty: bool,
-    pub(super) json_selection: selection::JsonSelection,
-    pub(super) wrapped_heights: Option<WrappedHeightCache>,
-    pub(super) raw_lines: Vec<Range<usize>>,
-    pub(super) max_raw_line_chars: usize,
-    pub(super) raw_wrapped_heights: Option<WrappedHeightCache>,
-    /// Pretty-printed XML/HTML with fold regions.
-    pub(super) markup: Option<Arc<MarkupDocument>>,
-    /// Text shown by the code view: pretty markup, or the raw body for unparseable
-    /// markup/YAML so it still gets syntax highlighting.
-    pub(super) code_text: Option<Arc<str>>,
-    /// CSV/TSV table.
-    pub(super) table: Option<Arc<CsvTable>>,
-    /// Precomputed max visible char count per table column.
-    pub(super) table_col_max_chars: Vec<usize>,
-    /// Precomputed column header labels.
-    pub(super) table_labels: Vec<String>,
-    /// Filtered row indices into `table.rows`.
-    pub(super) table_visible_rows: Vec<usize>,
-    pub(super) table_rows_dirty: bool,
-    /// Parsed Server-Sent Events.
-    pub(super) events: Option<Arc<SseStream>>,
-    /// Filtered event indices into `events.events`.
-    pub(super) events_visible: Vec<usize>,
-    pub(super) events_rows_dirty: bool,
-    /// Measured heights of the visible event blocks.
-    pub(super) events_heights: Option<WrappedHeightCache>,
-    /// Widest measured event content width, used for horizontal scrolling when unwrapped.
-    pub(super) events_content_width: f32,
-    /// Decoded image preview for the current response.
-    pub(super) image: Option<image_view::ImageState>,
+    pub(super) body_view: BodyViewState,
+    pub(super) raw_view: RawViewState,
     /// Scale the image preview to the panel width instead of showing native pixels.
     pub image_fit: bool,
-    /// Line ranges of the prepared code document.
-    pub(super) code_lines: Vec<Range<usize>>,
-    pub(super) code_max_line_chars: usize,
-    /// Precomputed markup fold map (`open_line -> close_line`).
-    pub(super) code_folds: HashMap<usize, usize>,
-    /// Precomputed collapse-all target lines for the current markup document.
-    pub(super) code_collapse_targets: Vec<usize>,
-    /// Visible rows after folding.
-    pub(super) code_rows: Vec<posterman_core::markup::CodeRow>,
-    pub(super) code_rows_dirty: bool,
-    /// Opening lines of collapsed folds.
-    pub(super) code_collapsed: HashSet<usize>,
-    /// Cached syntax spans for the prepared code document.
-    pub(super) code_spans: Option<Arc<Vec<posterman_core::highlight::Span>>>,
-    pub(super) code_wrapped_heights: Option<WrappedHeightCache>,
     pub word_wrap: bool,
     pub body_filter_open: bool,
     pub body_filter_query: String,
@@ -146,39 +222,9 @@ impl Default for ResponseView {
         Self {
             instance_id: egui::Id::new(("response_view", next_response_view_id())),
             state: ResponseState::default(),
-            json_tree: None,
-            collapsed: HashSet::new(),
-            visible_rows: Vec::new(),
-            max_row_chars: 0,
-            rows_dirty: false,
-            json_selection: selection::JsonSelection::default(),
-            wrapped_heights: None,
-            raw_lines: Vec::new(),
-            max_raw_line_chars: 0,
-            raw_wrapped_heights: None,
-            markup: None,
-            code_text: None,
-            table: None,
-            table_col_max_chars: Vec::new(),
-            table_labels: Vec::new(),
-            table_visible_rows: Vec::new(),
-            table_rows_dirty: false,
-            events: None,
-            events_visible: Vec::new(),
-            events_rows_dirty: false,
-            events_heights: None,
-            events_content_width: 0.0,
-            image: None,
+            body_view: BodyViewState::Empty,
+            raw_view: RawViewState::default(),
             image_fit: true,
-            code_lines: Vec::new(),
-            code_max_line_chars: 0,
-            code_folds: HashMap::new(),
-            code_collapse_targets: Vec::new(),
-            code_rows: Vec::new(),
-            code_rows_dirty: false,
-            code_collapsed: HashSet::new(),
-            code_spans: None,
-            code_wrapped_heights: None,
             word_wrap: false,
             body_filter_open: false,
             body_filter_query: String::new(),
@@ -209,23 +255,34 @@ impl ResponseView {
         self.instance_id.with(salt)
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_json_selection(&self) -> bool {
+        matches!(&self.body_view, BodyViewState::Json(json) if json.selection.has_selection())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn events_heights(&self) -> Option<&WrappedHeightCache> {
+        match &self.body_view {
+            BodyViewState::Sse(sse) => sse.heights.as_ref(),
+            _ => None,
+        }
+    }
+
     /// Renderer for the formatted body, ignoring the raw toggle.
     pub(super) fn formatted_renderer(&self) -> BodyRenderer {
-        if self.json_tree.is_some() {
-            return BodyRenderer::JsonTree;
-        }
-        let Some(response) = self.state.response.as_ref() else {
-            return BodyRenderer::Plain;
-        };
-        match &response.prepared {
-            Some(PreparedBody::Markup(_)) => BodyRenderer::HighlightedCode,
-            Some(PreparedBody::Yaml { tree, .. }) if tree.is_some() => BodyRenderer::JsonTree,
-            Some(PreparedBody::Table(_)) => BodyRenderer::Table,
-            Some(PreparedBody::Events(_)) => BodyRenderer::Sse,
-            _ if self.code_text.is_some() => BodyRenderer::HighlightedCode,
-            _ if response.format.is_image() => BodyRenderer::Image,
-            _ if self.state.binary => BodyRenderer::Hex,
-            _ => BodyRenderer::Plain,
+        match &self.body_view {
+            BodyViewState::Json(_) => BodyRenderer::JsonTree,
+            BodyViewState::Code(_) => BodyRenderer::HighlightedCode,
+            BodyViewState::Table(_) => BodyRenderer::Table,
+            BodyViewState::Sse(_) => BodyRenderer::Sse,
+            BodyViewState::Image(_) => BodyRenderer::Image,
+            BodyViewState::Empty => {
+                if self.state.binary {
+                    BodyRenderer::Hex
+                } else {
+                    BodyRenderer::Plain
+                }
+            }
         }
     }
 
@@ -242,47 +299,14 @@ impl ResponseView {
 
     /// Whether a formatted view exists that the raw toggle can switch away from.
     pub(super) fn has_formatted_view(&self) -> bool {
-        !matches!(
-            self.formatted_renderer(),
-            BodyRenderer::Plain | BodyRenderer::Hex
-        )
+        !matches!(self.body_view, BodyViewState::Empty)
     }
 
-    /// Drop every cache derived from the current [`ResponseState`]: fold/collapse state,
-    /// measured heights, raw line index, JSON tree, prepared artifacts, and both inline filters.
+    /// Drop every cache derived from the current [`ResponseState`]: active body renderer state,
+    /// raw line index, and both inline filters.
     fn reset_derived_view(&mut self) {
-        self.json_tree = None;
-        self.collapsed.clear();
-        self.visible_rows.clear();
-        self.max_row_chars = 0;
-        self.rows_dirty = false;
-        self.json_selection.clear();
-        self.wrapped_heights = None;
-        self.raw_lines.clear();
-        self.max_raw_line_chars = 0;
-        self.raw_wrapped_heights = None;
-        self.markup = None;
-        self.code_text = None;
-        self.table = None;
-        self.table_col_max_chars.clear();
-        self.table_labels.clear();
-        self.table_visible_rows.clear();
-        self.table_rows_dirty = false;
-        self.events = None;
-        self.events_visible.clear();
-        self.events_rows_dirty = false;
-        self.events_heights = None;
-        self.events_content_width = 0.0;
-        self.image = None;
-        self.code_lines.clear();
-        self.code_folds.clear();
-        self.code_collapse_targets.clear();
-        self.code_rows.clear();
-        self.code_max_line_chars = 0;
-        self.code_rows_dirty = false;
-        self.code_collapsed.clear();
-        self.code_spans = None;
-        self.code_wrapped_heights = None;
+        self.body_view = BodyViewState::Empty;
+        self.raw_view = RawViewState::default();
         self.body_filter_open = false;
         self.body_filter_query.clear();
         self.headers_filter_open = false;
@@ -292,72 +316,92 @@ impl ResponseView {
     }
 
     pub(super) fn mark_body_filter_dirty(&mut self) {
-        self.rows_dirty = true;
-        self.code_rows_dirty = true;
-        self.table_rows_dirty = true;
-        self.events_rows_dirty = true;
+        match &mut self.body_view {
+            BodyViewState::Json(json) => json.rows_dirty = true,
+            BodyViewState::Code(code) => code.rows_dirty = true,
+            BodyViewState::Table(table) => table.rows_dirty = true,
+            BodyViewState::Sse(sse) => sse.rows_dirty = true,
+            BodyViewState::Empty | BodyViewState::Image(_) => {}
+        }
     }
 
-    /// Rebuild the derived caches (raw line index, JSON tree, prepared artifacts, row dirty
-    /// flag) from [`ResponseState`].
+    /// Rebuild the derived caches (raw line index and active body renderer state) from
+    /// [`ResponseState`].
     fn derive_from_state(&mut self) {
-        let (raw_lines, max_raw_line_chars) =
-            posterman_core::response::index_lines(&self.state.body_text);
-        self.raw_lines = raw_lines;
-        self.max_raw_line_chars = max_raw_line_chars;
-        let response = self.state.response.as_ref();
-        self.json_tree = response.and_then(|resp| {
-            resp.json_tree.clone().or_else(|| {
-                resp.pretty_json
-                    .as_deref()
-                    .and_then(JsonTree::parse)
-                    .map(Arc::new)
-            })
-        });
-        self.markup = None;
-        self.code_text = None;
-        self.code_folds.clear();
-        self.code_collapse_targets.clear();
-        self.table = None;
-        self.table_col_max_chars.clear();
-        self.table_labels.clear();
-        self.events = None;
-        if let Some(prepared) = response.and_then(|resp| resp.prepared.as_ref()) {
+        let (lines, max_line_chars) = posterman_core::response::index_lines(&self.state.body_text);
+        self.raw_view = RawViewState {
+            lines,
+            max_line_chars,
+            wrapped_heights: None,
+        };
+        let Some(response) = self.state.response.as_ref() else {
+            self.body_view = BodyViewState::Empty;
+            return;
+        };
+
+        if let Some(tree) = response.json_tree.clone().or_else(|| {
+            response
+                .pretty_json
+                .as_deref()
+                .and_then(JsonTree::parse)
+                .map(Arc::new)
+        }) {
+            self.body_view = BodyViewState::Json(Box::new(JsonViewState::new(tree)));
+            return;
+        }
+
+        if let Some(prepared) = response.prepared.as_ref() {
             match prepared {
                 PreparedBody::Markup(document) => {
-                    self.markup = Some(document.clone());
-                    self.code_text = Some(Arc::from(document.text.as_str()));
                     let (folds, targets) = posterman_core::markup::precompute_folds(document);
-                    self.code_folds = folds;
-                    self.code_collapse_targets = targets;
+                    self.body_view = BodyViewState::Code(Box::new(CodeViewState::new(
+                        Arc::from(document.text.as_str()),
+                        folds,
+                        targets,
+                    )));
+                    return;
                 }
-                PreparedBody::Yaml { tree, .. } => {
-                    self.json_tree = self.json_tree.take().or_else(|| tree.clone());
+                PreparedBody::Yaml {
+                    tree: Some(tree), ..
+                } => {
+                    self.body_view =
+                        BodyViewState::Json(Box::new(JsonViewState::new(tree.clone())));
+                    return;
                 }
+                PreparedBody::Yaml { tree: None, .. } => {}
                 PreparedBody::Table(table) => {
-                    self.table_col_max_chars = table_view::column_max_chars(table);
-                    self.table_labels = table_view::column_labels(table);
-                    self.table = Some(table.clone());
+                    self.body_view = BodyViewState::Table(TableViewState::new(table.clone()));
+                    return;
                 }
-                PreparedBody::Events(events) => self.events = Some(events.clone()),
+                PreparedBody::Events(events) => {
+                    self.body_view = BodyViewState::Sse(SseViewState::new(events.clone()));
+                    return;
+                }
             }
         }
+
         // Markup or YAML that could not be prepared still gets syntax highlighting.
-        if self.code_text.is_none()
-            && self.json_tree.is_none()
-            && !self.state.binary
+        if !self.state.binary
             && !self.state.body_text.is_empty()
             && matches!(
                 self.state.format,
                 ResponseFormat::Xml | ResponseFormat::Html | ResponseFormat::Yaml
             )
         {
-            self.code_text = Some(Arc::from(self.state.body_text.as_str()));
+            self.body_view = BodyViewState::Code(Box::new(CodeViewState::new(
+                Arc::from(self.state.body_text.as_str()),
+                HashMap::new(),
+                Vec::new(),
+            )));
+            return;
         }
-        self.code_rows_dirty = self.code_text.is_some();
-        self.rows_dirty = self.json_tree.is_some();
-        self.table_rows_dirty = self.table.is_some();
-        self.events_rows_dirty = self.events.is_some();
+
+        if response.format.is_image() {
+            self.body_view = BodyViewState::Image(None);
+            return;
+        }
+
+        self.body_view = BodyViewState::Empty;
     }
 
     pub fn begin(&mut self, origin: String) {
@@ -410,29 +454,30 @@ impl ResponseView {
     }
 
     pub(super) fn ensure_visible_rows(&mut self) {
-        if !self.rows_dirty {
+        let BodyViewState::Json(json) = &mut self.body_view else {
+            return;
+        };
+        if !json.rows_dirty {
             return;
         }
-        if let Some(tree) = &self.json_tree {
-            self.visible_rows = tree.visible_rows(&self.collapsed, &self.body_filter_query);
-            self.max_row_chars = self
-                .visible_rows
-                .iter()
-                .map(|row| {
-                    let text_chars = tree
-                        .row_fast_ascii_len(row)
-                        .unwrap_or_else(|| tree.row_display_text(row).chars().count());
-                    row.depth * 2 + text_chars + 4
-                })
-                .max()
-                .unwrap_or(0);
-        } else {
-            self.visible_rows.clear();
-            self.max_row_chars = 0;
-        }
-        self.wrapped_heights = None;
-        self.json_selection.clear();
-        self.rows_dirty = false;
+        json.visible_rows = json
+            .tree
+            .visible_rows(&json.collapsed, &self.body_filter_query);
+        json.max_row_chars = json
+            .visible_rows
+            .iter()
+            .map(|row| {
+                let text_chars = json
+                    .tree
+                    .row_fast_ascii_len(row)
+                    .unwrap_or_else(|| json.tree.row_display_text(row).chars().count());
+                row.depth * 2 + text_chars + 4
+            })
+            .max()
+            .unwrap_or(0);
+        json.wrapped_heights = None;
+        json.selection.clear();
+        json.rows_dirty = false;
     }
 
     pub fn show(
@@ -815,19 +860,19 @@ mod tests {
 
         let xml = view(&[("Content-Type", "text/xml")], b"<root><a>1</a></root>");
         assert_eq!(xml.active_body_renderer(), BodyRenderer::HighlightedCode);
-        assert!(xml.markup.is_some());
+        assert!(matches!(xml.body_view, BodyViewState::Code(ref code) if !code.folds.is_empty()));
 
         let yaml = view(&[("Content-Type", "application/yaml")], b"a: 1\n");
         assert_eq!(yaml.active_body_renderer(), BodyRenderer::JsonTree);
-        assert!(yaml.json_tree.is_some());
+        assert!(matches!(yaml.body_view, BodyViewState::Json(_)));
 
         let csv = view(&[("Content-Type", "text/csv")], b"a,b\n1,2\n");
         assert_eq!(csv.active_body_renderer(), BodyRenderer::Table);
-        assert!(csv.table.is_some());
+        assert!(matches!(csv.body_view, BodyViewState::Table(_)));
 
         let sse = view(&[("Content-Type", "text/event-stream")], b"data: x\n\n");
         assert_eq!(sse.active_body_renderer(), BodyRenderer::Sse);
-        assert!(sse.events.is_some());
+        assert!(matches!(sse.body_view, BodyViewState::Sse(_)));
 
         let image = view(&[("Content-Type", "image/png")], b"\x89PNG\r\n\x1a\n\x00");
         assert_eq!(image.active_body_renderer(), BodyRenderer::Image);
@@ -854,8 +899,11 @@ mod tests {
             broken_xml.active_body_renderer(),
             BodyRenderer::HighlightedCode
         );
-        assert!(broken_xml.markup.is_none());
-        assert_eq!(broken_xml.code_text.as_deref(), Some("<root><a></root>"));
+        assert!(matches!(
+            broken_xml.body_view,
+            BodyViewState::Code(ref code)
+                if code.folds.is_empty() && code.text.as_ref() == "<root><a></root>"
+        ));
 
         // YAML that cannot be parsed falls back to highlighted source instead of the tree.
         let broken_yaml = view(&[("Content-Type", "application/yaml")], b"key: [unclosed");
@@ -863,8 +911,10 @@ mod tests {
             broken_yaml.active_body_renderer(),
             BodyRenderer::HighlightedCode
         );
-        assert!(broken_yaml.json_tree.is_none());
-        assert_eq!(broken_yaml.code_text.as_deref(), Some("key: [unclosed"));
+        assert!(matches!(
+            broken_yaml.body_view,
+            BodyViewState::Code(ref code) if code.text.as_ref() == "key: [unclosed"
+        ));
 
         let binary = view(
             &[("Content-Type", "application/octet-stream")],
