@@ -45,7 +45,7 @@
             ];
           };
 
-          # Libraries winit/glutin/dlopen at runtime on Linux. rfd's XDG-portal
+          # Libraries winit/wgpu dlopen at runtime on Linux. rfd's XDG-portal
           # backend also dlopen()s libdbus-1.so.3, so dbus must be on the
           # loader path for Open folder… to work.
           linuxRuntimeLibs = with pkgs; [
@@ -55,6 +55,7 @@
             libxcursor
             libxrandr
             libxi
+            vulkan-loader
             libGL
             dbus
           ];
@@ -133,6 +134,7 @@
                 libxrandr
                 libxi
                 libxinerama
+                vulkan-loader
                 libGL
                 dbus
               ]
@@ -150,6 +152,7 @@
                       libxcursor
                       libxrandr
                       libxi
+                      vulkan-loader
                       libGL
                       dbus
                     ]
