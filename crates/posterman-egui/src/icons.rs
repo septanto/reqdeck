@@ -64,7 +64,7 @@ pub fn family() -> FontFamily {
 /// Safe to call before the first frame (e.g. on `eframe::CreationContext::egui_ctx`)
 /// as well as inside a frame pass.
 pub fn install(ctx: &egui::Context) {
-    let marker = egui::Id::new("posterman_lucide_installed");
+    let marker = egui::Id::unique("posterman_lucide_installed");
     let already_queued = ctx.data_mut(|data| {
         if data.get_temp::<bool>(marker).unwrap_or(false) {
             true
@@ -75,6 +75,22 @@ pub fn install(ctx: &egui::Context) {
     });
     if already_queued {
         return;
+    }
+
+    // `Ubuntu-Light` (the default proportional font) lacks arrows like `←`, `→`, and `↵`,
+    // whereas bundled `Hack` includes them. Register `Hack` as a proportional fallback so UI
+    // labels render arrows without relying on external system fonts.
+    let mut defs = egui::FontDefinitions::default();
+    if defs.font_data.contains_key("Hack") {
+        let proportional = defs.families.entry(FontFamily::Proportional).or_default();
+        if !proportional.iter().any(|name| name == "Hack") {
+            let insert_at = proportional
+                .iter()
+                .position(|name| name == "Ubuntu-Light")
+                .map_or(0, |idx| idx + 1);
+            proportional.insert(insert_at, "Hack".to_owned());
+        }
+        ctx.set_fonts(defs);
     }
 
     ctx.add_font(FontInsert::new(

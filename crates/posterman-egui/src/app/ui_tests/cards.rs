@@ -888,7 +888,7 @@ fn hovering_variable_placeholders_shows_provenance_and_masks_local_secrets() {
     });
     let url_rect = inputs[1];
     h.hover_at(egui::pos2(url_rect.min.x + 10.0, url_rect.center().y));
-    h.run_steps(3);
+    h.run_steps(4);
     assert!(
         h.query_by_label("File variable · @var in this .http file")
             .is_some()
@@ -897,7 +897,7 @@ fn hovering_variable_placeholders_shows_provenance_and_masks_local_secrets() {
     // The header value (`Bearer {{secret}}`) is the fourth input: preamble, URL, name, value.
     let value_rect = inputs[3];
     h.hover_at(egui::pos2(value_rect.min.x + 80.0, value_rect.center().y));
-    h.run_steps(3);
+    h.run_steps(4);
     assert!(h.query_by_label("Local secrets · .env.local").is_some());
     assert!(h.query_by_label("••••••  masked").is_some());
     assert!(h.query_by_label("super-secret").is_none());
@@ -929,7 +929,7 @@ fn hovering_variable_referencing_local_secret_masks_nested_secret_value() {
     // Hover `{{auth}}` in the Authorization header value (4th input: preamble, URL, name, value).
     let value_rect = inputs[3];
     h.hover_at(egui::pos2(value_rect.min.x + 20.0, value_rect.center().y));
-    h.run_steps(3);
+    h.run_steps(4);
     assert!(
         h.query_by_label("File variable · @var in this .http file")
             .is_some()

@@ -115,9 +115,8 @@ fn square_icon_button(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>, p: &Palette)
         ui.painter().circle_filled(dot_center, 3.0, badge_color);
     }
 
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, spec.enabled, spec.label)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, spec.enabled, spec.label));
     response
 }
 
@@ -271,9 +270,9 @@ fn pill_with_sense(
         paint_focus_ring(ui.painter(), rect, CornerRadius::same(8), &response, &p);
     }
     let widget_type = if sense.senses_click() {
-        egui::WidgetType::Button
+        egui::Role::Button
     } else {
-        egui::WidgetType::Label
+        egui::Role::Label
     };
     response.widget_info(|| egui::WidgetInfo::labeled(widget_type, ui.is_enabled(), &label));
     response
@@ -307,9 +306,7 @@ fn mono_badge(
     paint_focus_ring(ui.painter(), rect, corner, &response, p);
     let pos = rect.left_top() + (size - galley.size()) / 2.0;
     ui.painter().galley(pos, galley, color);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     response
 }
 
@@ -525,9 +522,8 @@ fn labeled_icon_button_impl(
         fg,
     );
 
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, accessible_label)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible_label));
     response
 }
 
@@ -582,7 +578,7 @@ pub fn ghost_action_button(
     );
 
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), accessible_label)
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), accessible_label)
     });
     response
 }
@@ -686,12 +682,7 @@ fn paint_segment(
     );
 
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            label,
-        )
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     response
 }
@@ -793,7 +784,7 @@ pub fn inline_filter_bar(
                         );
                         clear_resp.widget_info(|| {
                             egui::WidgetInfo::labeled(
-                                egui::WidgetType::Button,
+                                egui::Role::Button,
                                 ui.is_enabled(),
                                 config.clear_label,
                             )

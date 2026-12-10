@@ -162,9 +162,7 @@ pub fn workspace_chip(
         ui.add(egui::Label::new(egui::RichText::new(&full).monospace()));
         ui.label(egui::RichText::new(&hint).small().color(p.weak));
     });
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &full)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &full));
     response
 }
 
@@ -266,7 +264,7 @@ pub fn toolbar_brand_menu_button(
     );
 
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Main menu")
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Main menu")
     });
     response
 }
@@ -358,7 +356,7 @@ pub fn toolbar_search_button(
     );
     painter.galley(key_rect.left_top() + key_pad, key_galley, key_color);
 
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Find…"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Find…"));
     response
 }
 
@@ -470,7 +468,7 @@ pub fn toolbar_env_button(
     );
 
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, ui.is_enabled(), "Environment")
+        egui::WidgetInfo::labeled(egui::Role::ComboBox, ui.is_enabled(), "Environment")
     });
     response
 }
@@ -532,7 +530,7 @@ pub fn toolbar_send_button(ui: &mut egui::Ui, enabled: bool, p: &Palette) -> egu
         fg,
     );
 
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Send"));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Send"));
     response
 }
 
@@ -675,7 +673,7 @@ pub fn dropdown_item(
         painter.galley(key_rect.left_top() + pad, key_galley, key_color);
     }
 
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     response
 }
 
@@ -735,12 +733,7 @@ pub fn dropdown_check_item(
     }
 
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
-            ui.is_enabled(),
-            selected,
-            label,
-        )
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     response
 }

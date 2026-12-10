@@ -14,7 +14,7 @@ pub struct ScriptVarRow {
 }
 
 pub fn session_popup_id() -> egui::Id {
-    egui::Id::new("toolbar_session_menu")
+    egui::Id::unique("toolbar_session_menu")
 }
 
 pub struct ToolbarContext<'a> {

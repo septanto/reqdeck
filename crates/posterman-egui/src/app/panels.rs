@@ -537,7 +537,7 @@ impl PostermanApp {
                             .id_salt((&root, buffer.path()))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                let id = egui::Id::new((&root, buffer.path()));
+                                let id = egui::Id::unique((&root, buffer.path()));
                                 let raw_jump = self
                                     .pending_raw_jump
                                     .as_ref()

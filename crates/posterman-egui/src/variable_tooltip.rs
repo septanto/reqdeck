@@ -107,14 +107,14 @@ fn masked_caption(layer: &VarLayer, name: &str) -> &'static str {
     }
 }
 
-/// Compact one-line preview for a value (newlines become `⏎`).
+/// Compact one-line preview for a value (newlines become `↵`).
 pub(crate) fn value_preview(value: &str) -> String {
     let flattened: String = value
         .chars()
         .map(|ch| match ch {
-            '\n' => '⏎',
+            '\n' => '↵',
             '\r' => ' ',
-            ch if ch.is_control() => '�',
+            ch if ch.is_control() => '·',
             ch => ch,
         })
         .collect();
@@ -472,7 +472,7 @@ mod tests {
 
     #[test]
     fn preview_flattens_newlines_and_truncates_long_values() {
-        assert_eq!(value_preview("a\nb\r\nc"), "a⏎b ⏎c");
+        assert_eq!(value_preview("a\nb\r\nc"), "a↵b ↵c");
         let long = "x".repeat(MAX_VALUE_CHARS + 10);
         let preview = value_preview(&long);
         assert!(preview.ends_with('…'));

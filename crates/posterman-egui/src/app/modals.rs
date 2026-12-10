@@ -106,7 +106,7 @@ impl PostermanApp {
                     let old_id = self
                         .workspace
                         .buffer()
-                        .map(|buffer| egui::Id::new((self.workspace.root(), buffer.path())));
+                        .map(|buffer| egui::Id::unique((self.workspace.root(), buffer.path())));
                     let renaming_active = match &dialog.operation {
                         FileOperation::Rename(ticket) => self
                             .workspace
@@ -154,7 +154,7 @@ impl PostermanApp {
                             {
                                 state.store(
                                     ctx,
-                                    egui::Id::new((self.workspace.root(), buffer.path())),
+                                    egui::Id::unique((self.workspace.root(), buffer.path())),
                                 );
                             }
                             self.status = message.into();

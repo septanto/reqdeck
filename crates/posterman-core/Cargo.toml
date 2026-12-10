@@ -18,12 +18,12 @@ test-support = []
 
 [dependencies]
 anyhow = "1"
-base64 = { version = "0.22", optional = true }
+base64 = { version = "0.23", optional = true }
 fuzzy-matcher = "0.3"
 hmac = { version = "0.12", optional = true }
 ignore = "0.4"
 percent-encoding = "2"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "http2"] }
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "http2"] }
 rquickjs = { version = "0.15", optional = true, default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }

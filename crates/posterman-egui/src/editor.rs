@@ -498,7 +498,7 @@ mod tests {
                         ui,
                         &mut buffer,
                         &mut cache,
-                        egui::Id::new("test"),
+                        egui::Id::unique("test"),
                         EditorHighlightContext::default(),
                     );
                     assert_eq!(output.galley.rows.len(), 4);
@@ -539,7 +539,7 @@ mod tests {
                             syntax: SliceSyntax::Body {
                                 json_content_type: Some(true),
                             },
-                            id: egui::Id::new("with_gutter"),
+                            id: egui::Id::unique("with_gutter"),
                             known: None,
                             known_rev: None,
                             responses: None,
@@ -562,7 +562,7 @@ mod tests {
                             syntax: SliceSyntax::Body {
                                 json_content_type: Some(true),
                             },
-                            id: egui::Id::new("without_gutter"),
+                            id: egui::Id::unique("without_gutter"),
                             known: None,
                             known_rev: None,
                             responses: None,
@@ -609,7 +609,7 @@ mod tests {
                         &mut slice_cache,
                         SliceConfig {
                             syntax: SliceSyntax::File(SyntaxKind::Http),
-                            id: egui::Id::new("cached_slice"),
+                            id: egui::Id::unique("cached_slice"),
                             known: Some(&known),
                             known_rev: Some(known_rev),
                             responses: None,
@@ -627,7 +627,7 @@ mod tests {
                         &mut single_text,
                         &mut single_cache,
                         VariableFieldConfig {
-                            id: egui::Id::new("cached_single"),
+                            id: egui::Id::unique("cached_single"),
                             base_kind: TokenKind::Url,
                             known: Some(&known),
                             known_rev: Some(known_rev),
