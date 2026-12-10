@@ -61,18 +61,41 @@ pub fn delimiter_for_content_type(content_type: &str) -> Option<CsvDelimiter> {
         .then_some(CsvDelimiter::Tab)
 }
 
-/// Guess the delimiter from the first record by counting candidates outside quotes.
+/// Guess the delimiter from the first non-blank record by counting candidates outside quotes.
 pub fn detect_delimiter(text: &str) -> CsvDelimiter {
     let mut counts = [0usize; 4];
     let mut in_quotes = false;
+    let mut seen_non_ws = false;
     for byte in text.bytes() {
         match byte {
-            b'"' => in_quotes = !in_quotes,
-            b'\n' if !in_quotes => break,
-            b',' if !in_quotes => counts[0] += 1,
-            b';' if !in_quotes => counts[1] += 1,
-            b'\t' if !in_quotes => counts[2] += 1,
-            b'|' if !in_quotes => counts[3] += 1,
+            b'"' => {
+                seen_non_ws = true;
+                in_quotes = !in_quotes;
+            }
+            b'\n' if !in_quotes => {
+                if seen_non_ws {
+                    break;
+                }
+            }
+            b',' if !in_quotes => {
+                seen_non_ws = true;
+                counts[0] += 1;
+            }
+            b';' if !in_quotes => {
+                seen_non_ws = true;
+                counts[1] += 1;
+            }
+            b'\t' if !in_quotes => {
+                seen_non_ws = true;
+                counts[2] += 1;
+            }
+            b'|' if !in_quotes => {
+                seen_non_ws = true;
+                counts[3] += 1;
+            }
+            b if !b.is_ascii_whitespace() => {
+                seen_non_ws = true;
+            }
             _ => {}
         }
     }
@@ -96,12 +119,7 @@ fn is_number(cell: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let body = trimmed.strip_prefix(['-', '+']).unwrap_or(trimmed);
-    !body.is_empty()
-        && body.chars().all(|ch| {
-            ch.is_ascii_digit() || ch == '.' || ch == 'e' || ch == 'E' || ch == '-' || ch == '+'
-        })
-        && body.chars().any(|ch| ch.is_ascii_digit())
+    trimmed.parse::<f64>().is_ok_and(|value| value.is_finite())
 }
 
 struct RecordReader<'a> {
@@ -125,11 +143,11 @@ impl<'a> RecordReader<'a> {
         self.pos >= self.bytes.len()
     }
 
-    /// Read one record, or `None` at end of input. Blank lines are skipped.
-    fn next_record(&mut self, columns: &mut usize) -> Option<(Vec<String>, bool)> {
+    /// Read one record, or `None` at end of input. Unquoted blank lines are skipped.
+    fn next_record(&mut self) -> Option<(Vec<String>, bool)> {
         loop {
-            let (fields, truncated) = self.read_record(columns);
-            let blank = fields.len() == 1 && fields[0].is_empty();
+            let (fields, truncated, any_quoted) = self.read_record();
+            let blank = !any_quoted && fields.len() == 1 && fields[0].is_empty();
             if !blank {
                 return Some((fields, truncated));
             }
@@ -139,11 +157,13 @@ impl<'a> RecordReader<'a> {
         }
     }
 
-    fn read_record(&mut self, columns: &mut usize) -> (Vec<String>, bool) {
+    fn read_record(&mut self) -> (Vec<String>, bool, bool) {
         let mut fields = Vec::new();
         let mut truncated = false;
+        let mut any_quoted = false;
         loop {
-            let field = self.read_field();
+            let (field, quoted) = self.read_field();
+            any_quoted |= quoted;
             if fields.len() < MAX_CSV_COLUMNS {
                 fields.push(field);
             } else {
@@ -168,11 +188,10 @@ impl<'a> RecordReader<'a> {
                 None => break,
             }
         }
-        *columns = (*columns).max(fields.len());
-        (fields, truncated)
+        (fields, truncated, any_quoted)
     }
 
-    fn read_field(&mut self) -> String {
+    fn read_field(&mut self) -> (String, bool) {
         if self.bytes.get(self.pos) == Some(&b'"') {
             self.pos += 1;
             let mut out = String::new();
@@ -211,7 +230,7 @@ impl<'a> RecordReader<'a> {
             }
             out.push_str(&self.text[start..end]);
             self.pos = end;
-            out
+            (out, true)
         } else {
             let start = self.pos;
             let mut end = self.pos;
@@ -223,7 +242,7 @@ impl<'a> RecordReader<'a> {
                 end += 1;
             }
             self.pos = end;
-            self.text[start..end].to_owned()
+            (self.text[start..end].to_owned(), false)
         }
     }
 }
@@ -239,23 +258,21 @@ pub fn parse_table(text: &str, delimiter: Option<CsvDelimiter>) -> Option<CsvTab
     let delimiter = delimiter.unwrap_or_else(|| detect_delimiter(text));
     let mut reader = RecordReader::new(text, delimiter.byte());
     let mut records: Vec<Vec<String>> = Vec::new();
-    let mut column_count = 0usize;
     let mut truncated = false;
     while !reader.done() {
-        let Some((fields, fields_truncated)) = reader.next_record(&mut column_count) else {
+        let Some((fields, fields_truncated)) = reader.next_record() else {
             break;
         };
-        truncated |= fields_truncated;
         if records.len() > MAX_CSV_ROWS {
             truncated = true;
             break;
         }
+        truncated |= fields_truncated;
         records.push(fields);
     }
     if records.is_empty() {
         return None;
     }
-    column_count = column_count.max(1);
 
     let first = records[0].clone();
     let has_header = !first.is_empty()
@@ -270,6 +287,11 @@ pub fn parse_table(text: &str, delimiter: Option<CsvDelimiter>) -> Option<CsvTab
         body.truncate(MAX_CSV_ROWS);
         truncated = true;
     }
+
+    let column_count = headers
+        .len()
+        .max(body.iter().map(Vec::len).max().unwrap_or(0))
+        .max(1);
 
     let pad = |mut row: Vec<String>| {
         row.resize(column_count, String::new());

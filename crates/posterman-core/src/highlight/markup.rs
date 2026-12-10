@@ -50,12 +50,34 @@ pub fn markup_spans(text: &str) -> Vec<Span> {
                     TokenKind::Separator,
                 );
             }
-            MarkupTokenKind::Tag { .. } => {
-                push_markup_tag(
-                    &mut spans,
-                    offset + token.start,
-                    &content[token.start..token.end],
-                );
+            MarkupTokenKind::Tag { closing } => {
+                let tag = &content[token.start..token.end];
+                push_markup_tag(&mut spans, offset + token.start, tag);
+                if !closing && token.terminated {
+                    let body = &tag[1..tag.len().saturating_sub(1)];
+                    let name_len = body
+                        .find(|ch: char| ch.is_whitespace() || ch == '/')
+                        .unwrap_or(body.len());
+                    let name = &body[..name_len];
+                    let self_closing = body.trim_end().ends_with('/');
+                    if !self_closing
+                        && (name.eq_ignore_ascii_case("script")
+                            || name.eq_ignore_ascii_case("style"))
+                    {
+                        let raw_end = crate::markup::find_raw_text_close(content, name, token.end)
+                            .unwrap_or(len);
+                        if raw_end > token.end {
+                            push_span(
+                                &mut spans,
+                                offset + token.end,
+                                offset + raw_end,
+                                TokenKind::Plain,
+                            );
+                        }
+                        i = raw_end;
+                        continue;
+                    }
+                }
             }
             MarkupTokenKind::Text => {
                 push_markup_text(

@@ -277,7 +277,9 @@ impl ResponseRef {
         // still parse while `#` inside JSON bracket keys (e.g. `req.response.body["a#b"]`) is
         // left untouched.
         if let Some((before_hash, after_hash)) = expr.split_once('#')
-            && !before_hash.contains(['[', '"', '\''])
+            && !before_hash.contains('"')
+            && before_hash.bytes().filter(|&b| b == b'[').count()
+                == before_hash.bytes().filter(|&b| b == b']').count()
             && (after_hash.contains(".response.") || after_hash.ends_with(".response"))
         {
             let Some((id_str, selector_str)) = after_hash.split_once(".response.") else {
