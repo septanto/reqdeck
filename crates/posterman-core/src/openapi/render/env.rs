@@ -92,7 +92,11 @@ fn resolve_server_url(
                 substituted.push_str(&default_val);
             } else {
                 let sanitized = sanitize_var_name(var_name);
-                if seen_extra.insert(sanitized.clone()) {
+                if !matches!(
+                    sanitized.as_str(),
+                    "baseUrl" | "token" | "basicAuth" | "apiKey"
+                ) && seen_extra.insert(sanitized.clone())
+                {
                     extra_vars.push((sanitized.clone(), String::new()));
                 }
                 substituted.push_str("{{");
@@ -109,12 +113,21 @@ fn resolve_server_url(
     substituted.push_str(rest);
 
     let trimmed = substituted.trim_end_matches('/');
-    let is_absolute = trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("{{");
+    let lower = trimmed.to_ascii_lowercase();
+    let is_absolute =
+        lower.starts_with("http://") || lower.starts_with("https://") || trimmed.starts_with("{{");
 
     if is_absolute {
         (trimmed.to_owned(), extra_vars)
+    } else if trimmed.starts_with("//") {
+        let normalized = format!("https:{trimmed}");
+        if warn_on_relative {
+            resolver.warn(format!(
+                "Protocol-relative server URL '{raw_url}' was prefixed with https: in {}",
+                crate::fs_safe::format_posix_path(env_path)
+            ));
+        }
+        (normalized, extra_vars)
     } else {
         let normalized = if trimmed.is_empty() {
             "http://localhost:8080".to_owned()
