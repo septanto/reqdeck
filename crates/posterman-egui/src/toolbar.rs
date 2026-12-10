@@ -347,7 +347,9 @@ fn show_env_popover(
         compact_env,
         p,
     )
-    .on_hover_text("File variables → selected environment → .env.local → process environment");
+    .on_hover_text(
+        "File variables → script variables → selected environment → .env.local → process environment",
+    );
     egui::Popup::menu(&env_btn)
         .id(env_popup_id)
         .align(egui::RectAlign::BOTTOM_START)
@@ -461,7 +463,7 @@ fn show_session_popover(
                     if !ctx.script_vars.is_empty() {
                         theme::dropdown_section(ui, "Script variables", p);
                         for row in ctx.script_vars {
-                            show_script_var_row(ui, row, total_session, p, action);
+                            show_script_var_row(ui, ctx, row, total_session, p, action);
                         }
                         if !ctx.cached_entries.is_empty() {
                             theme::dropdown_divider(ui, p);
@@ -489,6 +491,12 @@ fn show_session_popover(
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
                         if ui.add(theme::danger(p, "Clear all")).clicked() {
+                            ui.ctx().data_mut(|d| {
+                                for row in ctx.script_vars {
+                                    let reveal_id = script_var_reveal_id(ui, ctx, &row.name);
+                                    d.remove_temp::<bool>(reveal_id);
+                                }
+                            });
                             *action = Some(ToolbarAction::ClearAllSession);
                             ui.close();
                         }
@@ -502,14 +510,24 @@ fn show_session_popover(
         });
 }
 
+fn script_var_reveal_id(ui: &egui::Ui, ctx: &ToolbarContext<'_>, name: &str) -> egui::Id {
+    ui.make_persistent_id((
+        "reveal_script_var",
+        ctx.workspace_root,
+        ctx.selected_environment,
+        name,
+    ))
+}
+
 fn show_script_var_row(
     ui: &mut egui::Ui,
+    ctx: &ToolbarContext<'_>,
     row: &ScriptVarRow,
     total_session: usize,
     p: &Palette,
     action: &mut Option<ToolbarAction>,
 ) {
-    let reveal_id = ui.make_persistent_id(("reveal_script_var", &row.name));
+    let reveal_id = script_var_reveal_id(ui, ctx, &row.name);
     let revealed = !row.is_secret
         && ui
             .ctx()
@@ -523,6 +541,9 @@ fn show_script_var_row(
                         .on_hover_text(format!("Remove variable {}", row.name))
                         .clicked()
                     {
+                        ui.ctx().data_mut(|d| {
+                            d.remove_temp::<bool>(reveal_id);
+                        });
                         *action = Some(ToolbarAction::RemoveScriptVar(row.name.clone()));
                         if total_session == 1 {
                             ui.close();

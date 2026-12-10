@@ -126,16 +126,14 @@ pub fn show(
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                let unpin_resp = ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new("×")
-                                                                .small()
-                                                                .color(p.weak),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .on_hover_text("Unpin request");
+                                                let unpin_resp = theme::danger_icon_button(
+                                                    ui,
+                                                    icons::X,
+                                                    "×",
+                                                    egui::Vec2::splat(20.0),
+                                                    &p,
+                                                )
+                                                .on_hover_text("Unpin request");
                                                 if unpin_resp.clicked() {
                                                     action = Some(PinSidebarAction::Unpin(index));
                                                 }
@@ -185,6 +183,13 @@ pub fn show(
                     );
 
                     let row_resp = row_scope.response.on_hover_text(&tooltip);
+                    row_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            &pin.name,
+                        )
+                    });
                     if row_resp.clicked() {
                         jumped = true;
                     }
