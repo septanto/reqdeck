@@ -115,9 +115,8 @@ fn square_icon_button(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>, p: &Palette)
         ui.painter().circle_filled(dot_center, 3.0, badge_color);
     }
 
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, spec.enabled, spec.label)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, spec.enabled, spec.label));
     response
 }
 
@@ -307,9 +306,7 @@ fn mono_badge(
     paint_focus_ring(ui.painter(), rect, corner, &response, p);
     let pos = rect.left_top() + (size - galley.size()) / 2.0;
     ui.painter().galley(pos, galley, color);
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     response
 }
 
@@ -525,9 +522,8 @@ fn labeled_icon_button_impl(
         fg,
     );
 
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible_label)
-    });
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible_label));
     response
 }
 
@@ -686,12 +682,7 @@ fn paint_segment(
     );
 
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::Button,
-            ui.is_enabled(),
-            selected,
-            label,
-        )
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     response
 }

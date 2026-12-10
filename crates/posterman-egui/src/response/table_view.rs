@@ -31,9 +31,9 @@ fn single_line_cell(cell: &str) -> Cow<'_, str> {
                 if chars.peek() == Some(&'\n') {
                     chars.next();
                 }
-                flattened.push('⏎');
+                flattened.push('↵');
             }
-            '\n' => flattened.push('⏎'),
+            '\n' => flattened.push('↵'),
             other => flattened.push(other),
         }
     }
@@ -400,6 +400,6 @@ mod tests {
     #[test]
     fn single_line_cell_flattens_line_breaks_without_allocating_plain_cells() {
         assert!(matches!(single_line_cell("plain"), Cow::Borrowed("plain")));
-        assert_eq!(single_line_cell("a\nb\r\nc\rd").as_ref(), "a⏎b⏎c⏎d");
+        assert_eq!(single_line_cell("a\nb\r\nc\rd").as_ref(), "a↵b↵c↵d");
     }
 }

@@ -527,8 +527,7 @@ fn show_folder_row(
         );
     }
 
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
 
     if plus_resp.clicked() {
         action = Some(Action::Create(row.path.clone()));
@@ -644,8 +643,7 @@ fn show_file_row(
         text_color,
     );
 
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
 
     if response.clicked() {
         action = Some(Action::Open(row.path.clone()));

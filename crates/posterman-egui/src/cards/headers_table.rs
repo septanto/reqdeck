@@ -460,6 +460,9 @@ impl HeaderRowEnv<'_> {
         );
         if let Some((color, tip)) = opts.name_alert {
             paint_field_stroke(ui, name_resp.rect, color);
+            ui.ctx().accesskit_node_builder(name_id, |node| {
+                node.set_label("Header name");
+            });
             let _ = name_resp.clone().on_hover_text(tip);
         }
         if opts.focus_name {

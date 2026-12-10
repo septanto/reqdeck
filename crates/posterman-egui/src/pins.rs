@@ -184,11 +184,7 @@ pub fn show(
 
                     let row_resp = row_scope.response.on_hover_text(&tooltip);
                     row_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(
-                            egui::Role::Button,
-                            ui.is_enabled(),
-                            &pin.name,
-                        )
+                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &pin.name)
                     });
                     if row_resp.clicked() {
                         jumped = true;

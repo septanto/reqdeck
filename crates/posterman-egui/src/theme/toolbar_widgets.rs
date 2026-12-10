@@ -162,9 +162,7 @@ pub fn workspace_chip(
         ui.add(egui::Label::new(egui::RichText::new(&full).monospace()));
         ui.label(egui::RichText::new(&hint).small().color(p.weak));
     });
-    response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &full)
-    });
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &full));
     response
 }
 
@@ -735,12 +733,7 @@ pub fn dropdown_check_item(
     }
 
     response.widget_info(|| {
-        egui::WidgetInfo::selected(
-            egui::Role::Button,
-            ui.is_enabled(),
-            selected,
-            label,
-        )
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     response
 }

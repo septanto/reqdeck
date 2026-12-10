@@ -13,7 +13,7 @@ path = "src/main.rs"
 [dependencies]
 posterman-core = { path = "../posterman-core", features = ["scripting"] }
 anyhow = "1"
-eframe = { version = "0.38.0", default-features = false, features = ["default_fonts", "wgpu", "wayland", "x11"] }
+eframe = { version = "0.38.0", default-features = false, features = ["clipboard", "default_fonts", "system_fonts", "wgpu", "wayland", "x11"] }
 rfd = "0.18"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp"] }
 resvg = "0.51.0"

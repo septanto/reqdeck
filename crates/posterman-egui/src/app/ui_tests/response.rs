@@ -1235,7 +1235,7 @@ fn multiline_xml_tags_fold_aligned_lines_and_multiline_csv_cells_stay_single_lin
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = csv_server.received();
-    assert!(h.query_by_label("first⏎second").is_some());
+    assert!(h.query_by_label("first↵second").is_some());
     assert!(h.query_by_label("plain").is_some());
 }
 

@@ -365,6 +365,9 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
         }
 
         let url_resp = if let Some(err) = url_error_before {
+            ui.ctx().accesskit_node_builder(url_id, |node| {
+                node.set_label("Request URL…");
+            });
             url_output
                 .response
                 .response

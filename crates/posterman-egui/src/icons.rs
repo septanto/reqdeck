@@ -77,6 +77,22 @@ pub fn install(ctx: &egui::Context) {
         return;
     }
 
+    // `Ubuntu-Light` (the default proportional font) lacks arrows like `←`, `→`, and `↵`,
+    // whereas bundled `Hack` includes them. Register `Hack` as a proportional fallback so UI
+    // labels render arrows without relying on external system fonts.
+    let mut defs = egui::FontDefinitions::default();
+    if defs.font_data.contains_key("Hack") {
+        let proportional = defs.families.entry(FontFamily::Proportional).or_default();
+        if !proportional.iter().any(|name| name == "Hack") {
+            let insert_at = proportional
+                .iter()
+                .position(|name| name == "Ubuntu-Light")
+                .map_or(0, |idx| idx + 1);
+            proportional.insert(insert_at, "Hack".to_owned());
+        }
+        ctx.set_fonts(defs);
+    }
+
     ctx.add_font(FontInsert::new(
         FONT_NAME,
         FontData::from_static(LUCIDE_TTF),
