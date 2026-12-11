@@ -242,7 +242,7 @@ impl Palette {
 }
 
 /// Install the Posterman style for one mode. Re-run when toggling themes.
-pub fn apply(ctx: &egui::Context, dark: bool) {
+pub fn apply(ctx: &egui::Context, dark: bool, editor_font_size: f32) {
     let theme = if dark {
         egui::Theme::Dark
     } else {
@@ -254,11 +254,12 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
         visuals: visuals(&palette),
         ..egui::Style::default()
     };
+    let mono_size = posterman_core::state::clamp_editor_font_size(editor_font_size);
     style.text_styles = [
         (egui::TextStyle::Heading, FontId::proportional(18.0)),
         (egui::TextStyle::Body, FontId::proportional(13.5)),
         (egui::TextStyle::Button, FontId::proportional(13.5)),
-        (egui::TextStyle::Monospace, FontId::monospace(13.5)),
+        (egui::TextStyle::Monospace, FontId::monospace(mono_size)),
         (egui::TextStyle::Small, FontId::proportional(11.0)),
     ]
     .into();

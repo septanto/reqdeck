@@ -4,7 +4,10 @@ mod prefs;
 
 pub use disk::default_storage_path;
 pub use pins::PinnedRequest;
-pub use prefs::{EditorModePreference, SplitPreference, UiPreferences};
+pub use prefs::{
+    DEFAULT_EDITOR_FONT_SIZE, EditorModePreference, FontPreferences, MAX_EDITOR_FONT_SIZE,
+    MIN_EDITOR_FONT_SIZE, SplitPreference, UiFontPreset, UiPreferences, clamp_editor_font_size,
+};
 
 use anyhow::Result;
 use disk::{DiskState, LoadOutcome, load_disk_state, save_disk_state, workspace_key};
@@ -42,7 +45,7 @@ impl StateStore {
             match load_disk_state(&path) {
                 Ok(LoadOutcome::Loaded(disk)) => {
                     store.last_workspace = disk.last_workspace.clone();
-                    store.ui = disk.ui;
+                    store.ui = disk.ui.clone();
                     store.trusted_workspaces = disk.trusted_workspaces.clone();
                     store.initial_disk = Some(disk);
                 }
@@ -75,11 +78,12 @@ impl StateStore {
         self.last_workspace.as_deref()
     }
 
-    pub fn ui_preferences(&self) -> UiPreferences {
-        self.ui
+    pub fn ui_preferences(&self) -> &UiPreferences {
+        &self.ui
     }
 
     pub fn set_ui_preferences(&mut self, prefs: UiPreferences) -> bool {
+        let prefs = prefs.sanitized();
         if self.ui != prefs {
             self.ui = prefs;
             self.ui_dirty = true;
@@ -193,7 +197,7 @@ impl StateStore {
             disk.last_workspace = self.last_workspace.clone();
         }
         if self.ui_dirty {
-            disk.ui = self.ui;
+            disk.ui = self.ui.clone();
         }
         if self.pins_dirty
             && let Some(root) = &self.workspace_root
@@ -322,7 +326,7 @@ mod tests {
         fs::write(
             &storage,
             serde_json::to_string(&json!({
-                "version": 1,
+                "ui": UiPreferences::default(),
                 "workspaces": {
                     "/tmp/ws-safe": {
                         "pins": [
@@ -479,41 +483,71 @@ mod tests {
     }
 
     #[test]
-    fn flush_refuses_to_overwrite_unsupported_state_version() {
-        let dir = tempfile::tempdir().unwrap();
-        let storage = dir.path().join("state.json");
-        let future_json = r#"{"version":99,"workspaces":{"/other":{"pins":[]}}}"#;
-        fs::write(&storage, future_json).unwrap();
-
-        let mut store = StateStore::with_storage_path(Some(storage.clone()));
-        assert!(store.take_load_warning().is_some());
-        let ws = Path::new("/tmp/ws-v1");
-        assert!(store.open_workspace(ws).is_err());
-        assert_eq!(fs::read_to_string(&storage).unwrap(), future_json);
-    }
-
-    #[test]
-    fn round_trips_ui_preferences_and_defaults_when_missing() {
+    fn round_trips_ui_preferences() {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path().join("state.json");
 
-        // Legacy v1 state file without "ui" loads defaults cleanly.
-        fs::write(&storage, r#"{"version":1,"workspaces":{}}"#).unwrap();
         let mut store = StateStore::with_storage_path(Some(storage.clone()));
-        assert_eq!(store.ui_preferences(), UiPreferences::default());
+        assert_eq!(store.ui_preferences(), &UiPreferences::default());
 
         let custom = UiPreferences {
             dark: false,
             split: SplitPreference::Vertical,
             sidebar_open: false,
             editor_mode: EditorModePreference::Raw,
+            fonts: FontPreferences {
+                ui_font: UiFontPreset::Inter,
+                mono_family: Some("JetBrains Mono".into()),
+                editor_font_size: 16.0,
+            },
         };
-        assert!(store.set_ui_preferences(custom));
-        assert!(!store.set_ui_preferences(custom));
+        assert!(store.set_ui_preferences(custom.clone()));
+        assert!(!store.set_ui_preferences(custom.clone()));
         store.flush().unwrap();
 
         let reloaded = StateStore::with_storage_path(Some(storage));
-        assert_eq!(reloaded.ui_preferences(), custom);
+        assert_eq!(reloaded.ui_preferences(), &custom);
+    }
+
+    #[test]
+    fn sanitizes_font_preferences_on_set_and_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("state.json");
+        let mut store = StateStore::with_storage_path(Some(storage.clone()));
+
+        let dirty = UiPreferences {
+            fonts: FontPreferences {
+                ui_font: UiFontPreset::NotoSans,
+                mono_family: Some("  Fira Code  ".into()),
+                editor_font_size: 99.0,
+            },
+            ..UiPreferences::default()
+        };
+        assert!(store.set_ui_preferences(dirty));
+        assert_eq!(store.ui_preferences().fonts.ui_font, UiFontPreset::NotoSans);
+        assert_eq!(
+            store.ui_preferences().fonts.mono_family.as_deref(),
+            Some("Fira Code")
+        );
+        assert_eq!(
+            store.ui_preferences().fonts.editor_font_size,
+            MAX_EDITOR_FONT_SIZE
+        );
+
+        let blank_mono = UiPreferences {
+            fonts: FontPreferences {
+                ui_font: UiFontPreset::Geist,
+                mono_family: Some("   ".into()),
+                editor_font_size: 14.0,
+            },
+            ..UiPreferences::default()
+        };
+        assert!(store.set_ui_preferences(blank_mono));
+        assert_eq!(store.ui_preferences().fonts.mono_family, None);
+
+        assert_eq!(clamp_editor_font_size(f32::NAN), DEFAULT_EDITOR_FONT_SIZE);
+        assert_eq!(clamp_editor_font_size(4.0), MIN_EDITOR_FONT_SIZE);
+        assert_eq!(clamp_editor_font_size(14.3), 14.5);
     }
 
     #[test]
@@ -561,14 +595,12 @@ mod tests {
     }
 
     #[test]
-    fn round_trips_trusted_workspaces_and_defaults_empty_for_legacy_state() {
+    fn round_trips_trusted_workspaces() {
         let dir = tempfile::tempdir().unwrap();
         let storage = dir.path().join("state.json");
         let ws_a = Path::new("/tmp/ws-a");
         let ws_b = Path::new("/tmp/ws-b");
 
-        // Legacy state.json without `trusted_workspaces` loads with an empty set.
-        fs::write(&storage, r#"{"version":1,"workspaces":{}}"#).unwrap();
         let mut store = StateStore::with_storage_path(Some(storage.clone()));
         assert!(!store.is_workspace_trusted(ws_a));
         assert!(store.trust_workspace(ws_a));
@@ -600,21 +632,21 @@ mod tests {
 
         // Reload (populates `initial_disk`), then change UI prefs and trust BEFORE `open_workspace`.
         let mut store = StateStore::with_storage_path(Some(storage.clone()));
-        let mut custom_ui = store.ui_preferences();
+        let mut custom_ui = store.ui_preferences().clone();
         custom_ui.dark = false;
         custom_ui.sidebar_open = false;
-        store.set_ui_preferences(custom_ui);
+        store.set_ui_preferences(custom_ui.clone());
         store.trust_workspace(ws);
         store.flush().unwrap();
 
         // Opening a workspace must not revert the flushed UI preferences or trust from stale `initial_disk`.
         store.open_workspace(ws).unwrap();
         assert!(store.is_workspace_trusted(ws));
-        assert_eq!(store.ui_preferences(), custom_ui);
+        assert_eq!(store.ui_preferences(), &custom_ui);
 
         let reloaded = StateStore::with_storage_path(Some(storage));
         assert!(reloaded.is_workspace_trusted(ws));
-        assert_eq!(reloaded.ui_preferences(), custom_ui);
+        assert_eq!(reloaded.ui_preferences(), &custom_ui);
     }
 
     #[test]

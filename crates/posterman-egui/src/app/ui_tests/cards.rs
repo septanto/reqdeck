@@ -284,8 +284,9 @@ fn card_title_inline_rename_via_double_click_context_menu_escape_and_pin_sync() 
         .with_step_dt(1.0 / 60.0)
         .with_max_steps(60)
         .build_eframe(move |cc| {
-            crate::icons::install(&cc.egui_ctx);
-            PostermanApp::new(Some(root))
+            let mut app = PostermanApp::new(Some(root));
+            app.init_context(&cc.egui_ctx);
+            app
         });
     h.run_steps(3);
     click(&mut h, "graphql.http");
@@ -816,8 +817,9 @@ fn rapid_header_toggle_never_triggers_inline_rename() {
         .with_step_dt(1.0 / 60.0)
         .with_max_steps(60)
         .build_eframe(move |cc| {
-            crate::icons::install(&cc.egui_ctx);
-            PostermanApp::new(Some(root))
+            let mut app = PostermanApp::new(Some(root));
+            app.init_context(&cc.egui_ctx);
+            app
         });
     h.run_steps(3);
     click(&mut h, "multi.http");

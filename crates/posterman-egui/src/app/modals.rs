@@ -2,6 +2,8 @@ use super::{PostermanApp, response_cache::RequestIdentity};
 use crate::{
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FileFinder, FinderAction},
+    fonts,
+    fonts_dialog::FontsDialog,
     import_dialog::{ImportAction, ImportDialog},
     theme,
 };
@@ -22,6 +24,7 @@ pub(super) enum ActiveModal {
     Finder(Box<FileFinder>),
     FileDialog(FileDialog),
     Import(Box<ImportDialog>),
+    Fonts(Box<FontsDialog>),
     TrustScripts(Box<PendingTrustRequest>),
     OpenPath {
         path: String,
@@ -223,6 +226,45 @@ impl PostermanApp {
                 Some(ImportAction::Cancel) => self.focus_editor = true,
                 None => self.modal = Some(ActiveModal::Import(dialog)),
             },
+            ActiveModal::Fonts(mut dialog) => {
+                let catalog = fonts::poll_system_catalog(ctx);
+                let outcome = dialog.show(ctx, &mut self.fonts, catalog);
+                if outcome.family_changed {
+                    if self.fonts.mono_family.is_none() {
+                        let _ = fonts::apply(ctx, &self.fonts, None);
+                        self.pending_custom_fonts = false;
+                        self.record_font_warning(None);
+                        dialog.warning = None;
+                    } else if let Some(cat) = catalog {
+                        let report = fonts::apply(ctx, &self.fonts, Some(cat));
+                        let warning = report.warning_message();
+                        self.pending_custom_fonts = false;
+                        self.record_font_warning(warning.clone());
+                        dialog.warning = warning;
+                    } else {
+                        let interim = posterman_core::state::FontPreferences {
+                            ui_font: self.fonts.ui_font,
+                            mono_family: None,
+                            editor_font_size: self.fonts.editor_font_size,
+                        };
+                        let _ = fonts::apply(ctx, &interim, None);
+                        self.pending_custom_fonts = true;
+                    }
+                } else if !self.pending_custom_fonts && dialog.warning != self.font_warning {
+                    dialog.warning = self.font_warning.clone();
+                }
+                if outcome.size_changed {
+                    self.apply_theme(ctx);
+                }
+                if outcome.persist {
+                    self.persist_ui_preferences();
+                }
+                if outcome.close {
+                    self.focus_editor = true;
+                } else {
+                    self.modal = Some(ActiveModal::Fonts(dialog));
+                }
+            }
             ActiveModal::TrustScripts(mut pending) => {
                 enum TrustChoice {
                     Trust,

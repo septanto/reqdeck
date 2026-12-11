@@ -250,3 +250,101 @@ fn escape_closes_explorer_filter_and_open_path_modal() {
     h.run_steps(3);
     assert!(!h.state().has_open_path_modal());
 }
+
+#[test]
+fn fonts_modal_adjusts_ui_preset_and_editor_size_and_persists_across_restarts() {
+    let dir = workspace(&[("api.http", "### Ping\nGET https://api.test/ping\n")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+
+    {
+        let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
+        assert_eq!(crate::fonts::revision(&h.ctx), 1);
+        assert_eq!(
+            h.state().fonts.ui_font,
+            posterman_core::state::UiFontPreset::Geist
+        );
+        click(&mut h, "Main menu");
+        click(&mut h, "Fonts…");
+
+        assert!(h.query_by_label("Interface font").is_some());
+        assert!(h.query_by_label("Editor font").is_some());
+        assert!(h.query_all_by_label("Editor size").next().is_some());
+
+        // Switch bundled UI font preset to IBM Plex and increase editor size twice (13.5 -> 14.5).
+        click(&mut h, "IBM Plex");
+        assert_eq!(
+            h.state().fonts.ui_font,
+            posterman_core::state::UiFontPreset::IbmPlexSans
+        );
+        click(&mut h, "+");
+        click(&mut h, "+");
+        assert_eq!(h.state().fonts.editor_font_size, 14.5);
+
+        let style = h.ctx.global_style();
+        assert_eq!(egui::TextStyle::Monospace.resolve(&style).size, 14.5);
+        assert_eq!(egui::TextStyle::Body.resolve(&style).size, 13.5);
+
+        click(&mut h, "Done");
+        assert!(h.query_by_label("Interface font").is_none());
+    }
+
+    // Restart with the same state.json: custom UI preset and editor font size are restored.
+    let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
+    assert_eq!(
+        h.state().fonts.ui_font,
+        posterman_core::state::UiFontPreset::IbmPlexSans
+    );
+    assert_eq!(h.state().fonts.editor_font_size, 14.5);
+    let mono_size = egui::TextStyle::Monospace
+        .resolve(&h.ctx.global_style())
+        .size;
+    assert_eq!(mono_size, 14.5);
+
+    // Reset defaults restores Geist and the default editor font size.
+    click(&mut h, "Main menu");
+    click(&mut h, "Fonts…");
+    click(&mut h, "Reset defaults");
+    assert_eq!(
+        h.state().fonts,
+        posterman_core::state::FontPreferences::default()
+    );
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Interface font").is_none());
+}
+
+#[test]
+fn missing_saved_font_surfaces_warning_on_startup_and_clears_on_reset() {
+    let dir = workspace(&[("api.http", "### Ping\nGET https://api.test/ping\n")]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    {
+        let mut seed =
+            posterman_core::state::StateStore::with_storage_path(Some(state_path.clone()));
+        let mut prefs = seed.ui_preferences().clone();
+        prefs.fonts.mono_family = Some("Uninstalled Test Mono 9999".into());
+        seed.set_ui_preferences(prefs);
+        seed.flush().unwrap();
+    }
+
+    let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
+    if h.state().pending_custom_fonts {
+        crate::fonts::wait_for_system_catalog(&h.ctx);
+        h.run_steps(2);
+    }
+    assert!(!h.state().pending_custom_fonts);
+
+    let expected = "Could not load monospace font \"Uninstalled Test Mono 9999\"; using default.";
+    assert_eq!(h.state().error.as_deref(), Some(expected));
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Fonts…");
+    // Warning appears in both the status bar and the Fonts modal; resetting clears both.
+    assert_eq!(h.query_all_by_label(expected).count(), 2);
+
+    click(&mut h, "Reset defaults");
+    assert!(h.state().error.is_none());
+    assert!(h.state().font_warning.is_none());
+    assert_eq!(h.query_all_by_label(expected).count(), 0);
+}

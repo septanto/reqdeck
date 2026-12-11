@@ -23,7 +23,7 @@ use posterman_core::{
     explorer, parser,
     response::{ResponseState, ResponseTab},
     script::{self, ScriptLocation, ScriptOutcome, discover},
-    state::{EditorModePreference, SplitPreference, StateStore, UiPreferences},
+    state::{EditorModePreference, FontPreferences, SplitPreference, StateStore, UiPreferences},
     workspace::Workspace,
 };
 use request_session::{InFlightRequest, RequestSession};
@@ -58,6 +58,9 @@ pub struct PostermanApp {
     session: RequestSession,
     caches: EditorCaches,
     dark: bool,
+    fonts: FontPreferences,
+    pending_custom_fonts: bool,
+    font_warning: Option<String>,
     styled: bool,
     split: SplitDirection,
 }
@@ -77,7 +80,7 @@ impl PostermanApp {
     ) -> Self {
         let mut state = StateStore::with_storage_path(storage_path);
         let load_warning = state.take_load_warning();
-        let prefs = state.ui_preferences();
+        let prefs = state.ui_preferences().clone();
         let mut cards = CardViewState::default();
         cards.mode = match prefs.editor_mode {
             EditorModePreference::Cards => EditorViewMode::Cards,
@@ -106,6 +109,9 @@ impl PostermanApp {
             session: RequestSession::default(),
             caches: EditorCaches::default(),
             dark: prefs.dark,
+            fonts: prefs.fonts,
+            pending_custom_fonts: false,
+            font_warning: None,
             styled: false,
             split,
         };
@@ -226,6 +232,44 @@ impl PostermanApp {
         }
     }
 
+    pub fn init_context(&mut self, ctx: &egui::Context) {
+        if self.fonts.mono_family.is_none() {
+            let _ = crate::fonts::apply(ctx, &self.fonts, None);
+            self.pending_custom_fonts = false;
+            self.record_font_warning(None);
+        } else if let Some(catalog) = crate::fonts::poll_system_catalog(ctx) {
+            let report = crate::fonts::apply(ctx, &self.fonts, Some(catalog));
+            self.pending_custom_fonts = false;
+            self.record_font_warning(report.warning_message());
+        } else {
+            let interim = FontPreferences {
+                ui_font: self.fonts.ui_font,
+                mono_family: None,
+                editor_font_size: self.fonts.editor_font_size,
+            };
+            let _ = crate::fonts::apply(ctx, &interim, None);
+            self.pending_custom_fonts = true;
+        }
+        self.apply_theme(ctx);
+        self.styled = true;
+    }
+
+    pub(super) fn record_font_warning(&mut self, warning: Option<String>) {
+        let prev = self.font_warning.take();
+        if let Some(msg) = &warning {
+            if self.error.is_none() || self.error.as_deref() == prev.as_deref() {
+                self.error = Some(msg.clone());
+            }
+        } else if prev.is_some() && self.error == prev {
+            self.error = None;
+        }
+        self.font_warning = warning;
+    }
+
+    pub(super) fn apply_theme(&self, ctx: &egui::Context) {
+        theme::apply(ctx, self.dark, self.fonts.editor_font_size);
+    }
+
     fn persist_ui_preferences(&mut self) {
         let prefs = UiPreferences {
             dark: self.dark,
@@ -238,6 +282,7 @@ impl PostermanApp {
                 EditorViewMode::Cards => EditorModePreference::Cards,
                 EditorViewMode::Raw => EditorModePreference::Raw,
             },
+            fonts: self.fonts.clone(),
         };
         if self.state.set_ui_preferences(prefs) {
             self.flush_state();
@@ -955,9 +1000,14 @@ impl PostermanApp {
     fn show(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if !self.styled {
-            crate::icons::install(&ctx);
-            theme::apply(&ctx, self.dark);
-            self.styled = true;
+            self.init_context(&ctx);
+        }
+        if self.pending_custom_fonts
+            && let Some(catalog) = crate::fonts::poll_system_catalog(&ctx)
+        {
+            self.pending_custom_fonts = false;
+            let report = crate::fonts::apply(&ctx, &self.fonts, Some(catalog));
+            self.record_font_warning(report.warning_message());
         }
         let p = Palette::of(&ctx);
         self.poll_folder_picker();

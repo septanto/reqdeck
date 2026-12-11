@@ -149,8 +149,13 @@ impl PostermanApp {
                 }
                 ToolbarAction::ToggleTheme => {
                     self.dark = !self.dark;
-                    theme::apply(ctx, self.dark);
+                    self.apply_theme(ctx);
                     self.persist_ui_preferences();
+                }
+                ToolbarAction::OpenFonts => {
+                    self.modal = Some(ActiveModal::Fonts(Box::new(
+                        crate::fonts_dialog::FontsDialog::new(self.font_warning.clone()),
+                    )));
                 }
                 ToolbarAction::ToggleScripts => {
                     self.scripts_enabled = !self.scripts_enabled;

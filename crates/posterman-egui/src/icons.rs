@@ -3,14 +3,11 @@
 //! Codepoints correspond to Lucide v1.86.0's `codepoints.json` mapping (for example,
 //! `send` = `"\u{e152}"`, `pin` = `"\u{e259}"`, `pin-off` = `"\u{e2b6}"`).
 
-use eframe::egui::{
-    self, FontData, FontFamily, RichText,
-    epaint::text::{FontInsert, FontPriority, InsertFontFamily},
-};
+use eframe::egui::{self, FontFamily, RichText};
 use std::sync::OnceLock;
 
-const FONT_NAME: &str = "lucide";
-const LUCIDE_TTF: &[u8] = include_bytes!("../assets/lucide.ttf");
+pub(crate) const FONT_NAME: &str = "lucide";
+pub(crate) const LUCIDE_TTF: &[u8] = include_bytes!("../assets/lucide.ttf");
 
 pub const ALERT_CIRCLE: &str = "\u{e077}";
 pub const BRACES: &str = "\u{e36a}";
@@ -49,6 +46,7 @@ pub const SEARCH: &str = "\u{e151}";
 pub const SEND: &str = "\u{e152}";
 pub const SUN: &str = "\u{e178}";
 pub const TEXT_WRAP: &str = "\u{e248}";
+pub const TYPE: &str = "\u{e198}";
 pub const VARIABLE: &str = "\u{e473}";
 pub const X: &str = "\u{e1b2}";
 
@@ -57,57 +55,6 @@ pub fn family() -> FontFamily {
     LUCIDE_FAMILY
         .get_or_init(|| FontFamily::Name(FONT_NAME.into()))
         .clone()
-}
-
-/// Register the embedded Lucide icon font on `ctx` once.
-///
-/// Safe to call before the first frame (e.g. on `eframe::CreationContext::egui_ctx`)
-/// as well as inside a frame pass.
-pub fn install(ctx: &egui::Context) {
-    let marker = egui::Id::unique("posterman_lucide_installed");
-    let already_queued = ctx.data_mut(|data| {
-        if data.get_temp::<bool>(marker).unwrap_or(false) {
-            true
-        } else {
-            data.insert_temp(marker, true);
-            false
-        }
-    });
-    if already_queued {
-        return;
-    }
-
-    // `Ubuntu-Light` (the default proportional font) lacks arrows like `←`, `→`, and `↵`,
-    // whereas bundled `Hack` includes them. Register `Hack` as a proportional fallback so UI
-    // labels render arrows without relying on external system fonts.
-    let mut defs = egui::FontDefinitions::default();
-    if defs.font_data.contains_key("Hack") {
-        let proportional = defs.families.entry(FontFamily::Proportional).or_default();
-        if !proportional.iter().any(|name| name == "Hack") {
-            let insert_at = proportional
-                .iter()
-                .position(|name| name == "Ubuntu-Light")
-                .map_or(0, |idx| idx + 1);
-            proportional.insert(insert_at, "Hack".to_owned());
-        }
-        ctx.set_fonts(defs);
-    }
-
-    ctx.add_font(FontInsert::new(
-        FONT_NAME,
-        FontData::from_static(LUCIDE_TTF),
-        vec![
-            InsertFontFamily {
-                family: family(),
-                priority: FontPriority::Highest,
-            },
-            InsertFontFamily {
-                family: FontFamily::Proportional,
-                priority: FontPriority::Lowest,
-            },
-        ],
-    ));
-    ctx.request_repaint();
 }
 
 /// Create [`RichText`] styled with the dedicated `"lucide"` font family when active.
@@ -126,7 +73,7 @@ pub fn rich(ctx: &egui::Context, icon: &str) -> RichText {
 ///
 /// Falls back to the proportional family (where the icon font is registered as a
 /// lowest-priority fallback) while the dedicated family is not bound yet, e.g.
-/// when [`install`] ran earlier in the same frame.
+/// when [`crate::fonts::apply`] ran earlier in the same frame.
 pub fn font(ctx: &egui::Context, size: f32) -> eframe::egui::FontId {
     let lucide_family = family();
     let has_family = ctx.fonts(|fonts| fonts.definitions().families.contains_key(&lucide_family));
@@ -148,7 +95,7 @@ mod tests {
     #[test]
     fn embedded_lucide_font_resolves_defined_icons() {
         let ctx = egui::Context::default();
-        install(&ctx);
+        crate::fonts::apply_default(&ctx);
         ctx.run_ui(egui::RawInput::default(), |_ui| {})
             .textures_delta
             .clear();
@@ -195,6 +142,7 @@ mod tests {
                 SEND,
                 SUN,
                 TEXT_WRAP,
+                TYPE,
                 VARIABLE,
                 X,
             ] {
