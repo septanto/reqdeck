@@ -294,6 +294,8 @@ impl CardViewState {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui, ctx: CardShowContext<'_>) -> CardShowOutput {
+        #[cfg(feature = "tracy")]
+        let _span = tracing::info_span!("cards_show").entered();
         let p = Palette::of(ui.ctx());
         self.frame_counter = self.frame_counter.wrapping_add(1);
         let current_frame = self.frame_counter;

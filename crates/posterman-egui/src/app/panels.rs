@@ -32,6 +32,8 @@ impl PostermanApp {
         send_requested: &mut bool,
         p: &Palette,
     ) {
+        #[cfg(feature = "tracy")]
+        let _span = tracing::info_span!("toolbar").entered();
         let session_count =
             self.workspace.cached_responses().len() + self.workspace.script_vars().len();
         let session_open =
@@ -224,6 +226,8 @@ impl PostermanApp {
     }
 
     pub(super) fn show_status_bar(&mut self, ui: &mut egui::Ui, buffer_dirty: bool, p: &Palette) {
+        #[cfg(feature = "tracy")]
+        let _span = tracing::info_span!("status_bar").entered();
         egui::Panel::bottom("status")
             .frame(theme::status_frame(p))
             .show(ui, |ui| {
@@ -284,6 +288,8 @@ impl PostermanApp {
         buffer_dirty: bool,
         p: &Palette,
     ) {
+        #[cfg(feature = "tracy")]
+        let _span = tracing::info_span!("sidebar").entered();
         let active_pin = self.active_pinned_target();
         let mut pin_action = None;
         let mut explorer_ui_action = None;
@@ -338,6 +344,8 @@ impl PostermanApp {
     }
 
     pub(super) fn show_response_panel(&mut self, ui: &mut egui::Ui, modal_open: bool, p: &Palette) {
+        #[cfg(feature = "tracy")]
+        let _span = tracing::info_span!("response_panel").entered();
         let split_before = self.split;
         let mut response_action = None;
         match self.split {
@@ -397,6 +405,8 @@ impl PostermanApp {
         modal_open: bool,
         p: &Palette,
     ) -> Option<usize> {
+        #[cfg(feature = "tracy")]
+        let _span = tracing::info_span!("editor_panel").entered();
         let root = self.workspace.root().map(Path::to_path_buf);
         let selected_env = self.workspace.selected_environment().map(Path::to_path_buf);
         let (known_vars, known_rev) = self.caches.cached_known_variables(&self.workspace);

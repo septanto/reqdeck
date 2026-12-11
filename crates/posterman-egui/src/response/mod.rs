@@ -485,6 +485,8 @@ impl ResponseView {
         ui: &mut egui::Ui,
         split: &mut SplitDirection,
     ) -> Option<ResponseAction> {
+        #[cfg(feature = "tracy")]
+        let _span = tracing::info_span!("response_show").entered();
         ui.push_id(self.instance_id, |ui| self.show_inner(ui, split))
             .inner
     }

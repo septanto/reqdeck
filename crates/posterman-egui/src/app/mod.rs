@@ -1114,7 +1114,13 @@ fn format_outcome_status(
 
 impl eframe::App for PostermanApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        #[cfg(feature = "tracy")]
+        let _span = tracing::info_span!("frame").entered();
+
         self.show(ui);
+
+        #[cfg(feature = "tracy")]
+        tracy_client::frame_mark();
     }
 
     fn on_exit(&mut self) {
