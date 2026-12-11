@@ -33,6 +33,7 @@ pub const IMPORT: &str = "\u{e22f}";
 pub const INBOX: &str = "\u{e0f7}";
 pub const LAYOUT_LIST: &str = "\u{e1d9}";
 pub const LIST: &str = "\u{e106}";
+pub const MENU: &str = "\u{e115}";
 pub const MOON: &str = "\u{e11e}";
 pub const PANEL_BOTTOM: &str = "\u{e42c}";
 pub const PANEL_LEFT_CLOSE: &str = "\u{e21c}";
@@ -130,6 +131,7 @@ mod tests {
                 INBOX,
                 LAYOUT_LIST,
                 LIST,
+                MENU,
                 MOON,
                 PANEL_BOTTOM,
                 PANEL_LEFT_CLOSE,

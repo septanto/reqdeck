@@ -157,15 +157,16 @@ fn workspace_chip_keeps_name_and_offers_path_actions() {
     assert!(h.query_by_label("Open folder…").is_some());
     assert!(h.query_by_label("Open path…").is_some());
 
-    // Close popover and collapse sidebar: compact chip appears in the top toolbar.
+    // Close popover and collapse sidebar: compact chip appears in the top toolbar left group.
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
     click(&mut h, "Toggle sidebar");
     let chip = h.get_by_label(&root).rect();
-    let send = h.get_by_label("Send").rect();
+    let save = h.get_by_label("Save").rect();
+    let find = h.get_by_label("Find…").rect();
     assert!(
-        chip.min.x >= send.max.x && chip.max.x <= 1000.0,
-        "collapsed-sidebar workspace chip should sit cleanly in the toolbar: chip={chip:?} send={send:?}"
+        chip.min.x >= save.max.x && chip.max.x <= find.min.x,
+        "collapsed-sidebar workspace chip should sit cleanly between Save and Find: save={save:?} chip={chip:?} find={find:?}"
     );
 }
 
@@ -286,14 +287,14 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
         );
     }
     assert!(
-        menu_rect.max.x < sidebar_rect.min.x
-            && sidebar_rect.max.x < find_rect.min.x
-            && find_rect.max.x < save_rect.min.x
-            && save_rect.max.x < env_rect.min.x
+        sidebar_rect.max.x < menu_rect.min.x
+            && menu_rect.max.x < save_rect.min.x
+            && save_rect.max.x < find_rect.min.x
+            && find_rect.max.x < env_rect.min.x
             && env_rect.max.x < send_rect.min.x
             && send_rect.max.x < theme_rect.min.x
             && theme_rect.max.x <= 1000.0,
-        "toolbar items should lay out left-to-right inside 1000px: menu={menu_rect:?}, find={find_rect:?}, env={env_rect:?}, send={send_rect:?}, theme={theme_rect:?}"
+        "toolbar items should lay out left-to-right (sidebar leftmost, Find centered, execution right) inside 1000px: sidebar={sidebar_rect:?}, menu={menu_rect:?}, save={save_rect:?}, find={find_rect:?}, env={env_rect:?}, send={send_rect:?}, theme={theme_rect:?}"
     );
 
     // Main menu dropdown opens on click, shows grouped items + version footer, and toggles View actions.

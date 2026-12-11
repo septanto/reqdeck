@@ -392,39 +392,9 @@ pub fn workspace_popover_path_card(ui: &mut egui::Ui, root: &Path, p: &Palette) 
     copy_clicked
 }
 
-/// Branded main-menu dropdown trigger (`[■ Posterman ⌄]`) aligned to the 26px toolbar grid.
-/// When `compact` is true (narrow windows), collapses to `[■ ⌄]` while keeping the same role/label.
-pub fn toolbar_brand_menu_button(
-    ui: &mut egui::Ui,
-    open: bool,
-    compact: bool,
-    p: &Palette,
-) -> egui::Response {
-    let icon_font = crate::icons::font(ui.ctx(), 9.5);
-    let title_font = FontId::proportional(13.5);
-    let chevron_font = crate::icons::font(ui.ctx(), 11.5);
-
-    let mark_size = 16.0;
-    let title_galley = (!compact).then(|| galley(ui, "Posterman", &title_font, p.text));
-    let chevron_galley = galley(
-        ui,
-        crate::icons::CHEVRON_DOWN,
-        &chevron_font,
-        Color32::PLACEHOLDER,
-    );
-    let chevron_size = chevron_galley.size();
-    let pad_x = 7.0;
-    let gap_title = 7.0;
-    let gap_chevron = 4.0;
-
-    let width = pad_x * 2.0
-        + mark_size
-        + title_galley
-            .as_ref()
-            .map_or(0.0, |g| gap_title + g.size().x)
-        + gap_chevron
-        + chevron_size.x;
-    let size = Vec2::new(width, 26.0);
+/// Compact `26×26` hamburger menu button (`☰`) aligned to the toolbar grid.
+pub fn toolbar_menu_button(ui: &mut egui::Ui, open: bool, p: &Palette) -> egui::Response {
+    let size = Vec2::splat(26.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
 
     let (bg, stroke) = if open {
@@ -435,10 +405,7 @@ pub fn toolbar_brand_menu_button(
     } else if response.is_pointer_button_down_on() {
         (p.widget_active, Stroke::NONE)
     } else if response.hovered() {
-        (
-            p.tint(p.text, if p.dark { 18 } else { 12 }),
-            Stroke::new(1.0, p.tint(p.border, if p.dark { 180 } else { 200 })),
-        )
+        (p.surface_hover(), Stroke::NONE)
     } else {
         (Color32::TRANSPARENT, Stroke::NONE)
     };
@@ -454,40 +421,16 @@ pub fn toolbar_brand_menu_button(
     }
     paint_focus_ring(painter, rect, CornerRadius::same(7), &response, p);
 
-    let mut x = rect.left() + pad_x;
-    let cy = rect.center().y;
-
-    let mark_rect =
-        egui::Rect::from_min_size(egui::pos2(x, cy - mark_size / 2.0), Vec2::splat(mark_size));
-    painter.rect_filled(mark_rect, CornerRadius::same(5), p.accent);
-    let mark_galley = galley(ui, crate::icons::SEND, &icon_font, p.on_accent);
-    painter.galley(
-        mark_rect.center() - mark_galley.size() / 2.0,
-        mark_galley,
-        p.on_accent,
-    );
-    x += mark_size;
-
-    if let Some(title_galley) = title_galley {
-        x += gap_title;
-        let ts = title_galley.size();
-        painter.galley(egui::pos2(x, cy - ts.y / 2.0), title_galley, p.text);
-        x += ts.x;
-    }
-    x += gap_chevron;
-
-    let chevron_color = if open {
+    let fg = if open {
         p.accent
     } else if response.hovered() {
         p.text
     } else {
         p.weak
     };
-    painter.galley(
-        egui::pos2(x, cy - chevron_size.y / 2.0),
-        chevron_galley,
-        chevron_color,
-    );
+    let icon_font = crate::icons::font(ui.ctx(), 14.5);
+    let icon_galley = galley(ui, crate::icons::MENU, &icon_font, fg);
+    painter.galley(rect.center() - icon_galley.size() / 2.0, icon_galley, fg);
 
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Main menu")
@@ -495,11 +438,12 @@ pub fn toolbar_brand_menu_button(
     response
 }
 
-/// Sleek recessed quick-find trigger pill (`[🔍 Find…   Ctrl+P]`) for the top toolbar.
+/// Sleek recessed quick-find trigger pill (`[🔍 Find files & requests…   Ctrl+P]`) for the top toolbar.
 /// Collapses to a 26×26 icon button when `compact` is true so narrow windows never overflow.
 pub fn toolbar_search_button(
     ui: &mut egui::Ui,
     enabled: bool,
+    width: f32,
     compact: bool,
     p: &Palette,
 ) -> egui::Response {
@@ -510,7 +454,7 @@ pub fn toolbar_search_button(
     let label_font = FontId::proportional(12.0);
     let key_font = FontId::monospace(10.0);
 
-    let size = Vec2::new(146.0, 26.0);
+    let size = Vec2::new(width.max(146.0), 26.0);
     let sense = if enabled {
         Sense::click()
     } else {
@@ -551,18 +495,8 @@ pub fn toolbar_search_button(
     let icon_galley = galley(ui, crate::icons::SEARCH, &icon_font, content_color);
     let icon_w = icon_galley.size().x;
     painter.galley(
-        egui::pos2(rect.left() + 8.0, cy - icon_galley.size().y / 2.0),
+        egui::pos2(rect.left() + 9.0, cy - icon_galley.size().y / 2.0),
         icon_galley,
-        content_color,
-    );
-
-    let label_galley = galley(ui, "Find…", &label_font, content_color);
-    painter.galley(
-        egui::pos2(
-            rect.left() + 8.0 + icon_w + 6.0,
-            cy - label_galley.size().y / 2.0,
-        ),
-        label_galley,
         content_color,
     );
 
@@ -581,6 +515,20 @@ pub fn toolbar_search_button(
         p.tint(p.weak, if p.dark { 22 } else { 18 }),
     );
     painter.galley(key_rect.left_top() + key_pad, key_galley, key_color);
+
+    let label_x = rect.left() + 9.0 + icon_w + 6.0;
+    let label_max_w = (key_rect.left() - 8.0 - label_x).max(20.0);
+    let placeholder = if size.x >= 220.0 {
+        "Find files & requests…"
+    } else {
+        "Find…"
+    };
+    let label_galley = galley_truncated(ui, placeholder, label_max_w, &label_font, content_color);
+    painter.galley(
+        egui::pos2(label_x, cy - label_galley.size().y / 2.0),
+        label_galley,
+        content_color,
+    );
 
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Find…"));
     response
