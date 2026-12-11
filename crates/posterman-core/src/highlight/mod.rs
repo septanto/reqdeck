@@ -344,15 +344,18 @@ mod tests {
         assert_full_coverage("plain", &plain_spans("plain"));
         assert!(plain_spans("").is_empty());
 
-        let js = "// @timeout 1500\n/* block */\nposterman.script({\n  before(req) {\n    const n = 42;\n    log(`café ${n}`);\n  },\n});\n";
+        let js = "// @timeout 1500\n/* block */\nbeforeEach((req) => {\n  const n = 42;\n  log(`café ${n}`);\n});\nafterEach((res) => {});\nonError((err) => {});\nrequest(\"login\", { after(res) {} });\n";
         let js_out = js_spans(js);
         assert_full_coverage(js, &js_out);
         assert_eq!(kind_at(&js_out, js.find("//").unwrap()), TokenKind::Comment);
         assert_eq!(kind_at(&js_out, js.find("/*").unwrap()), TokenKind::Comment);
-        assert_eq!(
-            kind_at(&js_out, js.find("posterman").unwrap()),
-            TokenKind::Variable
-        );
+        for global in ["beforeEach", "afterEach", "onError", "request", "log"] {
+            assert_eq!(
+                kind_at(&js_out, js.find(global).unwrap()),
+                TokenKind::Variable,
+                "expected {global} to highlight as built-in global"
+            );
+        }
         assert_eq!(
             kind_at(&js_out, js.find("const").unwrap()),
             TokenKind::Method
