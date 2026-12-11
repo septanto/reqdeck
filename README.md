@@ -365,36 +365,40 @@ examples/workspace/users.http.js   # paired plain-JavaScript sidecar
 
 ```js
 // @timeout 1500
-posterman.script({
-  before(req, ctx) {
-    req.setHeader("X-Request-Id", crypto.uuid());
-  },
-  after(req, res, ctx) {
-    log(`${req.method} ${req.url} -> ${res ? res.status : ctx.error}`);
-  },
-  requests: {
-    get_user: {                      // matches `# @name get_user` in users.http
-      after(req, res) {
-        test("returns user record", () => {
-          expect(res.status).toBe(200);
-          expect(res.json()).toHaveKey("id");
-        });
-        vars.set("last_user_id", res.json().id);
-      },
-    },
+beforeEach((req, ctx) => {
+  req.setHeader("X-Request-Id", crypto.uuid());
+});
+
+afterEach((res, req, ctx) => {
+  log(`${req.method} ${req.url} -> ${res.status}`);
+});
+
+onError((err, req, ctx) => {
+  console.error(`${req.method} ${req.url} failed: ${err}`);
+});
+
+request("get_user", { // matches `# @name get_user` in users.http
+  after(res) {
+    test("returns user record", () => {
+      expect(res.status).toBe(200);
+      expect(res.json()).toHaveKey("id");
+    });
+    vars.set("last_user_id", res.json().id);
   },
 });
 ```
 
-- **Hooks & assertions:** define file-level and per-request (`# @name`) synchronous
-  `before(req, ctx)` and `after(req, res, ctx)` hooks (`async` hooks are rejected).
+- **Hooks & assertions:** define file-level (`beforeEach`, `afterEach`, `onError`) and
+  per-request (`request(id, { before?, after?, onError? })`, matched by `# @name`)
+  synchronous hooks (`async` hooks are rejected).
   - `req` supports `method`, `url`, `body`, `headers` (frozen lowercase snapshot),
     `header` / `allHeaders` / `setHeader` / `addHeader` / `removeHeader`,
     `query` / `setQuery` / `removeQuery`, `json()`, `setBody`, `setJson` (sets
     `Content-Type: application/json` if absent), and `abort(msg)`.
-  - `res` is read-only (`status`, `reason`, `url`, `elapsedMs`, `headers`, `header`,
-    `allHeaders`, lazy `text()` / `json()` capped at 8 MiB with `res.truncated`), or
-    `null` on network error (with the message in `ctx.error`).
+  - `res` is read-only and guaranteed non-null in `after(res, req, ctx)` /
+    `afterEach(res, req, ctx)` (`status`, `reason`, `url`, `elapsedMs`, `headers`,
+    `header`, `allHeaders`, lazy `text()` / `json()` capped at 8 MiB with
+    `res.truncated`). Transport/network failures run `onError(err, req, ctx)` instead.
   - `expect(actual)` (with `.not`) provides `toBe`, `toEqual`, `toContain`, `toMatch`,
     `toBeTruthy`, `toHaveKey`, `toHaveLength`, `toBeOneOf`, `toBeType`,
     `toBeGreaterThan`, and `toBeLessThan`. Bare `expect(...)` fails fast; `test(name, fn)`

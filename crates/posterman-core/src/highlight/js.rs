@@ -244,6 +244,10 @@ fn is_js_posterman_global(word: &str) -> bool {
     matches!(
         word,
         "posterman"
+            | "beforeEach"
+            | "afterEach"
+            | "onError"
+            | "request"
             | "vars"
             | "expect"
             | "test"

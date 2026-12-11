@@ -86,61 +86,41 @@ pub fn scaffold_sidecar(http_path: &Path, request_ids: &[String]) -> String {
     let _ = writeln!(out, "// Scripts for {posix}");
     let _ = writeln!(out, "// @timeout 1500");
     out.push('\n');
-    out.push_str("posterman.script({\n");
-    out.push_str("  before(req, ctx) {\n");
-    out.push_str("    // Runs before every request in this file.\n");
-    out.push_str("  },\n");
-    out.push_str("  after(req, res, ctx) {\n");
-    out.push_str("    log(`${req.method} ${req.url} -> ${res ? res.status : ctx.error}`);\n");
-    out.push_str("  },\n");
+    out.push_str("beforeEach((req, ctx) => {\n");
+    out.push_str("  // Runs before every request in this file.\n");
+    out.push_str("});\n\n");
+    out.push_str("afterEach((res, req, ctx) => {\n");
+    out.push_str("  log(`${req.method} ${req.url} -> ${res.status}`);\n");
+    out.push_str("});\n");
     if !request_ids.is_empty() {
-        out.push_str("  requests: {\n");
         let mut seen = std::collections::BTreeSet::new();
         for id in request_ids {
             if !seen.insert(id.as_str()) {
                 continue;
             }
-            let key = format_js_property_key(id);
+            let id_lit = serde_json::to_string(id).unwrap_or_else(|_| format!("\"{id}\""));
             let test_name = serde_json::to_string(&format!("{id} succeeds"))
                 .unwrap_or_else(|_| format!("\"{id} succeeds\""));
-            let _ = writeln!(out, "    {key}: {{");
-            out.push_str("      after(req, res, ctx) {\n");
-            let _ = writeln!(out, "        test({test_name}, () => {{");
-            out.push_str("          expect(res.status).toBe(200);\n");
-            out.push_str("        });\n");
-            out.push_str("      },\n");
-            out.push_str("    },\n");
+            let _ = writeln!(out, "\nrequest({id_lit}, {{");
+            out.push_str("  after(res) {\n");
+            let _ = writeln!(out, "    test({test_name}, () => {{");
+            out.push_str("      expect(res.status).toBe(200);\n");
+            out.push_str("    });\n");
+            out.push_str("  },\n");
+            out.push_str("});\n");
         }
-        out.push_str("  },\n");
     } else {
+        out.push('\n');
         out.push_str(
-            "  // Add `# @name my_request` above a request in the .http file to target it here:\n",
+            "// Add `# @name my_request` above a request in the .http file to target it here:\n",
         );
-        out.push_str("  // requests: {\n");
-        out.push_str("  //   my_request: {\n");
-        out.push_str("  //     after(req, res, ctx) {\n");
-        out.push_str("  //       expect(res.status).toBe(200);\n");
-        out.push_str("  //     },\n");
-        out.push_str("  //   },\n");
-        out.push_str("  // },\n");
+        out.push_str("// request(\"my_request\", {\n");
+        out.push_str("//   after(res) {\n");
+        out.push_str("//     expect(res.status).toBe(200);\n");
+        out.push_str("//   },\n");
+        out.push_str("// });\n");
     }
-    out.push_str("});\n");
     out
-}
-
-fn format_js_property_key(id: &str) -> String {
-    let valid_ident = id
-        .chars()
-        .next()
-        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_' || ch == '$')
-        && id
-            .chars()
-            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$');
-    if valid_ident {
-        id.to_owned()
-    } else {
-        serde_json::to_string(id).unwrap_or_else(|_| format!("\"{id}\""))
-    }
 }
 
 fn parse_directives(source: &str, display: &str) -> Result<ScriptLimits> {
@@ -231,7 +211,7 @@ mod tests {
 
         fs::write(
             dir.path().join("api/users.http.js"),
-            "posterman.script({});\n",
+            "beforeEach(() => {});\n",
         )
         .unwrap();
         assert!(has_sidecar(dir.path(), Path::new("api/users.http")));
@@ -251,7 +231,7 @@ mod tests {
         // Low clamp + trailing text + BOM
         fs::write(
             dir.path().join("a.http.js"),
-            "\u{feff}// header note\n\n// @timeout 10 ms (too low)\n// @memory 2 MiB # too low\nposterman.script({});\n// @timeout 1500\n",
+            "\u{feff}// header note\n\n// @timeout 10 ms (too low)\n// @memory 2 MiB # too low\nbeforeEach(() => {});\n// @timeout 1500\n",
         )
         .unwrap();
         let low = load(dir.path(), Path::new("a.http")).unwrap().unwrap();
@@ -261,7 +241,7 @@ mod tests {
         // High clamp (can only lower defaults, never raise them)
         fs::write(
             dir.path().join("a.http.js"),
-            "// @timeout 999999 trailing\n// @memory 512 trailing\nposterman.script({});\n",
+            "// @timeout 999999 trailing\n// @memory 512 trailing\nbeforeEach(() => {});\n",
         )
         .unwrap();
         let high = load(dir.path(), Path::new("a.http")).unwrap().unwrap();
@@ -271,7 +251,7 @@ mod tests {
         // Valid values in range
         fs::write(
             dir.path().join("a.http.js"),
-            "// @timeout 1200 // custom\n// @memory 24\nposterman.script({});\n",
+            "// @timeout 1200 // custom\n// @memory 24\nbeforeEach(() => {});\n",
         )
         .unwrap();
         let mid = load(dir.path(), Path::new("a.http")).unwrap().unwrap();
@@ -281,7 +261,7 @@ mod tests {
         // Invalid directive value blocks send with error
         fs::write(
             dir.path().join("a.http.js"),
-            "// @timeout fast\nposterman.script({});\n",
+            "// @timeout fast\nbeforeEach(() => {});\n",
         )
         .unwrap();
         assert!(load(dir.path(), Path::new("a.http")).is_err());
@@ -313,7 +293,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("real.js"), "posterman.script({});\n").unwrap();
+        fs::write(dir.path().join("real.js"), "beforeEach(() => {});\n").unwrap();
         fs::write(dir.path().join("users.http"), "GET http://localhost\n").unwrap();
         symlink(dir.path().join("real.js"), dir.path().join("users.http.js")).unwrap();
 
@@ -326,7 +306,7 @@ mod tests {
     }
 
     #[test]
-    fn scaffolds_sidecar_with_named_requests_and_quoted_non_identifier_ids() {
+    fn scaffolds_sidecar_with_named_requests_and_quoted_ids() {
         let with_ids = scaffold_sidecar(
             Path::new("api/users.http"),
             &[
@@ -337,13 +317,17 @@ mod tests {
             ],
         );
         assert!(with_ids.contains("// Scripts for api/users.http"));
-        assert!(with_ids.contains("    login: {"));
-        assert!(with_ids.contains("    \"create-user\": {"));
+        assert!(with_ids.contains("beforeEach((req, ctx) => {"));
+        assert!(with_ids.contains("afterEach((res, req, ctx) => {"));
+        assert!(with_ids.contains("request(\"login\", {"));
+        assert!(with_ids.contains("request(\"create-user\", {"));
+        assert!(with_ids.contains("request(\"quote\\\"and\\\\slash\", {"));
         assert!(with_ids.contains("test(\"quote\\\"and\\\\slash succeeds\", () => {"));
-        assert_eq!(with_ids.matches("login: {").count(), 1);
+        assert_eq!(with_ids.matches("request(\"login\", {").count(), 1);
 
         let empty = scaffold_sidecar(Path::new("plain.http"), &[]);
-        assert!(empty.contains("posterman.script({"));
+        assert!(empty.contains("beforeEach((req, ctx) => {"));
+        assert!(empty.contains("// request(\"my_request\", {"));
         assert!(empty.contains("# @name"));
     }
 }

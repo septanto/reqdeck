@@ -1595,7 +1595,7 @@ paths:
         .unwrap();
         fs::write(
             dir.path().join("users.http.js"),
-            "// @timeout 750\nposterman.script({});\n",
+            "// @timeout 750\nbeforeEach(() => {});\n",
         )
         .unwrap();
 

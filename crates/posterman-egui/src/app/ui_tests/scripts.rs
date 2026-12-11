@@ -15,7 +15,7 @@ fn script_trust_dialog_cancel_preserves_response_and_send_without_scripts_works(
         ),
         (
             "scripted.http.js",
-            "posterman.script({ before(req) { req.setHeader('X-From-Script', 'yes'); } });\n",
+            "beforeEach((req) => { req.setHeader('X-From-Script', 'yes'); });\n",
         ),
     ]);
     let mut h = harness(ws.path());
@@ -107,7 +107,7 @@ fn script_trust_and_revocation_persist_across_restarts() {
         ("users.http", &format!("### Users\nGET {}/u\n", server1.url)),
         (
             "users.http.js",
-            "posterman.script({ before(req) { req.setHeader('X-Trusted', '1'); } });\n",
+            "beforeEach((req) => { req.setHeader('X-Trusted', '1'); });\n",
         ),
     ]);
     let state_dir = tempfile::tempdir().unwrap();
@@ -174,7 +174,7 @@ fn cancel_button_cancels_in_flight_script_and_allows_immediate_resend() {
         ("slow.http", "### Slow\nGET http://127.0.0.1:1/never\n"),
         (
             "slow.http.js",
-            "// @timeout 2000\nposterman.script({ before() { while (true) {} } });\n",
+            "// @timeout 2000\nbeforeEach(() => { while (true) {} });\n",
         ),
         ("fast.http", &format!("### Fast\nGET {}/ok\n", server.url)),
     ]);
@@ -240,7 +240,7 @@ fn env_switch_mid_flight_prevents_script_overlay_from_leaking() {
         ),
         (
             "login.http.js",
-            "posterman.script({ after(req, res) { if (res) vars.set('token', res.json().tok); } });\n",
+            "afterEach((res) => { vars.set('token', res.json().tok); });\n",
         ),
     ]);
     let mut h = harness(ws.path());
@@ -281,23 +281,23 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
         ),
         (
             "users.http.js",
-            "posterman.script({\n  before() {\n    throw new Error('broken before');\n  },\n});\n",
+            "beforeEach(() => {\n  throw new Error('broken before');\n});\n",
         ),
     ]);
     let mut h = harness(ws.path());
     let root = h.state().workspace.root().unwrap().to_path_buf();
     h.state_mut().state.trust_workspace(&root);
 
-    // 1. Send fails in `before` -> auto-switches to Scripts tab with jumpable `users.http.js:3`.
+    // 1. Send fails in `beforeEach` -> auto-switches to Scripts tab with jumpable `users.http.js:2`.
     click(&mut h, "users.http");
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
     assert_eq!(h.state().session.response.tab, ResponseTab::Scripts);
-    assert!(h.query_by_label("users.http.js:3").is_some());
+    assert!(h.query_by_label("users.http.js:2").is_some());
 
-    // 2. Click `users.http.js:3` -> opens sidecar at line 3 AND keeps Scripts report visible!
-    click(&mut h, "users.http.js:3");
+    // 2. Click `users.http.js:2` -> opens sidecar at line 2 AND keeps Scripts report visible!
+    click(&mut h, "users.http.js:2");
     assert_eq!(
         h.state().workspace.buffer().unwrap().path(),
         Path::new("users.http.js")
@@ -309,7 +309,7 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
     // 3. Fix the script right inside the open `.http.js` buffer and press Ctrl+Enter directly!
     {
         let buf = h.state_mut().workspace.buffer_mut().unwrap();
-        buf.set_text("posterman.script({\n  after(req, res) {\n    test('ok', () => { expect(res.status).toBe(200); });\n    vars.set('token', res.json().token);\n    vars.set('last_id', res.json().id);\n  },\n});\n");
+        buf.set_text("afterEach((res) => {\n  test('ok', () => { expect(res.status).toBe(200); });\n  vars.set('token', res.json().token);\n  vars.set('last_id', res.json().id);\n});\n");
     }
     h.run_steps(2);
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
@@ -356,7 +356,7 @@ fn plus_script_button_scaffolds_and_opens_sidecar_with_request_ids() {
     let buffer = h.state().workspace.buffer().expect("sidecar opened");
     assert_eq!(buffer.path(), Path::new("orders.http.js"));
     assert_eq!(buffer.syntax_kind(), SyntaxKind::Js);
-    assert!(buffer.text().contains("list_orders: {"));
+    assert!(buffer.text().contains("request(\"list_orders\", {"));
     assert!(ws.path().join("orders.http.js").is_file());
     assert!(h.query_by_label("← orders.http").is_some());
 }

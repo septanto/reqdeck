@@ -143,10 +143,12 @@ fn execute_pipeline(prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> Scrip
 #[serde(rename_all = "camelCase")]
 struct InspectPayload {
     registered: bool,
-    has_file_before: bool,
-    has_file_after: bool,
+    has_before_each: bool,
+    has_after_each: bool,
+    has_on_error: bool,
     has_request_before: bool,
     has_request_after: bool,
+    has_request_error: bool,
     request_keys: Vec<String>,
 }
 
@@ -246,7 +248,7 @@ fn execute_with_script(
             }
         };
 
-        // 1. Evaluate sidecar source to register hooks via `posterman.script(...)`.
+        // 1. Evaluate sidecar source to register top-level hooks.
         interrupt.reset_deadline(plan.limits.timeout);
         let load_started = Instant::now();
         if let Err(err) =
@@ -306,9 +308,11 @@ fn execute_with_script(
         };
 
         if !inspect.registered {
-            host_state.borrow_mut().report.warnings.push(
-                "Sidecar script evaluated cleanly without calling posterman.script(...)".into(),
-            );
+            host_state
+                .borrow_mut()
+                .report
+                .warnings
+                .push("Sidecar script evaluated cleanly without registering any hooks".into());
         }
         for key in &inspect.request_keys {
             if !known_request_ids.contains(key) {
@@ -359,9 +363,9 @@ fn execute_with_script(
             );
         }
 
-        // 4. Run file `before`, then request `before`.
+        // 4. Run `beforeEach`, then request `before`.
         let before_steps = [
-            (inspect.has_file_before, HookPhase::FileBefore, "file"),
+            (inspect.has_before_each, HookPhase::BeforeEach, "file"),
             (
                 inspect.has_request_before,
                 HookPhase::RequestBefore,
@@ -472,7 +476,7 @@ fn execute_with_script(
 
         let http_result = http::execute_resolved(&final_request, http::REQUEST_TIMEOUT, &cancel);
 
-        // 6. If cancelled during HTTP, skip `after` hooks and exit cleanly.
+        // 6. If cancelled during HTTP, skip post-send hooks and exit cleanly.
         if cancel.load(Ordering::Relaxed) {
             return host_state.borrow_mut().take_outcome(
                 http_result,
@@ -482,8 +486,8 @@ fn execute_with_script(
             );
         }
 
-        // 7. Install response metadata (body remains lazy in Rust) and run `after` hooks.
-        let (res_meta_json, error_json) = match &http_result {
+        // 7. Install response metadata or transport error and run `after` / `onError` hooks.
+        let (bridge_method, post_steps) = match &http_result {
             Ok(response) => {
                 let truncated = response.body.len() > MAX_SCRIPT_BODY_BYTES;
                 host_state.borrow_mut().response_body = Some(response.body.clone());
@@ -495,50 +499,80 @@ fn execute_with_script(
                     headers: &response.headers,
                     truncated,
                 };
+                let res_meta_json = serde_json::to_string(&meta).expect("serialize res meta");
+
+                interrupt.reset_deadline(plan.limits.timeout);
+                if let Err(err) = call_bridge_void(
+                    &ctx,
+                    &bridge,
+                    "setResponse",
+                    (res_meta_json,),
+                    &script_filename,
+                    &interrupt,
+                ) {
+                    let mut state = host_state.borrow_mut();
+                    let _ = state.record_hook_error(
+                        HookPhase::RequestAfter,
+                        std::time::Duration::ZERO,
+                        err,
+                        false,
+                        false,
+                    );
+                    return state.take_outcome(http_result, true, effective_method, effective_url);
+                }
+
                 (
-                    serde_json::to_string(&meta).expect("serialize res meta"),
-                    "null".to_owned(),
+                    "runAfter",
+                    [
+                        (
+                            inspect.has_request_after,
+                            HookPhase::RequestAfter,
+                            "request",
+                        ),
+                        (inspect.has_after_each, HookPhase::AfterEach, "file"),
+                    ],
                 )
             }
             Err(error) => {
                 host_state.borrow_mut().response_body = None;
                 let msg = format!("{error:#}");
+                let error_json = serde_json::to_string(&msg).expect("serialize error");
+
+                interrupt.reset_deadline(plan.limits.timeout);
+                if let Err(err) = call_bridge_void(
+                    &ctx,
+                    &bridge,
+                    "setError",
+                    (error_json,),
+                    &script_filename,
+                    &interrupt,
+                ) {
+                    let mut state = host_state.borrow_mut();
+                    let _ = state.record_hook_error(
+                        HookPhase::RequestError,
+                        std::time::Duration::ZERO,
+                        err,
+                        false,
+                        false,
+                    );
+                    return state.take_outcome(http_result, true, effective_method, effective_url);
+                }
+
                 (
-                    "null".to_owned(),
-                    serde_json::to_string(&msg).expect("serialize error"),
+                    "runError",
+                    [
+                        (
+                            inspect.has_request_error,
+                            HookPhase::RequestError,
+                            "request",
+                        ),
+                        (inspect.has_on_error, HookPhase::OnError, "file"),
+                    ],
                 )
             }
         };
 
-        interrupt.reset_deadline(plan.limits.timeout);
-        if let Err(err) = call_bridge_void(
-            &ctx,
-            &bridge,
-            "setResponse",
-            (res_meta_json, error_json),
-            &script_filename,
-            &interrupt,
-        ) {
-            let mut state = host_state.borrow_mut();
-            let _ = state.record_hook_error(
-                HookPhase::RequestAfter,
-                std::time::Duration::ZERO,
-                err,
-                false,
-                false,
-            );
-            return state.take_outcome(http_result, true, effective_method, effective_url);
-        }
-
-        let after_steps = [
-            (
-                inspect.has_request_after,
-                HookPhase::RequestAfter,
-                "request",
-            ),
-            (inspect.has_file_after, HookPhase::FileAfter, "file"),
-        ];
-        for (enabled, phase, scope) in after_steps {
+        for (enabled, phase, scope) in post_steps {
             if !enabled || cancel.load(Ordering::Relaxed) {
                 continue;
             }
@@ -548,7 +582,7 @@ fn execute_with_script(
             let hook_result = call_bridge_void(
                 &ctx,
                 &bridge,
-                "runAfter",
+                bridge_method,
                 (scope.to_owned(), request_id_json.clone()),
                 &script_filename,
                 &interrupt,
@@ -565,7 +599,7 @@ fn execute_with_script(
                     });
                 }
                 Err(err) => {
-                    // An `after` error is recorded in `HookReport` and never hides `http_result`.
+                    // Post-send hook errors are recorded in `HookReport` without hiding `http_result`.
                     let mut state = host_state.borrow_mut();
                     let _ = state.record_hook_error(phase, elapsed, err, true, false);
                 }

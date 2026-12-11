@@ -648,7 +648,7 @@ mod tests {
             message: "before boom".into(),
         });
         report.hooks.push(HookExecution {
-            phase: HookPhase::FileBefore,
+            phase: HookPhase::BeforeEach,
             elapsed: Duration::from_millis(5),
             error: Some(ScriptError::new(ScriptErrorKind::Runtime, "boom")),
         });

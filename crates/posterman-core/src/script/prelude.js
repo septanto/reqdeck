@@ -455,14 +455,14 @@
     let url = initial.url;
     let headers = initial.headers.map(([k, v]) => [String(k), String(v)]);
     let body = initial.body === undefined ? null : initial.body;
-    let frozenForAfter = false;
+    let frozenAfterSend = false;
     let headersSnapshot = buildHeadersSnapshot(headers);
     let parsedJsonReady = false;
     let parsedJsonCache = undefined;
 
     function assertMutable(op) {
-      if (frozenForAfter) {
-        throw new Error(`Cannot call ${op} in an after hook; request was already sent`);
+      if (frozenAfterSend) {
+        throw new Error(`Cannot call ${op} after the request has been sent`);
       }
     }
 
@@ -641,8 +641,8 @@
 
     return {
       publicObj: reqObj,
-      freezeForAfter() {
-        frozenForAfter = true;
+      freezeAfterSend() {
+        frozenAfterSend = true;
       },
       snapshotJson() {
         return jsonStringify({ method, url, headers, body });
@@ -705,57 +705,106 @@
     });
   }
 
-  let registered = null;
-  let registrationCount = 0;
+  let loadingFinished = false;
+  let hasAnyRegistration = false;
+  let beforeEachFn = null;
+  let afterEachFn = null;
+  let onErrorFn = null;
+  const requestHooks = objectCreate(null);
+
+  function assertTopLevel(name) {
+    if (loadingFinished) {
+      throw new Error(`${name}() must be called at top level`);
+    }
+  }
+
+  function beforeEach(fn) {
+    assertTopLevel("beforeEach");
+    if (beforeEachFn !== null) {
+      throw new Error("beforeEach() may only be called once per file");
+    }
+    assertSyncFunction(fn, "beforeEach hook");
+    beforeEachFn = fn;
+    hasAnyRegistration = true;
+  }
+
+  function afterEach(fn) {
+    assertTopLevel("afterEach");
+    if (afterEachFn !== null) {
+      throw new Error("afterEach() may only be called once per file");
+    }
+    assertSyncFunction(fn, "afterEach hook");
+    afterEachFn = fn;
+    hasAnyRegistration = true;
+  }
+
+  function onError(fn) {
+    assertTopLevel("onError");
+    if (onErrorFn !== null) {
+      throw new Error("onError() may only be called once per file");
+    }
+    assertSyncFunction(fn, "onError hook");
+    onErrorFn = fn;
+    hasAnyRegistration = true;
+  }
+
+  function request(id, hooks) {
+    assertTopLevel("request");
+    if (typeof id !== "string" || id.trim().length === 0) {
+      throw new TypeError("request(id, hooks) requires a non-empty string id");
+    }
+    if (hasOwn.call(requestHooks, id)) {
+      throw new Error(`Duplicate request(${jsonStringify(id)}) registration`);
+    }
+    if (!isPlainObject(hooks)) {
+      throw new TypeError(
+        `request(${jsonStringify(id)}, hooks) expects a hooks object`
+      );
+    }
+    const keys = objectKeys(hooks);
+    for (let i = 0; i < keys.length; i += 1) {
+      const key = keys[i];
+      if (key !== "before" && key !== "after" && key !== "onError") {
+        throw new TypeError(
+          `Unknown hook ${jsonStringify(key)} in request(${jsonStringify(id)}); expected "before", "after", or "onError"`
+        );
+      }
+    }
+    if (hooks.before !== undefined) {
+      assertSyncFunction(
+        hooks.before,
+        `request(${jsonStringify(id)}).before hook`
+      );
+    }
+    if (hooks.after !== undefined) {
+      assertSyncFunction(
+        hooks.after,
+        `request(${jsonStringify(id)}).after hook`
+      );
+    }
+    if (hooks.onError !== undefined) {
+      assertSyncFunction(
+        hooks.onError,
+        `request(${jsonStringify(id)}).onError hook`
+      );
+    }
+    requestHooks[id] = objectFreeze({
+      before: hooks.before,
+      after: hooks.after,
+      onError: hooks.onError,
+    });
+    hasAnyRegistration = true;
+  }
 
   const postermanApi = Object.freeze({
     version: host.version(),
-    script(definition) {
-      registrationCount += 1;
-      if (registrationCount > 1) {
-        throw new Error("posterman.script() may only be called once per file");
-      }
-      if (!isPlainObject(definition)) {
-        throw new TypeError("posterman.script() expects a configuration object");
-      }
-      if (definition.before !== undefined) {
-        assertSyncFunction(definition.before, "before hook");
-      }
-      if (definition.after !== undefined) {
-        assertSyncFunction(definition.after, "after hook");
-      }
-      const frozenRequests = objectCreate(null);
-      if (definition.requests !== undefined) {
-        if (!isPlainObject(definition.requests)) {
-          throw new TypeError("posterman.script().requests must be an object");
-        }
-        for (const [id, entry] of objectEntries(definition.requests)) {
-          if (!isPlainObject(entry)) {
-            throw new TypeError(
-              `posterman.script().requests[${jsonStringify(id)}] must be an object`
-            );
-          }
-          if (entry.before !== undefined) {
-            assertSyncFunction(entry.before, `requests[${jsonStringify(id)}].before hook`);
-          }
-          if (entry.after !== undefined) {
-            assertSyncFunction(entry.after, `requests[${jsonStringify(id)}].after hook`);
-          }
-          frozenRequests[id] = objectFreeze({
-            before: entry.before,
-            after: entry.after,
-          });
-        }
-      }
-      registered = objectFreeze({
-        before: definition.before,
-        after: definition.after,
-        requests: objectFreeze(frozenRequests),
-      });
-    },
   });
 
   globalThis.posterman = postermanApi;
+  globalThis.beforeEach = beforeEach;
+  globalThis.afterEach = afterEach;
+  globalThis.onError = onError;
+  globalThis.request = request;
   globalThis.vars = varsApi;
   globalThis.expect = expect;
   globalThis.test = test;
@@ -770,37 +819,37 @@
   // Private runner bridge returned directly to Rust (never exposed on globalThis).
   let currentReq = null;
   let currentRes = null;
+  let currentErr = null;
   let currentCtx = null;
 
   return {
     inspect(requestIdJson) {
+      loadingFinished = true;
       const requestId = jsonParse(requestIdJson);
-      if (!registered) {
-        return jsonStringify({
-          registered: false,
-          hasFileBefore: false,
-          hasFileAfter: false,
-          hasRequestBefore: false,
-          hasRequestAfter: false,
-          requestKeys: [],
-        });
-      }
-      const reqMap = registered.requests || objectCreate(null);
-      const requestKeys = objectKeys(reqMap);
+      const requestKeys = objectKeys(requestHooks);
       const reqEntry =
-        requestId !== null && hasOwn.call(reqMap, requestId)
-          ? reqMap[requestId]
+        requestId !== null && hasOwn.call(requestHooks, requestId)
+          ? requestHooks[requestId]
           : null;
       return jsonStringify({
-        registered: true,
-        hasFileBefore: typeof registered.before === "function",
-        hasFileAfter: typeof registered.after === "function",
-        hasRequestBefore: Boolean(reqEntry && typeof reqEntry.before === "function"),
-        hasRequestAfter: Boolean(reqEntry && typeof reqEntry.after === "function"),
+        registered: hasAnyRegistration,
+        hasBeforeEach: beforeEachFn !== null,
+        hasAfterEach: afterEachFn !== null,
+        hasOnError: onErrorFn !== null,
+        hasRequestBefore: Boolean(
+          reqEntry && typeof reqEntry.before === "function"
+        ),
+        hasRequestAfter: Boolean(
+          reqEntry && typeof reqEntry.after === "function"
+        ),
+        hasRequestError: Boolean(
+          reqEntry && typeof reqEntry.onError === "function"
+        ),
         requestKeys,
       });
     },
     init(ctxJson, reqJson) {
+      loadingFinished = true;
       const meta = jsonParse(ctxJson);
       currentCtx = {
         run: {},
@@ -808,16 +857,16 @@
         requestId: meta.requestId,
         requestName: meta.requestName,
         env: meta.env,
-        error: null,
       };
       currentReq = createRequestWrapper(jsonParse(reqJson));
       currentRes = null;
+      currentErr = null;
     },
     runBefore(scope, requestIdJson) {
       const fn =
         scope === "file"
-          ? registered.before
-          : registered.requests[jsonParse(requestIdJson)].before;
+          ? beforeEachFn
+          : requestHooks[jsonParse(requestIdJson)].before;
       const out = fn(currentReq.publicObj, currentCtx);
       if (isPromiseLike(out)) {
         throw new TypeError(
@@ -828,22 +877,38 @@
     readRequest() {
       return currentReq.snapshotJson();
     },
-    setResponse(resMetaJson, errorJson) {
-      currentReq.freezeForAfter();
+    setResponse(resMetaJson) {
+      currentReq.freezeAfterSend();
       const resMeta = jsonParse(resMetaJson);
-      const errMsg = jsonParse(errorJson);
-      currentCtx.error = errMsg;
-      currentRes = resMeta === null ? null : createResponseWrapper(resMeta);
+      currentRes = createResponseWrapper(resMeta);
+      currentErr = null;
     },
     runAfter(scope, requestIdJson) {
       const fn =
         scope === "file"
-          ? registered.after
-          : registered.requests[jsonParse(requestIdJson)].after;
-      const out = fn(currentReq.publicObj, currentRes, currentCtx);
+          ? afterEachFn
+          : requestHooks[jsonParse(requestIdJson)].after;
+      const out = fn(currentRes, currentReq.publicObj, currentCtx);
       if (isPromiseLike(out)) {
         throw new TypeError(
           "Async after hook functions are not supported; hooks must be synchronous"
+        );
+      }
+    },
+    setError(errorJson) {
+      currentReq.freezeAfterSend();
+      currentRes = null;
+      currentErr = jsonParse(errorJson);
+    },
+    runError(scope, requestIdJson) {
+      const fn =
+        scope === "file"
+          ? onErrorFn
+          : requestHooks[jsonParse(requestIdJson)].onError;
+      const out = fn(currentErr, currentReq.publicObj, currentCtx);
+      if (isPromiseLike(out)) {
+        throw new TypeError(
+          "Async onError hook functions are not supported; hooks must be synchronous"
         );
       }
     },
