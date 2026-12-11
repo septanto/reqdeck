@@ -164,7 +164,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
             action = Some(ToolbarAction::Send);
         }
 
-        // 4. Right-aligned controls: theme toggle icon button + workspace dropdown chip.
+        // 4. Right-aligned controls: theme toggle icon button + compact workspace chip (only when sidebar is collapsed).
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = item_gap;
 
@@ -180,12 +180,56 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
                 action = Some(ToolbarAction::ToggleTheme);
             }
 
-            theme::vertical_hairline(ui, 16.0, &p);
-
-            show_workspace_popover(ui, ctx, &shortcuts.open, &p, &mut action);
+            if !ctx.sidebar_open {
+                theme::vertical_hairline(ui, 16.0, &p);
+                show_toolbar_workspace_popover(ui, ctx, &shortcuts.open, &p, &mut action);
+            }
         });
     });
 
+    action
+}
+
+pub struct SidebarWorkspaceContext<'a> {
+    pub workspace_root: Option<&'a Path>,
+    pub folder_picker_busy: bool,
+    pub workspace_trusted: bool,
+}
+
+/// Workspace switcher header card and actions popover placed at the top of the left sidebar.
+pub fn show_sidebar_workspace(
+    ui: &mut egui::Ui,
+    ctx: &SidebarWorkspaceContext<'_>,
+) -> Option<ToolbarAction> {
+    let p = Palette::of(ui.ctx());
+    let mut action = None;
+    let shortcut_o = theme::shortcut_label("O");
+    let ws_popup_id = ui.make_persistent_id("sidebar_workspace_menu");
+    let ws_open = ctx.workspace_root.is_some() && egui::Popup::is_id_open(ui.ctx(), ws_popup_id);
+    let trigger = theme::sidebar_workspace_button(ui, ctx.workspace_root, ws_open, &p);
+    let Some(root) = ctx.workspace_root else {
+        if trigger.clicked() {
+            return Some(ToolbarAction::OpenFolder);
+        }
+        return None;
+    };
+    egui::Popup::menu(&trigger)
+        .id(ws_popup_id)
+        .align(egui::RectAlign::BOTTOM_START)
+        .gap(6.0)
+        .width(272.0)
+        .frame(theme::dropdown_frame(&p))
+        .show(|ui| {
+            show_workspace_popover_contents(
+                ui,
+                root,
+                ctx.folder_picker_busy,
+                ctx.workspace_trusted,
+                &shortcut_o,
+                &p,
+                &mut action,
+            );
+        });
     action
 }
 
@@ -653,7 +697,7 @@ fn show_cached_response_row(
         });
 }
 
-fn show_workspace_popover(
+fn show_toolbar_workspace_popover(
     ui: &mut egui::Ui,
     ctx: &ToolbarContext<'_>,
     shortcut_o: &str,
@@ -673,31 +717,41 @@ fn show_workspace_popover(
         .id(ws_popup_id)
         .align(egui::RectAlign::BOTTOM_END)
         .gap(6.0)
-        .width(256.0)
+        .width(272.0)
         .frame(theme::dropdown_frame(p))
         .show(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(8, 4))
-                .show(ui, |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(root.display().to_string())
-                                .small()
-                                .monospace()
-                                .color(p.weak),
-                        )
-                        .wrap(),
-                    );
-                });
-            theme::dropdown_divider(ui, p);
-            if theme::dropdown_item(ui, icons::COPY, "Copy path", None, true, None, p).clicked() {
-                *action = Some(ToolbarAction::CopyWorkspacePath(root.to_path_buf()));
-                ui.close();
-            }
-            show_revoke_script_trust_item(ui, ctx, p, action);
-            show_open_workspace_items(ui, ctx, shortcut_o, p, action);
+            show_workspace_popover_contents(
+                ui,
+                root,
+                ctx.folder_picker_busy,
+                ctx.workspace_trusted,
+                shortcut_o,
+                p,
+                action,
+            );
         });
+}
+
+fn show_workspace_popover_contents(
+    ui: &mut egui::Ui,
+    root: &Path,
+    folder_picker_busy: bool,
+    workspace_trusted: bool,
+    shortcut_o: &str,
+    p: &Palette,
+    action: &mut Option<ToolbarAction>,
+) {
+    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+    if theme::workspace_popover_path_card(ui, root, p) {
+        *action = Some(ToolbarAction::CopyWorkspacePath(root.to_path_buf()));
+        ui.close();
+    }
+    theme::dropdown_divider(ui, p);
+    show_open_workspace_items_raw(ui, folder_picker_busy, shortcut_o, p, action);
+    if workspace_trusted {
+        theme::dropdown_divider(ui, p);
+        show_revoke_script_trust_item_raw(ui, workspace_trusted, p, action);
+    }
 }
 
 fn show_open_workspace_items(
@@ -707,12 +761,22 @@ fn show_open_workspace_items(
     p: &Palette,
     action: &mut Option<ToolbarAction>,
 ) {
+    show_open_workspace_items_raw(ui, ctx.folder_picker_busy, shortcut_o, p, action);
+}
+
+fn show_open_workspace_items_raw(
+    ui: &mut egui::Ui,
+    folder_picker_busy: bool,
+    shortcut_o: &str,
+    p: &Palette,
+    action: &mut Option<ToolbarAction>,
+) {
     if theme::dropdown_item(
         ui,
         icons::FOLDER_OPEN,
         "Open folder…",
         Some(shortcut_o),
-        !ctx.folder_picker_busy,
+        !folder_picker_busy,
         None,
         p,
     )
@@ -736,18 +800,19 @@ fn show_revoke_script_trust_item(
     p: &Palette,
     action: &mut Option<ToolbarAction>,
 ) {
-    if ctx.workspace_trusted
-        && theme::dropdown_item(
-            ui,
-            icons::ALERT_CIRCLE,
-            "Revoke script trust",
-            None,
-            true,
-            Some(p.warning),
-            p,
-        )
-        .on_hover_text("Require confirmation again before running scripts in this workspace")
-        .clicked()
+    show_revoke_script_trust_item_raw(ui, ctx.workspace_trusted, p, action);
+}
+
+fn show_revoke_script_trust_item_raw(
+    ui: &mut egui::Ui,
+    workspace_trusted: bool,
+    p: &Palette,
+    action: &mut Option<ToolbarAction>,
+) {
+    if workspace_trusted
+        && theme::dropdown_warning_item(ui, icons::SHIELD_ALERT, "Revoke script trust", p)
+            .on_hover_text("Require confirmation again before running scripts in this workspace")
+            .clicked()
     {
         *action = Some(ToolbarAction::RevokeScriptTrust);
         ui.close();

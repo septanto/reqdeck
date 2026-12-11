@@ -1,16 +1,15 @@
 use super::{
-    Palette, elide_left, galley, galley_truncated, paint_focus_ring, shortcut_label,
+    Palette, format_workspace_path, galley, galley_truncated, paint_focus_ring, shortcut_label,
     toolbar_icon_button,
 };
 use eframe::egui::{self, Color32, CornerRadius, FontId, Sense, Stroke, Vec2};
 use std::path::Path;
 
-/// Toolbar chip showing the open workspace.
+/// Compact toolbar chip showing the open workspace folder name (`icon name ⌄`).
 ///
-/// Paints `icon name …/parent/path ⌄`: the folder name is always visible while
-/// the dimmed parent path elides from the left, so the directories nearest to
-/// the workspace survive when the path is long. Hovering shows the full path;
-/// clicking is left to the caller (the app opens a small actions menu).
+/// Shown in the top toolbar when the sidebar is collapsed so the workspace remains
+/// accessible without repeating a backwards parent suffix. Hovering shows the clean
+/// full path; clicking opens the workspace actions popover.
 pub fn workspace_chip(
     ui: &mut egui::Ui,
     root: Option<&Path>,
@@ -20,23 +19,15 @@ pub fn workspace_chip(
     let icon_font = crate::icons::font(ui.ctx(), 13.0);
     let chevron_font = crate::icons::font(ui.ctx(), 11.0);
     let name_font = FontId::proportional(12.5);
-    let parent_font = FontId::proportional(11.5);
 
     let has_workspace = root.is_some();
-    let (icon, name, parent, full, hint) = match root {
+    let (icon, name, display_path, accessible, hint) = match root {
         Some(root) => {
-            let name = root
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| root.display().to_string());
-            let parent = root
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .map(Path::to_path_buf);
+            let info = format_workspace_path(root);
             (
                 crate::icons::FOLDER,
-                name,
-                parent,
+                info.folder_name,
+                info.display_path,
                 root.display().to_string(),
                 "Click for workspace actions".to_owned(),
             )
@@ -44,8 +35,8 @@ pub fn workspace_chip(
         None => (
             crate::icons::FOLDER_PLUS,
             "Open workspace…".to_owned(),
-            None,
             "No workspace open".to_owned(),
+            "Open workspace…".to_owned(),
             format!("Click to open a workspace folder ({})", shortcut_label("O")),
         ),
     };
@@ -65,26 +56,16 @@ pub fn workspace_chip(
         )
     });
     let trailing_w = chevron_galley.as_ref().map_or(0.0, |g| 4.0 + g.size().x);
-    let available = ui.available_width().clamp(0.0, 360.0);
+    let available = ui.available_width().clamp(0.0, 240.0);
     let content = (available - 2.0 * pad_x - icon_size.x - gap - trailing_w).max(0.0);
 
     let show_name = content >= 18.0;
     let name_galley =
         show_name.then(|| galley_truncated(ui, &name, content.min(180.0), &name_font, name_color));
     let name_size = name_galley.as_ref().map(|g| g.size());
-    let parent_budget = name_size.map_or(0.0, |ns| (content - ns.x - gap).max(0.0));
-    let parent_galley = parent.filter(|_| parent_budget > 40.0).map(|parent| {
-        let elided = elide_left(ui, &parent, parent_budget, &parent_font);
-        galley(ui, &elided, &parent_font, p.weak)
-    });
-    let parent_size = parent_galley.as_ref().map(|g| g.size());
 
     let size = Vec2::new(
-        2.0 * pad_x
-            + icon_size.x
-            + name_size.map_or(0.0, |ns| gap + ns.x)
-            + parent_size.map_or(0.0, |size| gap + size.x)
-            + trailing_w,
+        2.0 * pad_x + icon_size.x + name_size.map_or(0.0, |ns| gap + ns.x) + trailing_w,
         26.0,
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
@@ -135,13 +116,6 @@ pub fn workspace_chip(
         x += ns.x;
     }
 
-    if let Some(parent_galley) = parent_galley {
-        x += gap;
-        let ps = parent_galley.size();
-        painter.galley(egui::pos2(x, center_y - ps.y / 2.0), parent_galley, p.weak);
-        x += ps.x;
-    }
-
     if let Some(chevron_galley) = chevron_galley {
         x += 4.0;
         let chevron_color = if open {
@@ -159,11 +133,263 @@ pub fn workspace_chip(
     }
 
     let response = response.on_hover_ui(|ui| {
-        ui.add(egui::Label::new(egui::RichText::new(&full).monospace()));
+        ui.add(egui::Label::new(
+            egui::RichText::new(&display_path).monospace(),
+        ));
         ui.label(egui::RichText::new(&hint).small().color(p.weak));
     });
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &full));
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &accessible)
+    });
     response
+}
+
+/// Full-width workspace switcher card placed at the top of the left sidebar above Pinned & Explorer.
+pub fn sidebar_workspace_button(
+    ui: &mut egui::Ui,
+    root: Option<&Path>,
+    open: bool,
+    p: &Palette,
+) -> egui::Response {
+    let icon_font = crate::icons::font(ui.ctx(), 13.5);
+    let chevron_font = crate::icons::font(ui.ctx(), 12.0);
+    let name_font = FontId::proportional(12.5);
+    let sub_font = FontId::proportional(10.5);
+
+    let has_workspace = root.is_some();
+    let (icon, name, subtitle, display_path, accessible, hint) = match root {
+        Some(root) => {
+            let info = format_workspace_path(root);
+            (
+                crate::icons::FOLDER,
+                info.folder_name,
+                info.subtitle,
+                info.display_path,
+                root.display().to_string(),
+                "Click for workspace actions".to_owned(),
+            )
+        }
+        None => (
+            crate::icons::FOLDER_PLUS,
+            "Open workspace…".to_owned(),
+            Some(format!("Choose a folder ({})", shortcut_label("O"))),
+            "No workspace open".to_owned(),
+            "Open workspace…".to_owned(),
+            format!("Click to open a workspace folder ({})", shortcut_label("O")),
+        ),
+    };
+
+    let width = ui.available_width().max(120.0);
+    let height = 42.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+
+    let (bg, stroke) = if open {
+        (
+            p.active_tint(p.accent),
+            Stroke::new(1.0, p.tint(p.accent, if p.dark { 130 } else { 110 })),
+        )
+    } else if response.is_pointer_button_down_on() {
+        (p.widget_active, Stroke::new(1.0, p.border))
+    } else if response.hovered() {
+        (
+            p.tint(p.text, if p.dark { 18 } else { 12 }),
+            Stroke::new(1.0, p.border),
+        )
+    } else {
+        (
+            p.tint(p.weak, if p.dark { 16 } else { 12 }),
+            Stroke::new(1.0, p.tint(p.border, if p.dark { 150 } else { 185 })),
+        )
+    };
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(8),
+        bg,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
+    paint_focus_ring(painter, rect, CornerRadius::same(8), &response, p);
+
+    // Leading 26x26 icon badge.
+    let pad_x = 8.0;
+    let icon_box_size = 26.0;
+    let icon_box = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + pad_x, rect.center().y - icon_box_size / 2.0),
+        Vec2::splat(icon_box_size),
+    );
+    let (icon_box_bg, icon_color) = if has_workspace {
+        (p.pill_bg(p.accent), p.accent)
+    } else {
+        (p.subtle_pill_bg(), p.weak)
+    };
+    painter.rect_filled(icon_box, CornerRadius::same(6), icon_box_bg);
+    let icon_galley = galley(ui, icon, &icon_font, icon_color);
+    painter.galley(
+        icon_box.center() - icon_galley.size() / 2.0,
+        icon_galley,
+        icon_color,
+    );
+
+    // Trailing chevron when a workspace is open.
+    let chevron_galley = has_workspace.then(|| {
+        galley(
+            ui,
+            crate::icons::CHEVRON_DOWN,
+            &chevron_font,
+            Color32::PLACEHOLDER,
+        )
+    });
+    let trailing_w = chevron_galley
+        .as_ref()
+        .map_or(pad_x, |g| pad_x + g.size().x + 6.0);
+
+    // Text stack (workspace name + subtle location subtitle).
+    let text_x = icon_box.right() + 8.0;
+    let text_max_w = (rect.right() - trailing_w - text_x).max(20.0);
+    let name_color = if has_workspace { p.text } else { p.weak };
+    let name_galley = galley_truncated(ui, &name, text_max_w, &name_font, name_color);
+    let sub_galley = subtitle
+        .as_deref()
+        .map(|sub| galley_truncated(ui, sub, text_max_w, &sub_font, p.weak));
+
+    if let Some(sub_galley) = sub_galley {
+        let gap_y = 1.0;
+        let total_h = name_galley.size().y + gap_y + sub_galley.size().y;
+        let top_y = rect.center().y - total_h / 2.0;
+        let name_h = name_galley.size().y;
+        painter.galley(egui::pos2(text_x, top_y), name_galley, name_color);
+        painter.galley(
+            egui::pos2(text_x, top_y + name_h + gap_y),
+            sub_galley,
+            p.weak,
+        );
+    } else {
+        painter.galley(
+            egui::pos2(text_x, rect.center().y - name_galley.size().y / 2.0),
+            name_galley,
+            name_color,
+        );
+    }
+
+    if let Some(chevron_galley) = chevron_galley {
+        let chevron_color = if open {
+            p.accent
+        } else if response.hovered() {
+            p.text
+        } else {
+            p.weak
+        };
+        painter.galley(
+            egui::pos2(
+                rect.right() - pad_x - chevron_galley.size().x,
+                rect.center().y - chevron_galley.size().y / 2.0,
+            ),
+            chevron_galley,
+            chevron_color,
+        );
+    }
+
+    let response = response.on_hover_ui(|ui| {
+        ui.add(egui::Label::new(
+            egui::RichText::new(&display_path).monospace(),
+        ));
+        ui.label(egui::RichText::new(&hint).small().color(p.weak));
+    });
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &accessible)
+    });
+    response
+}
+
+/// Recessed path card rendered at the top of the workspace popover, displaying a
+/// location badge (e.g. `WSL · ARCHVCP` or `WORKSPACE`), an inline `Copy` button
+/// (accessible label `"Copy path"`), and the cleaned wrapped monospace path.
+/// Returns `true` when the inline Copy button is clicked.
+pub fn workspace_popover_path_card(ui: &mut egui::Ui, root: &Path, p: &Palette) -> bool {
+    let info = format_workspace_path(root);
+    let mut copy_clicked = false;
+    egui::Frame::new()
+        .fill(p.text_edit)
+        .corner_radius(7)
+        .stroke(Stroke::new(1.0, p.tint(p.border, 210)))
+        .inner_margin(egui::Margin::symmetric(9, 7))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let badge_text = info.location_badge.to_ascii_uppercase();
+                let badge_font = FontId::proportional(9.5);
+                let badge_galley = galley(ui, &badge_text, &badge_font, p.accent);
+                let badge_size = badge_galley.size() + Vec2::new(10.0, 4.0);
+                let (badge_rect, _) = ui.allocate_exact_size(badge_size, Sense::hover());
+                ui.painter()
+                    .rect_filled(badge_rect, CornerRadius::same(4), p.pill_bg(p.accent));
+                ui.painter().galley(
+                    badge_rect.center() - badge_galley.size() / 2.0,
+                    badge_galley,
+                    p.accent,
+                );
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let icon_font = crate::icons::font(ui.ctx(), 11.0);
+                    let label_font = FontId::proportional(10.5);
+                    let icon_galley =
+                        galley(ui, crate::icons::COPY, &icon_font, Color32::PLACEHOLDER);
+                    let text_galley = galley(ui, "Copy", &label_font, Color32::PLACEHOLDER);
+                    let pad = Vec2::new(6.0, 2.5);
+                    let gap = 4.0;
+                    let btn_size = Vec2::new(
+                        pad.x * 2.0 + icon_galley.size().x + gap + text_galley.size().x,
+                        icon_galley.size().y.max(text_galley.size().y) + pad.y * 2.0,
+                    );
+                    let (btn_rect, btn_resp) = ui.allocate_exact_size(btn_size, Sense::click());
+                    let bg = if btn_resp.is_pointer_button_down_on() {
+                        p.widget_active
+                    } else if btn_resp.hovered() {
+                        p.widget_hover
+                    } else {
+                        p.subtle_pill_bg()
+                    };
+                    let fg = if btn_resp.hovered() { p.text } else { p.weak };
+                    ui.painter()
+                        .rect_filled(btn_rect, CornerRadius::same(5), bg);
+                    paint_focus_ring(ui.painter(), btn_rect, CornerRadius::same(5), &btn_resp, p);
+                    let cy = btn_rect.center().y;
+                    let icon_w = icon_galley.size().x;
+                    ui.painter().galley(
+                        egui::pos2(btn_rect.left() + pad.x, cy - icon_galley.size().y / 2.0),
+                        icon_galley,
+                        fg,
+                    );
+                    ui.painter().galley(
+                        egui::pos2(
+                            btn_rect.left() + pad.x + icon_w + gap,
+                            cy - text_galley.size().y / 2.0,
+                        ),
+                        text_galley,
+                        fg,
+                    );
+                    btn_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Copy path")
+                    });
+                    if btn_resp.on_hover_text("Copy workspace path").clicked() {
+                        copy_clicked = true;
+                    }
+                });
+            });
+
+            ui.add_space(5.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&info.display_path)
+                        .small()
+                        .monospace()
+                        .color(p.weak),
+                )
+                .wrap(),
+            );
+        });
+    copy_clicked
 }
 
 /// Branded main-menu dropdown trigger (`[■ Posterman ⌄]`) aligned to the 26px toolbar grid.
@@ -735,5 +961,42 @@ pub fn dropdown_check_item(
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
+    response
+}
+
+/// Full-width warning-tinted dropdown row used for security actions like `Revoke script trust`.
+pub fn dropdown_warning_item(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    p: &Palette,
+) -> egui::Response {
+    let (rect, response) = allocate_dropdown_row(ui, 180.0, true, false, p);
+    let painter = ui.painter();
+    let cy = rect.center().y;
+
+    let icon_font = crate::icons::font(ui.ctx(), 13.5);
+    let icon_galley = galley(ui, icon, &icon_font, p.warning);
+    let icon_slot_center_x = rect.left() + 16.0;
+    painter.galley(
+        egui::pos2(
+            icon_slot_center_x - icon_galley.size().x / 2.0,
+            cy - icon_galley.size().y / 2.0,
+        ),
+        icon_galley,
+        p.warning,
+    );
+
+    let label_x = rect.left() + 32.0;
+    let label_max_w = (rect.right() - 8.0 - label_x).max(16.0);
+    let label_font = FontId::proportional(12.5);
+    let label_galley = galley_truncated(ui, label, label_max_w, &label_font, p.warning);
+    painter.galley(
+        egui::pos2(label_x, cy - label_galley.size().y / 2.0),
+        label_galley,
+        p.warning,
+    );
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
     response
 }

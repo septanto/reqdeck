@@ -7,7 +7,7 @@ use crate::{
     pins,
     response::{ResponseAction, SplitDirection},
     theme::{self, Palette},
-    toolbar::{self, ScriptVarRow, ToolbarAction, ToolbarContext},
+    toolbar::{self, ScriptVarRow, SidebarWorkspaceContext, ToolbarAction, ToolbarContext},
     variable_tooltip::{self, VariableTooltip},
 };
 use eframe::egui;
@@ -123,102 +123,112 @@ impl PostermanApp {
                 toolbar_action = toolbar::show(ui, &toolbar_ctx);
             });
         if let Some(action) = toolbar_action {
-            match action {
-                ToolbarAction::OpenFolder => self.pick_folder(ctx),
-                ToolbarAction::OpenPath => {
-                    let initial = self
-                        .workspace
-                        .root()
-                        .map(|path| path.display().to_string())
-                        .unwrap_or_default();
-                    self.modal = Some(ActiveModal::OpenPath {
-                        path: initial,
-                        needs_focus: true,
-                        error: None,
-                    });
+            self.handle_toolbar_action(ctx, action, send_requested);
+        }
+    }
+
+    fn handle_toolbar_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: ToolbarAction,
+        send_requested: &mut bool,
+    ) {
+        match action {
+            ToolbarAction::OpenFolder => self.pick_folder(ctx),
+            ToolbarAction::OpenPath => {
+                let initial = self
+                    .workspace
+                    .root()
+                    .map(|path| theme::format_workspace_path(path).display_path)
+                    .unwrap_or_default();
+                self.modal = Some(ActiveModal::OpenPath {
+                    path: initial,
+                    needs_focus: true,
+                    error: None,
+                });
+            }
+            ToolbarAction::Save => self.save(),
+            ToolbarAction::ToggleFinder => self.toggle_finder(),
+            ToolbarAction::Import => {
+                self.reconcile_active_buffer();
+                self.modal = Some(ActiveModal::Import(Box::new(ImportDialog::new())));
+            }
+            ToolbarAction::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                self.persist_ui_preferences();
+            }
+            ToolbarAction::ToggleTheme => {
+                self.dark = !self.dark;
+                self.apply_theme(ctx);
+                self.persist_ui_preferences();
+            }
+            ToolbarAction::OpenFonts => {
+                self.modal = Some(ActiveModal::Fonts(Box::new(
+                    crate::fonts_dialog::FontsDialog::new(self.font_warning.clone()),
+                )));
+            }
+            ToolbarAction::ToggleScripts => {
+                self.scripts_enabled = !self.scripts_enabled;
+                self.status = if self.scripts_enabled {
+                    "Scripts enabled".into()
+                } else {
+                    "Scripts disabled · sidecar files will be skipped".into()
+                };
+                ctx.request_repaint();
+            }
+            ToolbarAction::RevokeScriptTrust => {
+                if let Some(root) = self.workspace.root().map(Path::to_path_buf)
+                    && self.state.revoke_workspace_trust(&root)
+                {
+                    self.flush_state();
+                    self.status = "Revoked script trust for this workspace".into();
+                    ctx.request_repaint();
                 }
-                ToolbarAction::Save => self.save(),
-                ToolbarAction::ToggleFinder => self.toggle_finder(),
-                ToolbarAction::Import => {
-                    self.reconcile_active_buffer();
-                    self.modal = Some(ActiveModal::Import(Box::new(ImportDialog::new())));
+            }
+            ToolbarAction::SetSplit(split) => {
+                self.split = split;
+                self.persist_ui_preferences();
+                ctx.request_repaint();
+            }
+            ToolbarAction::SelectEnvironment(selected_environment) => {
+                self.reconcile_active_buffer();
+                let had_session = !self.workspace.cached_responses().is_empty()
+                    || !self.workspace.script_vars().is_empty();
+                let session_gen_before = self.workspace.session_generation();
+                let result = self.workspace.set_environment(selected_environment);
+                if result.is_ok() && self.workspace.session_generation() != session_gen_before {
+                    self.session.reset_for_session_change(false);
                 }
-                ToolbarAction::ToggleSidebar => {
-                    self.sidebar_open = !self.sidebar_open;
-                    self.persist_ui_preferences();
-                }
-                ToolbarAction::ToggleTheme => {
-                    self.dark = !self.dark;
-                    self.apply_theme(ctx);
-                    self.persist_ui_preferences();
-                }
-                ToolbarAction::OpenFonts => {
-                    self.modal = Some(ActiveModal::Fonts(Box::new(
-                        crate::fonts_dialog::FontsDialog::new(self.font_warning.clone()),
-                    )));
-                }
-                ToolbarAction::ToggleScripts => {
-                    self.scripts_enabled = !self.scripts_enabled;
-                    self.status = if self.scripts_enabled {
-                        "Scripts enabled".into()
+                self.report(
+                    result,
+                    if had_session {
+                        "Environment selected · buffer saved · session state cleared"
                     } else {
-                        "Scripts disabled · sidecar files will be skipped".into()
-                    };
-                    ctx.request_repaint();
-                }
-                ToolbarAction::RevokeScriptTrust => {
-                    if let Some(root) = self.workspace.root().map(Path::to_path_buf)
-                        && self.state.revoke_workspace_trust(&root)
-                    {
-                        self.flush_state();
-                        self.status = "Revoked script trust for this workspace".into();
-                        ctx.request_repaint();
-                    }
-                }
-                ToolbarAction::SetSplit(split) => {
-                    self.split = split;
-                    self.persist_ui_preferences();
-                    ctx.request_repaint();
-                }
-                ToolbarAction::SelectEnvironment(selected_environment) => {
-                    self.reconcile_active_buffer();
-                    let had_session = !self.workspace.cached_responses().is_empty()
-                        || !self.workspace.script_vars().is_empty();
-                    let session_gen_before = self.workspace.session_generation();
-                    let result = self.workspace.set_environment(selected_environment);
-                    if result.is_ok() && self.workspace.session_generation() != session_gen_before {
-                        self.session.reset_for_session_change(false);
-                    }
-                    self.report(
-                        result,
-                        if had_session {
-                            "Environment selected · buffer saved · session state cleared"
-                        } else {
-                            "Environment selected · buffer saved"
-                        },
-                    );
-                }
-                ToolbarAction::RemoveCached(path, id) => {
-                    self.workspace.remove_cached_response(&path, &id);
-                    self.status = format!("Removed cached @{id}");
-                    ctx.request_repaint();
-                }
-                ToolbarAction::RemoveScriptVar(name) => {
-                    self.workspace.remove_script_var(&name);
-                    self.status = format!("Removed script variable {name}");
-                    ctx.request_repaint();
-                }
-                ToolbarAction::ClearAllSession => {
-                    self.workspace.clear_session_state();
-                    self.status = "Session variables and cached responses cleared".into();
-                    ctx.request_repaint();
-                }
-                ToolbarAction::Send => *send_requested = true,
-                ToolbarAction::CopyWorkspacePath(root) => {
-                    ctx.copy_text(root.display().to_string());
-                    self.error = None;
-                    self.status = "Workspace path copied".into();
-                }
+                        "Environment selected · buffer saved"
+                    },
+                );
+            }
+            ToolbarAction::RemoveCached(path, id) => {
+                self.workspace.remove_cached_response(&path, &id);
+                self.status = format!("Removed cached @{id}");
+                ctx.request_repaint();
+            }
+            ToolbarAction::RemoveScriptVar(name) => {
+                self.workspace.remove_script_var(&name);
+                self.status = format!("Removed script variable {name}");
+                ctx.request_repaint();
+            }
+            ToolbarAction::ClearAllSession => {
+                self.workspace.clear_session_state();
+                self.status = "Session variables and cached responses cleared".into();
+                ctx.request_repaint();
+            }
+            ToolbarAction::Send => *send_requested = true,
+            ToolbarAction::CopyWorkspacePath(root) => {
+                let display_path = theme::format_workspace_path(&root).display_path;
+                ctx.copy_text(display_path);
+                self.error = None;
+                self.status = "Workspace path copied".into();
             }
         }
     }
@@ -285,6 +295,11 @@ impl PostermanApp {
         p: &Palette,
     ) {
         let active_pin = self.active_pinned_target();
+        let workspace_trusted = self
+            .workspace
+            .root()
+            .is_some_and(|root| self.state.is_workspace_trusted(root));
+        let mut workspace_action = None;
         let mut pin_action = None;
         let mut explorer_ui_action = None;
         if self.sidebar_open {
@@ -297,6 +312,17 @@ impl PostermanApp {
                     if modal_open {
                         ui.disable();
                     }
+                    let ws_ctx = SidebarWorkspaceContext {
+                        workspace_root: self.workspace.root(),
+                        folder_picker_busy: self.folder_picker.is_some(),
+                        workspace_trusted,
+                    };
+                    if let Some(action) = toolbar::show_sidebar_workspace(ui, &ws_ctx) {
+                        workspace_action = Some(action);
+                    }
+                    ui.add_space(6.0);
+                    theme::hairline(ui, p);
+                    ui.add_space(6.0);
                     if let Some(action) = pins::show(
                         ui,
                         self.state.pins(),
@@ -320,6 +346,11 @@ impl PostermanApp {
                         explorer_ui_action = Some(action);
                     }
                 });
+        }
+        if let Some(action) = workspace_action {
+            let mut ignored_send = false;
+            self.handle_toolbar_action(ctx, action, &mut ignored_send);
+            ctx.request_repaint();
         }
         if let Some(action) = pin_action {
             self.handle_pin_sidebar_action(action);

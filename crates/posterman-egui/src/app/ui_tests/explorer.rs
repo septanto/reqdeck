@@ -134,30 +134,38 @@ fn split_direction_switches_between_horizontal_and_vertical_layout() {
 
 #[test]
 fn workspace_chip_keeps_name_and_offers_path_actions() {
-    // A deep workspace path: the chip keeps the folder name and elides the
-    // parent, while the full path stays available for actions and tooltips.
+    // Workspace switcher lives at the top of the sidebar when open, and falls back
+    // to a compact toolbar chip when the sidebar is collapsed.
     let dir = workspace(&[("nested/deep/a.http", "GET /a\n")]);
     let nested = dir.path().join("nested/deep");
     let mut h = harness(&nested);
 
     let root = h.state().workspace.root().unwrap().display().to_string();
-    let chip = h.get_by_label(&root).rect();
-    let send = h.get_by_label("Send").rect();
+    let sidebar_ws = h.get_by_label(&root).rect();
+    let explorer_hdr = h.get_by_label("EXPLORER").rect();
     assert!(
-        chip.min.x >= send.max.x,
-        "workspace chip must not overlap the toolbar buttons: chip={chip:?} send={send:?}"
-    );
-    assert!(
-        chip.max.x <= 1000.0,
-        "workspace chip should stay inside the window: {chip:?}"
+        sidebar_ws.max.y < explorer_hdr.min.y,
+        "workspace switcher should sit above EXPLORER in the sidebar: ws={sidebar_ws:?} explorer={explorer_hdr:?}"
     );
 
     h.get_by_label(&root).click();
     h.run_steps(3);
-
     assert!(
         h.query_by_label("Copy path").is_some(),
-        "clicking the workspace chip should open its actions menu"
+        "clicking the sidebar workspace switcher should open its actions popover"
+    );
+    assert!(h.query_by_label("Open folder…").is_some());
+    assert!(h.query_by_label("Open path…").is_some());
+
+    // Close popover and collapse sidebar: compact chip appears in the top toolbar.
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+    click(&mut h, "Toggle sidebar");
+    let chip = h.get_by_label(&root).rect();
+    let send = h.get_by_label("Send").rect();
+    assert!(
+        chip.min.x >= send.max.x && chip.max.x <= 1000.0,
+        "collapsed-sidebar workspace chip should sit cleanly in the toolbar: chip={chip:?} send={send:?}"
     );
 }
 
@@ -262,8 +270,6 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
     let save_rect = h.get_by_label("Save").rect();
     let env_rect = h.get_by_label("Environment").rect();
     let send_rect = h.get_by_label("Send").rect();
-    let root = h.state().workspace.root().unwrap().display().to_string();
-    let chip_rect = h.get_by_label(&root).rect();
     let theme_rect = h.get_by_label("Light").rect();
     for (name, rect) in [
         ("Main menu", menu_rect),
@@ -272,7 +278,6 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
         ("Save", save_rect),
         ("Environment", env_rect),
         ("Send", send_rect),
-        ("workspace chip", chip_rect),
         ("Light", theme_rect),
     ] {
         assert!(
@@ -286,10 +291,9 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
             && find_rect.max.x < save_rect.min.x
             && save_rect.max.x < env_rect.min.x
             && env_rect.max.x < send_rect.min.x
-            && send_rect.max.x < chip_rect.min.x
-            && chip_rect.max.x < theme_rect.min.x
+            && send_rect.max.x < theme_rect.min.x
             && theme_rect.max.x <= 1000.0,
-        "toolbar items should lay out left-to-right inside 1000px: menu={menu_rect:?}, find={find_rect:?}, env={env_rect:?}, send={send_rect:?}, chip={chip_rect:?}, theme={theme_rect:?}"
+        "toolbar items should lay out left-to-right inside 1000px: menu={menu_rect:?}, find={find_rect:?}, env={env_rect:?}, send={send_rect:?}, theme={theme_rect:?}"
     );
 
     // Main menu dropdown opens on click, shows grouped items + version footer, and toggles View actions.
@@ -446,10 +450,13 @@ fn compact_toolbar_fits_at_720px_and_cached_popover_closes_on_outside_click() {
     let theme_rect = h.get_by_label("Light").rect();
     assert!(
         session_rect.max.x < send_rect.min.x
-            && send_rect.max.x < chip_rect.min.x
-            && chip_rect.max.x < theme_rect.min.x
+            && send_rect.max.x < theme_rect.min.x
             && theme_rect.max.x <= 720.0,
-        "compact 720px toolbar must not overflow or overlap: session={session_rect:?}, send={send_rect:?}, chip={chip_rect:?}, theme={theme_rect:?}"
+        "compact 720px toolbar must not overflow or overlap: session={session_rect:?}, send={send_rect:?}, theme={theme_rect:?}"
+    );
+    assert!(
+        chip_rect.min.y > send_rect.max.y,
+        "workspace switcher should live inside the sidebar below the toolbar: ws={chip_rect:?}, send={send_rect:?}"
     );
 
     // Open anchored Session (1) popover -> verify it sits below Session (1) button and closes on outside click.

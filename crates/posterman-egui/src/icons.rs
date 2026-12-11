@@ -44,6 +44,7 @@ pub const REFRESH_CW: &str = "\u{e145}";
 pub const SAVE: &str = "\u{e14d}";
 pub const SEARCH: &str = "\u{e151}";
 pub const SEND: &str = "\u{e152}";
+pub const SHIELD_ALERT: &str = "\u{e1fe}";
 pub const SUN: &str = "\u{e178}";
 pub const TEXT_WRAP: &str = "\u{e248}";
 pub const TYPE: &str = "\u{e198}";
@@ -140,6 +141,7 @@ mod tests {
                 SAVE,
                 SEARCH,
                 SEND,
+                SHIELD_ALERT,
                 SUN,
                 TEXT_WRAP,
                 TYPE,
