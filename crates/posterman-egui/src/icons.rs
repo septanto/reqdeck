@@ -30,9 +30,9 @@ pub const FOLDER_OPEN: &str = "\u{e247}";
 pub const FOLDER_PLUS: &str = "\u{e0d9}";
 pub const GLOBE: &str = "\u{e0e8}";
 pub const IMPORT: &str = "\u{e22f}";
-pub const INBOX: &str = "\u{e0f7}";
 pub const LAYOUT_LIST: &str = "\u{e1d9}";
 pub const LIST: &str = "\u{e106}";
+pub const MENU: &str = "\u{e115}";
 pub const MOON: &str = "\u{e11e}";
 pub const PANEL_BOTTOM: &str = "\u{e42c}";
 pub const PANEL_LEFT_CLOSE: &str = "\u{e21c}";
@@ -44,6 +44,7 @@ pub const REFRESH_CW: &str = "\u{e145}";
 pub const SAVE: &str = "\u{e14d}";
 pub const SEARCH: &str = "\u{e151}";
 pub const SEND: &str = "\u{e152}";
+pub const SHIELD_ALERT: &str = "\u{e1fe}";
 pub const SUN: &str = "\u{e178}";
 pub const TEXT_WRAP: &str = "\u{e248}";
 pub const TYPE: &str = "\u{e198}";
@@ -126,9 +127,9 @@ mod tests {
                 FOLDER_PLUS,
                 GLOBE,
                 IMPORT,
-                INBOX,
                 LAYOUT_LIST,
                 LIST,
+                MENU,
                 MOON,
                 PANEL_BOTTOM,
                 PANEL_LEFT_CLOSE,
@@ -140,6 +141,7 @@ mod tests {
                 SAVE,
                 SEARCH,
                 SEND,
+                SHIELD_ALERT,
                 SUN,
                 TEXT_WRAP,
                 TYPE,

@@ -220,6 +220,51 @@ pub fn danger_icon_button(
     )
 }
 
+/// Compact dismiss/remove Lucide icon button whose visual glyph stays hidden until
+/// `revealed` (for example, when its parent row is hovered) or the button itself is hovered/focused,
+/// while remaining interactive and present in the accessibility tree.
+pub fn hover_danger_icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    size: Vec2,
+    revealed: bool,
+    p: &Palette,
+) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hovered = response.hovered();
+    let visible = revealed || hovered || response.has_focus();
+
+    if visible {
+        let radius = CornerRadius::same(5);
+        if enabled && hovered {
+            ui.painter()
+                .rect_filled(rect, radius, p.active_tint(p.danger));
+        }
+        paint_focus_ring(ui.painter(), rect, radius, &response, p);
+        let fg = if !enabled {
+            p.tint(p.weak, 95)
+        } else if hovered {
+            p.danger
+        } else {
+            p.weak
+        };
+        let icon_font = crate::icons::font(ui.ctx(), 12.0);
+        let icon_galley = galley(ui, icon, &icon_font, fg);
+        let pos = rect.center() - icon_galley.size() / 2.0;
+        ui.painter().galley(pos, icon_galley, fg);
+    }
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    response
+}
+
 // Badges & pills ----------------------------------------------------------
 
 /// A small non-interactive rounded badge, e.g. `200 OK` or `Modified`.
@@ -319,7 +364,7 @@ pub fn method_pill(ui: &mut egui::Ui, method: &str, p: &Palette) -> egui::Respon
         color,
         MonoBadgeStyle {
             font_size: 11.0,
-            min_width: 54.0,
+            min_width: 58.0,
             pad: Vec2::new(14.0, 7.0),
             radius: 6,
         },
@@ -335,7 +380,7 @@ pub fn error_pill(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
         p.danger,
         MonoBadgeStyle {
             font_size: 11.0,
-            min_width: 54.0,
+            min_width: 58.0,
             pad: Vec2::new(14.0, 7.0),
             radius: 6,
         },
@@ -343,7 +388,7 @@ pub fn error_pill(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
     )
 }
 
-/// Compact monospace HTTP method pill for the sidebar Pinned list.
+/// Fixed-width compact monospace HTTP method pill for the sidebar Pinned list.
 pub fn compact_method_pill(ui: &mut egui::Ui, method: Option<&str>, p: &Palette) -> egui::Response {
     let (label, color) = match method {
         Some(method) => (method, super::method_color(method, p)),
@@ -355,8 +400,8 @@ pub fn compact_method_pill(ui: &mut egui::Ui, method: Option<&str>, p: &Palette)
         color,
         MonoBadgeStyle {
             font_size: 10.0,
-            min_width: 36.0,
-            pad: Vec2::new(10.0, 5.0),
+            min_width: 50.0,
+            pad: Vec2::new(8.0, 5.0),
             radius: 5,
         },
         p,
@@ -915,8 +960,8 @@ pub fn kv_table_header(
     });
 }
 
-/// Centered subtle empty state with optional Lucide icon, primary message, optional secondary hint,
-/// and optional small action button. Returns `true` if the action button was clicked.
+/// Centered subtle empty state with optional framed Lucide icon badge, primary message,
+/// wrapped secondary hint, and optional small action button. Returns `true` if clicked.
 pub fn empty_state(
     ui: &mut egui::Ui,
     icon: Option<&str>,
@@ -926,18 +971,45 @@ pub fn empty_state(
     p: &Palette,
 ) -> bool {
     let mut clicked = false;
+    let max_w = ui.available_width().max(120.0);
     ui.vertical_centered(|ui| {
-        ui.add_space(20.0);
+        ui.set_width(max_w);
+        ui.set_max_width(max_w);
+        ui.add_space(16.0);
         if let Some(icon) = icon {
-            ui.label(crate::icons::rich(ui.ctx(), icon).size(22.0).color(p.weak));
-            ui.add_space(6.0);
+            let badge_size = Vec2::splat(38.0);
+            let (badge_rect, _) = ui.allocate_exact_size(badge_size, Sense::hover());
+            ui.painter().rect(
+                badge_rect,
+                CornerRadius::same(10),
+                p.adaptive_tint(p.accent, 24, 16),
+                Stroke::new(1.0, p.adaptive_tint(p.accent, 58, 42)),
+                egui::StrokeKind::Inside,
+            );
+            let icon_font = crate::icons::font(ui.ctx(), 17.5);
+            let icon_galley = galley(ui, icon, &icon_font, p.accent);
+            ui.painter().galley(
+                badge_rect.center() - icon_galley.size() / 2.0,
+                icon_galley,
+                p.accent,
+            );
+            ui.add_space(10.0);
         }
-        ui.label(egui::RichText::new(title).strong().color(p.text));
+        ui.add(egui::Label::new(egui::RichText::new(title).strong().color(p.text)).wrap());
         if let Some(sub) = subtitle {
-            ui.label(egui::RichText::new(sub).small().color(p.weak));
+            ui.add_space(4.0);
+            let sub_max = (max_w - 20.0).clamp(100.0, 260.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(sub_max, 0.0),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(sub_max);
+                    ui.add(egui::Label::new(egui::RichText::new(sub).small().color(p.weak)).wrap());
+                },
+            );
         }
         if let Some(btn) = action_button {
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             if ui.add(egui::Button::new(btn).small()).clicked() {
                 clicked = true;
             }

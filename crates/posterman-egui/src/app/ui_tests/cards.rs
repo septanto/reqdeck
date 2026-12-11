@@ -69,11 +69,10 @@ fn card_expand_collapse_send_while_collapsed_and_ctrl_enter() {
     assert!(h.query_by_label("HEADERS").is_none());
 
     // Click the second card's inline Send button while it is STILL collapsed.
-    // Toolbar Send is at the top; card 0 Send is below it; card 1 Send is lowest.
     let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
     send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
-    assert_eq!(send_buttons.len(), 3, "toolbar Send + 2 card Send buttons");
-    send_buttons[2].click();
+    assert_eq!(send_buttons.len(), 2, "2 card Send buttons");
+    send_buttons[1].click();
     h.run_steps(2);
     wait_for_response(&mut h);
 
@@ -154,7 +153,7 @@ fn card_body_and_preamble_edits_autosave_losslessly_and_update_variables() {
     // Send First card while collapsed — it must resolve the updated `@slug = v2`!
     let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
     send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
-    send_buttons[1].click();
+    send_buttons[0].click();
     h.run_steps(2);
     wait_for_response(&mut h);
 
@@ -643,20 +642,20 @@ fn request_panel_and_cards_follow_explorer_icon_layout_and_filter_escape() {
         "action bar should place filter on left and icon buttons on right: filter={filter_rect:?}, expand={expand_rect:?}, collapse={collapse_rect:?}, add={add_rect:?}"
     );
 
-    // Per-card Pin and Send buttons use labeled pills with generous click targets.
+    // Per-card Pin uses a compact 26x26 icon button and Send uses a labeled 26px-high pill.
     let mut card_pins: Vec<_> = h.get_all_by_label("Pin").collect();
     card_pins.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
     let mut sends: Vec<_> = h.get_all_by_label("Send").collect();
     sends.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
     let first_title_rect = h.get_by_label("List items").rect();
     let first_pin_rect = card_pins[0].rect();
-    let first_send_rect = sends[1].rect();
+    let first_send_rect = sends[0].rect();
     assert!(
-        first_pin_rect.width() >= 50.0
-            && first_send_rect.width() >= 60.0
+        (first_pin_rect.width() - 26.0).abs() <= 1.0
             && (first_pin_rect.height() - 26.0).abs() <= 1.0
+            && first_send_rect.width() >= 60.0
             && (first_send_rect.height() - 26.0).abs() <= 1.0,
-        "card Pin and Send should be labeled 26px-high pills: pin={first_pin_rect:?}, send={first_send_rect:?}"
+        "card Pin should be a 26x26 icon button and Send a 26px-high labeled pill: pin={first_pin_rect:?}, send={first_send_rect:?}"
     );
     assert!(
         first_title_rect.max.x < first_pin_rect.min.x
@@ -1001,4 +1000,39 @@ fn typing_into_hovered_variable_field_in_cards_view_does_not_panic() {
         h.query_by_label("File variable · @var in this .http file")
             .is_some()
     );
+}
+
+#[test]
+fn raw_mode_shows_contextual_send_button_in_editor_header() {
+    let server = TestServer::start(200, "application/json", r#"{"ok":true}"#).unwrap();
+    let dir = workspace(&[(
+        "ping.http",
+        &format!("### Ping\nGET {}/raw-ping\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "ping.http");
+
+    // In Cards view, Send lives on the card header (not in the editor header).
+    let cards_rect = h.get_by_label("Cards").rect();
+    let card_send_rect = h.get_by_label("Send").rect();
+    assert!(
+        card_send_rect.min.y > cards_rect.max.y,
+        "Cards view should only show per-card Send below the editor header: cards={cards_rect:?}, send={card_send_rect:?}"
+    );
+
+    // Switching to Raw view shows a contextual Send button aligned in the editor header.
+    click(&mut h, "Raw");
+    let raw_rect = h.get_by_label("Raw").rect();
+    let raw_send_rect = h.get_by_label("Send").rect();
+    assert!(
+        (raw_send_rect.center().y - raw_rect.center().y).abs() <= 4.0
+            && raw_send_rect.max.x < raw_rect.min.x,
+        "Raw view Send button should sit inside the editor header left of Cards|Raw: raw={raw_rect:?}, send={raw_send_rect:?}"
+    );
+
+    click(&mut h, "Send");
+    wait_for_response(&mut h);
+    let received = server.received();
+    assert_eq!(received.method, "GET");
+    assert_eq!(received.path, "/raw-ping");
 }

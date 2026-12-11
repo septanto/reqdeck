@@ -253,79 +253,127 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
     let focus_editor = &mut **focus_editor;
     let block_byte_start = block.body_bytes.start;
 
-    // 1. Method selector + dedicated URL field.
+    // 1. Unified Method selector + URL input bar (`[METHOD ⌄ | URL]`).
     let url_error_before = file_state
         .drafts
         .get(&block_id)
         .and_then(|d| d.url.as_deref())
         .and_then(validate_url_draft);
-    ui.horizontal(|ui| {
-        let mut selected_method = req.method.clone();
-        let method_color = theme::method_color(&selected_method, p);
-        let combo = egui::ComboBox::from_id_salt(("card_method", root, buffer_path, block_id))
-            .width(88.0)
-            .selected_text(
-                egui::RichText::new(&selected_method)
-                    .monospace()
-                    .strong()
-                    .color(method_color),
-            )
-            .show_ui(ui, |ui| {
-                for &method in STANDARD_METHODS {
-                    let color = theme::method_color(method, p);
-                    ui.selectable_value(
-                        &mut selected_method,
-                        method.to_owned(),
-                        egui::RichText::new(method)
-                            .monospace()
-                            .strong()
-                            .color(color),
-                    );
-                }
-                if !STANDARD_METHODS
-                    .iter()
-                    .any(|&m| m.eq_ignore_ascii_case(&req.method))
-                {
-                    let color = theme::method_color(&req.method, p);
-                    ui.selectable_value(
-                        &mut selected_method,
-                        req.method.clone(),
-                        egui::RichText::new(&req.method)
-                            .monospace()
-                            .strong()
-                            .color(color),
-                    );
-                }
-            });
-        if combo.response.clicked() || combo.response.has_focus() {
-            file_state.set_active_id(Some(block_id));
-            *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
-        }
-        if selected_method != req.method {
-            file_state.set_active_id(Some(block_id));
-            *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
-            pending_edits.push(PendingEdit::SetMethod {
-                block_id,
-                method: selected_method,
-            });
-        }
+    let url_id = egui::Id::unique(("card_url", root, buffer_path, block_id));
+    let url_focused = ui.ctx().memory(|mem| mem.has_focus(url_id));
+    let bar_stroke = if url_error_before.is_some() {
+        p.danger
+    } else if url_focused {
+        p.accent
+    } else {
+        p.border
+    };
+    let mut selected_method = req.method.clone();
+    let method_color = theme::method_color(&selected_method, p);
 
-        let url_id = egui::Id::unique(("card_url", root, buffer_path, block_id));
-        let url_focused = ui.ctx().memory(|mem| mem.has_focus(url_id));
-        let url_outer_w = ui.available_width().max(120.0);
-        let url_cache_entry = caches.entry(url_id).or_default();
-        url_cache_entry.0 = current_frame;
-        let url_cache = &mut url_cache_entry.1;
-        let initial_url = file_state
-            .drafts
-            .get(&block_id)
-            .and_then(|d| d.url.as_deref())
-            .unwrap_or(req.url.as_str())
-            .to_owned();
-        let (url_output, url_changed) = {
-            let mut url_buf = EditBuffer::new(&initial_url);
-            let output =
-                theme::inline_input_frame_state(p, url_focused, url_error_before.is_some())
+    let (combo_resp, url_output, url_changed, initial_url) = egui::Frame::new()
+        .fill(p.text_edit)
+        .corner_radius(7)
+        .stroke(egui::Stroke::new(1.0, bar_stroke))
+        .inner_margin(egui::Margin::same(0))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+
+                // Left tinted segment for the HTTP method selector.
+                let combo_resp = egui::Frame::new()
+                    .fill(p.adaptive_tint(method_color, 20, 14))
+                    .corner_radius(egui::CornerRadius {
+                        nw: 6,
+                        sw: 6,
+                        ne: 0,
+                        se: 0,
+                    })
+                    .inner_margin(egui::Margin::symmetric(3, 2))
+                    .show(ui, |ui| {
+                        ui.scope(|ui| {
+                            let widgets = &mut ui.style_mut().visuals.widgets;
+                            widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
+                            widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+                            widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                            widgets.hovered.bg_fill = p.surface_hover();
+                            widgets.hovered.bg_stroke = egui::Stroke::NONE;
+                            widgets.active.bg_fill = p.widget_active;
+                            widgets.active.bg_stroke = egui::Stroke::NONE;
+                            widgets.open.bg_fill = p.surface_hover();
+                            widgets.open.bg_stroke = egui::Stroke::NONE;
+
+                            egui::ComboBox::from_id_salt((
+                                "card_method",
+                                root,
+                                buffer_path,
+                                block_id,
+                            ))
+                            .width(82.0)
+                            .selected_text(
+                                egui::RichText::new(&selected_method)
+                                    .monospace()
+                                    .strong()
+                                    .color(method_color),
+                            )
+                            .show_ui(ui, |ui| {
+                                for &method in STANDARD_METHODS {
+                                    let color = theme::method_color(method, p);
+                                    ui.selectable_value(
+                                        &mut selected_method,
+                                        method.to_owned(),
+                                        egui::RichText::new(method)
+                                            .monospace()
+                                            .strong()
+                                            .color(color),
+                                    );
+                                }
+                                if !STANDARD_METHODS
+                                    .iter()
+                                    .any(|&m| m.eq_ignore_ascii_case(&req.method))
+                                {
+                                    let color = theme::method_color(&req.method, p);
+                                    ui.selectable_value(
+                                        &mut selected_method,
+                                        req.method.clone(),
+                                        egui::RichText::new(&req.method)
+                                            .monospace()
+                                            .strong()
+                                            .color(color),
+                                    );
+                                }
+                            })
+                            .response
+                        })
+                        .inner
+                    })
+                    .inner;
+
+                // Crisp 1px vertical divider between method cap and URL input.
+                let sep_h = (combo_resp.rect.height() + 4.0).max(26.0);
+                let (sep_rect, _) =
+                    ui.allocate_exact_size(egui::vec2(1.0, sep_h), egui::Sense::hover());
+                ui.painter().vline(
+                    sep_rect.center().x,
+                    sep_rect.y_range(),
+                    egui::Stroke::new(1.0, p.border),
+                );
+
+                // Right URL input segment.
+                let url_outer_w = ui.available_width().max(120.0);
+                let url_cache_entry = caches.entry(url_id).or_default();
+                url_cache_entry.0 = current_frame;
+                let url_cache = &mut url_cache_entry.1;
+                let initial_url = file_state
+                    .drafts
+                    .get(&block_id)
+                    .and_then(|d| d.url.as_deref())
+                    .unwrap_or(req.url.as_str())
+                    .to_owned();
+                let mut url_buf = EditBuffer::new(&initial_url);
+                let url_output = egui::Frame::new()
+                    .inner_margin(egui::Margin::symmetric(8, 2))
                     .show(ui, |ui| {
                         editor::show_variable_singleline(
                             ui,
@@ -345,85 +393,104 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
                         )
                     })
                     .inner;
-            (output, url_buf.into_changed())
-        };
+                (combo_resp, url_output, url_buf.into_changed(), initial_url)
+            })
+            .inner
+        })
+        .inner;
 
-        if let Some(vars) = variables {
-            let current_url = url_changed.as_deref().unwrap_or(&initial_url);
-            variable_tooltip::show(
-                ui,
-                &url_output,
-                url_cache,
-                current_url,
-                VariableTooltip {
-                    variables: vars,
-                    file_source: source,
-                    current_file: buffer_path,
-                    cached_responses: response_highlight.cached_responses,
-                },
-            );
-        }
+    if combo_resp.clicked() || combo_resp.has_focus() {
+        file_state.set_active_id(Some(block_id));
+        *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
+    }
+    if selected_method != req.method {
+        file_state.set_active_id(Some(block_id));
+        *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
+        pending_edits.push(PendingEdit::SetMethod {
+            block_id,
+            method: selected_method,
+        });
+    }
 
-        let url_resp = if let Some(err) = url_error_before {
-            ui.ctx().accesskit_node_builder(url_id, |node| {
-                node.set_label("Request URL…");
-            });
-            url_output
-                .response
-                .response
-                .on_hover_text(format!("{err} · press Esc to revert"))
-        } else {
-            url_output.response.response
-        };
+    if let Some(vars) = variables {
+        let current_url = url_changed.as_deref().unwrap_or(&initial_url);
+        let url_cache = &caches
+            .get(&url_id)
+            .expect("url highlight cache initialized above")
+            .1;
+        variable_tooltip::show(
+            ui,
+            &url_output,
+            url_cache,
+            current_url,
+            VariableTooltip {
+                variables: vars,
+                file_source: source,
+                current_file: buffer_path,
+                cached_responses: response_highlight.cached_responses,
+            },
+        );
+    }
 
-        if url_resp.has_focus() || url_resp.gained_focus() || url_resp.clicked() {
-            file_state.set_active_id(Some(block_id));
-            *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
-        }
-        if *pending_focus_block == Some(block_id) {
-            url_resp.request_focus();
-            url_resp.scroll_to_me(Some(egui::Align::Center));
-            *pending_focus_block = None;
-        } else if *focus_editor && is_active {
-            url_resp.request_focus();
-            *focus_editor = false;
-        }
+    let url_resp = if let Some(err) = url_error_before {
+        ui.ctx().accesskit_node_builder(url_id, |node| {
+            node.set_label("Request URL…");
+        });
+        url_output
+            .response
+            .response
+            .on_hover_text(format!("{err} · press Esc to revert"))
+    } else {
+        url_output.response.response
+    };
 
-        let escape_revert = url_error_before.is_some()
-            && (url_resp.has_focus() || url_resp.lost_focus())
-            && ui
-                .ctx()
-                .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if escape_revert {
-            if let Some(draft) = file_state.drafts.get_mut(&block_id) {
-                draft.url = None;
-            }
-        } else if let Some(url_text) = url_changed {
-            if validate_url_draft(&url_text).is_some() {
-                file_state.drafts.entry(block_id).or_default().url = Some(url_text);
-            } else {
-                let trimmed = url_text.trim();
-                if url_text != trimmed {
-                    file_state.drafts.entry(block_id).or_default().url = Some(url_text.clone());
-                } else if let Some(draft) = file_state.drafts.get_mut(&block_id) {
-                    draft.url = None;
-                }
-                pending_edits.push(PendingEdit::SetUrl {
-                    block_id,
-                    url: trimmed.to_owned(),
-                });
-            }
-        }
-        if url_resp.lost_focus()
-            && let Some(draft) = file_state.drafts.get_mut(&block_id)
-            && draft
-                .url
-                .as_deref()
-                .is_some_and(|u| validate_url_draft(u).is_none())
-        {
+    if url_resp.has_focus() || url_resp.gained_focus() || url_resp.clicked() {
+        file_state.set_active_id(Some(block_id));
+        *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
+    }
+    if *pending_focus_block == Some(block_id) {
+        url_resp.request_focus();
+        url_resp.scroll_to_me(Some(egui::Align::Center));
+        *pending_focus_block = None;
+    } else if *focus_editor && is_active {
+        url_resp.request_focus();
+        *focus_editor = false;
+    }
+
+    let escape_revert = url_error_before.is_some()
+        && (url_resp.has_focus() || url_resp.lost_focus())
+        && ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+    if escape_revert {
+        if let Some(draft) = file_state.drafts.get_mut(&block_id) {
             draft.url = None;
         }
-    });
+    } else if let Some(url_text) = url_changed {
+        if validate_url_draft(&url_text).is_some() {
+            file_state.drafts.entry(block_id).or_default().url = Some(url_text);
+        } else {
+            let trimmed = url_text.trim();
+            if url_text != trimmed {
+                file_state.drafts.entry(block_id).or_default().url = Some(url_text.clone());
+            } else if let Some(draft) = file_state.drafts.get_mut(&block_id) {
+                draft.url = None;
+            }
+            pending_edits.push(PendingEdit::SetUrl {
+                block_id,
+                url: trimmed.to_owned(),
+            });
+        }
+    }
+    if url_resp.lost_focus()
+        && let Some(draft) = file_state.drafts.get_mut(&block_id)
+        && draft
+            .url
+            .as_deref()
+            .is_some_and(|u| validate_url_draft(u).is_none())
+    {
+        draft.url = None;
+    }
     if let Some(err) = file_state
         .drafts
         .get(&block_id)

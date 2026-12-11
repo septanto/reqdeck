@@ -98,6 +98,22 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
         "idle text should have vertical card padding: header={header_rect:?}, idle={idle_rect:?}"
     );
 
+    // In vertical split, the empty state wraps cleanly inside the narrow response pane without clipping.
+    click(&mut h, "Vertical");
+    let v_header_rect = h.get_by_label("RESPONSE").rect();
+    let v_title_rect = h.get_by_label("No response yet").rect();
+    let v_idle_rect = h
+        .get_by_label("Place the cursor in a request and press Ctrl+Enter, or click Send.")
+        .rect();
+    assert!(
+        v_title_rect.min.x >= v_header_rect.min.x
+            && v_title_rect.max.x <= 1000.0
+            && v_idle_rect.min.x >= v_header_rect.min.x
+            && v_idle_rect.max.x <= 1000.0,
+        "vertical-split empty state must wrap inside response pane bounds: header={v_header_rect:?}, title={v_title_rect:?}, idle={v_idle_rect:?}"
+    );
+    click(&mut h, "Horizontal");
+
     // Error state: error text sits inside the padded response card.
     click(&mut h, "bad.http");
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
@@ -129,6 +145,12 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
+    let ws_name = theme::format_workspace_path(h.state().workspace.root().unwrap()).folder_name;
+    assert_eq!(
+        h.state().session.response.origin,
+        format!("{ws_name} · ok.http · Greet · GET · env: None"),
+        "response origin should show clean workspace folder name instead of full/verbatim path"
+    );
     let _ = server.received();
 
     for split_label in [None, Some("Vertical")] {
@@ -628,12 +650,11 @@ fn sending_a_card_keeps_the_previous_cards_response() {
     let _ = server_a.received();
     assert!(h.state().session.response.response.is_some());
 
-    // Send B from its own card button while A's response is displayed. The card buttons
-    // follow the toolbar Send, so the last one belongs to B.
+    // Send B from its own card button while A's response is displayed.
     let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
     send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
-    assert_eq!(send_buttons.len(), 3, "toolbar Send + 2 card Send buttons");
-    send_buttons[2].click();
+    assert_eq!(send_buttons.len(), 2, "2 card Send buttons");
+    send_buttons[1].click();
     h.run_steps(2);
     wait_for_response(&mut h);
     assert_eq!(server_b.received().path, "/b");
@@ -673,7 +694,7 @@ fn pre_send_error_is_shown_on_the_request_it_belongs_to() {
     // error for that card, not attach it to A's displayed response.
     let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
     send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
-    send_buttons[2].click();
+    send_buttons[1].click();
     h.run_steps(4);
     assert!(h.state().session.response.response.is_none());
     assert!(h.state().session.response.error.is_some());

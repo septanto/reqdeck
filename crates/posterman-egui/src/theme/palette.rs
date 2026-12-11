@@ -206,20 +206,6 @@ impl Palette {
         }
     }
 
-    /// Overlay tint when pressing an accent-filled primary button.
-    pub fn accent_press_overlay(&self) -> Color32 {
-        Color32::from_black_alpha(32)
-    }
-
-    /// Overlay tint when hovering an accent-filled primary button.
-    pub fn accent_hover_overlay(&self) -> Color32 {
-        if self.dark {
-            Color32::from_white_alpha(26)
-        } else {
-            Color32::from_black_alpha(18)
-        }
-    }
-
     /// Shared elevation shadow for modal dialogs.
     pub fn modal_shadow(&self) -> Shadow {
         Shadow {
