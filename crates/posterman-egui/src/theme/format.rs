@@ -18,9 +18,13 @@ pub fn shortcut_label(key: &str) -> String {
 /// Format a byte count concisely for response size badges (`512 B`, `1.5 KB`, `2.00 MB`).
 pub fn format_bytes(bytes: usize) -> String {
     if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1024 * 1024 {
-        format!("{:.1} KB", bytes as f64 / 1024.0)
+        return format!("{bytes} B");
+    }
+    let kb = bytes as f64 / 1024.0;
+    // Switch to MB before one decimal of KB would round up to the next unit, so a body
+    // just under 1 MiB shows `1.00 MB` instead of `1024.0 KB`.
+    if kb < 1023.95 {
+        format!("{kb:.1} KB")
     } else {
         format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
     }
@@ -170,8 +174,19 @@ mod tests {
     fn formats_byte_sizes_concisely() {
         assert_eq!(format_bytes(0), "0 B");
         assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
         assert_eq!(format_bytes(1536), "1.5 KB");
         assert_eq!(format_bytes(2 * 1024 * 1024), "2.00 MB");
+    }
+
+    #[test]
+    fn promotes_to_megabytes_before_kilobytes_round_up() {
+        // One decimal of KB must never render as the next unit (`1024.0 KB`).
+        assert_eq!(format_bytes(1024 * 1024 - 1), "1.00 MB");
+        assert_eq!(format_bytes(1024 * 1024), "1.00 MB");
+        assert_eq!(format_bytes(1024 * 1023), "1023.0 KB");
+        assert_eq!(format_bytes(1024 * 1024 - 512), "1023.5 KB");
     }
 
     #[test]
