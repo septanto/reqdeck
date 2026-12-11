@@ -25,7 +25,9 @@ impl ResponseView {
                                 ui,
                                 Some(icons::CODE),
                                 "No script ran",
-                                Some("Add a <file>.http.js sidecar to run before/after hooks."),
+                                Some(
+                                    "Add a <file>.http.js sidecar to run beforeEach, afterEach, onError, or request hooks.",
+                                ),
                                 None,
                                 p,
                             );
