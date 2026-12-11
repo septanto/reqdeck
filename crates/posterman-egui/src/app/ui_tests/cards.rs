@@ -643,7 +643,7 @@ fn request_panel_and_cards_follow_explorer_icon_layout_and_filter_escape() {
         "action bar should place filter on left and icon buttons on right: filter={filter_rect:?}, expand={expand_rect:?}, collapse={collapse_rect:?}, add={add_rect:?}"
     );
 
-    // Per-card Pin and Send buttons use labeled pills with generous click targets.
+    // Per-card Pin uses a compact 26x26 icon button and Send uses a labeled 26px-high pill.
     let mut card_pins: Vec<_> = h.get_all_by_label("Pin").collect();
     card_pins.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
     let mut sends: Vec<_> = h.get_all_by_label("Send").collect();
@@ -652,11 +652,11 @@ fn request_panel_and_cards_follow_explorer_icon_layout_and_filter_escape() {
     let first_pin_rect = card_pins[0].rect();
     let first_send_rect = sends[1].rect();
     assert!(
-        first_pin_rect.width() >= 50.0
-            && first_send_rect.width() >= 60.0
+        (first_pin_rect.width() - 26.0).abs() <= 1.0
             && (first_pin_rect.height() - 26.0).abs() <= 1.0
+            && first_send_rect.width() >= 60.0
             && (first_send_rect.height() - 26.0).abs() <= 1.0,
-        "card Pin and Send should be labeled 26px-high pills: pin={first_pin_rect:?}, send={first_send_rect:?}"
+        "card Pin should be a 26x26 icon button and Send a 26px-high labeled pill: pin={first_pin_rect:?}, send={first_send_rect:?}"
     );
     assert!(
         first_title_rect.max.x < first_pin_rect.min.x

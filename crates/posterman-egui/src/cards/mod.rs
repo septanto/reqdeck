@@ -621,6 +621,7 @@ impl CardViewState {
                                             index,
                                             block_id,
                                             block,
+                                            is_active,
                                             is_expanded,
                                             is_sending,
                                             any_sending,

@@ -30,7 +30,6 @@ pub const FOLDER_OPEN: &str = "\u{e247}";
 pub const FOLDER_PLUS: &str = "\u{e0d9}";
 pub const GLOBE: &str = "\u{e0e8}";
 pub const IMPORT: &str = "\u{e22f}";
-pub const INBOX: &str = "\u{e0f7}";
 pub const LAYOUT_LIST: &str = "\u{e1d9}";
 pub const LIST: &str = "\u{e106}";
 pub const MENU: &str = "\u{e115}";
@@ -128,7 +127,6 @@ mod tests {
                 FOLDER_PLUS,
                 GLOBE,
                 IMPORT,
-                INBOX,
                 LAYOUT_LIST,
                 LIST,
                 MENU,

@@ -960,8 +960,8 @@ pub fn kv_table_header(
     });
 }
 
-/// Centered subtle empty state with optional Lucide icon, primary message, optional secondary hint,
-/// and optional small action button. Returns `true` if the action button was clicked.
+/// Centered subtle empty state with optional framed Lucide icon badge, primary message,
+/// wrapped secondary hint, and optional small action button. Returns `true` if clicked.
 pub fn empty_state(
     ui: &mut egui::Ui,
     icon: Option<&str>,
@@ -971,18 +971,45 @@ pub fn empty_state(
     p: &Palette,
 ) -> bool {
     let mut clicked = false;
+    let max_w = ui.available_width().max(120.0);
     ui.vertical_centered(|ui| {
-        ui.add_space(20.0);
+        ui.set_width(max_w);
+        ui.set_max_width(max_w);
+        ui.add_space(16.0);
         if let Some(icon) = icon {
-            ui.label(crate::icons::rich(ui.ctx(), icon).size(22.0).color(p.weak));
-            ui.add_space(6.0);
+            let badge_size = Vec2::splat(38.0);
+            let (badge_rect, _) = ui.allocate_exact_size(badge_size, Sense::hover());
+            ui.painter().rect(
+                badge_rect,
+                CornerRadius::same(10),
+                p.adaptive_tint(p.accent, 24, 16),
+                Stroke::new(1.0, p.adaptive_tint(p.accent, 58, 42)),
+                egui::StrokeKind::Inside,
+            );
+            let icon_font = crate::icons::font(ui.ctx(), 17.5);
+            let icon_galley = galley(ui, icon, &icon_font, p.accent);
+            ui.painter().galley(
+                badge_rect.center() - icon_galley.size() / 2.0,
+                icon_galley,
+                p.accent,
+            );
+            ui.add_space(10.0);
         }
-        ui.label(egui::RichText::new(title).strong().color(p.text));
+        ui.add(egui::Label::new(egui::RichText::new(title).strong().color(p.text)).wrap());
         if let Some(sub) = subtitle {
-            ui.label(egui::RichText::new(sub).small().color(p.weak));
+            ui.add_space(4.0);
+            let sub_max = (max_w - 20.0).clamp(100.0, 260.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(sub_max, 0.0),
+                egui::Layout::top_down(egui::Align::Center),
+                |ui| {
+                    ui.set_max_width(sub_max);
+                    ui.add(egui::Label::new(egui::RichText::new(sub).small().color(p.weak)).wrap());
+                },
+            );
         }
         if let Some(btn) = action_button {
-            ui.add_space(8.0);
+            ui.add_space(10.0);
             if ui.add(egui::Button::new(btn).small()).clicked() {
                 clicked = true;
             }

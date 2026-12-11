@@ -16,6 +16,7 @@ pub(super) struct CardHeaderParams<'a> {
     pub index: usize,
     pub block_id: BlockId,
     pub block: &'a RequestBlock,
+    pub is_active: bool,
     pub is_expanded: bool,
     pub is_sending: bool,
     pub any_sending: bool,
@@ -48,6 +49,7 @@ pub(super) fn show_card_header(
         index,
         block_id,
         block,
+        is_active,
         is_expanded,
         is_sending,
         any_sending,
@@ -75,19 +77,27 @@ pub(super) fn show_card_header(
                         ui.spinner().on_hover_text("Sending request…");
                     },
                 );
-            } else if theme::accent_labeled_icon_button(ui, icons::SEND, "Send", !any_sending, p)
-                .on_hover_text("Send this request · saves first")
-                .clicked()
-            {
-                out.action = Some(CardAction::Send(index));
+            } else {
+                let send_resp = if is_active || is_expanded {
+                    theme::accent_labeled_icon_button(ui, icons::SEND, "Send", !any_sending, p)
+                } else {
+                    theme::labeled_icon_button(ui, icons::SEND, "Send", false, !any_sending, p)
+                };
+                if send_resp
+                    .on_hover_text("Send this request · saves first")
+                    .clicked()
+                {
+                    out.action = Some(CardAction::Send(index));
+                }
             }
 
-            if theme::labeled_icon_button(
+            if theme::toolbar_icon_button(
                 ui,
                 icons::PIN,
                 if is_pinned { "Pinned" } else { "Pin" },
                 is_pinned,
                 true,
+                None,
                 p,
             )
             .on_hover_text(if is_pinned {

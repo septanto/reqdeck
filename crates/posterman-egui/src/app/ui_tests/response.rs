@@ -98,6 +98,22 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
         "idle text should have vertical card padding: header={header_rect:?}, idle={idle_rect:?}"
     );
 
+    // In vertical split, the empty state wraps cleanly inside the narrow response pane without clipping.
+    click(&mut h, "Vertical");
+    let v_header_rect = h.get_by_label("RESPONSE").rect();
+    let v_title_rect = h.get_by_label("No response yet").rect();
+    let v_idle_rect = h
+        .get_by_label("Place the cursor in a request and press Ctrl+Enter, or click Send.")
+        .rect();
+    assert!(
+        v_title_rect.min.x >= v_header_rect.min.x
+            && v_title_rect.max.x <= 1000.0
+            && v_idle_rect.min.x >= v_header_rect.min.x
+            && v_idle_rect.max.x <= 1000.0,
+        "vertical-split empty state must wrap inside response pane bounds: header={v_header_rect:?}, title={v_title_rect:?}, idle={v_idle_rect:?}"
+    );
+    click(&mut h, "Horizontal");
+
     // Error state: error text sits inside the padded response card.
     click(&mut h, "bad.http");
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);

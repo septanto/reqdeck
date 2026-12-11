@@ -698,14 +698,18 @@ impl ResponseView {
         let mut cancel_clicked = false;
         ui.add_space(4.0);
         theme::response_card_frame(p).show(ui, |ui| {
+            let avail_h = ui.available_height();
             egui::ScrollArea::vertical()
                 .id_salt(self.scoped_id("response_empty"))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     theme::response_content_frame().show(ui, |ui| {
+                        let top_pad = ((avail_h - 150.0) * 0.42).clamp(4.0, 180.0);
+                        ui.add_space(top_pad);
                         if self.state.pending {
                             ui.vertical_centered(|ui| {
-                                ui.add_space(20.0);
+                                ui.set_width(ui.available_width().max(120.0));
+                                ui.add_space(16.0);
                                 ui.spinner();
                                 ui.add_space(6.0);
                                 ui.label(
@@ -726,7 +730,7 @@ impl ResponseView {
                             );
                             theme::empty_state(
                                 ui,
-                                Some(icons::INBOX),
+                                Some(icons::SEND),
                                 "No response yet",
                                 Some(&hint),
                                 None,
