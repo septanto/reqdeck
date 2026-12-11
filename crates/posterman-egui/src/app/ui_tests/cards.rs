@@ -1001,3 +1001,38 @@ fn typing_into_hovered_variable_field_in_cards_view_does_not_panic() {
             .is_some()
     );
 }
+
+#[test]
+fn raw_mode_shows_contextual_send_button_in_editor_header() {
+    let server = TestServer::start(200, "application/json", r#"{"ok":true}"#).unwrap();
+    let dir = workspace(&[(
+        "ping.http",
+        &format!("### Ping\nGET {}/raw-ping\n", server.url),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "ping.http");
+
+    // In Cards view, Send lives on the card header (not in the editor header).
+    let cards_rect = h.get_by_label("Cards").rect();
+    let card_send_rect = h.get_by_label("Send").rect();
+    assert!(
+        card_send_rect.min.y > cards_rect.max.y,
+        "Cards view should only show per-card Send below the editor header: cards={cards_rect:?}, send={card_send_rect:?}"
+    );
+
+    // Switching to Raw view shows a contextual Send button aligned in the editor header.
+    click(&mut h, "Raw");
+    let raw_rect = h.get_by_label("Raw").rect();
+    let raw_send_rect = h.get_by_label("Send").rect();
+    assert!(
+        (raw_send_rect.center().y - raw_rect.center().y).abs() <= 4.0
+            && raw_send_rect.max.x < raw_rect.min.x,
+        "Raw view Send button should sit inside the editor header left of Cards|Raw: raw={raw_rect:?}, send={raw_send_rect:?}"
+    );
+
+    click(&mut h, "Send");
+    wait_for_response(&mut h);
+    let received = server.received();
+    assert_eq!(received.method, "GET");
+    assert_eq!(received.path, "/raw-ping");
+}

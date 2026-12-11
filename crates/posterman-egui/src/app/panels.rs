@@ -649,7 +649,7 @@ impl PostermanApp {
                 }
                 ctx.request_repaint();
             }
-            Some(EditorHeaderAction::RerunPaired) => {
+            Some(EditorHeaderAction::SendCurrent) => {
                 self.start_request(ctx, None);
             }
             None => {}
@@ -662,7 +662,7 @@ impl PostermanApp {
 enum EditorHeaderAction {
     OpenFile(PathBuf),
     CreateSidecar(PathBuf),
-    RerunPaired,
+    SendCurrent,
 }
 
 struct EditorHeaderCtx<'a> {
@@ -755,6 +755,26 @@ fn show_editor_header(
                     }
                     ui.ctx().request_repaint();
                 }
+                let showing_raw =
+                    cards.mode == EditorViewMode::Raw || cards.is_raw_fallback(buffer.path());
+                if showing_raw {
+                    ui.add_space(4.0);
+                    if theme::accent_labeled_icon_button(
+                        ui,
+                        crate::icons::SEND,
+                        "Send",
+                        !any_sending,
+                        p,
+                    )
+                    .on_hover_text(format!(
+                        "Send request under cursor · {} · saves first",
+                        theme::shortcut_label("Enter")
+                    ))
+                    .clicked()
+                    {
+                        header_action = Some(EditorHeaderAction::SendCurrent);
+                    }
+                }
                 ui.add_space(4.0);
                 let summary = cached_doc.and_then(|doc| cards.header_summary(buffer.path(), doc));
                 if let Some(summary) = summary {
@@ -785,7 +805,7 @@ fn show_editor_header(
                     ))
                     .clicked()
                     {
-                        header_action = Some(EditorHeaderAction::RerunPaired);
+                        header_action = Some(EditorHeaderAction::SendCurrent);
                     }
                     ui.add_space(4.0);
                 }
