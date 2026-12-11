@@ -39,50 +39,46 @@ Open `users.http` in Posterman and click **`+ Script`** in the editor header. Po
 // api/users.http.js
 // @timeout 1500
 
-posterman.script({
-  // Runs before every request in users.http
-  before(req, ctx) {
-    req.setHeader("Accept", "application/json");
-    req.setHeader("X-Request-Id", crypto.uuid());
+// Runs before every request in users.http
+beforeEach((req, ctx) => {
+  req.setHeader("Accept", "application/json");
+  req.setHeader("X-Request-Id", crypto.uuid());
+});
+
+// Runs after every HTTP response in users.http
+afterEach((res, req, ctx) => {
+  log(`${req.method} ${req.url} -> ${res.status} ${res.reason}`);
+});
+
+// Runs when a request fails at the transport/network layer (no HTTP response)
+onError((err, req, ctx) => {
+  console.error(`${req.method} ${req.url} failed: ${err}`);
+});
+
+// Per-request hooks matched by `# @name`
+request("login", {
+  after(res) {
+    test("returns access token", () => {
+      expect(res.status).toBe(200);
+      expect(res.json().access_token).toBeType("string");
+    });
+    vars.set("token", res.json().access_token);
   },
+});
 
-  // Runs after every request in users.http
-  after(req, res, ctx) {
-    const status = res ? `${res.status} ${res.reason}` : ctx.error;
-    log(`${req.method} ${req.url} -> ${status}`);
+request("create_user", {
+  before(req) {
+    req.setHeader("Authorization", `Bearer ${vars.require("token")}`);
   },
-
-  // Per-request hooks matched by `# @name`
-  requests: {
-    login: {
-      after(req, res) {
-        if (!res) return;
-        test("returns access token", () => {
-          expect(res.status).toBe(200);
-          expect(res.json().access_token).toBeType("string");
-        });
-        vars.set("token", res.json().access_token);
-      },
-    },
-
-    create_user: {
-      before(req) {
-        req.setHeader("Authorization", `Bearer ${vars.require("token")}`);
-      },
-      after(req, res) {
-        if (!res) return;
-        test("creates user", () => {
-          expect(res.status).toBeOneOf([200, 201]);
-          expect(res.json()).toHaveKey("id");
-        });
-        vars.set("last_user_id", res.json().id);
-      },
-    },
+  after(res) {
+    test("creates user", () => {
+      expect(res.status).toBeOneOf([200, 201]);
+      expect(res.json()).toHaveKey("id");
+    });
+    vars.set("last_user_id", res.json().id);
   },
 });
 ```
-
-> **Tip:** If a `# @name` ID contains hyphens or other characters that aren't valid JS identifiers, quote the key: `"create-user": { ... }`.
 
 ### 3. Send and trust
 
@@ -115,19 +111,27 @@ Press **`Ctrl+Enter`** (or click **Send**):
 When you send a request, Posterman runs these steps in order:
 
 1. **Resolve variables** (`{{var}}` and `# @name` response references) so `before` hooks see concrete URLs, headers, and bodies (ready for hashing/signing).
-2. **File `before(req, ctx)`**
-3. **Request `before(req, ctx)`** (if the request has a matching `# @name` entry under `requests`)
-4. **Send HTTP request** — skipped if a `before` hook throws, calls `req.abort()`, or you click **Cancel**.
-5. **Request `after(req, res, ctx)`**
-6. **File `after(req, res, ctx)`**
+2. **Evaluate `<file>.http.js`** (`load`) to register top-level hooks.
+3. **`beforeEach(req, ctx)`**
+4. **`request(id).before(req, ctx)`** (if the request has a matching `# @name` registration)
+5. **Send HTTP request** — skipped if a `before` hook throws, calls `req.abort()`, or you click **Cancel**.
+6. **Post-send hooks:**
+   - **When an HTTP response arrives (any status, including 4xx/5xx):**
+     - `request(id).after(res, req, ctx)`
+     - `afterEach(res, req, ctx)`
+   - **When a transport/network error occurs before receiving a response (DNS, TCP, TLS, timeout):**
+     - `request(id).onError(err, req, ctx)`
+     - `onError(err, req, ctx)`
 
 Key behaviors to keep in mind:
 
-- **Hooks are synchronous.** `async` hook functions and returned Promises are rejected with an error.
-- **Network errors still run `after` hooks.** When the HTTP call fails (for example, connection refused or timeout), `res` is `null` and `ctx.error` contains the error message. Check `if (!res) return;` before reading `res.status` or `res.json()`.
-- **`after` errors never hide the HTTP response.** If an `after` hook throws or a `test()` fails, the response **Body** and **Headers** remain visible, and a red badge appears on the **Scripts** tab.
+- **Hooks are synchronous.** `async` hook functions and returned Promises are rejected with a `TypeError`.
+- **Top-level, single registration.** Call `beforeEach`, `afterEach`, `onError`, and `request` only at top level while the file loads—not inside another hook. `beforeEach`, `afterEach`, and `onError` may each be called at most once per file, and each `request(id, ...)` ID must be unique.
+- **Separate response and transport-error paths.** `after` and `afterEach` only run when an HTTP response arrives, so `res` is guaranteed non-null (no `if (!res) return;` checks needed). Transport failures run `onError` hooks with the error message string as their first argument.
+- **`after` errors never hide the HTTP response.** If an `after` / `afterEach` hook throws or a `test()` fails, the response **Body** and **Headers** remain visible, and a red badge appears on the **Scripts** tab.
+- **`onError` preserves the transport error.** Errors thrown inside `onError` are recorded in the **Scripts** tab (auto-focusing **Scripts**), while clean `onError` runs keep the network error on **Body** with logs and timings inspectable on **Scripts**.
 - **`before` errors auto-open the Scripts tab.** If a `before` hook fails or calls `req.abort()`, no network request is sent and the **Scripts** tab opens automatically so you can read logs and jump to the failing line.
-- **Fresh runtime per send.** Each send runs in a brand-new JavaScript realm. Share data between `before` and `after` of the *same* send using `ctx.run`, and share values *across* requests using `vars.set()`.
+- **Fresh runtime per send.** Each send runs in a brand-new JavaScript realm. Share data between `before`, `after`, and `onError` of the *same* send using `ctx.run`, and share values *across* requests using `vars.set()`.
 
 ---
 
@@ -165,16 +169,24 @@ Important details:
 
 ## API reference
 
+### Hook registration
+
+| Global | Signature | Cardinality | Description |
+|---|---|---|---|
+| `beforeEach(fn)` | `fn(req, ctx)` | Max once per file | Runs before every request in the paired `.http` file (`req` is mutable). |
+| `afterEach(fn)` | `fn(res, req, ctx)` | Max once per file | Runs after every HTTP response in the paired `.http` file (`res` is non-null; `req` is read-only). |
+| `onError(fn)` | `fn(err, req, ctx)` | Max once per file | Runs when transport/network fails before receiving an HTTP response (`err` is a string; `req` is read-only). |
+| `request(id, hooks)` | `id: string`, `hooks: { before?, after?, onError? }` | Max once per `id` per file | Registers per-request hooks matching `# @name <id>` in the paired `.http` file. Unknown keys on `hooks` throw a `TypeError`. |
+
 ### `posterman`
 
 | Member | Description |
 |---|---|
-| `posterman.script(config)` | Registers `{ before, after, requests }`. Call once per sidecar file. |
 | `posterman.version` | Current Posterman version string. |
 
 ### `req` (request object)
 
-Mutable in `before` hooks; read-only in `after` hooks. Writing unknown properties on `req` or directly mutating `req.headers` throws an error.
+Mutable in `beforeEach` and `request.before` hooks; read-only in `after`, `afterEach`, and `onError` hooks. Writing unknown properties on `req`, directly mutating `req.headers`, or mutating `req` after the request has been sent throws an error.
 
 | Member | Description |
 |---|---|
@@ -197,7 +209,7 @@ Mutable in `before` hooks; read-only in `after` hooks. Writing unknown propertie
 
 ### `res` (response object, read-only)
 
-Passed to `after(req, res, ctx)`. Value is `null` if the HTTP request failed before receiving a response.
+Passed as the first argument to `after(res, req, ctx)` and `afterEach(res, req, ctx)`. Guaranteed non-null because `after` hooks only run when an HTTP response (2xx/3xx/4xx/5xx) is received.
 
 | Member | Description |
 |---|---|
@@ -221,7 +233,6 @@ Passed to `after(req, res, ctx)`. Value is `null` if the HTTP request failed bef
 | `ctx.requestId` | The `# @name` ID of the request, or `null` if unnamed. |
 | `ctx.requestName` | The `###` title of the request block. |
 | `ctx.env` | Selected environment name (e.g. `"dev"`), or `null` when **None** is selected. |
-| `ctx.error` | `null` on HTTP success, or the network error string when `res` is `null`. |
 
 ### Assertions & tests (`test`, `expect`, `fail`)
 
@@ -274,40 +285,35 @@ All `expect(actual)` matchers also support `.not` (e.g. `expect(x).not.toContain
 ### HMAC request signing
 
 ```js
-posterman.script({
-  before(req) {
-    const ts = String(Math.floor(now() / 1000));
-    const secret = vars.require("API_SIGNING_SECRET");
-    const payload = `${ts}.${req.method}.${req.body || ""}`;
-    req.setHeader("X-Timestamp", ts);
-    req.setHeader("X-Signature", crypto.hmacSha256(secret, payload));
-  },
+beforeEach((req) => {
+  const ts = String(Math.floor(now() / 1000));
+  const secret = vars.require("API_SIGNING_SECRET");
+  const payload = `${ts}.${req.method}.${req.body || ""}`;
+  req.setHeader("X-Timestamp", ts);
+  req.setHeader("X-Signature", crypto.hmacSha256(secret, payload));
 });
 ```
 
 ### Adding query parameters and JSON body
 
 ```js
-posterman.script({
-  requests: {
-    search_items: {
-      before(req) {
-        req.setQuery("limit", 25);
-        req.setQuery("cursor", vars.get("next_cursor") || "");
-        if (!vars.get("next_cursor")) {
-          req.removeQuery("cursor");
-        }
-      },
-      after(req, res) {
-        if (!res) return;
-        const cursor = res.json().next_cursor;
-        if (cursor) {
-          vars.set("next_cursor", cursor);
-        } else {
-          vars.unset("next_cursor");
-        }
-      },
-    },
+request("search_items", {
+  before(req) {
+    req.setQuery("limit", 25);
+    const cursor = vars.get("next_cursor");
+    if (cursor) {
+      req.setQuery("cursor", cursor);
+    } else {
+      req.removeQuery("cursor");
+    }
+  },
+  after(res) {
+    const cursor = res.json().next_cursor;
+    if (cursor) {
+      vars.set("next_cursor", cursor);
+    } else {
+      vars.unset("next_cursor");
+    }
   },
 });
 ```
@@ -315,34 +321,29 @@ posterman.script({
 ### Guarding a dangerous request before sending
 
 ```js
-posterman.script({
-  requests: {
-    delete_all: {
-      before(req, ctx) {
-        if (ctx.env === "prod") {
-          req.abort("Refusing to run delete_all against prod");
-        }
-      },
-    },
+request("delete_all", {
+  before(req, ctx) {
+    if (ctx.env === "prod") {
+      req.abort("Refusing to run delete_all against prod");
+    }
   },
 });
 ```
 
-### Tracking timing across `before` and `after`
+### Tracking timing across `beforeEach`, `afterEach`, and `onError`
 
 ```js
-posterman.script({
-  before(req, ctx) {
-    ctx.run.requestId = crypto.uuid();
-    req.setHeader("X-Request-Id", ctx.run.requestId);
-  },
-  after(req, res, ctx) {
-    if (!res) {
-      console.error(`Request ${ctx.run.requestId} failed: ${ctx.error}`);
-      return;
-    }
-    log(`Request ${ctx.run.requestId} finished with ${res.status} in ${res.elapsedMs} ms`);
-  },
+beforeEach((req, ctx) => {
+  ctx.run.requestId = crypto.uuid();
+  req.setHeader("X-Request-Id", ctx.run.requestId);
+});
+
+afterEach((res, req, ctx) => {
+  log(`Request ${ctx.run.requestId} finished with ${res.status} in ${res.elapsedMs} ms`);
+});
+
+onError((err, req, ctx) => {
+  console.error(`Request ${ctx.run.requestId} failed: ${err}`);
 });
 ```
 
@@ -357,7 +358,10 @@ You can place leading `// @timeout` and `// @memory` directives in comments at t
 ```js
 // @timeout 500
 // @memory 16
-posterman.script({ ... });
+
+beforeEach((req) => {
+  req.setHeader("X-Request-Id", crypto.uuid());
+});
 ```
 
 | Limit | Default | Allowed directive range |
