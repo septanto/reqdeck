@@ -220,6 +220,51 @@ pub fn danger_icon_button(
     )
 }
 
+/// Compact dismiss/remove Lucide icon button whose visual glyph stays hidden until
+/// `revealed` (for example, when its parent row is hovered) or the button itself is hovered/focused,
+/// while remaining interactive and present in the accessibility tree.
+pub fn hover_danger_icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    size: Vec2,
+    revealed: bool,
+    p: &Palette,
+) -> egui::Response {
+    let enabled = ui.is_enabled();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hovered = response.hovered();
+    let visible = revealed || hovered || response.has_focus();
+
+    if visible {
+        let radius = CornerRadius::same(5);
+        if enabled && hovered {
+            ui.painter()
+                .rect_filled(rect, radius, p.active_tint(p.danger));
+        }
+        paint_focus_ring(ui.painter(), rect, radius, &response, p);
+        let fg = if !enabled {
+            p.tint(p.weak, 95)
+        } else if hovered {
+            p.danger
+        } else {
+            p.weak
+        };
+        let icon_font = crate::icons::font(ui.ctx(), 12.0);
+        let icon_galley = galley(ui, icon, &icon_font, fg);
+        let pos = rect.center() - icon_galley.size() / 2.0;
+        ui.painter().galley(pos, icon_galley, fg);
+    }
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    response
+}
+
 // Badges & pills ----------------------------------------------------------
 
 /// A small non-interactive rounded badge, e.g. `200 OK` or `Modified`.
@@ -319,7 +364,7 @@ pub fn method_pill(ui: &mut egui::Ui, method: &str, p: &Palette) -> egui::Respon
         color,
         MonoBadgeStyle {
             font_size: 11.0,
-            min_width: 54.0,
+            min_width: 58.0,
             pad: Vec2::new(14.0, 7.0),
             radius: 6,
         },
@@ -335,7 +380,7 @@ pub fn error_pill(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
         p.danger,
         MonoBadgeStyle {
             font_size: 11.0,
-            min_width: 54.0,
+            min_width: 58.0,
             pad: Vec2::new(14.0, 7.0),
             radius: 6,
         },
@@ -343,7 +388,7 @@ pub fn error_pill(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
     )
 }
 
-/// Compact monospace HTTP method pill for the sidebar Pinned list.
+/// Fixed-width compact monospace HTTP method pill for the sidebar Pinned list.
 pub fn compact_method_pill(ui: &mut egui::Ui, method: Option<&str>, p: &Palette) -> egui::Response {
     let (label, color) = match method {
         Some(method) => (method, super::method_color(method, p)),
@@ -355,8 +400,8 @@ pub fn compact_method_pill(ui: &mut egui::Ui, method: Option<&str>, p: &Palette)
         color,
         MonoBadgeStyle {
             font_size: 10.0,
-            min_width: 36.0,
-            pad: Vec2::new(10.0, 5.0),
+            min_width: 50.0,
+            pad: Vec2::new(8.0, 5.0),
             radius: 5,
         },
         p,

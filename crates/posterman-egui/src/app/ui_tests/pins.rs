@@ -273,3 +273,47 @@ fn failed_autosave_blocks_jumping_to_pinned_request_in_another_file() {
             .contains("changed outside")
     );
 }
+
+#[test]
+fn pinned_method_badges_and_titles_align_across_get_delete_and_patch() {
+    let dir = workspace(&[(
+        "todos.http",
+        concat!(
+            "### Get todo\nGET https://api.test/todos/1\n\n",
+            "### Delete todo\nDELETE https://api.test/todos/1\n\n",
+            "### Patch todo\nPATCH https://api.test/todos/1\n",
+        ),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "todos.http");
+
+    // Pin all three requests (GET, DELETE, PATCH).
+    for _ in 0..3 {
+        let mut pin_buttons: Vec<_> = h.get_all_by_label("Pin").collect();
+        pin_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+        pin_buttons[0].click();
+        h.run_steps(3);
+    }
+    assert!(h.query_by_label("PINNED (3)").is_some());
+
+    let leftmost_rect = |h: &Harness<'_, PostermanApp>, label: &str| {
+        h.get_all_by_label(label)
+            .map(|n| n.rect())
+            .min_by(|a, b| a.min.x.total_cmp(&b.min.x))
+            .unwrap_or_else(|| panic!("missing {label}"))
+    };
+
+    let get_badge = leftmost_rect(&h, "GET");
+    let del_badge = leftmost_rect(&h, "DELETE");
+    let pat_badge = leftmost_rect(&h, "PATCH");
+    assert!(
+        (get_badge.width() - del_badge.width()).abs() <= 1.0
+            && (get_badge.width() - pat_badge.width()).abs() <= 1.0,
+        "pinned method badges should share a fixed width: GET={get_badge:?}, DELETE={del_badge:?}, PATCH={pat_badge:?}"
+    );
+    assert!(
+        (get_badge.max.x - del_badge.max.x).abs() <= 1.0
+            && (get_badge.max.x - pat_badge.max.x).abs() <= 1.0,
+        "pinned method badges should share the same right edge so titles align cleanly"
+    );
+}
