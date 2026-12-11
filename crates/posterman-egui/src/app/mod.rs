@@ -1013,14 +1013,14 @@ impl PostermanApp {
         self.poll_folder_picker();
         self.poll_http_worker();
 
-        let mut send_requested = self.handle_shortcuts_and_close(&ctx);
+        let send_requested = self.handle_shortcuts_and_close(&ctx);
         let modal_open = self.modal.is_some();
         let buffer_dirty = self
             .workspace
             .buffer()
             .is_some_and(EditorBuffer::is_dirty_cached);
 
-        self.show_toolbar(ui, &ctx, modal_open, buffer_dirty, &mut send_requested, &p);
+        self.show_toolbar(ui, &ctx, modal_open, buffer_dirty, &p);
         self.show_status_bar(ui, buffer_dirty, &p);
         self.show_sidebar(ui, &ctx, modal_open, buffer_dirty, &p);
         self.sync_response_panel();

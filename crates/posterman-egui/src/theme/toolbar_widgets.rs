@@ -508,64 +508,162 @@ pub fn toolbar_env_button(
     response
 }
 
-/// Primary accent-filled Send button (`[➤ Send]`) aligned to the 26px toolbar grid.
-pub fn toolbar_send_button(ui: &mut egui::Ui, enabled: bool, p: &Palette) -> egui::Response {
-    let icon_font = crate::icons::font(ui.ctx(), 12.5);
-    let label_font = FontId::proportional(12.5);
-    let fg = if enabled {
-        p.on_accent
-    } else {
-        p.tint(p.on_accent, 140)
-    };
-    let icon_galley = galley(ui, crate::icons::SEND, &icon_font, fg);
-    let label_galley = galley(ui, "Send", &label_font, fg);
-    let icon_size = icon_galley.size();
-    let label_size = label_galley.size();
-
-    let pad_x = 11.0;
-    let gap = 5.0;
-    let size = Vec2::new(pad_x * 2.0 + icon_size.x + gap + label_size.x, 26.0);
+/// `26×26` Scripts toggle button (`</>`) aligned to the top toolbar grid.
+///
+/// When enabled, highlights with the accent pill tint. When disabled, dims the `</>`
+/// glyph inside a subtle bordered frame and paints a crisp circular danger `×` badge
+/// at the bottom-right corner so bypassed sidecar scripts are unmistakable.
+pub fn toolbar_scripts_button(
+    ui: &mut egui::Ui,
+    scripts_enabled: bool,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    let size = Vec2::splat(26.0);
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(size, sense);
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
 
-    let bg = if !enabled {
-        p.tint(p.accent, if p.dark { 55 } else { 65 })
+    let (bg, stroke, fg) = if !enabled {
+        (Color32::TRANSPARENT, Stroke::NONE, p.tint(p.weak, 95))
+    } else if scripts_enabled {
+        let bg = if pressed {
+            p.widget_active
+        } else if hovered {
+            p.hover_tint(p.accent)
+        } else {
+            p.pill_bg(p.accent)
+        };
+        (bg, Stroke::NONE, p.accent)
     } else {
-        p.accent
+        let bg = if pressed {
+            p.widget_active
+        } else if hovered {
+            p.surface_hover()
+        } else {
+            p.tint(p.weak, if p.dark { 20 } else { 14 })
+        };
+        let stroke = Stroke::new(1.0, p.tint(p.border, if p.dark { 220 } else { 200 }));
+        let fg = if hovered {
+            p.text
+        } else {
+            p.tint(p.weak, if p.dark { 175 } else { 165 })
+        };
+        (bg, stroke, fg)
     };
+
     let painter = ui.painter();
-    painter.rect_filled(rect, CornerRadius::same(7), bg);
-    if enabled {
-        if response.is_pointer_button_down_on() {
-            painter.rect_filled(rect, CornerRadius::same(7), p.accent_press_overlay());
-        } else if response.hovered() {
-            painter.rect_filled(rect, CornerRadius::same(7), p.accent_hover_overlay());
-        }
+    let radius = CornerRadius::same(7);
+    if bg != Color32::TRANSPARENT || stroke != Stroke::NONE {
+        painter.rect(rect, radius, bg, stroke, egui::StrokeKind::Inside);
     }
-    if response.has_focus() {
-        painter.rect_stroke(
-            rect,
-            CornerRadius::same(7),
-            Stroke::new(1.5, p.text),
-            egui::StrokeKind::Inside,
-        );
+    paint_focus_ring(painter, rect, radius, &response, p);
+
+    let icon_font = crate::icons::font(ui.ctx(), 14.0);
+    let icon_galley = galley(ui, crate::icons::CODE, &icon_font, fg);
+    painter.galley(rect.center() - icon_galley.size() / 2.0, icon_galley, fg);
+
+    if enabled && !scripts_enabled {
+        let badge_center = egui::pos2(rect.right() - 2.0, rect.bottom() - 2.0);
+        // Subtle cutout ring matching toolbar fill so the corner badge stays crisp.
+        painter.circle_filled(badge_center, 7.0, p.toolbar);
+        painter.circle_filled(badge_center, 5.5, p.danger);
+        let x_font = crate::icons::font(ui.ctx(), 8.0);
+        let x_galley = galley(ui, crate::icons::X, &x_font, p.on_accent);
+        painter.galley(badge_center - x_galley.size() / 2.0, x_galley, p.on_accent);
     }
 
-    let content_w = icon_size.x + gap + label_size.x;
-    let start_x = rect.center().x - content_w / 2.0;
-    let cy = rect.center().y;
-    painter.galley(egui::pos2(start_x, cy - icon_size.y / 2.0), icon_galley, fg);
-    painter.galley(
-        egui::pos2(start_x + icon_size.x + gap, cy - label_size.y / 2.0),
-        label_galley,
-        fg,
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Scripts"));
+    response
+}
+
+/// Compact `26px`-high segmented Light / Dark theme pill (`[☀ | 🌙]`) matching
+/// Posterman's segmented controls. Returns `Some(new_dark)` when clicked.
+pub fn toolbar_theme_toggle(ui: &mut egui::Ui, dark: bool, p: &Palette) -> Option<bool> {
+    let seg_w = 24.0;
+    let seg_h = 20.0;
+    let inner_pad = 3.0;
+    let gap = 2.0;
+    let total = Vec2::new(seg_w * 2.0 + gap + inner_pad * 2.0, 26.0);
+    let (track_rect, _) = ui.allocate_exact_size(total, Sense::hover());
+
+    ui.painter().rect(
+        track_rect,
+        CornerRadius::same(7),
+        p.panel,
+        Stroke::new(1.0, p.border),
+        egui::StrokeKind::Inside,
     );
 
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Send"));
+    let light_rect = egui::Rect::from_min_size(
+        egui::pos2(
+            track_rect.left() + inner_pad,
+            track_rect.center().y - seg_h / 2.0,
+        ),
+        Vec2::new(seg_w, seg_h),
+    );
+    let dark_rect = egui::Rect::from_min_size(
+        egui::pos2(light_rect.right() + gap, light_rect.top()),
+        Vec2::new(seg_w, seg_h),
+    );
+
+    let light_resp = paint_theme_segment(ui, light_rect, crate::icons::SUN, "Light", !dark, p)
+        .on_hover_text("Switch to light theme");
+    let dark_resp = paint_theme_segment(ui, dark_rect, crate::icons::MOON, "Dark", dark, p)
+        .on_hover_text("Switch to dark theme");
+
+    if light_resp.clicked() && dark {
+        Some(false)
+    } else if dark_resp.clicked() && !dark {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+fn paint_theme_segment(
+    ui: &mut egui::Ui,
+    rect: egui::Rect,
+    icon: &str,
+    label: &str,
+    selected: bool,
+    p: &Palette,
+) -> egui::Response {
+    let id = ui.make_persistent_id(("toolbar_theme_seg", label));
+    let response = ui.interact(rect, id, Sense::click());
+
+    let bg = if selected {
+        p.tint(p.accent, if p.dark { 46 } else { 28 })
+    } else if response.hovered() {
+        p.tint(p.text, if p.dark { 18 } else { 12 })
+    } else {
+        Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    }
+    paint_focus_ring(ui.painter(), rect, CornerRadius::same(5), &response, p);
+
+    let fg = if selected {
+        p.accent
+    } else if response.hovered() {
+        p.text
+    } else {
+        p.weak
+    };
+    let icon_font = crate::icons::font(ui.ctx(), 12.5);
+    let icon_galley = galley(ui, icon, &icon_font, fg);
+    ui.painter()
+        .galley(rect.center() - icon_galley.size() / 2.0, icon_galley, fg);
+
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
+    });
     response
 }
 

@@ -644,12 +644,11 @@ fn sending_a_card_keeps_the_previous_cards_response() {
     let _ = server_a.received();
     assert!(h.state().session.response.response.is_some());
 
-    // Send B from its own card button while A's response is displayed. The card buttons
-    // follow the toolbar Send, so the last one belongs to B.
+    // Send B from its own card button while A's response is displayed.
     let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
     send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
-    assert_eq!(send_buttons.len(), 3, "toolbar Send + 2 card Send buttons");
-    send_buttons[2].click();
+    assert_eq!(send_buttons.len(), 2, "2 card Send buttons");
+    send_buttons[1].click();
     h.run_steps(2);
     wait_for_response(&mut h);
     assert_eq!(server_b.received().path, "/b");
@@ -689,7 +688,7 @@ fn pre_send_error_is_shown_on_the_request_it_belongs_to() {
     // error for that card, not attach it to A's displayed response.
     let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
     send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
-    send_buttons[2].click();
+    send_buttons[1].click();
     h.run_steps(4);
     assert!(h.state().session.response.response.is_none());
     assert!(h.state().session.response.error.is_some());

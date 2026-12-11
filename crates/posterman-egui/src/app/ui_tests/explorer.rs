@@ -261,22 +261,26 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
     ]);
     let mut h = harness(dir.path());
 
-    // All primary toolbar items share a crisp 26px height and sit left-to-right without overlap.
+    // All primary toolbar items share a crisp height and sit left-to-right without overlap.
+    assert!(
+        h.query_by_label("Send").is_none(),
+        "top toolbar should not render a Send button"
+    );
     let menu_rect = h.get_by_label("Main menu").rect();
     let sidebar_rect = h.get_by_label("Toggle sidebar").rect();
-    let find_rect = h.get_by_label("Find…").rect();
     let save_rect = h.get_by_label("Save").rect();
     let env_rect = h.get_by_label("Environment").rect();
-    let send_rect = h.get_by_label("Send").rect();
-    let theme_rect = h.get_by_label("Light").rect();
+    let scripts_rect = h.get_by_label("Scripts").rect();
+    let find_rect = h.get_by_label("Find…").rect();
+    let light_rect = h.get_by_label("Light").rect();
+    let dark_rect = h.get_by_label("Dark").rect();
     for (name, rect) in [
         ("Main menu", menu_rect),
         ("Toggle sidebar", sidebar_rect),
-        ("Find…", find_rect),
         ("Save", save_rect),
         ("Environment", env_rect),
-        ("Send", send_rect),
-        ("Light", theme_rect),
+        ("Scripts", scripts_rect),
+        ("Find…", find_rect),
     ] {
         assert!(
             (rect.height() - 26.0).abs() <= 1.0,
@@ -286,12 +290,13 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
     assert!(
         sidebar_rect.max.x < menu_rect.min.x
             && menu_rect.max.x < save_rect.min.x
-            && save_rect.max.x < find_rect.min.x
-            && find_rect.max.x < env_rect.min.x
-            && env_rect.max.x < send_rect.min.x
-            && send_rect.max.x < theme_rect.min.x
-            && theme_rect.max.x <= 1000.0,
-        "toolbar items should lay out left-to-right (sidebar leftmost, Find centered, execution right) inside 1000px: sidebar={sidebar_rect:?}, menu={menu_rect:?}, save={save_rect:?}, find={find_rect:?}, env={env_rect:?}, send={send_rect:?}, theme={theme_rect:?}"
+            && save_rect.max.x < env_rect.min.x
+            && env_rect.max.x < scripts_rect.min.x
+            && scripts_rect.max.x < find_rect.min.x
+            && find_rect.max.x < light_rect.min.x
+            && light_rect.max.x < dark_rect.min.x
+            && dark_rect.max.x <= 1000.0,
+        "toolbar items should lay out left-to-right inside 1000px: sidebar={sidebar_rect:?}, menu={menu_rect:?}, save={save_rect:?}, env={env_rect:?}, scripts={scripts_rect:?}, find={find_rect:?}, light={light_rect:?}, dark={dark_rect:?}"
     );
 
     // Main menu dropdown opens on click, shows grouped items + version footer, and toggles View actions.
@@ -437,24 +442,22 @@ fn compact_toolbar_fits_at_720px_and_cached_popover_closes_on_outside_click() {
     let _ = server.received();
 
     // Every toolbar control must fit cleanly inside 720px without overlapping.
-    let send_rect = h
-        .get_all_by_label("Send")
-        .map(|n| n.rect())
-        .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
-        .expect("toolbar Send button");
+    let scripts_rect = h.get_by_label("Scripts").rect();
+    let find_rect = h.get_by_label("Find…").rect();
     let session_rect = h.get_by_label("Session (1)").rect();
     let root_label = h.state().workspace.root().unwrap().display().to_string();
     let chip_rect = h.get_by_label(&root_label).rect();
-    let theme_rect = h.get_by_label("Light").rect();
+    let dark_rect = h.get_by_label("Dark").rect();
     assert!(
-        session_rect.max.x < send_rect.min.x
-            && send_rect.max.x < theme_rect.min.x
-            && theme_rect.max.x <= 720.0,
-        "compact 720px toolbar must not overflow or overlap: session={session_rect:?}, send={send_rect:?}, theme={theme_rect:?}"
+        scripts_rect.max.x < find_rect.min.x
+            && find_rect.max.x < session_rect.min.x
+            && session_rect.max.x < dark_rect.min.x
+            && dark_rect.max.x <= 720.0,
+        "compact 720px toolbar must not overflow or overlap: scripts={scripts_rect:?}, find={find_rect:?}, session={session_rect:?}, dark={dark_rect:?}"
     );
     assert!(
-        chip_rect.min.y > send_rect.max.y,
-        "workspace switcher should live inside the sidebar below the toolbar: ws={chip_rect:?}, send={send_rect:?}"
+        chip_rect.min.y > session_rect.max.y,
+        "workspace switcher should live inside the sidebar below the toolbar: ws={chip_rect:?}, session={session_rect:?}"
     );
 
     // Open anchored Session (1) popover -> verify it sits below Session (1) button and closes on outside click.

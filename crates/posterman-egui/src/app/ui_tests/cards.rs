@@ -69,11 +69,10 @@ fn card_expand_collapse_send_while_collapsed_and_ctrl_enter() {
     assert!(h.query_by_label("HEADERS").is_none());
 
     // Click the second card's inline Send button while it is STILL collapsed.
-    // Toolbar Send is at the top; card 0 Send is below it; card 1 Send is lowest.
     let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
     send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
-    assert_eq!(send_buttons.len(), 3, "toolbar Send + 2 card Send buttons");
-    send_buttons[2].click();
+    assert_eq!(send_buttons.len(), 2, "2 card Send buttons");
+    send_buttons[1].click();
     h.run_steps(2);
     wait_for_response(&mut h);
 
@@ -154,7 +153,7 @@ fn card_body_and_preamble_edits_autosave_losslessly_and_update_variables() {
     // Send First card while collapsed — it must resolve the updated `@slug = v2`!
     let mut send_buttons: Vec<_> = h.get_all_by_label("Send").collect();
     send_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
-    send_buttons[1].click();
+    send_buttons[0].click();
     h.run_steps(2);
     wait_for_response(&mut h);
 
@@ -650,7 +649,7 @@ fn request_panel_and_cards_follow_explorer_icon_layout_and_filter_escape() {
     sends.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
     let first_title_rect = h.get_by_label("List items").rect();
     let first_pin_rect = card_pins[0].rect();
-    let first_send_rect = sends[1].rect();
+    let first_send_rect = sends[0].rect();
     assert!(
         (first_pin_rect.width() - 26.0).abs() <= 1.0
             && (first_pin_rect.height() - 26.0).abs() <= 1.0

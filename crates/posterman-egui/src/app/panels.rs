@@ -29,7 +29,6 @@ impl PostermanApp {
         ctx: &egui::Context,
         modal_open: bool,
         buffer_dirty: bool,
-        send_requested: &mut bool,
         p: &Palette,
     ) {
         let session_count =
@@ -66,29 +65,6 @@ impl PostermanApp {
             } else {
                 Vec::new()
             };
-        let paired_http = self.paired_http_for_open_sidecar();
-        let can_send = !self.session.is_sending()
-            && (self
-                .workspace
-                .buffer()
-                .is_some_and(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
-                || paired_http.is_some());
-        let send_shortcut = theme::shortcut_label("Enter");
-        let send_tooltip = if let Some(http_path) = &paired_http {
-            format!(
-                "Save script & re-run request in {} · {send_shortcut}",
-                http_path.display()
-            )
-        } else if self.cards.mode == EditorViewMode::Cards
-            && self.workspace.buffer().is_some_and(|buffer| {
-                buffer.syntax_kind() == SyntaxKind::Http
-                    && !self.cards.is_raw_fallback(buffer.path())
-            })
-        {
-            format!("Send active request · {send_shortcut} · saves first")
-        } else {
-            format!("Send request under cursor · {send_shortcut} · saves first")
-        };
         let env_label = self.workspace.environment_label();
         let mut toolbar_action = None;
         egui::Panel::top("toolbar")
@@ -105,8 +81,6 @@ impl PostermanApp {
                     has_buffer: self.workspace.buffer().is_some(),
                     buffer_dirty,
                     folder_picker_busy: self.folder_picker.is_some(),
-                    can_send,
-                    send_tooltip: &send_tooltip,
                     session_count,
                     cached_entries: &cached_entries,
                     script_vars: &script_vars,
@@ -118,16 +92,11 @@ impl PostermanApp {
                 toolbar_action = toolbar::show(ui, &toolbar_ctx);
             });
         if let Some(action) = toolbar_action {
-            self.handle_toolbar_action(ctx, action, send_requested);
+            self.handle_toolbar_action(ctx, action);
         }
     }
 
-    fn handle_toolbar_action(
-        &mut self,
-        ctx: &egui::Context,
-        action: ToolbarAction,
-        send_requested: &mut bool,
-    ) {
+    fn handle_toolbar_action(&mut self, ctx: &egui::Context, action: ToolbarAction) {
         match action {
             ToolbarAction::OpenFolder => self.pick_folder(ctx),
             ToolbarAction::OpenPath => {
@@ -152,10 +121,12 @@ impl PostermanApp {
                 self.sidebar_open = !self.sidebar_open;
                 self.persist_ui_preferences();
             }
-            ToolbarAction::ToggleTheme => {
-                self.dark = !self.dark;
-                self.apply_theme(ctx);
-                self.persist_ui_preferences();
+            ToolbarAction::SetTheme(dark) => {
+                if self.dark != dark {
+                    self.dark = dark;
+                    self.apply_theme(ctx);
+                    self.persist_ui_preferences();
+                }
             }
             ToolbarAction::OpenFonts => {
                 self.modal = Some(ActiveModal::Fonts(Box::new(
@@ -218,7 +189,6 @@ impl PostermanApp {
                 self.status = "Session variables and cached responses cleared".into();
                 ctx.request_repaint();
             }
-            ToolbarAction::Send => *send_requested = true,
             ToolbarAction::CopyWorkspacePath(root) => {
                 let display_path = theme::format_workspace_path(&root).display_path;
                 ctx.copy_text(display_path);
@@ -343,8 +313,7 @@ impl PostermanApp {
                 });
         }
         if let Some(action) = workspace_action {
-            let mut ignored_send = false;
-            self.handle_toolbar_action(ctx, action, &mut ignored_send);
+            self.handle_toolbar_action(ctx, action);
             ctx.request_repaint();
         }
         if let Some(action) = pin_action {

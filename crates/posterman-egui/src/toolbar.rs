@@ -25,8 +25,6 @@ pub struct ToolbarContext<'a> {
     pub has_buffer: bool,
     pub buffer_dirty: bool,
     pub folder_picker_busy: bool,
-    pub can_send: bool,
-    pub send_tooltip: &'a str,
     pub session_count: usize,
     pub cached_entries: &'a [(PathBuf, String, u16)],
     pub script_vars: &'a [ScriptVarRow],
@@ -43,7 +41,7 @@ pub enum ToolbarAction {
     ToggleFinder,
     Import,
     ToggleSidebar,
-    ToggleTheme,
+    SetTheme(bool),
     OpenFonts,
     ToggleScripts,
     RevokeScriptTrust,
@@ -52,7 +50,6 @@ pub enum ToolbarAction {
     RemoveCached(PathBuf, String),
     RemoveScriptVar(String),
     ClearAllSession,
-    Send,
     CopyWorkspacePath(PathBuf),
 }
 
@@ -84,7 +81,8 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = item_gap;
 
-        // 1. Leftmost controls: Sidebar toggle (`◧`), compact Main Menu (`☰`), and Save.
+        // 1. Leftmost controls: Sidebar toggle (`◧`), compact Main Menu (`☰`), Save,
+        //    Environment selector, and Scripts toggle.
         let sidebar_icon = if ctx.sidebar_open {
             icons::PANEL_LEFT_CLOSE
         } else {
@@ -121,54 +119,33 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
             action = Some(ToolbarAction::Save);
         }
 
-        // 2. Right-aligned execution & appearance controls, with centered Quick Find in the gap.
+        show_env_popover(ui, ctx, compact_env, &p, &mut action);
+
+        let scripts_tip = if ctx.scripts_enabled {
+            "Scripts enabled · click to bypass .http.js sidecars"
+        } else {
+            "Scripts disabled · click to enable .http.js sidecars"
+        };
+        if theme::toolbar_scripts_button(ui, ctx.scripts_enabled, has_workspace, &p)
+            .on_hover_text(scripts_tip)
+            .clicked()
+        {
+            action = Some(ToolbarAction::ToggleScripts);
+        }
+
+        // 2. Right-aligned controls: optional Session popover + segmented Light/Dark pill,
+        //    with centered Quick Find placed in the remaining gap.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = item_gap;
 
-            let (theme_icon, theme_label, theme_tip) = if ctx.dark {
-                (icons::SUN, "Light", "Switch to light theme")
-            } else {
-                (icons::MOON, "Dark", "Switch to dark theme")
-            };
-            if theme::toolbar_icon_button(ui, theme_icon, theme_label, false, true, None, &p)
-                .on_hover_text(theme_tip)
-                .clicked()
-            {
-                action = Some(ToolbarAction::ToggleTheme);
+            if let Some(new_dark) = theme::toolbar_theme_toggle(ui, ctx.dark, &p) {
+                action = Some(ToolbarAction::SetTheme(new_dark));
             }
 
-            theme::vertical_hairline(ui, 16.0, &p);
-
-            if theme::toolbar_send_button(ui, ctx.can_send, &p)
-                .on_hover_text(ctx.send_tooltip)
-                .clicked()
-            {
-                action = Some(ToolbarAction::Send);
+            if ctx.session_count > 0 {
+                theme::vertical_hairline(ui, 16.0, &p);
             }
-
             show_session_popover(ui, ctx, compact_cached, &p, &mut action);
-
-            let scripts_tip = if ctx.scripts_enabled {
-                "Scripts enabled · click to bypass .http.js sidecars"
-            } else {
-                "Scripts disabled · click to enable .http.js sidecars"
-            };
-            if theme::toolbar_icon_button(
-                ui,
-                icons::CODE,
-                "Scripts",
-                ctx.scripts_enabled,
-                has_workspace,
-                None,
-                &p,
-            )
-            .on_hover_text(scripts_tip)
-            .clicked()
-            {
-                action = Some(ToolbarAction::ToggleScripts);
-            }
-
-            show_env_popover(ui, ctx, compact_env, &p, &mut action);
 
             // 3. Centered Quick Find trigger in the remaining space between left and right groups.
             let slot = ui.available_rect_before_wrap();
@@ -350,7 +327,7 @@ fn show_main_menu_popover(
                 (icons::MOON, "Dark theme")
             };
             if theme::dropdown_item(ui, theme_icon, theme_text, None, true, None, p).clicked() {
-                *action = Some(ToolbarAction::ToggleTheme);
+                *action = Some(ToolbarAction::SetTheme(!ctx.dark));
                 ui.close();
             }
             if theme::dropdown_item(ui, icons::TYPE, "Fonts…", None, true, None, p)
@@ -419,7 +396,7 @@ fn show_env_popover(
     );
     egui::Popup::menu(&env_btn)
         .id(env_popup_id)
-        .align(egui::RectAlign::BOTTOM_END)
+        .align(egui::RectAlign::BOTTOM_START)
         .gap(6.0)
         .width(216.0)
         .frame(theme::dropdown_frame(p))
