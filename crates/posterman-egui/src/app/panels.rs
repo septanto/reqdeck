@@ -66,10 +66,6 @@ impl PostermanApp {
             } else {
                 Vec::new()
             };
-        let workspace_trusted = self
-            .workspace
-            .root()
-            .is_some_and(|root| self.state.is_workspace_trusted(root));
         let paired_http = self.paired_http_for_open_sidecar();
         let can_send = !self.session.is_sending()
             && (self
@@ -115,7 +111,6 @@ impl PostermanApp {
                     cached_entries: &cached_entries,
                     script_vars: &script_vars,
                     scripts_enabled: self.scripts_enabled,
-                    workspace_trusted,
                     sidebar_open: self.sidebar_open,
                     dark: self.dark,
                     split: self.split,

@@ -31,7 +31,6 @@ pub struct ToolbarContext<'a> {
     pub cached_entries: &'a [(PathBuf, String, u16)],
     pub script_vars: &'a [ScriptVarRow],
     pub scripts_enabled: bool,
-    pub workspace_trusted: bool,
     pub sidebar_open: bool,
     pub dark: bool,
     pub split: SplitDirection,
@@ -85,8 +84,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = item_gap;
 
-        // 1. Leftmost controls: Sidebar toggle (`◧`), compact Main Menu (`☰`), Save, and
-        //    collapsed-sidebar Workspace chip fallback.
+        // 1. Leftmost controls: Sidebar toggle (`◧`), compact Main Menu (`☰`), and Save.
         let sidebar_icon = if ctx.sidebar_open {
             icons::PANEL_LEFT_CLOSE
         } else {
@@ -121,10 +119,6 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
         .clicked()
         {
             action = Some(ToolbarAction::Save);
-        }
-
-        if !ctx.sidebar_open {
-            show_toolbar_workspace_popover(ui, ctx, &shortcuts.open, &p, &mut action);
         }
 
         // 2. Right-aligned execution & appearance controls, with centered Quick Find in the gap.
@@ -710,41 +704,6 @@ fn show_cached_response_row(
                     });
                 });
             });
-        });
-}
-
-fn show_toolbar_workspace_popover(
-    ui: &mut egui::Ui,
-    ctx: &ToolbarContext<'_>,
-    shortcut_o: &str,
-    p: &Palette,
-    action: &mut Option<ToolbarAction>,
-) {
-    let ws_popup_id = ui.make_persistent_id("toolbar_workspace_menu");
-    let ws_open = ctx.workspace_root.is_some() && egui::Popup::is_id_open(ui.ctx(), ws_popup_id);
-    let chip = theme::workspace_chip(ui, ctx.workspace_root, ws_open, p);
-    let Some(root) = ctx.workspace_root else {
-        if chip.clicked() {
-            *action = Some(ToolbarAction::OpenFolder);
-        }
-        return;
-    };
-    egui::Popup::menu(&chip)
-        .id(ws_popup_id)
-        .align(egui::RectAlign::BOTTOM_START)
-        .gap(6.0)
-        .width(272.0)
-        .frame(theme::dropdown_frame(p))
-        .show(|ui| {
-            show_workspace_popover_contents(
-                ui,
-                root,
-                ctx.folder_picker_busy,
-                ctx.workspace_trusted,
-                shortcut_o,
-                p,
-                action,
-            );
         });
 }
 

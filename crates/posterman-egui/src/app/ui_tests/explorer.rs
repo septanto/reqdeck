@@ -134,8 +134,7 @@ fn split_direction_switches_between_horizontal_and_vertical_layout() {
 
 #[test]
 fn workspace_chip_keeps_name_and_offers_path_actions() {
-    // Workspace switcher lives at the top of the sidebar when open, and falls back
-    // to a compact toolbar chip when the sidebar is collapsed.
+    // Workspace switcher lives solely at the top of the sidebar and collapses with it.
     let dir = workspace(&[("nested/deep/a.http", "GET /a\n")]);
     let nested = dir.path().join("nested/deep");
     let mut h = harness(&nested);
@@ -157,16 +156,14 @@ fn workspace_chip_keeps_name_and_offers_path_actions() {
     assert!(h.query_by_label("Open folder…").is_some());
     assert!(h.query_by_label("Open path…").is_some());
 
-    // Close popover and collapse sidebar: compact chip appears in the top toolbar left group.
+    // Close popover and collapse sidebar: workspace switcher hides with the sidebar
+    // rather than moving into the top toolbar.
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
     click(&mut h, "Toggle sidebar");
-    let chip = h.get_by_label(&root).rect();
-    let save = h.get_by_label("Save").rect();
-    let find = h.get_by_label("Find…").rect();
     assert!(
-        chip.min.x >= save.max.x && chip.max.x <= find.min.x,
-        "collapsed-sidebar workspace chip should sit cleanly between Save and Find: save={save:?} chip={chip:?} find={find:?}"
+        h.query_by_label(&root).is_none(),
+        "collapsed sidebar should not move the workspace switcher into the top toolbar"
     );
 }
 
