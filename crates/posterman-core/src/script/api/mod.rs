@@ -13,8 +13,8 @@ mod tests {
     };
     use crate::{
         script::{
-            MAX_LOG_ENTRIES, MAX_SCRIPT_BODY_BYTES, OverlayOp, ScriptErrorKind, ScriptOutcome,
-            ScriptVars,
+            HookPhase, MAX_LOG_ENTRIES, MAX_SCRIPT_BODY_BYTES, OverlayOp, ScriptErrorKind,
+            ScriptOutcome, ScriptVars,
         },
         test_support::TestServer,
         workspace::{PreparedRequest, Workspace},
@@ -51,52 +51,70 @@ mod tests {
         fs::write(
             dir.path().join("users.http.js"),
             r#"
-posterman.script({
-  before(req, ctx) {
-    req.setHeader("X-File-Hook", "1");
-    ctx.run.started = true;
-  },
-  requests: {
-    create: {
-      before(req, ctx) {
-        expect(ctx.run.started).toBe(true);
-        expect(req.query("keep")).toBe("yes");
-        req.method = "POST";
-        req.setQuery("tag", "a b");
-        req.removeQuery("drop");
-        req.removeHeader("X-Old");
-        req.addHeader("X-Multi", "first");
-        req.addHeader("X-Multi", "second");
-        expect(req.allHeaders("x-multi")).toEqual(["first", "second"]);
-        // Frozen headers reject direct assignment in strict mode.
-        let threwHeaders = false;
-        try { req.headers["x-hack"] = "nope"; } catch (_) { threwHeaders = true; }
-        expect(threwHeaders).toBe(true);
-        // Sealed req rejects unknown properties.
-        let threwUnknown = false;
-        try { req.unknownProp = 123; } catch (_) { threwUnknown = true; }
-        expect(threwUnknown).toBe(true);
+beforeEach((req, ctx) => {
+  req.setHeader("X-File-Hook", "1");
+  ctx.run.order = ["beforeEach"];
+  expect(posterman.version).toBeType("string");
+  expect(posterman.script).toBe(undefined);
+});
 
-        const hash = crypto.sha256("hello");
-        const mac = crypto.hmacSha256("k", "hello");
-        const uid = crypto.uuid();
-        const b64 = base64.encode("hi!");
-        expect(base64.decode(b64)).toBe("hi!");
-        expect(url.decode(url.encode("a b/c?d=1"))).toBe("a b/c?d=1");
-        expect(now()).toBeGreaterThan(1_000_000_000_000);
-        req.setHeader("X-Hash", hash);
-        req.setHeader("X-Mac", mac);
-        req.setHeader("X-Uid", uid);
-        req.setJson({ literal: "{{not_expanded}}", name: "Ada" });
-        expect(req.header("Content-Type")).toBe("application/json");
-      },
-      after(req, res, ctx) {
-        expect(res.status).toBe(200);
-        expect(res.json()).toEqual({ ok: true });
-        expect(res.truncated).toBe(false);
-        expect(ctx.error).toBe(null);
-      },
-    },
+afterEach((res, req, ctx) => {
+  ctx.run.order.push("afterEach");
+  expect(res.status).toBe(200);
+  expect(req.method).toBe("POST");
+  expect(ctx.run.order).toEqual([
+    "beforeEach",
+    "request.before",
+    "request.after",
+    "afterEach",
+  ]);
+  expect(ctx).not.toHaveKey("error");
+  // Post-send req mutation throws the updated error message.
+  let errMsg = "";
+  try { req.setHeader("X-Late", "1"); } catch (e) { errMsg = e.message; }
+  expect(errMsg).toBe("Cannot call req.setHeader() after the request has been sent");
+});
+
+request("create", {
+  before(req, ctx) {
+    ctx.run.order.push("request.before");
+    expect(req.query("keep")).toBe("yes");
+    req.method = "POST";
+    req.setQuery("tag", "a b");
+    req.removeQuery("drop");
+    req.removeHeader("X-Old");
+    req.addHeader("X-Multi", "first");
+    req.addHeader("X-Multi", "second");
+    expect(req.allHeaders("x-multi")).toEqual(["first", "second"]);
+    // Frozen headers reject direct assignment in strict mode.
+    let threwHeaders = false;
+    try { req.headers["x-hack"] = "nope"; } catch (_) { threwHeaders = true; }
+    expect(threwHeaders).toBe(true);
+    // Sealed req rejects unknown properties.
+    let threwUnknown = false;
+    try { req.unknownProp = 123; } catch (_) { threwUnknown = true; }
+    expect(threwUnknown).toBe(true);
+
+    const hash = crypto.sha256("hello");
+    const mac = crypto.hmacSha256("k", "hello");
+    const uid = crypto.uuid();
+    const b64 = base64.encode("hi!");
+    expect(base64.decode(b64)).toBe("hi!");
+    expect(url.decode(url.encode("a b/c?d=1"))).toBe("a b/c?d=1");
+    expect(now()).toBeGreaterThan(1_000_000_000_000);
+    req.setHeader("X-Hash", hash);
+    req.setHeader("X-Mac", mac);
+    req.setHeader("X-Uid", uid);
+    req.setJson({ literal: "{{not_expanded}}", name: "Ada" });
+    expect(req.header("Content-Type")).toBe("application/json");
+  },
+  after(res, req, ctx) {
+    ctx.run.order.push("request.after");
+    expect(res.status).toBe(200);
+    expect(res.json()).toEqual({ ok: true });
+    expect(res.truncated).toBe(false);
+    expect(req.method).toBe("POST");
+    expect(ctx).not.toHaveKey("error");
   },
 });
 "#,
@@ -121,7 +139,17 @@ posterman.script({
 
         let report = outcome.report.expect("hook report");
         assert!(!report.has_failures(), "report={report:?}");
-        assert_eq!(report.hooks.len(), 4); // load, file before, request before, request after
+        let phases: Vec<HookPhase> = report.hooks.iter().map(|h| h.phase).collect();
+        assert_eq!(
+            phases,
+            vec![
+                HookPhase::Load,
+                HookPhase::BeforeEach,
+                HookPhase::RequestBefore,
+                HookPhase::RequestAfter,
+                HookPhase::AfterEach,
+            ]
+        );
 
         let received = server.received();
         assert_eq!(received.method, "POST");
@@ -164,11 +192,9 @@ posterman.script({
         fs::write(
             dir.path().join("abort.http.js"),
             r#"
-posterman.script({
-  before(req) {
-    log("about to abort");
-    req.abort("missing precondition");
-  },
+beforeEach((req) => {
+  log("about to abort");
+  req.abort("missing precondition");
 });
 "#,
         )
@@ -208,11 +234,9 @@ posterman.script({
             dir.path().join("module.http.js"),
             r#"
 vars.set("module_scope", "kept");
-posterman.script({
-  before(req) {
-    expect(vars.get("module_scope")).toBe("kept");
-    vars.set("from_hook", "hook-value");
-  },
+beforeEach((req) => {
+  expect(vars.get("module_scope")).toBe("kept");
+  vars.set("from_hook", "hook-value");
 });
 "#,
         )
@@ -263,16 +287,14 @@ posterman.script({
         fs::write(
             dir.path().join("flow.http.js"),
             r#"
-posterman.script({
-  before() {
-    expect(vars.get("token")).toBe("old");
-    vars.set("token", "new");
-    expect(vars.get("token")).toBe("new");
-    // Nested references in file @var and environment values must use the live overlay,
-    // not the overlay snapshot captured when the send started.
-    expect(vars.get("base")).toBe("pre-new");
-    expect(vars.get("envBase")).toBe("env-new");
-  },
+beforeEach(() => {
+  expect(vars.get("token")).toBe("old");
+  vars.set("token", "new");
+  expect(vars.get("token")).toBe("new");
+  // Nested references in file @var and environment values must use the live overlay,
+  // not the overlay snapshot captured when the send started.
+  expect(vars.get("base")).toBe("pre-new");
+  expect(vars.get("envBase")).toBe("env-new");
 });
 "#,
         )
@@ -320,32 +342,28 @@ posterman.script({
         fs::write(
             dir.path().join("checks.http.js"),
             r#"
-posterman.script({
-  requests: {
-    check: {
-      after(req, res) {
-        const body = res.json();
-        test("passes rich matchers", () => {
-          expect(res.status).toBeOneOf([200, 201]);
-          expect(res.status).not.toBe(404);
-          expect(body).toHaveKey("id");
-          expect(body.items).toHaveLength(3);
-          expect(body.items).toContain(2);
-          expect(body.tag).toMatch(/^be/);
-          expect(res.elapsedMs).toBeLessThan(10_000);
-          expect(body.items).toBeType("array");
-          expect(body.id).toBeTruthy();
-        });
-        test("fails cleanly", () => {
-          expect(res.status).toBe(500);
-        });
-        test("still runs after previous failure", () => {
-          expect(body.id).toBe("u1");
-        });
-        // Bare expect fails fast at the end without hiding the response.
-        expect(body.tag).toBe("prod");
-      },
-    },
+request("check", {
+  after(res) {
+    const body = res.json();
+    test("passes rich matchers", () => {
+      expect(res.status).toBeOneOf([200, 201]);
+      expect(res.status).not.toBe(404);
+      expect(body).toHaveKey("id");
+      expect(body.items).toHaveLength(3);
+      expect(body.items).toContain(2);
+      expect(body.tag).toMatch(/^be/);
+      expect(res.elapsedMs).toBeLessThan(10_000);
+      expect(body.items).toBeType("array");
+      expect(body.id).toBeTruthy();
+    });
+    test("fails cleanly", () => {
+      expect(res.status).toBe(500);
+    });
+    test("still runs after previous failure", () => {
+      expect(body.id).toBe("u1");
+    });
+    // Bare expect fails fast at the end without hiding the response.
+    expect(body.tag).toBe("prod");
   },
 });
 "#,
@@ -382,25 +400,57 @@ posterman.script({
     }
 
     #[test]
-    fn network_error_reaches_after_hooks_with_null_res_and_ctx_error() {
+    fn transport_error_runs_on_error_hooks_and_skips_after_while_http_500_runs_after() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         drop(listener); // Closed port -> immediate connection refused.
 
+        let server_500 = TestServer::start(500, "text/plain", "server error").unwrap();
+
         let dir = tempfile::tempdir().unwrap();
         fs::write(
             dir.path().join("net.http"),
-            format!("GET http://{addr}/down\n"),
+            format!(
+                "### Down\n# @name down\nGET http://{addr}/down\n\n### Boom\n# @name boom\nGET {}/boom\n",
+                server_500.url
+            ),
         )
         .unwrap();
         fs::write(
             dir.path().join("net.http.js"),
             r#"
-posterman.script({
-  after(req, res, ctx) {
-    expect(res).toBe(null);
-    expect(ctx.error).toBeType("string");
-    log("saw error: " + ctx.error);
+afterEach((res, req, ctx) => {
+  log("afterEach:" + res.status + ":" + req.method);
+});
+
+onError((err, req, ctx) => {
+  expect(err).toBeType("string");
+  expect(req.method).toBe("GET");
+  expect(ctx).not.toHaveKey("error");
+  let errMsg = "";
+  try { req.abort("nope"); } catch (e) { errMsg = e.message; }
+  expect(errMsg).toBe("Cannot call req.abort() after the request has been sent");
+  log("file-onError:" + err);
+  vars.set("from_on_error", "committed");
+});
+
+request("down", {
+  after() {
+    log("request-after-should-not-run");
+  },
+  onError(err, req, ctx) {
+    expect(err).toBeType("string");
+    log("request-onError:" + req.url);
+    ctx.run.seenReqErr = true;
+  },
+});
+
+request("boom", {
+  after(res) {
+    log("request-after:" + res.status);
+  },
+  onError() {
+    log("request-onError-should-not-run");
   },
 });
 "#,
@@ -410,16 +460,98 @@ posterman.script({
         let mut ws = Workspace::default();
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("net.http")).unwrap();
+
+        // 1. Transport error routes to request.onError -> onError and skips after / afterEach.
+        let down_outcome = run_outcome(
+            ws.prepare_request_by_index(0).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(down_outcome.response.is_err());
+        let down_report = down_outcome.report.unwrap();
+        assert!(!down_report.has_failures(), "report={down_report:?}");
+        let down_phases: Vec<HookPhase> = down_report.hooks.iter().map(|h| h.phase).collect();
+        assert_eq!(
+            down_phases,
+            vec![HookPhase::Load, HookPhase::RequestError, HookPhase::OnError]
+        );
+        assert_eq!(down_report.logs.len(), 2);
+        assert!(down_report.logs[0].message.starts_with("request-onError:"));
+        assert!(down_report.logs[1].message.starts_with("file-onError:"));
+        assert!(down_outcome.overlay.contains(&OverlayOp::Set {
+            name: "from_on_error".into(),
+            value: "committed".into(),
+        }));
+
+        // 2. HTTP 500 is an HTTP response -> runs request.after -> afterEach, skips onError.
+        let boom_outcome = run_outcome(
+            ws.prepare_request_by_index(1).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(boom_outcome.response.unwrap().status, 500);
+        let boom_report = boom_outcome.report.unwrap();
+        assert!(!boom_report.has_failures(), "report={boom_report:?}");
+        let boom_phases: Vec<HookPhase> = boom_report.hooks.iter().map(|h| h.phase).collect();
+        assert_eq!(
+            boom_phases,
+            vec![
+                HookPhase::Load,
+                HookPhase::RequestAfter,
+                HookPhase::AfterEach
+            ]
+        );
+        let boom_logs: Vec<&str> = boom_report
+            .logs
+            .iter()
+            .map(|l| l.message.as_str())
+            .collect();
+        assert_eq!(boom_logs, vec!["request-after:500", "afterEach:500:GET"]);
+    }
+
+    #[test]
+    fn on_error_hook_failure_rolls_back_vars_and_preserves_transport_error() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("err.http"),
+            format!("GET http://{addr}/down\n"),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("err.http.js"),
+            r#"
+onError(() => {
+  vars.set("rolled_back_err", "nope");
+  throw new Error("onError exploded");
+});
+"#,
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("err.http")).unwrap();
         let outcome = run_outcome(
             ws.prepare_request().unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
-
         assert!(outcome.response.is_err());
+        assert!(!outcome.overlay.iter().any(|op| matches!(
+            op,
+            OverlayOp::Set { name, .. } if name == "rolled_back_err"
+        )));
         let report = outcome.report.unwrap();
-        assert!(!report.has_failures(), "report={report:?}");
-        assert_eq!(report.logs.len(), 1);
-        assert!(report.logs[0].message.starts_with("saw error: "));
+        assert!(report.has_hook_error());
+        assert_eq!(report.hooks.last().unwrap().phase, HookPhase::OnError);
+        assert!(
+            report
+                .first_error()
+                .unwrap()
+                .message
+                .contains("onError exploded")
+        );
     }
 
     #[test]
@@ -437,27 +569,25 @@ posterman.script({
         fs::write(
             dir.path().join("flow.http.js"),
             r#"
-posterman.script({
-  before() {
-    // Reads @cachedTok expanded via ResponseCache snapshot.
-    expect(vars.require("cachedTok")).toBe("jwt-from-cache");
-    vars.set("staged_ok", "committed");
-    expect(vars.get("staged_ok")).toBe("committed");
-    vars.set("shadowed", "from-script");
+beforeEach(() => {
+  // Reads @cachedTok expanded via ResponseCache snapshot.
+  expect(vars.require("cachedTok")).toBe("jwt-from-cache");
+  vars.set("staged_ok", "committed");
+  expect(vars.get("staged_ok")).toBe("committed");
+  vars.set("shadowed", "from-script");
+});
+
+request("run", {
+  after() {
+    // Throws after writing -> staged write must roll back!
+    vars.set("rolled_back", "should-not-commit");
+    expect(vars.get("rolled_back")).toBe("should-not-commit");
+    throw new Error("boom in after");
   },
-  requests: {
-    run: {
-      after() {
-        // Throws after writing -> staged write must roll back!
-        vars.set("rolled_back", "should-not-commit");
-        expect(vars.get("rolled_back")).toBe("should-not-commit");
-        throw new Error("boom in after");
-      },
-    },
-    typo_name: {
-      before() {},
-    },
-  },
+});
+
+request("typo_name", {
+  before() {},
 });
 "#,
         )
@@ -519,57 +649,81 @@ posterman.script({
     }
 
     #[test]
-    fn rejects_async_hooks_duplicate_script_calls_and_warns_when_unregistered() {
+    fn validates_dsl_registration_rules_and_warns_when_unregistered() {
         let server = TestServer::start(200, "text/plain", "ok").unwrap();
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("a.http"), format!("GET {}/a\n", server.url)).unwrap();
-
-        // 1. Async hook rejected.
         fs::write(
-            dir.path().join("a.http.js"),
-            "posterman.script({ async before() {} });\n",
+            dir.path().join("a.http"),
+            format!("### A\n# @name a\nGET {}/a\n", server.url),
         )
         .unwrap();
+
         let mut ws = Workspace::default();
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("a.http")).unwrap();
-        let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
-            Arc::new(AtomicBool::new(false)),
-        );
-        assert!(outcome.response.is_err());
-        assert!(
-            outcome
+
+        let cases = [
+            ("beforeEach(async () => {});\n", "Async"),
+            ("afterEach(async () => {});\n", "Async"),
+            ("onError(async () => {});\n", "Async"),
+            ("request('a', { async onError() {} });\n", "Async"),
+            (
+                "beforeEach(() => {});\nbeforeEach(() => {});\n",
+                "beforeEach() may only be called once per file",
+            ),
+            (
+                "afterEach(() => {});\nafterEach(() => {});\n",
+                "afterEach() may only be called once per file",
+            ),
+            (
+                "onError(() => {});\nonError(() => {});\n",
+                "onError() may only be called once per file",
+            ),
+            (
+                "request('a', {});\nrequest('a', {});\n",
+                "Duplicate request(\"a\") registration",
+            ),
+            (
+                "request('a', { bad() {} });\n",
+                "Unknown hook \"bad\" in request(\"a\"); expected \"before\", \"after\", or \"onError\"",
+            ),
+            ("request('', {});\n", "non-empty string id"),
+            ("request(123, {});\n", "non-empty string id"),
+            ("request('a', null);\n", "expects a hooks object"),
+            (
+                "beforeEach(() => { afterEach(() => {}); });\n",
+                "afterEach() must be called at top level",
+            ),
+            (
+                "beforeEach(() => { request('a', {}); });\n",
+                "request() must be called at top level",
+            ),
+        ];
+
+        for (source, expected) in cases {
+            fs::write(dir.path().join("a.http.js"), source).unwrap();
+            let outcome = run_outcome(
+                ws.prepare_request().unwrap(),
+                Arc::new(AtomicBool::new(false)),
+            );
+            assert!(
+                outcome.response.is_err(),
+                "expected failure for source:\n{source}"
+            );
+            let msg = outcome
                 .report
                 .unwrap()
                 .first_error()
-                .unwrap()
+                .expect("hook error")
                 .message
-                .contains("Async")
-        );
+                .clone();
+            assert!(
+                msg.contains(expected),
+                "source={source:?}\nexpected={expected:?}\ngot={msg:?}"
+            );
+        }
 
-        // 2. Calling posterman.script twice rejected.
-        fs::write(
-            dir.path().join("a.http.js"),
-            "posterman.script({});\nposterman.script({});\n",
-        )
-        .unwrap();
-        let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
-            Arc::new(AtomicBool::new(false)),
-        );
-        assert!(outcome.response.is_err());
-        assert!(
-            outcome
-                .report
-                .unwrap()
-                .first_error()
-                .unwrap()
-                .message
-                .contains("only be called once")
-        );
-
-        // 3. Evaluating cleanly without calling posterman.script produces a warning and still sends.
+        // Evaluating cleanly without calling any registration function produces a warning and still sends.
         fs::write(dir.path().join("a.http.js"), "const x = 1 + 1;\n").unwrap();
         let outcome = run_outcome(
             ws.prepare_request().unwrap(),
@@ -582,7 +736,7 @@ posterman.script({
                 .unwrap()
                 .warnings
                 .iter()
-                .any(|w| w.contains("without calling posterman.script"))
+                .any(|w| w.contains("without registering any hooks"))
         );
     }
 
@@ -603,16 +757,14 @@ posterman.script({
         fs::write(
             dir.path().join("mask.http.js"),
             r#"
-posterman.script({
-  before() {
-    const localVal = vars.require("local_api_secret");
-    vars.set("session_token", "script-bearer-xyz");
-    vars.set("plain_note", "hello-world");
-    log("local=" + localVal + " tok=" + vars.get("session_token") + " note=" + vars.get("plain_note"));
-    for (let i = 0; i < 300; i += 1) {
-      log("line " + i);
-    }
-  },
+beforeEach(() => {
+  const localVal = vars.require("local_api_secret");
+  vars.set("session_token", "script-bearer-xyz");
+  vars.set("plain_note", "hello-world");
+  log("local=" + localVal + " tok=" + vars.get("session_token") + " note=" + vars.get("plain_note"));
+  for (let i = 0; i < 300; i += 1) {
+    log("line " + i);
+  }
 });
 "#,
         )
@@ -653,12 +805,10 @@ posterman.script({
             dir.path().join("loop.http.js"),
             r#"
 // @timeout 80
-posterman.script({
-  before() {
-    while (true) {
-      crypto.sha256("payload");
-    }
-  },
+beforeEach(() => {
+  while (true) {
+    crypto.sha256("payload");
+  }
 });
 "#,
         )
@@ -710,10 +860,8 @@ posterman.script({
         fs::write(
             dir.path().join("skip.http.js"),
             r#"
-posterman.script({
-  after() {
-    log("after-should-not-run");
-  },
+afterEach(() => {
+  log("after-should-not-run");
 });
 "#,
         )
@@ -749,36 +897,35 @@ posterman.script({
             dir.path().join("users.http.js"),
             r#"
 // @timeout 1500
-posterman.script({
+beforeEach((req) => {
+  req.setHeader("Accept", "application/json");
+});
+
+afterEach((res, req) => {
+  log(`${req.method} ${req.url} -> ${res.status}`);
+});
+
+request("login", {
+  after(res) {
+    test("returns access token", () => {
+      expect(res.status).toBe(200);
+      expect(res.json().access_token).toBeType("string");
+    });
+    vars.set("token", res.json().access_token);
+  },
+});
+
+request("create_user", {
   before(req) {
-    req.setHeader("Accept", "application/json");
+    req.setHeader("Authorization", `Bearer ${vars.require("token")}`);
+    req.setJson({ name: "Ada", role: "admin" });
   },
-  after(req, res, ctx) {
-    log(`${req.method} ${req.url} -> ${res ? res.status : ctx.error}`);
-  },
-  requests: {
-    login: {
-      after(req, res) {
-        test("returns access token", () => {
-          expect(res.status).toBe(200);
-          expect(res.json().access_token).toBeType("string");
-        });
-        vars.set("token", res.json().access_token);
-      },
-    },
-    create_user: {
-      before(req) {
-        req.setHeader("Authorization", `Bearer ${vars.require("token")}`);
-        req.setJson({ name: "Ada", role: "admin" });
-      },
-      after(req, res) {
-        test("returns created user", () => {
-          expect(res.status).toBeOneOf([200, 201]);
-          expect(res.json().id).toBeTruthy();
-        });
-        vars.set("last_user_id", res.json().id);
-      },
-    },
+  after(res) {
+    test("returns created user", () => {
+      expect(res.status).toBeOneOf([200, 201]);
+      expect(res.json().id).toBeTruthy();
+    });
+    vars.set("last_user_id", res.json().id);
   },
 });
 "#,
@@ -892,19 +1039,18 @@ posterman.script({
         fs::write(
             dir.path().join("slow.http.js"),
             r#"// @timeout 50
-posterman.script({
-  before(req) {
-    // Burn some JS jumps right before HTTP so the interrupt counter is near a check.
-    let n = 0;
-    for (let i = 0; i < 9500; i++) n += i;
-    req.setHeader("X-N", String(n));
-  },
-  after(req, res) {
-    test("ran after slow http", () => {
-      expect(res.status).toBe(200);
-      expect(res.json().ok).toBe(true);
-    });
-  },
+beforeEach((req) => {
+  // Burn some JS jumps right before HTTP so the interrupt counter is near a check.
+  let n = 0;
+  for (let i = 0; i < 9500; i++) n += i;
+  req.setHeader("X-N", String(n));
+});
+
+afterEach((res) => {
+  test("ran after slow http", () => {
+    expect(res.status).toBe(200);
+    expect(res.json().ok).toBe(true);
+  });
 });
 "#,
         )
@@ -945,23 +1091,20 @@ posterman.script({
         fs::write(
             dir.path().join("mask.http.js"),
             r#"
-posterman.script({
-  requests: {
-    abort_req: {
-      before(req) {
-        vars.set("staged_token", "staged-secret-7777");
-        req.abort("leak " + vars.require("api_secret") + " and " + vars.require("staged_token"));
-      },
-    },
-    after_err: {
-      after(req, res) {
-        const s = vars.require("api_secret");
-        test("check " + s, () => {
-          expect(s).toBe("other");
-        });
-        expect(s).toBe("nope");
-      },
-    },
+request("abort_req", {
+  before(req) {
+    vars.set("staged_token", "staged-secret-7777");
+    req.abort("leak " + vars.require("api_secret") + " and " + vars.require("staged_token"));
+  },
+});
+
+request("after_err", {
+  after(res) {
+    const s = vars.require("api_secret");
+    test("check " + s, () => {
+      expect(s).toBe("other");
+    });
+    expect(s).toBe("nope");
   },
 });
 "#,
@@ -1032,16 +1175,14 @@ posterman.script({
         fs::write(
             dir.path().join("unset.http.js"),
             r#"
-posterman.script({
-  before(req) {
-    const beforeUnset = vars.get("token");
-    vars.unset("token");
-    const afterUnset = vars.get("token");
-    const wrapped = vars.get("wrapped");
-    req.setHeader("X-Before", String(beforeUnset));
-    req.setHeader("X-After", String(afterUnset));
-    req.setHeader("X-Wrapped", String(wrapped));
-  },
+beforeEach((req) => {
+  const beforeUnset = vars.get("token");
+  vars.unset("token");
+  const afterUnset = vars.get("token");
+  const wrapped = vars.get("wrapped");
+  req.setHeader("X-Before", String(beforeUnset));
+  req.setHeader("X-After", String(afterUnset));
+  req.setHeader("X-Wrapped", String(wrapped));
 });
 "#,
         )

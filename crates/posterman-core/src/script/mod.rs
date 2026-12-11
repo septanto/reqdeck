@@ -276,20 +276,24 @@ impl ScriptVars {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HookPhase {
     Load,
-    FileBefore,
+    BeforeEach,
     RequestBefore,
     RequestAfter,
-    FileAfter,
+    AfterEach,
+    RequestError,
+    OnError,
 }
 
 impl HookPhase {
     pub fn label(self) -> &'static str {
         match self {
             Self::Load => "load",
-            Self::FileBefore => "file before",
+            Self::BeforeEach => "beforeEach",
             Self::RequestBefore => "request before",
             Self::RequestAfter => "request after",
-            Self::FileAfter => "file after",
+            Self::AfterEach => "afterEach",
+            Self::RequestError => "request onError",
+            Self::OnError => "onError",
         }
     }
 }
