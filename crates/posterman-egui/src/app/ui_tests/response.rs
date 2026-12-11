@@ -145,6 +145,12 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
+    let ws_name = theme::format_workspace_path(h.state().workspace.root().unwrap()).folder_name;
+    assert_eq!(
+        h.state().session.response.origin,
+        format!("{ws_name} · ok.http · Greet · GET · env: None"),
+        "response origin should show clean workspace folder name instead of full/verbatim path"
+    );
     let _ = server.received();
 
     for split_label in [None, Some("Vertical")] {

@@ -65,6 +65,14 @@ pub struct PostermanApp {
     split: SplitDirection,
 }
 
+fn format_origin_prefix(root: &Path, rel_path: &Path) -> String {
+    format!(
+        "{} · {}",
+        theme::format_workspace_path(root).folder_name,
+        posterman_core::fs_safe::format_posix_path(rel_path)
+    )
+}
+
 impl PostermanApp {
     pub fn new(initial_workspace: Option<PathBuf>) -> Self {
         #[cfg(test)]
@@ -775,9 +783,7 @@ impl PostermanApp {
 
         let identity = self.request_identity(block_index);
         let origin_prefix = match (self.workspace.root(), self.workspace.buffer()) {
-            (Some(root), Some(buffer)) => {
-                format!("{} · {}", root.display(), buffer.path().display())
-            }
+            (Some(root), Some(buffer)) => format_origin_prefix(root, buffer.path()),
             _ => "No selected request".into(),
         };
         let buffer_path = self
@@ -817,7 +823,7 @@ impl PostermanApp {
         let Some(root) = self.workspace.root().map(Path::to_path_buf) else {
             return;
         };
-        let origin_prefix = format!("{} · {}", root.display(), http_path.display());
+        let origin_prefix = format_origin_prefix(&root, &http_path);
         let env_label = self.workspace.environment_label();
         let target_index = self
             .session
