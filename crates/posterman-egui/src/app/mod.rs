@@ -176,6 +176,14 @@ impl PostermanApp {
         matches!(self.modal, Some(ActiveModal::OpenPath { .. }))
     }
 
+    #[cfg(test)]
+    pub(crate) fn auth_secret_modal(&self) -> Option<&crate::auth_modal::AuthSecretModal> {
+        match &self.modal {
+            Some(ActiveModal::AuthSecret(modal)) => Some(modal),
+            _ => None,
+        }
+    }
+
     /// Returns the paired `.http` path when the open buffer is a `.http.js` sidecar whose
     /// paired `.http` file exists inside the workspace.
     pub(super) fn paired_http_for_open_sidecar(&mut self) -> Option<PathBuf> {

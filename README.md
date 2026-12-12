@@ -350,6 +350,30 @@ Authorization: Bearer {{token}}
   and folder renames/deletes. Extracted response values are inserted literally and
   are never re-expanded as variable templates.
 
+## Authentication helpers
+
+Posterman provides structured authentication workflows in **Cards** view and the
+**Response** panel while keeping `.http` files plain-text and credentials strictly
+in `.env.local` or process environment variables:
+
+- **Bearer tokens, Basic auth, and API keys**: click **+ Auth** on any request card
+  to insert `Authorization: Bearer {{accessToken}}`, `Authorization: Basic {{basicUser}} {{basicPassword}}`
+  (VS Code / IntelliJ space-separated convention), or an explicit API key header or query
+  parameter (`X-API-Key: {{apiKey}}` / `?api_key={{apiKey}}`).
+- **Send-time Basic encoding**: `Authorization: Basic <user> <pass>` (and `user:pass`)
+  values are Base64-encoded automatically on the wire at send time without ever rewriting
+  the `.http` file or persisting expanded credentials.
+- **Secret guard & `.env.local` storage**: literal credentials written into `.http`
+  trigger an inline warning with a one-click **Move to .env.local…** modal that writes
+  to workspace-root `.env.local` (atomically, `0600` on Unix, with `.gitignore` status
+  checks) and replaces the literal with `{{variable}}`. You can also store secrets
+  directly from **Set in .env.local** or the Environment selector's **Add secret to .env.local…**.
+- **OAuth2 & JWT token inspection**: outgoing Bearer JWTs show a live expiry badge and
+  **JWT Preview** popover on the card without exposing raw secret values. JSON responses
+  containing `access_token` automatically surface a **Token** response tab showing OAuth2
+  metadata, scopes, masked token previews, decoded JWT header/claims, and one-click
+  **Save to .env.local…** / **Copy # @name ref** actions.
+
 ## Scripts (pre-request & post-response hooks)
 
 > See the full user guide in [`docs/scripting.md`](docs/scripting.md) for recipes, API details, and troubleshooting.

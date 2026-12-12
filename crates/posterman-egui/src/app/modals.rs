@@ -1,5 +1,6 @@
 use super::{PostermanApp, response_cache::RequestIdentity};
 use crate::{
+    auth_modal::{AuthSecretAction, AuthSecretHttpUpdate, AuthSecretModal},
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FileFinder, FinderAction},
     fonts,
@@ -8,7 +9,7 @@ use crate::{
     theme,
 };
 use eframe::egui;
-use posterman_core::workspace::PreparedRequest;
+use posterman_core::{auth, parser, workspace::PreparedRequest};
 use std::path::{Path, PathBuf};
 
 pub(super) struct PendingTrustRequest {
@@ -25,6 +26,7 @@ pub(super) enum ActiveModal {
     FileDialog(FileDialog),
     Import(Box<ImportDialog>),
     Fonts(Box<FontsDialog>),
+    AuthSecret(Box<AuthSecretModal>),
     TrustScripts(Box<PendingTrustRequest>),
     OpenPath {
         path: String,
@@ -265,6 +267,65 @@ impl PostermanApp {
                     self.modal = Some(ActiveModal::Fonts(dialog));
                 }
             }
+            ActiveModal::AuthSecret(mut dialog) => match dialog.show(ctx) {
+                Some(AuthSecretAction::Save {
+                    var_name,
+                    secret_value,
+                    http_update,
+                }) => match self
+                    .workspace
+                    .save_env_local_secret(&var_name, &secret_value)
+                {
+                    Ok(created) => {
+                        self.caches.clear();
+                        if let Some(AuthSecretHttpUpdate::ReplaceCardSecret {
+                            file_path,
+                            block_index,
+                            auth_config,
+                            slot,
+                        }) = http_update
+                        {
+                            let next_cfg = auth_config.with_placeholder(slot, &var_name);
+                            if let auth::AuthConfig::ApiKey(ref api_cfg) = next_cfg {
+                                self.cards.update_explicit_api_key(
+                                    &file_path,
+                                    block_index,
+                                    api_cfg.clone(),
+                                );
+                            }
+                            if let Some(buffer) = self.workspace.buffer_mut()
+                                && buffer.path() == file_path.as_path()
+                            {
+                                buffer.edit_text_if_changed(|_, text| {
+                                    let doc = parser::parse_document(text);
+                                    let changed = doc.blocks.get(block_index).is_some_and(|blk| {
+                                        auth::apply_auth(
+                                            text,
+                                            blk,
+                                            Some(&auth_config),
+                                            Some(&next_cfg),
+                                        )
+                                    });
+                                    ((), changed)
+                                });
+                            }
+                        }
+                        self.error = None;
+                        self.status = if created {
+                            format!("Created .env.local and saved {var_name}")
+                        } else {
+                            format!("Saved {var_name} to .env.local")
+                        };
+                        ctx.request_repaint();
+                    }
+                    Err(error) => {
+                        dialog.error = Some(format!("{error:#}"));
+                        self.modal = Some(ActiveModal::AuthSecret(dialog));
+                    }
+                },
+                Some(AuthSecretAction::Cancel) => {}
+                None => self.modal = Some(ActiveModal::AuthSecret(dialog)),
+            },
             ActiveModal::TrustScripts(mut pending) => {
                 enum TrustChoice {
                     Trust,

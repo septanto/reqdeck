@@ -6,6 +6,7 @@ mod raw;
 mod scripts;
 mod sse_view;
 mod table_view;
+mod token_view;
 mod virtual_list;
 
 mod selection;
@@ -53,6 +54,11 @@ pub enum SplitDirection {
 pub enum ResponseAction {
     Cancel,
     JumpToScript(ScriptLocation),
+    SaveTokenToEnvLocal {
+        suggested_var: String,
+        token: String,
+    },
+    CopyTokenRef,
 }
 
 /// Strategy enum selecting how the response body is rendered.
@@ -215,6 +221,7 @@ pub struct ResponseView {
     pub headers_filter_query: String,
     pub(super) focus_filter: bool,
     pub(super) copied_until: Option<f64>,
+    pub(super) reveal_access_token: bool,
 }
 
 impl Default for ResponseView {
@@ -232,6 +239,7 @@ impl Default for ResponseView {
             headers_filter_query: String::new(),
             focus_filter: false,
             copied_until: None,
+            reveal_access_token: false,
         }
     }
 }
@@ -313,6 +321,7 @@ impl ResponseView {
         self.headers_filter_query.clear();
         self.focus_filter = false;
         self.copied_until = None;
+        self.reveal_access_token = false;
     }
 
     pub(super) fn mark_body_filter_dirty(&mut self) {
@@ -577,7 +586,7 @@ impl ResponseView {
             {
                 Some(toolbar::FilterTarget::Headers)
             }
-            ResponseTab::Headers | ResponseTab::Scripts => None,
+            ResponseTab::Headers | ResponseTab::Token | ResponseTab::Scripts => None,
         };
         let can_filter = filter_target.is_some();
 
@@ -590,7 +599,7 @@ impl ResponseView {
         let active_filter_open = match self.state.tab {
             ResponseTab::Body => self.body_filter_open,
             ResponseTab::Headers => self.headers_filter_open,
-            ResponseTab::Scripts => false,
+            ResponseTab::Token | ResponseTab::Scripts => false,
         };
         if active_filter_open && let Some(target) = filter_target {
             ui.add_space(4.0);
@@ -628,6 +637,7 @@ impl ResponseView {
                 }
                 None
             }
+            ResponseTab::Token => self.show_token_card(ui, &p),
             ResponseTab::Scripts => self
                 .show_scripts_card(ui, &p)
                 .map(ResponseAction::JumpToScript),
@@ -849,6 +859,7 @@ mod tests {
             json_tree,
             format,
             prepared,
+            oauth2_token: None,
         }));
         let mut view = ResponseView::default();
         view.load_state(state);

@@ -1,4 +1,8 @@
-use super::{BlockId, FileCardState, PendingEdit, headers_table::show_headers_table};
+use super::{
+    BlockId, FileCardState, PendingEdit,
+    auth::{self, AuthModalRequest},
+    headers_table::show_headers_table,
+};
 use crate::{
     editor::{self, EditBuffer, HighlightCache, SliceConfig, SliceSyntax, VariableFieldConfig},
     icons,
@@ -47,6 +51,12 @@ pub(super) struct BlockEditDraft {
     pub focus_pending_header: bool,
     /// Request focus on the request Body field right after clicking `+ Body`.
     pub focus_body: bool,
+    /// Transient Basic auth username draft while mid-edit.
+    pub auth_basic_user: Option<String>,
+    /// Transient Basic auth password draft while mid-edit.
+    pub auth_basic_pass: Option<String>,
+    /// Transient API key header/param name draft while mid-edit.
+    pub auth_api_key_name: Option<String>,
 }
 
 impl BlockEditDraft {
@@ -184,6 +194,7 @@ pub(super) struct CardBodyCtx<'a> {
     pub buffer_path: &'a Path,
     pub buffer_rev: u64,
     pub source: &'a str,
+    pub block_index: usize,
     pub block_id: BlockId,
     pub block: &'a RequestBlock,
     pub is_active: bool,
@@ -199,6 +210,7 @@ pub(super) struct CardBodyCtx<'a> {
     pub pending_focus_block: &'a mut Option<BlockId>,
     pub focus_editor: &'a mut bool,
     pub pending_edits: &'a mut Vec<PendingEdit>,
+    pub pending_auth_modal: &'a mut Option<AuthModalRequest>,
 }
 
 pub(super) fn show_structured_card_body(
@@ -209,7 +221,21 @@ pub(super) fn show_structured_card_body(
 ) {
     show_method_and_url(ui, p, &mut ctx, req);
     ui.add_space(6.0);
-    show_headers_table(ui, p, &mut ctx, req);
+    let auth_out = auth::show_auth_section(ui, p, &mut ctx, req);
+    if auth_out.modal_request.is_some() {
+        *ctx.pending_auth_modal = auth_out.modal_request;
+    }
+    if auth_out.has_auth {
+        ui.add_space(6.0);
+    }
+    show_headers_table(
+        ui,
+        p,
+        &mut ctx,
+        req,
+        auth_out.managed_header_index,
+        !auth_out.has_auth,
+    );
     ui.add_space(6.0);
     show_request_body(ui, p, &mut ctx, req);
 }
@@ -235,6 +261,7 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
         pending_focus_block,
         focus_editor,
         pending_edits,
+        ..
     } = ctx;
     let root = *root;
     let buffer_path = *buffer_path;
@@ -675,6 +702,7 @@ pub(super) fn show_malformed_card_body(
         pending_focus_block,
         focus_editor,
         pending_edits,
+        ..
     } = ctx;
 
     ui.label(egui::RichText::new(err).small().color(p.danger));

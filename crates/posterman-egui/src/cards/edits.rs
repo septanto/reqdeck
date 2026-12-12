@@ -1,5 +1,8 @@
 use super::{BlockId, BlocksInserted, FileCardState, RenameState};
-use posterman_core::parser::{self, Document};
+use posterman_core::{
+    auth::{self, AuthConfig},
+    parser::{self, Document},
+};
 
 pub(super) struct ApplyEditsOutcome {
     pub buffer_mutated: bool,
@@ -41,6 +44,11 @@ pub(super) enum PendingEdit {
     SetBody {
         block_id: BlockId,
         new_body: String,
+    },
+    ApplyAuth {
+        block_id: BlockId,
+        previous: Option<AuthConfig>,
+        next: Option<AuthConfig>,
     },
     Append,
 }
@@ -202,6 +210,18 @@ pub(super) fn apply_pending_edits(
                         buffer_mutated = true;
                         continue;
                     }
+                }
+            }
+            PendingEdit::ApplyAuth {
+                block_id,
+                previous,
+                next,
+            } => {
+                if let Some(index) = file_state.index_of(block_id)
+                    && let Some(block) = active_doc.blocks.get(index)
+                    && auth::apply_auth(text, block, previous.as_ref(), next.as_ref())
+                {
+                    mutated = true;
                 }
             }
             PendingEdit::Append => {

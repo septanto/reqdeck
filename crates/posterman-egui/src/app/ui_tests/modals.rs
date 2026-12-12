@@ -348,3 +348,43 @@ fn missing_saved_font_surfaces_warning_on_startup_and_clears_on_reset() {
     assert!(h.state().font_warning.is_none());
     assert_eq!(h.query_all_by_label(expected).count(), 0);
 }
+
+#[test]
+fn env_popover_opens_add_secret_modal_and_saves_to_env_local() {
+    let dir = workspace(&[
+        (".gitignore", ".env.local\n"),
+        (
+            "api.http",
+            "### Me\nGET https://api.test/me\nAuthorization: Bearer {{apiToken}}\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "Environment");
+    assert!(h.query_by_label("ignored").is_some());
+    click(&mut h, "Add secret to .env.local…");
+    assert!(h.state().auth_secret_modal().is_some());
+
+    let inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    assert_eq!(inputs.len(), 2);
+    inputs[0].click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("apiToken".into()));
+    h.run_steps(2);
+
+    let inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    inputs[1].click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("sec_live_999".into()));
+    h.run_steps(2);
+
+    click(&mut h, "Save to .env.local");
+    assert!(h.state().auth_secret_modal().is_none());
+    let saved = fs::read_to_string(dir.path().join(".env.local")).unwrap();
+    assert_eq!(saved, "apiToken=sec_live_999\n");
+    assert!(
+        h.state()
+            .workspace
+            .env_names()
+            .is_some_and(|names| names.contains("apiToken"))
+    );
+}

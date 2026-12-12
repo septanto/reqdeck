@@ -1,5 +1,6 @@
 use super::{PostermanApp, modals::ActiveModal};
 use crate::{
+    auth_modal::{AuthSecretHttpUpdate, AuthSecretModal},
     cards::{CardAction, CardShowContext, CardViewState, EditorViewMode},
     editor,
     explorer::{ExplorerContext, ExplorerUiAction},
@@ -12,6 +13,7 @@ use crate::{
 };
 use eframe::egui;
 use posterman_core::{
+    auth,
     editor::{EditorBuffer, SyntaxKind},
     env, parser,
     script::discover,
@@ -66,6 +68,14 @@ impl PostermanApp {
                 Vec::new()
             };
         let env_label = self.workspace.environment_label();
+        let env_open = egui::Popup::is_id_open(ctx, toolbar::env_popup_id(self.workspace.root()));
+        let env_local_summary = if env_open {
+            self.workspace
+                .root()
+                .and_then(|root| auth::summarize_env_local(root).ok())
+        } else {
+            None
+        };
         let mut toolbar_action = None;
         egui::Panel::top("toolbar")
             .frame(theme::toolbar_frame(p))
@@ -78,6 +88,7 @@ impl PostermanApp {
                     environments: self.workspace.environments(),
                     selected_environment: self.workspace.selected_environment(),
                     environment_label: &env_label,
+                    env_local_summary,
                     has_buffer: self.workspace.buffer().is_some(),
                     buffer_dirty,
                     folder_picker_busy: self.folder_picker.is_some(),
@@ -173,6 +184,13 @@ impl PostermanApp {
                         "Environment selected · buffer saved"
                     },
                 );
+            }
+            ToolbarAction::OpenAddSecret => {
+                if let Some(root) = self.workspace.root() {
+                    self.modal = Some(ActiveModal::AuthSecret(Box::new(
+                        AuthSecretModal::new_blank(root),
+                    )));
+                }
             }
             ToolbarAction::RemoveCached(path, id) => {
                 self.workspace.remove_cached_response(&path, &id);
@@ -381,6 +399,34 @@ impl PostermanApp {
                 self.jump_to_script_location(loc);
                 ui.ctx().request_repaint();
             }
+            Some(ResponseAction::SaveTokenToEnvLocal {
+                suggested_var,
+                token,
+            }) => {
+                if let Some(root) = self.workspace.root() {
+                    self.modal = Some(ActiveModal::AuthSecret(Box::new(
+                        AuthSecretModal::for_variable(root, suggested_var, token),
+                    )));
+                }
+            }
+            Some(ResponseAction::CopyTokenRef) => {
+                if let Some(request_id) = self.session.response.cached_as.clone() {
+                    let posix_file = self
+                        .session
+                        .response_identity
+                        .as_ref()
+                        .map(|id| posterman_core::fs_safe::format_posix_path(&id.key.path));
+                    let expr = match posix_file {
+                        Some(path) => {
+                            format!("{{{{{path}#{request_id}.response.body.access_token}}}}")
+                        }
+                        None => format!("{{{{{request_id}.response.body.access_token}}}}"),
+                    };
+                    ui.ctx().copy_text(expr.clone());
+                    self.error = None;
+                    self.status = format!("Copied {expr}");
+                }
+            }
             None => {}
         }
     }
@@ -528,6 +574,31 @@ impl PostermanApp {
                                 if let Some(block) = doc.blocks.get(index) {
                                     let pinned = self.state.toggle(buffer.path(), index, block);
                                     pin_toggled = Some(pinned);
+                                }
+                            }
+                            Some(CardAction::OpenAuthSecret(req)) => {
+                                if let Some(ws_root) = root.as_deref() {
+                                    let http_update =
+                                        req.replace_in_http.map(|(file_path, block_index)| {
+                                            AuthSecretHttpUpdate::ReplaceCardSecret {
+                                                file_path,
+                                                block_index,
+                                                auth_config: req.auth_config.clone(),
+                                                slot: req.slot,
+                                            }
+                                        });
+                                    self.modal = Some(ActiveModal::AuthSecret(Box::new(
+                                        AuthSecretModal::for_variable(
+                                            ws_root,
+                                            req.var_name,
+                                            req.secret_value,
+                                        )
+                                        .with_http_update(
+                                            req.auth_config,
+                                            req.slot,
+                                            http_update,
+                                        ),
+                                    )));
                                 }
                             }
                             None => {}

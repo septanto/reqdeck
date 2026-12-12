@@ -32,7 +32,7 @@ impl ResponseView {
                     self.focus_filter = true;
                 }
             }
-            ResponseTab::Scripts => {}
+            ResponseTab::Token | ResponseTab::Scripts => {}
         }
     }
 
@@ -176,6 +176,26 @@ impl ResponseView {
                 self.state.tab = ResponseTab::Headers;
             }
 
+            if self
+                .state
+                .response
+                .as_ref()
+                .is_some_and(|r| r.oauth2_token.is_some())
+            {
+                let token_resp = theme::labeled_icon_button(
+                    ui,
+                    icons::KEY_ROUND,
+                    "Token",
+                    self.state.tab == ResponseTab::Token,
+                    true,
+                    p,
+                )
+                .on_hover_text("Inspect OAuth2 / JWT token claims and expiry");
+                if token_resp.clicked() {
+                    self.state.tab = ResponseTab::Token;
+                }
+            }
+
             if let Some(report) = &self.state.script_report {
                 let has_failures = report.has_failures();
                 let passed = report.passed_count();
@@ -227,6 +247,7 @@ impl ResponseView {
                 let copy_tip = match self.state.tab {
                     ResponseTab::Body => "Copy response body",
                     ResponseTab::Headers => "Copy response headers",
+                    ResponseTab::Token => "Copy decoded JWT claims JSON",
                     ResponseTab::Scripts => "Copy script report",
                 };
                 if copy_icon_button(
