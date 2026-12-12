@@ -227,6 +227,7 @@ mod tests {
             json_tree: None,
             format: posterman_core::response_format::ResponseFormat::Plain,
             prepared: None,
+            oauth2_token: None,
         }));
         state
     }

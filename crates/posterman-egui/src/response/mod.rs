@@ -577,7 +577,7 @@ impl ResponseView {
             {
                 Some(toolbar::FilterTarget::Headers)
             }
-            ResponseTab::Headers | ResponseTab::Scripts => None,
+            ResponseTab::Headers | ResponseTab::Token | ResponseTab::Scripts => None,
         };
         let can_filter = filter_target.is_some();
 
@@ -590,7 +590,7 @@ impl ResponseView {
         let active_filter_open = match self.state.tab {
             ResponseTab::Body => self.body_filter_open,
             ResponseTab::Headers => self.headers_filter_open,
-            ResponseTab::Scripts => false,
+            ResponseTab::Token | ResponseTab::Scripts => false,
         };
         if active_filter_open && let Some(target) = filter_target {
             ui.add_space(4.0);
@@ -628,6 +628,7 @@ impl ResponseView {
                 }
                 None
             }
+            ResponseTab::Token => None,
             ResponseTab::Scripts => self
                 .show_scripts_card(ui, &p)
                 .map(ResponseAction::JumpToScript),
@@ -849,6 +850,7 @@ mod tests {
             json_tree,
             format,
             prepared,
+            oauth2_token: None,
         }));
         let mut view = ResponseView::default();
         view.load_state(state);

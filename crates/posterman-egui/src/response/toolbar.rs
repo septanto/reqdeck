@@ -32,7 +32,7 @@ impl ResponseView {
                     self.focus_filter = true;
                 }
             }
-            ResponseTab::Scripts => {}
+            ResponseTab::Token | ResponseTab::Scripts => {}
         }
     }
 
@@ -227,6 +227,7 @@ impl ResponseView {
                 let copy_tip = match self.state.tab {
                     ResponseTab::Body => "Copy response body",
                     ResponseTab::Headers => "Copy response headers",
+                    ResponseTab::Token => "Copy decoded JWT claims JSON",
                     ResponseTab::Scripts => "Copy script report",
                 };
                 if copy_icon_button(

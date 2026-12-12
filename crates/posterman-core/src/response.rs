@@ -15,6 +15,7 @@ pub enum ResponseTab {
     #[default]
     Body,
     Headers,
+    Token,
     Scripts,
 }
 
@@ -231,7 +232,13 @@ impl ResponseState {
                 // After-hook errors and failed tests stay in `script_report` without hiding the response.
                 self.error = None;
                 self.script_report = report;
-                if self.tab == ResponseTab::Scripts && self.script_report.is_none() {
+                if (self.tab == ResponseTab::Scripts && self.script_report.is_none())
+                    || (self.tab == ResponseTab::Token
+                        && self
+                            .response
+                            .as_ref()
+                            .is_none_or(|resp| resp.oauth2_token.is_none()))
+                {
                     self.tab = ResponseTab::Body;
                 }
             }
@@ -248,7 +255,9 @@ impl ResponseState {
                 self.script_report = report;
                 if auto_scripts_tab {
                     self.tab = ResponseTab::Scripts;
-                } else if self.tab == ResponseTab::Scripts && self.script_report.is_none() {
+                } else if (self.tab == ResponseTab::Scripts && self.script_report.is_none())
+                    || self.tab == ResponseTab::Token
+                {
                     self.tab = ResponseTab::Body;
                 }
             }
@@ -259,6 +268,11 @@ impl ResponseState {
     pub fn can_copy(&self) -> bool {
         match self.tab {
             ResponseTab::Scripts => self.script_report.is_some(),
+            ResponseTab::Token => self.response.as_ref().is_some_and(|r| {
+                r.oauth2_token
+                    .as_ref()
+                    .is_some_and(|t| t.access_token_jwt.is_some())
+            }),
             ResponseTab::Body | ResponseTab::Headers => self.response.is_some(),
         }
     }
@@ -268,31 +282,36 @@ impl ResponseState {
             return self.script_report.as_ref().map(HookReport::format_text);
         }
         let response = self.response.as_ref()?;
-        Some(match self.tab {
-            ResponseTab::Body => {
-                if self.raw {
-                    self.body_text.clone()
-                } else {
-                    response
-                        .pretty_json
-                        .as_deref()
-                        .or_else(|| {
-                            response
-                                .prepared
-                                .as_ref()
-                                .and_then(PreparedBody::formatted_text)
-                        })
-                        .unwrap_or(&self.body_text)
-                        .to_owned()
-                }
-            }
-            ResponseTab::Headers => response
-                .headers
-                .iter()
-                .map(|(name, value)| format!("{name}: {value}\n"))
-                .collect(),
+        match self.tab {
+            ResponseTab::Body => Some(if self.raw {
+                self.body_text.clone()
+            } else {
+                response
+                    .pretty_json
+                    .as_deref()
+                    .or_else(|| {
+                        response
+                            .prepared
+                            .as_ref()
+                            .and_then(PreparedBody::formatted_text)
+                    })
+                    .unwrap_or(&self.body_text)
+                    .to_owned()
+            }),
+            ResponseTab::Headers => Some(
+                response
+                    .headers
+                    .iter()
+                    .map(|(name, value)| format!("{name}: {value}\n"))
+                    .collect(),
+            ),
+            ResponseTab::Token => response
+                .oauth2_token
+                .as_ref()
+                .and_then(|t| t.access_token_jwt.as_ref())
+                .map(|jwt| jwt.claims_json.clone()),
             ResponseTab::Scripts => unreachable!(),
-        })
+        }
     }
 }
 
@@ -372,6 +391,7 @@ mod tests {
             json_tree: None,
             format,
             prepared: prepare_body(format, body, None),
+            oauth2_token: None,
         }
     }
 
@@ -505,6 +525,7 @@ mod tests {
                 json_tree: None,
                 format: crate::response_format::ResponseFormat::Plain,
                 prepared: None,
+                oauth2_token: None,
             }));
             assert!(!state.pending);
             assert_eq!(state.response.as_ref().unwrap().body, body);
@@ -566,6 +587,7 @@ mod tests {
             json_tree: None,
             format: crate::response_format::ResponseFormat::Plain,
             prepared: None,
+            oauth2_token: None,
             body: body.clone(),
         }));
         assert_eq!(state.body_text.as_bytes(), body);
@@ -605,6 +627,7 @@ mod tests {
             json_tree: None,
             format: crate::response_format::ResponseFormat::Plain,
             prepared: None,
+            oauth2_token: None,
         }));
         state.tab = ResponseTab::Headers;
         state.raw = true;

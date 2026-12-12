@@ -1,4 +1,5 @@
 use crate::{
+    auth::{self, OAuth2TokenResponse},
     json_tree::JsonTree,
     parser::Request,
     response::PreparedBody,
@@ -54,6 +55,8 @@ pub struct HttpResponse {
     pub format: ResponseFormat,
     /// Prepared inspection artifacts for non-JSON formats (markup, YAML, CSV, SSE).
     pub prepared: Option<PreparedBody>,
+    /// In-memory OAuth2/JWT token inspection metadata when the JSON response includes `access_token`.
+    pub oauth2_token: Option<Arc<OAuth2TokenResponse>>,
 }
 
 /// Execute an already-resolved HTTP request synchronously on the calling worker thread,
@@ -103,9 +106,15 @@ fn execute_inner(
     }
     let mut headers = HeaderMap::new();
     for (name, value) in &request.headers {
+        let encoded_basic = if name.eq_ignore_ascii_case("authorization") {
+            auth::encode_basic_authorization_header(value)
+        } else {
+            None
+        };
+        let wire_value = encoded_basic.as_deref().unwrap_or(value.as_str());
         headers.append(
             HeaderName::from_bytes(name.as_bytes()).context("Invalid header name")?,
-            HeaderValue::from_str(value).context("Invalid header value")?,
+            HeaderValue::from_str(wire_value).context("Invalid header value")?,
         );
     }
     let client = shared_client()?;
@@ -165,6 +174,11 @@ fn execute_inner(
     };
     let format = crate::response::resolve_format(&headers, &body, json_tree.is_some());
     let prepared = crate::response::prepare_body(format, &body, header_content_type(&headers));
+    let oauth2_token = if format == ResponseFormat::Json && json_tree.is_some() {
+        auth::detect_oauth2_response(&body).map(Arc::new)
+    } else {
+        None
+    };
     Ok(HttpResponse {
         status: status.as_u16(),
         reason: status.canonical_reason().unwrap_or("").into(),
@@ -176,6 +190,7 @@ fn execute_inner(
         json_tree,
         format,
         prepared,
+        oauth2_token,
     })
 }
 
@@ -498,5 +513,37 @@ mod tests {
             started.elapsed()
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn encodes_basic_authorization_on_send_and_inspects_oauth2_json() {
+        let reply_body = br#"{"access_token":"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c3JfMSJ9.sig","token_type":"Bearer","expires_in":3600,"scope":"read:all"}"#;
+        let mut reply = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            reply_body.len()
+        )
+        .into_bytes();
+        reply.extend_from_slice(reply_body);
+        let (url, server) = serve(reply, Duration::ZERO);
+        let mut req = request(url);
+        req.headers
+            .push(("Authorization".into(), "Basic alice secret".into()));
+        let cancel = AtomicBool::new(false);
+        let response = execute_resolved(&req, Duration::from_secs(5), &cancel).unwrap();
+        let captured = server.join().unwrap();
+        assert!(
+            captured.contains("authorization: Basic YWxpY2U6c2VjcmV0\r\n"),
+            "captured={captured}"
+        );
+        let token = response.oauth2_token.as_ref().expect("oauth2 token");
+        assert_eq!(token.token_type.as_deref(), Some("Bearer"));
+        assert_eq!(token.scopes, vec!["read:all"]);
+        assert_eq!(
+            token
+                .access_token_jwt
+                .as_ref()
+                .and_then(|jwt| jwt.claim("sub")),
+            Some("usr_1")
+        );
     }
 }

@@ -612,6 +612,7 @@ request("typo_name", {
                 json_tree: None,
                 format: crate::response_format::ResponseFormat::Plain,
                 prepared: None,
+                oauth2_token: None,
             },
         );
         ws.select(Path::new("flow.http")).unwrap();

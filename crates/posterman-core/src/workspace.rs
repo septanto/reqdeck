@@ -1494,6 +1494,7 @@ paths:
             json_tree: None,
             format: crate::response_format::ResponseFormat::Plain,
             prepared: None,
+            oauth2_token: None,
         };
         assert!(workspace.record_named_response(
             &login.workspace_root,
@@ -1823,6 +1824,7 @@ paths:
             json_tree: None,
             format: crate::response_format::ResponseFormat::Json,
             prepared: None,
+            oauth2_token: None,
         };
         assert!(!ws.record_named_response_in_session(
             gen_a,
