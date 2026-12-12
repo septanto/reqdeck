@@ -22,6 +22,7 @@ pub fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(UTF8_BOM_BYTES).unwrap_or(bytes)
 }
 
+pub mod auth;
 pub mod csv_table;
 pub mod editor;
 pub mod env;

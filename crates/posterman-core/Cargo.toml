@@ -11,14 +11,13 @@ scripting = [
     "dep:rquickjs",
     "dep:sha2",
     "dep:hmac",
-    "dep:base64",
     "dep:uuid",
 ]
 test-support = []
 
 [dependencies]
 anyhow = "1"
-base64 = { version = "0.23", optional = true }
+base64 = "0.23"
 fuzzy-matcher = "0.3"
 hmac = { version = "0.12", optional = true }
 ignore = "0.4"
