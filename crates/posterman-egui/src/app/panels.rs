@@ -399,6 +399,34 @@ impl PostermanApp {
                 self.jump_to_script_location(loc);
                 ui.ctx().request_repaint();
             }
+            Some(ResponseAction::SaveTokenToEnvLocal {
+                suggested_var,
+                token,
+            }) => {
+                if let Some(root) = self.workspace.root() {
+                    self.modal = Some(ActiveModal::AuthSecret(Box::new(
+                        AuthSecretModal::for_variable(root, suggested_var, token),
+                    )));
+                }
+            }
+            Some(ResponseAction::CopyTokenRef) => {
+                if let Some(request_id) = self.session.response.cached_as.clone() {
+                    let posix_file = self
+                        .session
+                        .response_identity
+                        .as_ref()
+                        .map(|id| posterman_core::fs_safe::format_posix_path(&id.key.path));
+                    let expr = match posix_file {
+                        Some(path) => {
+                            format!("{{{{{path}#{request_id}.response.body.access_token}}}}")
+                        }
+                        None => format!("{{{{{request_id}.response.body.access_token}}}}"),
+                    };
+                    ui.ctx().copy_text(expr.clone());
+                    self.error = None;
+                    self.status = format!("Copied {expr}");
+                }
+            }
             None => {}
         }
     }

@@ -161,3 +161,66 @@ fn bearer_jwt_in_env_local_shows_expiry_badge_and_inspect_popover_without_leakin
     // Raw JWT secret from .env.local must never be rendered in the card preview
     assert!(h.query_by_label(&jwt).is_none());
 }
+
+#[test]
+fn oauth2_token_response_shows_token_tab_claims_and_saves_to_env_local() {
+    let future_exp = posterman_core::auth::current_epoch_secs() + 1800;
+    let header_b64 = b64url(br#"{"alg":"RS256","typ":"JWT","kid":"key-1"}"#);
+    let payload_json = format!(
+        r#"{{"sub":"usr_849","iss":"https://auth.example.test","scope":"read:users write:quotes","exp":{future_exp}}}"#
+    );
+    let payload_b64 = b64url(payload_json.as_bytes());
+    let jwt = format!("{header_b64}.{payload_b64}.sig_value");
+    let body = format!(
+        r#"{{"access_token":"{jwt}","token_type":"Bearer","expires_in":1800,"refresh_token":"rt_hidden_secret"}}"#
+    );
+
+    let server = TestServer::start(200, "application/json", body).unwrap();
+    let dir = workspace(&[
+        (".gitignore", ".env.local\n"),
+        (
+            "auth/login.http",
+            &format!(
+                "### Login\n# @name login\nPOST {}/oauth/token\nContent-Type: application/json\n\n{{}}\n",
+                server.url
+            ),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "login.http");
+    click(&mut h, "Send");
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    // Token tab appears automatically when response contains `access_token`.
+    assert!(h.query_by_label("Token").is_some());
+    click(&mut h, "Token");
+
+    assert!(h.query_by_label("DECODED JWT CLAIMS").is_some());
+    assert!(h.query_by_label("usr_849").is_some());
+    assert!(h.query_by_label("read:users").is_some());
+    assert!(h.query_by_label("write:quotes").is_some());
+    assert!(h.query_by_label("Unverified locally · RS256").is_some());
+    // Raw token stays masked by default
+    assert!(h.query_by_label(&jwt).is_none());
+    assert!(h.query_by_label("rt_hidden_secret").is_none());
+
+    // Copy # @name ref copies cross-file reference
+    click(&mut h, "Copy # @name ref");
+    assert!(
+        h.state()
+            .status
+            .contains("{{auth/login.http#login.response.body.access_token}}"),
+        "status={}",
+        h.state().status
+    );
+
+    // Save to .env.local… stores the access_token without touching .http
+    click(&mut h, "Save to .env.local…");
+    assert!(h.state().auth_secret_modal().is_some());
+    click(&mut h, "Save to .env.local");
+    assert!(h.state().auth_secret_modal().is_none());
+
+    let saved = fs::read_to_string(dir.path().join(".env.local")).unwrap();
+    assert_eq!(saved, format!("accessToken={jwt}\n"));
+}

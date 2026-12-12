@@ -31,7 +31,8 @@ All work preserves Posterman's core guarantees:
 - [x] **JavaScript scripting (pre-request & post-response hooks)**: sandboxed QuickJS-NG (`rquickjs`) `<file>.http.js` sidecars with top-level `beforeEach`/`afterEach`/`onError`/`request` hooks, `test()`/`expect()` assertions, literal session variable overlay (`vars`), `Session (N)` popover, workspace trust + revocation in user-local `state.json`, immediate **Cancel**, and in-place re-run from `.http.js`.
 - [ ] **Scripting V2 (deferred)**: `req.mock`, `# @script` path overrides, workspace-level shared hooks/helper includes, opt-in `vars.persist`, and killable child-process isolation.
 - [ ] **cURL import & export**: paste a `curl` command to append a formatted `.http` request block, and copy any request (with or without resolved variables) as a `curl` command.
-- [ ] **Authentication helpers**: first-class ergonomic workflows for Bearer tokens, Basic auth, API keys, and OAuth2 token inspection while keeping credentials strictly in `.env.local` or process env.
+- [x] **Authentication helpers**: first-class ergonomic workflows for Bearer tokens, Basic auth, API keys, and OAuth2 token inspection while keeping credentials strictly in `.env.local` or process env.
+- [ ] **OAuth2 interactive grant flows (V2)**: ergonomic Client Credentials and Authorization Code (+ PKCE) token acquisition flows with in-memory session caching and optional `.env.local` storage.
 - [ ] **Multipart & binary request bodies**: support `multipart/form-data` file uploads (`< ./file.bin`) and binary payload references with workspace-containment safety checks.
 - [ ] **Configurable HTTP options**: per-request or session toggles for following redirects, custom timeouts, proxy support, and TLS certificate options.
 
