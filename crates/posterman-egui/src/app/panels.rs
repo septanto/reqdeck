@@ -1,5 +1,6 @@
 use super::{PostermanApp, modals::ActiveModal};
 use crate::{
+    auth_modal::AuthSecretModal,
     cards::{CardAction, CardShowContext, CardViewState, EditorViewMode},
     editor,
     explorer::{ExplorerContext, ExplorerUiAction},
@@ -12,6 +13,7 @@ use crate::{
 };
 use eframe::egui;
 use posterman_core::{
+    auth,
     editor::{EditorBuffer, SyntaxKind},
     env, parser,
     script::discover,
@@ -66,6 +68,14 @@ impl PostermanApp {
                 Vec::new()
             };
         let env_label = self.workspace.environment_label();
+        let env_open = egui::Popup::is_id_open(ctx, toolbar::env_popup_id(self.workspace.root()));
+        let env_local_summary = if env_open {
+            self.workspace
+                .root()
+                .and_then(|root| auth::summarize_env_local(root).ok())
+        } else {
+            None
+        };
         let mut toolbar_action = None;
         egui::Panel::top("toolbar")
             .frame(theme::toolbar_frame(p))
@@ -78,6 +88,7 @@ impl PostermanApp {
                     environments: self.workspace.environments(),
                     selected_environment: self.workspace.selected_environment(),
                     environment_label: &env_label,
+                    env_local_summary,
                     has_buffer: self.workspace.buffer().is_some(),
                     buffer_dirty,
                     folder_picker_busy: self.folder_picker.is_some(),
@@ -173,6 +184,13 @@ impl PostermanApp {
                         "Environment selected · buffer saved"
                     },
                 );
+            }
+            ToolbarAction::OpenAddSecret => {
+                if let Some(root) = self.workspace.root() {
+                    self.modal = Some(ActiveModal::AuthSecret(Box::new(
+                        AuthSecretModal::new_blank(root),
+                    )));
+                }
             }
             ToolbarAction::RemoveCached(path, id) => {
                 self.workspace.remove_cached_response(&path, &id);

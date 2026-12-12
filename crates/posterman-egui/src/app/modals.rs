@@ -1,5 +1,6 @@
 use super::{PostermanApp, response_cache::RequestIdentity};
 use crate::{
+    auth_modal::{AuthSecretAction, AuthSecretModal},
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FileFinder, FinderAction},
     fonts,
@@ -25,6 +26,7 @@ pub(super) enum ActiveModal {
     FileDialog(FileDialog),
     Import(Box<ImportDialog>),
     Fonts(Box<FontsDialog>),
+    AuthSecret(Box<AuthSecretModal>),
     TrustScripts(Box<PendingTrustRequest>),
     OpenPath {
         path: String,
@@ -265,6 +267,32 @@ impl PostermanApp {
                     self.modal = Some(ActiveModal::Fonts(dialog));
                 }
             }
+            ActiveModal::AuthSecret(mut dialog) => match dialog.show(ctx) {
+                Some(AuthSecretAction::Save {
+                    var_name,
+                    secret_value,
+                }) => match self
+                    .workspace
+                    .save_env_local_secret(&var_name, &secret_value)
+                {
+                    Ok(created) => {
+                        self.caches.clear();
+                        self.error = None;
+                        self.status = if created {
+                            format!("Created .env.local and saved {var_name}")
+                        } else {
+                            format!("Saved {var_name} to .env.local")
+                        };
+                        ctx.request_repaint();
+                    }
+                    Err(error) => {
+                        dialog.error = Some(format!("{error:#}"));
+                        self.modal = Some(ActiveModal::AuthSecret(dialog));
+                    }
+                },
+                Some(AuthSecretAction::Cancel) => {}
+                None => self.modal = Some(ActiveModal::AuthSecret(dialog)),
+            },
             ActiveModal::TrustScripts(mut pending) => {
                 enum TrustChoice {
                     Trust,

@@ -463,6 +463,26 @@ impl Workspace {
         Ok(saved)
     }
 
+    /// Refresh known variable names after editing `.env.local` or session state.
+    pub fn save_env_local_secret(&mut self, name: &str, value: &str) -> Result<bool> {
+        let root = self.root.clone().context("Open a workspace first")?;
+        let editing_env_local = self
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.path().as_os_str().eq_ignore_ascii_case(".env.local"));
+        if editing_env_local {
+            self.save()?;
+        }
+        let created = crate::auth::upsert_env_local_secret(&root, name, value)?;
+        if editing_env_local
+            && let Some(path) = self.buffer.as_ref().map(|b| b.path().to_path_buf())
+        {
+            self.buffer = Some(EditorBuffer::load(&root, &path)?);
+        }
+        self.refresh()?;
+        Ok(created)
+    }
+
     pub fn refresh(&mut self) -> Result<()> {
         if let Some(root) = &self.root {
             let tree = explorer::scan(root)?;

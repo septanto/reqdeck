@@ -17,6 +17,6 @@ pub use jwt::{
 };
 pub use model::{
     ApiKeyConfig, ApiKeyLocation, AuthConfig, AuthScheme, BasicCredentials, DetectedAuth,
-    HardcodedSecret, extract_placeholder_names, has_hardcoded_secret_literal,
+    HardcodedSecret, SecretSlot, extract_placeholder_names, has_hardcoded_secret_literal,
     suggest_secret_var_name,
 };

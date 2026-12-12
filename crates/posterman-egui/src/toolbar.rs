@@ -4,6 +4,7 @@ use crate::{
     theme::{self, Palette},
 };
 use eframe::egui;
+use posterman_core::auth::{EnvLocalSummary, GitignoreStatus};
 use std::path::{Path, PathBuf};
 
 pub struct ScriptVarRow {
@@ -17,11 +18,16 @@ pub fn session_popup_id() -> egui::Id {
     egui::Id::unique("toolbar_session_menu")
 }
 
+pub fn env_popup_id(workspace_root: Option<&Path>) -> egui::Id {
+    egui::Id::unique(("toolbar_env_menu", workspace_root))
+}
+
 pub struct ToolbarContext<'a> {
     pub workspace_root: Option<&'a Path>,
     pub environments: &'a [PathBuf],
     pub selected_environment: Option<&'a Path>,
     pub environment_label: &'a str,
+    pub env_local_summary: Option<EnvLocalSummary>,
     pub has_buffer: bool,
     pub buffer_dirty: bool,
     pub folder_picker_busy: bool,
@@ -47,6 +53,7 @@ pub enum ToolbarAction {
     RevokeScriptTrust,
     SetSplit(SplitDirection),
     SelectEnvironment(Option<PathBuf>),
+    OpenAddSecret,
     RemoveCached(PathBuf, String),
     RemoveScriptVar(String),
     ClearAllSession,
@@ -381,7 +388,7 @@ fn show_env_popover(
     p: &Palette,
     action: &mut Option<ToolbarAction>,
 ) {
-    let env_popup_id = ui.make_persistent_id(("toolbar_env_menu", ctx.workspace_root));
+    let env_popup_id = env_popup_id(ctx.workspace_root);
     let env_open = egui::Popup::is_id_open(ui.ctx(), env_popup_id);
     let env_btn = theme::toolbar_env_button(
         ui,
@@ -398,7 +405,7 @@ fn show_env_popover(
         .id(env_popup_id)
         .align(egui::RectAlign::BOTTOM_START)
         .gap(6.0)
-        .width(216.0)
+        .width(236.0)
         .frame(theme::dropdown_frame(p))
         .show(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
@@ -451,6 +458,53 @@ fn show_env_popover(
                                 .color(p.weak),
                         );
                     });
+            }
+
+            if ctx.workspace_root.is_some() {
+                theme::dropdown_divider(ui, p);
+                theme::dropdown_section(ui, "Local secrets", p);
+                if let Some(summary) = ctx.env_local_summary {
+                    let count_text = if !summary.exists {
+                        ".env.local · not created".to_owned()
+                    } else if summary.key_count == 1 {
+                        ".env.local · 1 key".to_owned()
+                    } else {
+                        format!(".env.local · {} keys", summary.key_count)
+                    };
+                    let (git_text, git_color) = match summary.gitignore {
+                        GitignoreStatus::Ignored => ("ignored", p.success),
+                        GitignoreStatus::NotIgnored => ("not ignored", p.warning),
+                        GitignoreStatus::NoGitignore => ("no .gitignore", p.warning),
+                    };
+                    egui::Frame::new()
+                        .inner_margin(egui::Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(count_text).small().color(p.weak));
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        theme::pill(ui, git_text, git_color, p.pill_bg(git_color));
+                                    },
+                                );
+                            });
+                        });
+                }
+                if theme::dropdown_item(
+                    ui,
+                    icons::KEY_ROUND,
+                    "Add secret to .env.local…",
+                    None,
+                    true,
+                    Some(p.accent),
+                    p,
+                )
+                .on_hover_text("Store a credential safely in workspace .env.local")
+                .clicked()
+                {
+                    *action = Some(ToolbarAction::OpenAddSecret);
+                    ui.close();
+                }
             }
         });
 }

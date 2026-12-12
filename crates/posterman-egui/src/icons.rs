@@ -19,6 +19,8 @@ pub const CHEVRONS_UP_DOWN: &str = "\u{e211}";
 pub const CODE: &str = "\u{e093}";
 pub const COPY: &str = "\u{e09e}";
 pub const DATABASE: &str = "\u{e0ad}";
+pub const EYE: &str = "\u{e0ba}";
+pub const EYE_OFF: &str = "\u{e0bb}";
 pub const FILE: &str = "\u{e0c0}";
 pub const FILE_BRACES: &str = "\u{e36b}";
 pub const FILE_KEY: &str = "\u{e31d}";
@@ -30,6 +32,7 @@ pub const FOLDER_OPEN: &str = "\u{e247}";
 pub const FOLDER_PLUS: &str = "\u{e0d9}";
 pub const GLOBE: &str = "\u{e0e8}";
 pub const IMPORT: &str = "\u{e22f}";
+pub const KEY_ROUND: &str = "\u{e4a3}";
 pub const LAYOUT_LIST: &str = "\u{e1d9}";
 pub const LIST: &str = "\u{e106}";
 pub const MENU: &str = "\u{e115}";
@@ -45,6 +48,7 @@ pub const SAVE: &str = "\u{e14d}";
 pub const SEARCH: &str = "\u{e151}";
 pub const SEND: &str = "\u{e152}";
 pub const SHIELD_ALERT: &str = "\u{e1fe}";
+pub const SHIELD_CHECK: &str = "\u{e1ff}";
 pub const SUN: &str = "\u{e178}";
 pub const TEXT_WRAP: &str = "\u{e248}";
 pub const TYPE: &str = "\u{e198}";
@@ -116,6 +120,8 @@ mod tests {
                 CODE,
                 COPY,
                 DATABASE,
+                EYE,
+                EYE_OFF,
                 FILE,
                 FILE_BRACES,
                 FILE_KEY,
@@ -127,6 +133,7 @@ mod tests {
                 FOLDER_PLUS,
                 GLOBE,
                 IMPORT,
+                KEY_ROUND,
                 LAYOUT_LIST,
                 LIST,
                 MENU,
@@ -142,6 +149,7 @@ mod tests {
                 SEARCH,
                 SEND,
                 SHIELD_ALERT,
+                SHIELD_CHECK,
                 SUN,
                 TEXT_WRAP,
                 TYPE,
