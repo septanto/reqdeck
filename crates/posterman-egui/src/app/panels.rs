@@ -1,6 +1,6 @@
 use super::{PostermanApp, modals::ActiveModal};
 use crate::{
-    auth_modal::AuthSecretModal,
+    auth_modal::{AuthSecretHttpUpdate, AuthSecretModal},
     cards::{CardAction, CardShowContext, CardViewState, EditorViewMode},
     editor,
     explorer::{ExplorerContext, ExplorerUiAction},
@@ -546,6 +546,31 @@ impl PostermanApp {
                                 if let Some(block) = doc.blocks.get(index) {
                                     let pinned = self.state.toggle(buffer.path(), index, block);
                                     pin_toggled = Some(pinned);
+                                }
+                            }
+                            Some(CardAction::OpenAuthSecret(req)) => {
+                                if let Some(ws_root) = root.as_deref() {
+                                    let http_update =
+                                        req.replace_in_http.map(|(file_path, block_index)| {
+                                            AuthSecretHttpUpdate::ReplaceCardSecret {
+                                                file_path,
+                                                block_index,
+                                                auth_config: req.auth_config.clone(),
+                                                slot: req.slot,
+                                            }
+                                        });
+                                    self.modal = Some(ActiveModal::AuthSecret(Box::new(
+                                        AuthSecretModal::for_variable(
+                                            ws_root,
+                                            req.var_name,
+                                            req.secret_value,
+                                        )
+                                        .with_http_update(
+                                            req.auth_config,
+                                            req.slot,
+                                            http_update,
+                                        ),
+                                    )));
                                 }
                             }
                             None => {}

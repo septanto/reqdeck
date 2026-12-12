@@ -1,3 +1,4 @@
+mod auth;
 mod edits;
 mod header;
 mod headers_table;
@@ -5,6 +6,7 @@ mod preamble;
 mod state;
 mod structured;
 
+pub use auth::AuthModalRequest;
 use edits::{PendingEdit, apply_pending_edits};
 pub use state::{BlockId, EditorViewMode, FileCardState};
 
@@ -58,6 +60,7 @@ pub struct CardViewState {
 pub enum CardAction {
     Send(usize),
     TogglePin(usize),
+    OpenAuthSecret(AuthModalRequest),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -247,6 +250,19 @@ impl CardViewState {
         self.per_file
             .get(path)
             .is_some_and(|state| state.raw_fallback)
+    }
+
+    pub fn update_explicit_api_key(
+        &mut self,
+        path: &Path,
+        block_index: usize,
+        cfg: posterman_core::auth::ApiKeyConfig,
+    ) {
+        if let Some(state) = self.per_file.get_mut(path)
+            && let Some(block_id) = state.block_id(block_index)
+        {
+            state.explicit_api_keys.insert(block_id, cfg);
+        }
     }
 
     pub fn exit_raw_fallback(&mut self, path: &Path) {
@@ -458,6 +474,7 @@ impl CardViewState {
         }
 
         let mut pending_edits: Vec<PendingEdit> = Vec::new();
+        let mut pending_auth_modal: Option<AuthModalRequest> = None;
         let mut action: Option<CardAction> = None;
         let mut start_rename: Option<(usize, BlockId)> = None;
         let mut commit_rename = false;
@@ -663,6 +680,7 @@ impl CardViewState {
                                             buffer_path: buffer.path(),
                                             buffer_rev,
                                             source: buffer.text(),
+                                            block_index: index,
                                             block_id,
                                             block,
                                             is_active,
@@ -678,6 +696,7 @@ impl CardViewState {
                                             pending_focus_block,
                                             focus_editor,
                                             pending_edits: &mut pending_edits,
+                                            pending_auth_modal: &mut pending_auth_modal,
                                         };
                                         match &block.request {
                                             Ok(req) => structured::show_structured_card_body(
@@ -788,6 +807,12 @@ impl CardViewState {
         }
 
         file_state.last_cards_rev = Some(buffer.revision());
+
+        if action.is_none()
+            && let Some(req) = pending_auth_modal
+        {
+            action = Some(CardAction::OpenAuthSecret(req));
+        }
 
         CardShowOutput {
             action,

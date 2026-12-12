@@ -1,4 +1,5 @@
 use super::structured::BlockEditDraft;
+use posterman_core::auth::ApiKeyConfig;
 use std::{
     collections::{BTreeSet, HashMap},
     sync::atomic::{AtomicU64, Ordering},
@@ -34,6 +35,9 @@ pub struct FileCardState {
     /// newly opened empty/preamble-only file so typing `### Name` never loses focus.
     pub raw_fallback: bool,
     pub(super) drafts: HashMap<BlockId, BlockEditDraft>,
+    /// Explicit API Key configurations per card block (API Key scheme is explicit-only and
+    /// not inferred heuristically from arbitrary headers or query parameters).
+    pub(super) explicit_api_keys: HashMap<BlockId, ApiKeyConfig>,
     /// Last `EditorBuffer::revision()` observed/produced by Cards view; if the buffer revision
     /// changes externally (e.g. Raw mode edit or reload), stale `drafts` are cleared.
     pub(super) last_cards_rev: Option<u64>,
@@ -75,6 +79,7 @@ impl FileCardState {
         self.expanded_blocks.remove(&id);
         self.body_shown_blocks.remove(&id);
         self.drafts.remove(&id);
+        self.explicit_api_keys.remove(&id);
         self.card_heights.remove(&id);
         self.expanded_card_heights.remove(&id);
         if self.active_block == Some(id) {

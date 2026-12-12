@@ -1,6 +1,7 @@
 //! Full-UI click-through tests over a headless eframe harness. Loopback servers
 //! only; folder flows use the same context menus as a mouse user.
 
+mod auth;
 mod cards;
 mod explorer;
 mod modals;

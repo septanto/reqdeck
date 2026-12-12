@@ -7,7 +7,18 @@ use posterman_core::{
     auth::{AuthConfig, GitignoreStatus, SecretSlot, env_local_gitignore_status},
     env,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug)]
+pub enum AuthSecretHttpUpdate {
+    /// Replace `slot` on `block_index` in `file_path` with `{{var_name}}`.
+    ReplaceCardSecret {
+        file_path: PathBuf,
+        block_index: usize,
+        auth_config: AuthConfig,
+        slot: SecretSlot,
+    },
+}
 
 pub struct AuthSecretModal {
     pub var_name: String,
@@ -15,6 +26,7 @@ pub struct AuthSecretModal {
     pub reveal_value: bool,
     pub gitignore: GitignoreStatus,
     pub preview_auth: Option<(AuthConfig, SecretSlot)>,
+    pub http_update: Option<AuthSecretHttpUpdate>,
     pub error: Option<String>,
     focus_target: FocusTarget,
 }
@@ -30,6 +42,7 @@ pub enum AuthSecretAction {
     Save {
         var_name: String,
         secret_value: String,
+        http_update: Option<AuthSecretHttpUpdate>,
     },
     Cancel,
 }
@@ -42,9 +55,45 @@ impl AuthSecretModal {
             reveal_value: false,
             gitignore: env_local_gitignore_status(root),
             preview_auth: None,
+            http_update: None,
             error: None,
             focus_target: FocusTarget::VarName,
         }
+    }
+
+    pub fn for_variable(
+        root: &Path,
+        var_name: impl Into<String>,
+        secret_value: impl Into<String>,
+    ) -> Self {
+        let var_name = var_name.into();
+        let secret_value = secret_value.into();
+        let focus_target = if var_name.trim().is_empty() {
+            FocusTarget::VarName
+        } else {
+            FocusTarget::SecretValue
+        };
+        Self {
+            var_name,
+            secret_value,
+            reveal_value: false,
+            gitignore: env_local_gitignore_status(root),
+            preview_auth: None,
+            http_update: None,
+            error: None,
+            focus_target,
+        }
+    }
+
+    pub fn with_http_update(
+        mut self,
+        auth_config: AuthConfig,
+        slot: SecretSlot,
+        http_update: Option<AuthSecretHttpUpdate>,
+    ) -> Self {
+        self.preview_auth = Some((auth_config, slot));
+        self.http_update = http_update;
+        self
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<AuthSecretAction> {
@@ -290,6 +339,7 @@ impl AuthSecretModal {
                 return Some(AuthSecretAction::Save {
                     var_name: final_name,
                     secret_value: self.secret_value.clone(),
+                    http_update: self.http_update.clone(),
                 });
             }
         }

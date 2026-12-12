@@ -10,6 +10,7 @@ use crate::{
 };
 use eframe::egui;
 use posterman_core::{
+    auth::{AuthConfig, AuthScheme},
     highlight::{ResponseHighlightContext, TokenKind},
     parser::Request,
 };
@@ -23,6 +24,8 @@ pub(super) fn show_headers_table(
     p: &Palette,
     ctx: &mut CardBodyCtx<'_>,
     req: &Request,
+    managed_auth_header: Option<usize>,
+    show_add_auth: bool,
 ) {
     let CardBodyCtx {
         root,
@@ -75,6 +78,7 @@ pub(super) fn show_headers_table(
             ui.label(egui::RichText::new("None").small().color(p.weak));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
             if theme::ghost_action_button(ui, icons::PLUS, "Header", "+ Header", p)
                 .on_hover_text("Add an HTTP request header")
                 .clicked()
@@ -86,6 +90,19 @@ pub(super) fn show_headers_table(
                     draft.pending_header = Some((String::new(), String::new()));
                 }
                 draft.focus_pending_header = true;
+            }
+            if show_add_auth
+                && theme::ghost_action_button(ui, icons::KEY_ROUND, "Auth", "+ Auth", p)
+                    .on_hover_text("Configure Bearer, Basic, or API Key authentication")
+                    .clicked()
+            {
+                file_state.set_active_id(Some(block_id));
+                *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
+                pending_edits.push(PendingEdit::ApplyAuth {
+                    block_id,
+                    previous: None,
+                    next: Some(AuthConfig::default_for(AuthScheme::Bearer)),
+                });
             }
         });
     });
@@ -168,6 +185,7 @@ pub(super) fn show_headers_table(
                             HeaderRowOpts {
                                 name_alert: name_alert.as_ref().map(|(c, tip)| (*c, tip.as_str())),
                                 focus_name: false,
+                                is_auth_managed: managed_auth_header == Some(h_idx),
                             },
                         );
                         (row_out, name_buf.into_changed(), val_buf.into_changed())
@@ -329,6 +347,7 @@ pub(super) fn show_headers_table(
                         HeaderRowOpts {
                             name_alert,
                             focus_name: focus_now,
+                            is_auth_managed: false,
                         },
                     );
 
@@ -419,6 +438,7 @@ struct HeaderRowOutput {
 struct HeaderRowOpts<'a> {
     name_alert: Option<(egui::Color32, &'a str)>,
     focus_name: bool,
+    is_auth_managed: bool,
 }
 
 impl HeaderRowEnv<'_> {
@@ -471,6 +491,8 @@ impl HeaderRowEnv<'_> {
 
         paint_column_divider(ui, self.cols.sep_width, self.row_h, self.p);
 
+        let auth_tag_w = if opts.is_auth_managed { 18.0 } else { 0.0 };
+        let val_w = (self.cols.right_width - auth_tag_w).max(40.0);
         let val_output = editor::show_variable_singleline(
             ui,
             val_buf,
@@ -483,10 +505,18 @@ impl HeaderRowEnv<'_> {
                 responses: Some(self.response_highlight),
                 responses_rev: Some(self.responses_rev),
                 hint_text: "Value",
-                desired_width: self.cols.right_width,
+                desired_width: val_w,
                 frame: false,
             },
         );
+        if opts.is_auth_managed {
+            ui.label(
+                icons::rich(ui.ctx(), icons::KEY_ROUND)
+                    .size(11.5)
+                    .color(self.p.accent),
+            )
+            .on_hover_text("Managed by the Auth helper above");
+        }
         if let Some(vars) = self.variables {
             variable_tooltip::show(
                 ui,

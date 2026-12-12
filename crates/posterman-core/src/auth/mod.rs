@@ -9,7 +9,9 @@ pub use env_local::{
     EnvLocalSummary, GitignoreStatus, env_local_gitignore_status, summarize_env_local,
     upsert_env_local_secret,
 };
-pub use http_edit::{apply_auth, detect_auth_from_request, find_api_key_header_index};
+pub use http_edit::{
+    apply_auth, detect_auth_from_request, find_api_key_header_index, get_query_param,
+};
 pub use jwt::{
     ExpiryStatus, JwtClaimRow, JwtInspection, OAuth2TokenResponse, current_epoch_secs,
     detect_oauth2_response, format_relative_duration, format_utc_timestamp, inspect_jwt,
