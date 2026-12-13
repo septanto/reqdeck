@@ -6,8 +6,8 @@ mod sse;
 mod yaml;
 
 pub use http::{
-    body_spans_with_responses, env_spans, headers_json_content_type, http_spans,
-    http_spans_with_responses, is_json_content_type, variable_spans_with_responses,
+    body_spans_with_multipart, body_spans_with_responses, env_spans, headers_json_content_type,
+    http_spans, http_spans_with_responses, is_json_content_type, variable_spans_with_responses,
 };
 pub use js::js_spans;
 pub use json::json_spans;
@@ -903,6 +903,60 @@ mod tests {
         assert_eq!(
             kind_at(&spans, text.find("no-colon-line").unwrap()),
             TokenKind::Plain
+        );
+    }
+
+    #[test]
+    fn highlights_multipart_boundaries_part_headers_and_file_directives() {
+        let known: BTreeSet<String> = ["avatar".into()].into_iter().collect();
+        let text = concat!(
+            "### Upload\n",
+            "POST https://api.test/upload\n",
+            "Content-Type: multipart/form-data; boundary=B1\n",
+            "\n",
+            "--B1\n",
+            "Content-Disposition: form-data; name=\"file\"\n",
+            "\n",
+            "< ./{{avatar}}.png\n",
+            "--B1--\n",
+            "### Binary\n",
+            "POST https://api.test/bin\n",
+            "\n",
+            "<@ ./tpl.json\n",
+        );
+        let spans = http_spans(text, Some(&known));
+        assert_full_coverage(text, &spans);
+        assert_eq!(
+            kind_at(&spans, text.find("--B1\n").unwrap()),
+            TokenKind::Separator
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("Content-Disposition:").unwrap()),
+            TokenKind::Header
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("< ./").unwrap()),
+            TokenKind::Method
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("./{{avatar}}").unwrap()),
+            TokenKind::Url
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("{{avatar}}").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("--B1--\n").unwrap()),
+            TokenKind::Separator
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("<@ ./tpl.json").unwrap()),
+            TokenKind::Method
+        );
+        assert_eq!(
+            kind_at(&spans, text.find("./tpl.json").unwrap()),
+            TokenKind::Url
         );
     }
 }

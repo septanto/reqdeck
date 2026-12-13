@@ -1,7 +1,7 @@
 use crate::theme::SyntaxPalette;
 use eframe::egui::{Color32, FontId, Stroke, TextFormat, text::LayoutJob};
 use posterman_core::highlight::{
-    ResponseHighlightContext, Span, TokenKind, body_spans_with_responses, env_spans,
+    ResponseHighlightContext, Span, TokenKind, body_spans_with_multipart, env_spans,
     http_spans_with_responses, js_spans, variable_spans_with_responses,
 };
 use std::collections::BTreeSet;
@@ -168,10 +168,17 @@ pub fn body_layout_with_spans(
     font: FontId,
     dark: bool,
     json_content_type: Option<bool>,
+    multipart_boundary: Option<&str>,
     known: Option<&BTreeSet<String>>,
     responses: Option<ResponseHighlightContext<'_>>,
 ) -> (LayoutJob, Vec<Span>) {
-    let spans = body_spans_with_responses(text, json_content_type, known, responses);
+    let spans = body_spans_with_multipart(
+        text,
+        json_content_type,
+        multipart_boundary,
+        known,
+        responses,
+    );
     let job = spans_to_layout(text, &spans, &font, dark, false);
     (job, spans)
 }

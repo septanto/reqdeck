@@ -70,10 +70,13 @@ impl egui::TextBuffer for EditBuffer<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SliceSyntax {
     File(SyntaxKind),
-    Body { json_content_type: Option<bool> },
+    Body {
+        json_content_type: Option<bool>,
+        multipart_boundary: Option<String>,
+    },
     Variable(TokenKind),
 }
 
@@ -168,7 +171,7 @@ impl HighlightCache {
             && self.font_revision == font_revision
             && self.pixels_per_point_bits == ppp_bits
             && self.dark == dark
-            && self.syntax == syntax
+            && &self.syntax == syntax
             && !known_changed
             && !responses_changed
         {
@@ -193,11 +196,15 @@ impl HighlightCache {
                 crate::highlight::plain_layout(content, font.clone(), dark),
                 Vec::new(),
             ),
-            SliceSyntax::Body { json_content_type } => crate::highlight::body_layout_with_spans(
+            SliceSyntax::Body {
+                json_content_type,
+                multipart_boundary,
+            } => crate::highlight::body_layout_with_spans(
                 content,
                 font.clone(),
                 dark,
-                json_content_type,
+                *json_content_type,
+                multipart_boundary.as_deref(),
                 known,
                 responses,
             ),
@@ -205,7 +212,7 @@ impl HighlightCache {
                 content,
                 font.clone(),
                 dark,
-                base_kind,
+                *base_kind,
                 known,
                 responses,
             ),
@@ -217,7 +224,7 @@ impl HighlightCache {
         self.font_revision = font_revision;
         self.pixels_per_point_bits = ppp_bits;
         self.dark = dark;
-        self.syntax = syntax;
+        self.syntax = syntax.clone();
         self.trust_known = trust_known;
         self.known_rev = known_rev;
         if known_rev.is_some() {
@@ -275,7 +282,7 @@ struct LayoutRequest<'a> {
     content: &'a str,
     font: &'a FontId,
     dark: bool,
-    syntax: SliceSyntax,
+    syntax: &'a SliceSyntax,
     known: Option<&'a BTreeSet<String>>,
     known_rev: Option<u64>,
     responses: Option<ResponseHighlightContext<'a>>,
@@ -353,7 +360,7 @@ pub fn show_slice<T: egui::TextBuffer>(
                 content: buf.as_str(),
                 font: &font,
                 dark,
-                syntax,
+                syntax: &syntax,
                 known: config.known,
                 known_rev: config.known_rev,
                 responses: config.responses,
@@ -453,7 +460,7 @@ pub fn show_variable_singleline<T: egui::TextBuffer>(
                 content: buf.as_str(),
                 font: &font,
                 dark,
-                syntax,
+                syntax: &syntax,
                 known: config.known,
                 known_rev: config.known_rev,
                 responses: config.responses,
@@ -542,6 +549,7 @@ mod tests {
                         SliceConfig {
                             syntax: SliceSyntax::Body {
                                 json_content_type: Some(true),
+                                multipart_boundary: None,
                             },
                             id: egui::Id::unique("with_gutter"),
                             known: None,
@@ -565,6 +573,7 @@ mod tests {
                         SliceConfig {
                             syntax: SliceSyntax::Body {
                                 json_content_type: Some(true),
+                                multipart_boundary: None,
                             },
                             id: egui::Id::unique("without_gutter"),
                             known: None,
