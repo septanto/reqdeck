@@ -1,0 +1,665 @@
+//! Multipart and file-backed (`< path`, `<@ path`) request body parsing and wire assembly.
+
+use crate::fs_safe;
+use anyhow::{Result, bail};
+use std::path::Path;
+
+/// Maximum assembled request payload size (32 MiB).
+pub const MAX_REQUEST_BYTES: u64 = 32 * 1024 * 1024;
+const REQUEST_LIMIT_DESC: &str = "32 MiB request body limit";
+const TEMPLATE_LIMIT_DESC: &str = "8 MiB template file limit";
+
+/// File-reference directive kind in `.http` request bodies and multipart parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileDirectiveKind {
+    /// `< path` — raw file bytes, never interpolated for `{{...}}`.
+    Binary,
+    /// `<@ path` — UTF-8 text file whose contents are interpolated for `{{...}}`.
+    Template,
+}
+
+/// Parsed `< path` or `<@ path` file directive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileDirective<'a> {
+    pub kind: FileDirectiveKind,
+    pub path: &'a str,
+}
+
+/// High-level request body classification used for Cards UI pills and inspection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BodyKind {
+    Empty,
+    Json,
+    Multipart,
+    BinaryFile,
+    TemplateFile,
+    Text,
+}
+
+/// Parsed multipart part content before variable interpolation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MultipartPartContent {
+    Text(String),
+    BinaryFile(String),
+    TemplateFile(String),
+}
+
+/// A single part parsed from a `.http` `multipart/*` body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultipartPart {
+    pub headers: Vec<(String, String)>,
+    pub content: MultipartPartContent,
+}
+
+/// Wire-ready body plan attached to [`crate::workspace::PreparedRequest`].
+///
+/// Inline text bodies remain in `Request.body` (`PreparedBody::Inline`). Raw `< path`
+/// file references and multipart payloads are materialized right before HTTP send so
+/// `before` hooks can abort or modify headers without touching disk, and `req.setBody`
+/// never interprets `< path` directives.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum PreparedBody {
+    #[default]
+    Inline,
+    BinaryFile {
+        path: String,
+    },
+    Multipart {
+        boundary: String,
+        parts: Vec<PreparedMultipartPart>,
+    },
+}
+
+/// A single multipart part ready for wire assembly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PreparedMultipartPart {
+    pub headers: Vec<(String, String)>,
+    pub content: PreparedPartContent,
+}
+
+/// Content of a prepared multipart part.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreparedPartContent {
+    Text(String),
+    BinaryFile(String),
+}
+
+/// Extract the `boundary` parameter from a `Content-Type: multipart/...` header.
+///
+/// Returns `None` if there is no `Content-Type` header, if the media type is not
+/// `multipart/*`, or if no non-empty `boundary` parameter is present.
+pub fn extract_multipart_boundary(headers: &[(String, String)]) -> Option<String> {
+    let value = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        .map(|(_, v)| v.as_str())?;
+    let mut segments = value.split(';');
+    let media_type = segments.next()?.trim();
+    if !media_type
+        .get(..10)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("multipart/"))
+    {
+        return None;
+    }
+    for param in segments {
+        let Some((key, raw_val)) = param.split_once('=') else {
+            continue;
+        };
+        if !key.trim().eq_ignore_ascii_case("boundary") {
+            continue;
+        }
+        let val = raw_val.trim();
+        let unquoted = if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
+            &val[1..val.len() - 1]
+        } else {
+            val
+        };
+        if !unquoted.is_empty() {
+            return Some(unquoted.to_owned());
+        }
+    }
+    None
+}
+
+/// Parse a single line as a `< path` or `<@ path` file directive.
+///
+/// Requires at least one ASCII space or tab after `<` or `<@` so XML/HTML tags like
+/// `<html` or `<root>` are never mistaken for file references.
+pub fn parse_file_directive(line: &str) -> Option<FileDirective<'_>> {
+    let trimmed = line.trim();
+    if let Some(rest) = trimmed.strip_prefix("<@") {
+        if !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        let path = rest.trim();
+        if path.is_empty() {
+            return None;
+        }
+        return Some(FileDirective {
+            kind: FileDirectiveKind::Template,
+            path,
+        });
+    }
+    if let Some(rest) = trimmed.strip_prefix('<') {
+        if !rest.starts_with([' ', '\t']) {
+            return None;
+        }
+        let path = rest.trim();
+        if path.is_empty() {
+            return None;
+        }
+        return Some(FileDirective {
+            kind: FileDirectiveKind::Binary,
+            path,
+        });
+    }
+    None
+}
+
+/// Parse a whole request body (or multipart part body) as a single-line `< path` or `<@ path`
+/// file directive, ignoring surrounding blank lines.
+pub fn parse_whole_body_file_directive(body: &str) -> Option<FileDirective<'_>> {
+    let mut non_empty = body.lines().filter(|line| !line.trim().is_empty());
+    let first = non_empty.next()?;
+    if non_empty.next().is_some() {
+        return None;
+    }
+    parse_file_directive(first)
+}
+
+/// Classify a request's body for UI badges and highlighting.
+pub fn classify_body(headers: &[(String, String)], body: Option<&str>) -> BodyKind {
+    if extract_multipart_boundary(headers).is_some() {
+        return BodyKind::Multipart;
+    }
+    let Some(body) = body else {
+        return BodyKind::Empty;
+    };
+    if let Some(dir) = parse_whole_body_file_directive(body) {
+        return match dir.kind {
+            FileDirectiveKind::Binary => BodyKind::BinaryFile,
+            FileDirectiveKind::Template => BodyKind::TemplateFile,
+        };
+    }
+    let json_ct = crate::highlight::headers_json_content_type(headers);
+    let trimmed = body.trim_start();
+    if json_ct == Some(true)
+        || (json_ct.is_none() && !trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']))
+    {
+        return BodyKind::Json;
+    }
+    if body.is_empty() {
+        BodyKind::Empty
+    } else {
+        BodyKind::Text
+    }
+}
+
+/// Parse a `.http` multipart body delimited by `--<boundary>` and terminated by `--<boundary>--`.
+pub fn parse_multipart_body(body: &str, boundary: &str) -> Result<Vec<MultipartPart>> {
+    if boundary.is_empty() {
+        bail!("Multipart boundary cannot be empty");
+    }
+    let delim = format!("--{boundary}");
+    let closing = format!("--{boundary}--");
+
+    let lines: Vec<&str> = body.split_inclusive('\n').collect();
+    let mut line_idx = 0;
+
+    // Skip optional preamble before the first `--boundary`.
+    while line_idx < lines.len() {
+        let stripped = strip_line_ending(lines[line_idx]);
+        if stripped == delim {
+            break;
+        }
+        if stripped == closing {
+            bail!("Multipart body contains no parts");
+        }
+        line_idx += 1;
+    }
+
+    if line_idx >= lines.len() {
+        bail!("Multipart body does not contain boundary '{delim}'");
+    }
+
+    // Advance past the opening `--boundary` line.
+    line_idx += 1;
+    let mut parts = Vec::new();
+    let mut closed = false;
+
+    while line_idx < lines.len() {
+        // Parse part headers until the first blank line.
+        let mut headers = Vec::new();
+        let mut found_blank = false;
+        while line_idx < lines.len() {
+            let stripped = strip_line_ending(lines[line_idx]);
+            if stripped == delim || stripped == closing {
+                bail!("Multipart part is missing blank line between headers and content");
+            }
+            if stripped.trim().is_empty() {
+                found_blank = true;
+                line_idx += 1;
+                break;
+            }
+            let Some((name, value)) = stripped.split_once(':') else {
+                bail!("Invalid multipart part header: expected Name: value");
+            };
+            let name = name.trim();
+            if name.is_empty() {
+                bail!("Empty multipart part header name");
+            }
+            headers.push((name.to_owned(), value.trim().to_owned()));
+            line_idx += 1;
+        }
+
+        if !found_blank {
+            bail!("Multipart part is missing blank line between headers and content");
+        }
+
+        // Collect part body lines until the next `--boundary` or `--boundary--`.
+        let mut raw_content = String::new();
+        let mut next_is_closing = false;
+        let mut found_next_delim = false;
+        while line_idx < lines.len() {
+            let stripped = strip_line_ending(lines[line_idx]);
+            if stripped == delim {
+                found_next_delim = true;
+                line_idx += 1;
+                break;
+            }
+            if stripped == closing {
+                found_next_delim = true;
+                next_is_closing = true;
+                line_idx += 1;
+                break;
+            }
+            raw_content.push_str(lines[line_idx]);
+            line_idx += 1;
+        }
+
+        if !found_next_delim {
+            bail!("Multipart body is missing closing boundary '{closing}'");
+        }
+
+        // Strip the single line ending immediately preceding the boundary line (per RFC 2046).
+        let trimmed_content = strip_single_trailing_newline(&raw_content);
+        let content = match parse_whole_body_file_directive(trimmed_content) {
+            Some(FileDirective {
+                kind: FileDirectiveKind::Binary,
+                path,
+            }) => MultipartPartContent::BinaryFile(path.to_owned()),
+            Some(FileDirective {
+                kind: FileDirectiveKind::Template,
+                path,
+            }) => MultipartPartContent::TemplateFile(path.to_owned()),
+            None => MultipartPartContent::Text(trimmed_content.to_owned()),
+        };
+
+        parts.push(MultipartPart { headers, content });
+
+        if next_is_closing {
+            closed = true;
+            break;
+        }
+    }
+
+    if !closed {
+        bail!("Multipart body is missing closing boundary '{closing}'");
+    }
+    if parts.is_empty() {
+        bail!("Multipart body contains no parts");
+    }
+    Ok(parts)
+}
+
+/// Read a `<@ path` UTF-8 template file inside the workspace with the 8 MiB text cap.
+pub fn read_template_file(
+    workspace_root: &Path,
+    file_path: &Path,
+    reference: &str,
+) -> Result<String> {
+    let (abs, rel) = fs_safe::resolve_relative_file_in_workspace(workspace_root, file_path, reference)?;
+    let display = fs_safe::format_posix_path(&rel);
+    fs_safe::read_utf8_bounded(&abs, fs_safe::MAX_TEXT_FILE_BYTES, &display, TEMPLATE_LIMIT_DESC)
+}
+
+/// Assemble the final HTTP wire bytes right before sending, resolving any `< path` file
+/// references through `fs_safe` and enforcing [`MAX_REQUEST_BYTES`] (32 MiB).
+pub fn materialize_wire_body(
+    inline_body: Option<&str>,
+    prepared_body: &PreparedBody,
+    workspace_root: &Path,
+    file_path: &Path,
+) -> Result<Option<Vec<u8>>> {
+    match prepared_body {
+        PreparedBody::Inline => match inline_body {
+            Some(text) => {
+                if text.len() as u64 > MAX_REQUEST_BYTES {
+                    bail!("Request body exceeds the {REQUEST_LIMIT_DESC}");
+                }
+                Ok(Some(text.as_bytes().to_vec()))
+            }
+            None => Ok(None),
+        },
+        PreparedBody::BinaryFile { path } => {
+            let (abs, rel) =
+                fs_safe::resolve_relative_file_in_workspace(workspace_root, file_path, path)?;
+            let display = fs_safe::format_posix_path(&rel);
+            let bytes =
+                fs_safe::read_bytes_bounded(&abs, MAX_REQUEST_BYTES, &display, REQUEST_LIMIT_DESC)?;
+            Ok(Some(bytes))
+        }
+        PreparedBody::Multipart { boundary, parts } => {
+            let mut out = Vec::new();
+            for part in parts {
+                push_checked(&mut out, b"--")?;
+                push_checked(&mut out, boundary.as_bytes())?;
+                push_checked(&mut out, b"\r\n")?;
+                for (name, value) in &part.headers {
+                    push_checked(&mut out, name.as_bytes())?;
+                    push_checked(&mut out, b": ")?;
+                    push_checked(&mut out, value.as_bytes())?;
+                    push_checked(&mut out, b"\r\n")?;
+                }
+                push_checked(&mut out, b"\r\n")?;
+                match &part.content {
+                    PreparedPartContent::Text(text) => {
+                        push_checked(&mut out, text.as_bytes())?;
+                    }
+                    PreparedPartContent::BinaryFile(path) => {
+                        let (abs, rel) = fs_safe::resolve_relative_file_in_workspace(
+                            workspace_root,
+                            file_path,
+                            path,
+                        )?;
+                        let display = fs_safe::format_posix_path(&rel);
+                        let remaining = MAX_REQUEST_BYTES.saturating_sub(out.len() as u64);
+                        let bytes = fs_safe::read_bytes_bounded(
+                            &abs,
+                            remaining,
+                            &display,
+                            REQUEST_LIMIT_DESC,
+                        )?;
+                        push_checked(&mut out, &bytes)?;
+                    }
+                }
+                push_checked(&mut out, b"\r\n")?;
+            }
+            push_checked(&mut out, b"--")?;
+            push_checked(&mut out, boundary.as_bytes())?;
+            push_checked(&mut out, b"--\r\n")?;
+            Ok(Some(out))
+        }
+    }
+}
+
+fn push_checked(out: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+    if (out.len() as u64).saturating_add(chunk.len() as u64) > MAX_REQUEST_BYTES {
+        bail!("Request body exceeds the {REQUEST_LIMIT_DESC}");
+    }
+    out.extend_from_slice(chunk);
+    Ok(())
+}
+
+fn strip_line_ending(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
+fn strip_single_trailing_newline(text: &str) -> &str {
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn extracts_multipart_boundary_quoted_and_unquoted() {
+        assert_eq!(
+            extract_multipart_boundary(&[(
+                "Content-Type".into(),
+                "multipart/form-data; boundary=WebAppBoundary".into()
+            )]),
+            Some("WebAppBoundary".into())
+        );
+        assert_eq!(
+            extract_multipart_boundary(&[(
+                "content-type".into(),
+                "MULTIPART/mixed; charset=utf-8; BOUNDARY=\"quoted-boundary\"".into()
+            )]),
+            Some("quoted-boundary".into())
+        );
+        assert_eq!(
+            extract_multipart_boundary(&[("Content-Type".into(), "multipart/form-data".into())]),
+            None
+        );
+        assert_eq!(
+            extract_multipart_boundary(&[(
+                "Content-Type".into(),
+                "application/json; boundary=ignored".into()
+            )]),
+            None
+        );
+    }
+
+    #[test]
+    fn parses_file_directives_without_false_positives_on_markup() {
+        assert_eq!(
+            parse_file_directive("< ./avatar.png"),
+            Some(FileDirective {
+                kind: FileDirectiveKind::Binary,
+                path: "./avatar.png",
+            })
+        );
+        assert_eq!(
+            parse_file_directive("  <@   ../templates/body.json  "),
+            Some(FileDirective {
+                kind: FileDirectiveKind::Template,
+                path: "../templates/body.json",
+            })
+        );
+        // XML/HTML tags or empty paths must never match.
+        for non_dir in ["<html>", "<root/>", "<!DOCTYPE html>", "<", "<@", "<   ", "<@  "] {
+            assert_eq!(parse_file_directive(non_dir), None, "unexpected match: {non_dir}");
+        }
+        // Whole-body requires a single non-empty line.
+        assert!(parse_whole_body_file_directive("< ./a.bin\n\n").is_some());
+        assert!(parse_whole_body_file_directive("< ./a.bin\nextra").is_none());
+    }
+
+    #[test]
+    fn parses_and_materializes_multipart_with_binary_file_and_crlf() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("api")).unwrap();
+        let png_bytes: &[u8] = &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0xff];
+        fs::write(root.join("api/avatar.png"), png_bytes).unwrap();
+
+        let body = "\
+--WebAppBoundary
+Content-Disposition: form-data; name=\"title\"
+
+My Avatar
+--WebAppBoundary
+Content-Disposition: form-data; name=\"file\"; filename=\"avatar.png\"
+Content-Type: image/png
+
+< ./avatar.png
+--WebAppBoundary--
+";
+        let parts = parse_multipart_body(body, "WebAppBoundary").unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].content, MultipartPartContent::Text("My Avatar".into()));
+        assert_eq!(
+            parts[1].content,
+            MultipartPartContent::BinaryFile("./avatar.png".into())
+        );
+
+        let prepared = PreparedBody::Multipart {
+            boundary: "WebAppBoundary".into(),
+            parts: vec![
+                PreparedMultipartPart {
+                    headers: parts[0].headers.clone(),
+                    content: PreparedPartContent::Text("My Avatar".into()),
+                },
+                PreparedMultipartPart {
+                    headers: parts[1].headers.clone(),
+                    content: PreparedPartContent::BinaryFile("./avatar.png".into()),
+                },
+            ],
+        };
+        let wire = materialize_wire_body(None, &prepared, root, Path::new("api/upload.http"))
+            .unwrap()
+            .unwrap();
+
+        let mut expected = Vec::new();
+        expected.extend_from_slice(
+            b"--WebAppBoundary\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nMy Avatar\r\n",
+        );
+        expected.extend_from_slice(
+            b"--WebAppBoundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"avatar.png\"\r\nContent-Type: image/png\r\n\r\n",
+        );
+        expected.extend_from_slice(png_bytes);
+        expected.extend_from_slice(b"\r\n--WebAppBoundary--\r\n");
+        assert_eq!(wire, expected);
+    }
+
+    #[test]
+    fn rejects_malformed_multipart_bodies() {
+        assert!(parse_multipart_body("no boundary here", "B").is_err());
+        assert!(parse_multipart_body("--B--\n", "B").is_err());
+        assert!(parse_multipart_body("--B\nContent-Disposition: x\n--B--\n", "B").is_err());
+        assert!(parse_multipart_body("--B\nContent-Disposition: x\n\nhello\n", "B").is_err());
+        assert!(parse_multipart_body("--B\nnot a header\n\nhello\n--B--\n", "B").is_err());
+    }
+
+    fn capture_raw_body_server() -> (String, std::thread::JoinHandle<Vec<u8>>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/upload", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut length = 0usize;
+            loop {
+                let mut line = String::new();
+                assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+                if let Some(val) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = val.trim().parse().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let mut body = vec![0u8; length];
+            reader.read_exact(&mut body).unwrap();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            body
+        });
+        (url, handle)
+    }
+
+    #[test]
+    fn end_to_end_binary_template_multipart_and_no_directive_injection() {
+        use crate::workspace::Workspace;
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("api")).unwrap();
+        fs::create_dir_all(root.join("fixtures")).unwrap();
+        let raw_bin: &[u8] = b"\x00\xff{{not_expanded}}\x89PNG";
+        fs::write(root.join("fixtures/data.bin"), raw_bin).unwrap();
+        fs::write(root.join("fixtures/tpl.json"), r#"{"user":"{{who}}"}"#).unwrap();
+
+        // 1. Raw binary file with variable in path (and unexpanded `{{...}}` inside binary).
+        let (url, server) = capture_raw_body_server();
+        fs::write(
+            root.join("api/test.http"),
+            format!(
+                "@file = data.bin\n@who = Ada\n@inject = < ../fixtures/data.bin\n\
+                 ### Binary\nPOST {url}\nContent-Type: application/octet-stream\n\n< ../fixtures/{{{{file}}}}\n\
+                 ### Template\nPOST {url}\nContent-Type: application/json\n\n<@ ../fixtures/tpl.json\n\
+                 ### NoInject\nPOST {url}\nContent-Type: text/plain\n\n{{{{inject}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(root).unwrap();
+        ws.select(Path::new("api/test.http")).unwrap();
+
+        let prepared = ws.prepare_request_by_index(0).unwrap();
+        assert_eq!(prepared.request.body, None);
+        let outcome = crate::script::spawn(prepared, Arc::new(AtomicBool::new(false)), || {})
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(outcome.response.unwrap().status, 200);
+        assert_eq!(server.join().unwrap(), raw_bin);
+
+        // 2. Template file `<@` expands `{{who}}` into Request.body.
+        let (url2, server2) = capture_raw_body_server();
+        let mut prepared2 = ws.prepare_request_by_index(1).unwrap();
+        prepared2.request.url = url2;
+        assert_eq!(prepared2.request.body.as_deref(), Some(r#"{"user":"Ada"}"#));
+        let outcome2 = crate::script::spawn(prepared2, Arc::new(AtomicBool::new(false)), || {})
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(outcome2.response.unwrap().status, 200);
+        assert_eq!(server2.join().unwrap(), br#"{"user":"Ada"}"#);
+
+        // 3. Variable holding `< ../fixtures/data.bin` is sent literally, never read as a file.
+        let (url3, server3) = capture_raw_body_server();
+        let mut prepared3 = ws.prepare_request_by_index(2).unwrap();
+        prepared3.request.url = url3;
+        assert_eq!(prepared3.prepared_body, PreparedBody::Inline);
+        let outcome3 = crate::script::spawn(prepared3, Arc::new(AtomicBool::new(false)), || {})
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(outcome3.response.unwrap().status, 200);
+        assert_eq!(server3.join().unwrap(), b"< ../fixtures/data.bin\n");
+
+        // 4. Multipart with inline text, `<@` template, and `<` binary file.
+        let (url4, server4) = capture_raw_body_server();
+        fs::write(
+            root.join("api/multi.http"),
+            format!(
+                "@who = Ada\n### Upload\nPOST {url4}\n\
+                 Content-Type: multipart/form-data; boundary=B1\n\n\
+                 --B1\n\
+                 Content-Disposition: form-data; name=\"meta\"\n\
+                 Content-Type: application/json\n\n\
+                 <@ ../fixtures/tpl.json\n\
+                 --B1\n\
+                 Content-Disposition: form-data; name=\"bin\"; filename=\"data.bin\"\n\
+                 Content-Type: application/octet-stream\n\n\
+                 < ../fixtures/data.bin\n\
+                 --B1--\n"
+            ),
+        )
+        .unwrap();
+        ws.select(Path::new("api/multi.http")).unwrap();
+        let prepared4 = ws.prepare_request_by_index(0).unwrap();
+        assert_eq!(prepared4.request.body, None);
+        let outcome4 = crate::script::spawn(prepared4, Arc::new(AtomicBool::new(false)), || {})
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(outcome4.response.unwrap().status, 200);
+        let sent = server4.join().unwrap();
+        assert!(sent.starts_with(b"--B1\r\nContent-Disposition: form-data; name=\"meta\"\r\nContent-Type: application/json\r\n\r\n{\"user\":\"Ada\"}\r\n--B1\r\n"));
+        assert!(sent.windows(raw_bin.len()).any(|w| w == raw_bin));
+        assert!(sent.ends_with(b"\r\n--B1--\r\n"));
+    }
+}

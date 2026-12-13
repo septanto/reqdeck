@@ -57,23 +57,47 @@ pub struct HttpResponse {
 }
 
 /// Execute an already-resolved HTTP request synchronously on the calling worker thread,
-/// allowing literal `{{` sequences from cached responses, literal script variables, or
-/// `req.setBody`, and checking `cancel` before sending and between response body chunks.
+/// materializing any `< path` binary file or multipart [`crate::body::PreparedBody`] right
+/// before sending, and checking `cancel` before sending and between response body chunks.
+pub(crate) fn execute_prepared(
+    request: &Request,
+    prepared_body: &crate::body::PreparedBody,
+    workspace_root: &std::path::Path,
+    file_path: &std::path::Path,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<HttpResponse> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Request cancelled");
+    }
+    let wire_body = crate::body::materialize_wire_body(
+        request.body.as_deref(),
+        prepared_body,
+        workspace_root,
+        file_path,
+    )?;
+    execute_inner(request, wire_body, timeout, false, Some(cancel))
+}
+
+#[cfg(test)]
 pub(crate) fn execute_resolved(
     request: &Request,
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<HttpResponse> {
-    execute_inner(request, timeout, false, Some(cancel))
+    let wire_body = request.body.as_ref().map(|body| body.as_bytes().to_vec());
+    execute_inner(request, wire_body, timeout, false, Some(cancel))
 }
 
 #[cfg(test)]
 fn execute(request: &Request, timeout: Duration) -> Result<HttpResponse> {
-    execute_inner(request, timeout, true, None)
+    let wire_body = request.body.as_ref().map(|body| body.as_bytes().to_vec());
+    execute_inner(request, wire_body, timeout, true, None)
 }
 
 fn execute_inner(
     request: &Request,
+    wire_body: Option<Vec<u8>>,
     timeout: Duration,
     reject_placeholders: bool,
     cancel: Option<&AtomicBool>,
@@ -121,8 +145,8 @@ fn execute_inner(
             _ => bail!("Unsupported HTTP version: {version}"),
         });
     }
-    if let Some(body) = &request.body {
-        builder = builder.body(body.clone());
+    if let Some(body) = wire_body {
+        builder = builder.body(body);
     }
     let started = Instant::now();
     let mut response = builder.send().context("Request failed")?;

@@ -1214,4 +1214,83 @@ beforeEach((req) => {
         assert_eq!(received.header("x-after"), Some("from-env"));
         assert_eq!(received.header("x-wrapped"), Some("W:from-env"));
     }
+
+    #[test]
+    fn scripts_see_null_body_for_binary_and_set_body_overrides_literally() {
+        let server1 = TestServer::start(200, "text/plain", "ok").unwrap();
+        let server2 = TestServer::start(200, "text/plain", "ok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("payload.bin"), b"BIN_PAYLOAD").unwrap();
+        fs::write(
+            root.join("upload.http"),
+            format!(
+                "### Binary keep\n# @name bin_keep\nPOST {0}/keep\nContent-Type: application/octet-stream\n\n< ./payload.bin\n\
+                 ### Binary override\n# @name bin_override\nPOST {1}/override\nContent-Type: text/plain\n\n< ./payload.bin\n\
+                 ### Binary abort\n# @name bin_abort\nPOST {0}/abort\n\n< ./missing.bin\n",
+                server1.url, server2.url
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join("upload.http.js"),
+            r#"
+request("bin_keep", {
+  before(req) {
+    expect(req.body).toBe(null);
+    req.setHeader("X-Signed", "yes");
+  },
+});
+
+request("bin_override", {
+  before(req) {
+    expect(req.body).toBe(null);
+    req.setBody("< ./payload.bin");
+  },
+});
+
+request("bin_abort", {
+  before(req) {
+    req.abort("stop before reading missing file");
+  },
+});
+"#,
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(root).unwrap();
+        ws.select(Path::new("upload.http")).unwrap();
+
+        // 1. Header added in `before`, binary body sent intact.
+        let out1 = run_outcome(
+            ws.prepare_request_by_index(0).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(out1.response.unwrap().status, 200);
+        let rec1 = server1.received();
+        assert_eq!(rec1.header("x-signed"), Some("yes"));
+        assert_eq!(rec1.body, "BIN_PAYLOAD");
+
+        // 2. `req.setBody("< ./payload.bin")` sends literal text, never reads disk.
+        let out2 = run_outcome(
+            ws.prepare_request_by_index(1).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert_eq!(out2.response.unwrap().status, 200);
+        let rec2 = server2.received();
+        assert_eq!(rec2.body, "< ./payload.bin");
+
+        // 3. `req.abort()` stops before touching missing `< ./missing.bin`.
+        let out3 = run_outcome(
+            ws.prepare_request_by_index(2).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(out3.response.is_err());
+        let report = out3.report.unwrap();
+        assert_eq!(
+            report.hooks.last().unwrap().error.as_ref().unwrap().kind,
+            ScriptErrorKind::Aborted
+        );
+    }
 }

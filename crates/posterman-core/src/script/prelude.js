@@ -455,6 +455,7 @@
     let url = initial.url;
     let headers = initial.headers.map(([k, v]) => [String(k), String(v)]);
     let body = initial.body === undefined ? null : initial.body;
+    let bodyOverridden = false;
     let frozenAfterSend = false;
     let headersSnapshot = buildHeadersSnapshot(headers);
     let parsedJsonReady = false;
@@ -509,6 +510,7 @@
         } else {
           throw new TypeError("req.body must be a string or null");
         }
+        bodyOverridden = true;
         invalidateBodyCache();
       },
       json() {
@@ -615,6 +617,7 @@
         } else {
           throw new TypeError("req.setBody() expects a string or null");
         }
+        bodyOverridden = true;
         invalidateBodyCache();
       },
       setJson(value) {
@@ -624,6 +627,7 @@
           throw new TypeError("req.setJson() value is not JSON-serializable");
         }
         body = serialized;
+        bodyOverridden = true;
         invalidateBodyCache();
         if (reqObj.header("content-type") === undefined) {
           reqObj.setHeader("Content-Type", "application/json");
@@ -645,7 +649,13 @@
         frozenAfterSend = true;
       },
       snapshotJson() {
-        return jsonStringify({ method, url, headers, body });
+        return jsonStringify({
+          method,
+          url,
+          headers,
+          body,
+          body_overridden: bodyOverridden,
+        });
       },
     };
   }

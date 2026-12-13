@@ -100,7 +100,14 @@ fn execute_pipeline(prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> Scrip
     let Some(plan) = prepared.script else {
         let effective_method = prepared.request.method.clone();
         let effective_url = prepared.request.url.clone();
-        let response = http::execute_resolved(&prepared.request, http::REQUEST_TIMEOUT, &cancel);
+        let response = http::execute_prepared(
+            &prepared.request,
+            &prepared.prepared_body,
+            &prepared.workspace_root,
+            &prepared.file_path,
+            http::REQUEST_TIMEOUT,
+            &cancel,
+        );
         return ScriptOutcome {
             response,
             report: None,
@@ -130,8 +137,10 @@ fn execute_pipeline(prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> Scrip
 
     execute_with_script(
         prepared.request,
+        prepared.prepared_body,
         prepared.name,
         prepared.request_id,
+        prepared.workspace_root,
         prepared.file_path,
         plan,
         exec_ctx,
@@ -167,6 +176,8 @@ struct RequestPayload {
     url: String,
     headers: Vec<(String, String)>,
     body: Option<String>,
+    #[serde(default)]
+    body_overridden: bool,
 }
 
 #[derive(Serialize)]
@@ -182,8 +193,10 @@ struct ResponseMetaPayload<'a> {
 
 fn execute_with_script(
     initial_request: parser::Request,
+    prepared_body: crate::body::PreparedBody,
     request_name: String,
     request_id: Option<String>,
+    workspace_root: PathBuf,
     file_path: PathBuf,
     plan: ScriptPlan,
     exec_ctx: ScriptExecutionContext,
@@ -336,6 +349,7 @@ fn execute_with_script(
             url: initial_request.url.clone(),
             headers: initial_request.headers.clone(),
             body: initial_request.body.clone(),
+            body_overridden: false,
         })
         .expect("serialize req");
 
@@ -474,7 +488,20 @@ fn execute_with_script(
             body: final_payload.body,
         };
 
-        let http_result = http::execute_resolved(&final_request, http::REQUEST_TIMEOUT, &cancel);
+        let effective_body = if final_payload.body_overridden {
+            crate::body::PreparedBody::Inline
+        } else {
+            prepared_body
+        };
+
+        let http_result = http::execute_prepared(
+            &final_request,
+            &effective_body,
+            &workspace_root,
+            &file_path,
+            http::REQUEST_TIMEOUT,
+            &cancel,
+        );
 
         // 6. If cancelled during HTTP, skip post-send hooks and exit cleanly.
         if cancel.load(Ordering::Relaxed) {
