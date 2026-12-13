@@ -160,6 +160,75 @@ pub fn resolve_regular_no_symlinks(root: &Path, relative: &Path) -> Result<Optio
     Ok(Some(path))
 }
 
+/// Normalize a file reference (such as `./avatar.png` or `../fixtures/data.bin`) relative to
+/// `base_file`'s parent directory inside `root`, then resolve it as an existing regular file
+/// without following any symlinks.
+///
+/// Returns `(resolved_absolute_path, workspace_relative_path)`.
+pub fn resolve_relative_file_in_workspace(
+    root: &Path,
+    base_file: &Path,
+    reference: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    check_root_safe(root)?;
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        bail!("File reference path cannot be empty");
+    }
+    if trimmed.contains('\0') {
+        bail!("File reference path contains a NUL byte");
+    }
+    let bytes = trimmed.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || has_drive_prefix
+        || Path::new(trimmed).is_absolute()
+    {
+        bail!("File reference '{trimmed}' must be a workspace-relative path");
+    }
+
+    let mut stack: Vec<String> = Vec::new();
+    if let Some(parent) = base_file.parent() {
+        for component in parent.components() {
+            match component {
+                Component::Normal(name) => stack.push(name.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                _ => bail!("Invalid base file path"),
+            }
+        }
+    }
+
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            if stack.pop().is_none() {
+                bail!("File reference '{trimmed}' escapes the workspace");
+            }
+            continue;
+        }
+        if segment.eq_ignore_ascii_case(".git") || segment.eq_ignore_ascii_case(".posterman") {
+            bail!("Git internals and .posterman cache cannot be read");
+        }
+        stack.push(segment.to_owned());
+    }
+
+    if stack.is_empty() {
+        bail!("File reference '{trimmed}' does not name a file");
+    }
+
+    let relative: PathBuf = stack.iter().collect();
+    let abs = resolve_existing_in_workspace(root, &relative)?;
+    let metadata = fs::symlink_metadata(&abs)
+        .with_context(|| format!("Could not inspect {}", format_posix_path(&relative)))?;
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", format_posix_path(&relative));
+    }
+    Ok((abs, relative))
+}
+
 /// Read up to `max_bytes` from a regular file as UTF-8 text.
 pub fn read_utf8_bounded(
     path: &Path,
@@ -193,7 +262,10 @@ pub fn read_bytes_bounded(
     limit_desc: &str,
 ) -> Result<Vec<u8>> {
     let metadata = fs::metadata(path).with_context(|| format!("Could not read {display_name}"))?;
-    if !metadata.is_file() || metadata.len() > max_bytes {
+    if !metadata.is_file() {
+        bail!("{display_name} is not a regular file");
+    }
+    if metadata.len() > max_bytes {
         bail!("{display_name} exceeds the {limit_desc}");
     }
     let file = fs::File::open(path).with_context(|| format!("Could not open {display_name}"))?;
@@ -367,6 +439,60 @@ mod tests {
         {
             std::os::unix::fs::symlink(root.join("users.http"), root.join("alias.http")).unwrap();
             assert!(resolve_existing_in_workspace(root, Path::new("alias.http")).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_relative_file_handles_siblings_parents_and_rejects_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("api/users")).unwrap();
+        fs::create_dir_all(root.join("fixtures")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("api/users/avatar.png"), b"\x89PNG").unwrap();
+        fs::write(root.join("fixtures/payload.bin"), b"\x00\x01\x02").unwrap();
+        fs::write(root.join(".git/config"), "[core]\n").unwrap();
+
+        let base = Path::new("api/users/upload.http");
+
+        // Sibling relative path.
+        let (_, rel) = resolve_relative_file_in_workspace(root, base, "./avatar.png").unwrap();
+        assert_eq!(rel, PathBuf::from("api/users/avatar.png"));
+
+        // Parent traversal staying inside the workspace.
+        let (_, rel) =
+            resolve_relative_file_in_workspace(root, base, "../../fixtures/payload.bin").unwrap();
+        assert_eq!(rel, PathBuf::from("fixtures/payload.bin"));
+
+        // Escaping workspace, absolute paths, drive prefixes, directories, .git, and empty.
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "./",
+            "../../../etc/passwd",
+            "/etc/passwd",
+            "C:\\Windows\\win.ini",
+            "C:/Windows/win.ini",
+            "../../fixtures",
+            "../../.git/config",
+            "../../.git/../fixtures/payload.bin",
+            "missing.bin",
+        ] {
+            assert!(
+                resolve_relative_file_in_workspace(root, base, bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                root.join("fixtures/payload.bin"),
+                root.join("api/users/link.bin"),
+            )
+            .unwrap();
+            assert!(resolve_relative_file_in_workspace(root, base, "./link.bin").is_err());
         }
     }
 }
