@@ -99,7 +99,6 @@ pub struct UiPreferences {
     pub split: SplitPreference,
     pub sidebar_open: bool,
     pub editor_mode: EditorModePreference,
-    #[serde(default)]
     pub editor_word_wrap: bool,
     pub fonts: FontPreferences,
 }

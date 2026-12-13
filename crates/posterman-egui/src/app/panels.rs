@@ -407,7 +407,7 @@ impl PostermanApp {
         let mut header_action: Option<EditorHeaderAction> = None;
         let mut pin_toggled: Option<bool> = None;
         let mut pin_renamed = false;
-        let mut mode_changed = false;
+        let mut prefs_dirty = false;
         let workspace_trusted = root
             .as_deref()
             .is_some_and(|r| self.state.is_workspace_trusted(r));
@@ -466,7 +466,7 @@ impl PostermanApp {
                         p,
                     );
                     header_action = header_out.action;
-                    mode_changed = header_out.mode_changed || header_out.word_wrap_toggled;
+                    prefs_dirty = header_out.mode_changed || header_out.word_wrap_toggled;
                     if header_out.word_wrap_toggled {
                         self.editor_word_wrap = !self.editor_word_wrap;
                     }
@@ -623,7 +623,7 @@ impl PostermanApp {
             self.caches.finish_variables(key, lazy);
         }
         self.workspace.set_cursor_index(cursor_index);
-        if mode_changed {
+        if prefs_dirty {
             self.persist_ui_preferences();
         }
         if let Some(pinned) = pin_toggled {
@@ -813,7 +813,6 @@ fn show_editor_header(
                     ui.add_space(2.0);
                     if show_word_wrap_button(ui, editor_word_wrap, p) {
                         *word_wrap_toggled = true;
-                        ui.ctx().request_repaint();
                     }
                 }
                 ui.add_space(4.0);
@@ -852,7 +851,6 @@ fn show_editor_header(
                 }
                 if show_word_wrap_button(ui, editor_word_wrap, p) {
                     *word_wrap_toggled = true;
-                    ui.ctx().request_repaint();
                 }
                 ui.add_space(4.0);
                 ui.label(

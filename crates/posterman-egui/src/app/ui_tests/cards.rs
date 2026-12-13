@@ -1043,7 +1043,10 @@ fn raw_mode_word_wrap_toggle_wraps_lines_and_persists() {
         "https://api.example.test/v1/items?token={}",
         "a".repeat(260)
     );
-    let dir = workspace(&[("long.http", &format!("### Long URL\nGET {long_url}\n"))]);
+    let dir = workspace(&[
+        ("long.http", &format!("### Long URL\nGET {long_url}\n")),
+        ("notes.txt", "plain text file\n"),
+    ]);
     let state_dir = tempfile::tempdir().unwrap();
     let state_path = state_dir.path().join("state.json");
 
@@ -1056,10 +1059,14 @@ fn raw_mode_word_wrap_toggle_wraps_lines_and_persists() {
 
         click(&mut h, "Raw");
         assert!(!h.state().editor_word_wrap);
-        assert!(h.query_by_label("Editor word wrap").is_some());
+        assert_eq!(h.query_all_by_label("Editor word wrap").count(), 1);
 
         click(&mut h, "Editor word wrap");
         assert!(h.state().editor_word_wrap);
+
+        // Non-.http files also render exactly one word wrap button.
+        click(&mut h, "notes.txt");
+        assert_eq!(h.query_all_by_label("Editor word wrap").count(), 1);
 
         // Reloading with the same state file restores word wrap and Raw mode.
     }
