@@ -495,6 +495,7 @@ mod tests {
             split: SplitPreference::Vertical,
             sidebar_open: false,
             editor_mode: EditorModePreference::Raw,
+            editor_word_wrap: true,
             fonts: FontPreferences {
                 ui_font: UiFontPreset::Inter,
                 mono_family: Some("JetBrains Mono".into()),

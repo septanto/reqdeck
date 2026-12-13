@@ -99,6 +99,7 @@ pub struct UiPreferences {
     pub split: SplitPreference,
     pub sidebar_open: bool,
     pub editor_mode: EditorModePreference,
+    pub editor_word_wrap: bool,
     pub fonts: FontPreferences,
 }
 
@@ -116,6 +117,7 @@ impl Default for UiPreferences {
             split: SplitPreference::Horizontal,
             sidebar_open: true,
             editor_mode: EditorModePreference::Cards,
+            editor_word_wrap: false,
             fonts: FontPreferences::default(),
         }
     }
