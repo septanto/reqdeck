@@ -458,6 +458,7 @@ impl PostermanApp {
                             paired_http: paired_http.as_deref(),
                             paired_rerun_label: paired_rerun_label.as_deref(),
                             any_sending,
+                            editor_word_wrap: self.editor_word_wrap,
                         },
                         buffer,
                         &mut self.cards,
@@ -465,7 +466,10 @@ impl PostermanApp {
                         p,
                     );
                     header_action = header_out.action;
-                    mode_changed = header_out.mode_changed;
+                    mode_changed = header_out.mode_changed || header_out.word_wrap_toggled;
+                    if header_out.word_wrap_toggled {
+                        self.editor_word_wrap = !self.editor_word_wrap;
+                    }
                     pin_renamed = header_out.pin_renamed;
                     if let Some(error) = &env_names_error {
                         ui.colored_label(p.danger, error);
@@ -498,6 +502,7 @@ impl PostermanApp {
                                 any_sending,
                                 sending_block,
                                 pinned_blocks: &pinned_blocks,
+                                raw_word_wrap: self.editor_word_wrap,
                             },
                         );
                         if let Some(inserted) = card_output.blocks_inserted {
@@ -533,7 +538,12 @@ impl PostermanApp {
                             None => {}
                         }
                     } else {
-                        egui::ScrollArea::both()
+                        let scroll = if self.editor_word_wrap {
+                            egui::ScrollArea::vertical()
+                        } else {
+                            egui::ScrollArea::both()
+                        };
+                        scroll
                             .id_salt((&root, buffer.path()))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
@@ -563,6 +573,7 @@ impl PostermanApp {
                                         known_rev: Some(known_rev),
                                         cached_responses: Some(&cached_keys),
                                         responses_rev: Some(responses_rev),
+                                        word_wrap: self.editor_word_wrap,
                                     },
                                 );
                                 if let Some(variables) = variable_inspector {
@@ -582,7 +593,10 @@ impl PostermanApp {
                                 if let Some((jump_char, jump_line)) = raw_jump {
                                     output.response.request_focus();
                                     cursor_index = jump_char;
-                                    if let Some(row) = output.galley.rows.get(jump_line) {
+                                    if let Some(row_idx) =
+                                        editor::logical_line_row(&output.galley, jump_line)
+                                        && let Some(row) = output.galley.rows.get(row_idx)
+                                    {
                                         let row_rect =
                                             row.rect().translate(output.galley_pos.to_vec2());
                                         ui.scroll_to_rect(row_rect, Some(egui::Align::Center));
@@ -677,13 +691,33 @@ struct EditorHeaderCtx<'a> {
     paired_http: Option<&'a Path>,
     paired_rerun_label: Option<&'a str>,
     any_sending: bool,
+    editor_word_wrap: bool,
 }
 
 #[derive(Default)]
 struct EditorHeaderOutput {
     action: Option<EditorHeaderAction>,
     mode_changed: bool,
+    word_wrap_toggled: bool,
     pin_renamed: bool,
+}
+
+fn show_word_wrap_button(ui: &mut egui::Ui, active: bool, p: &Palette) -> bool {
+    let tip = if active {
+        "Disable word wrap"
+    } else {
+        "Wrap long lines to fit editor width"
+    };
+    theme::icon_button(
+        ui,
+        crate::icons::TEXT_WRAP,
+        "Editor word wrap",
+        active,
+        true,
+        p,
+    )
+    .on_hover_text(tip)
+    .clicked()
 }
 
 fn show_editor_header(
@@ -706,9 +740,11 @@ fn show_editor_header(
         paired_http,
         paired_rerun_label,
         any_sending,
+        editor_word_wrap,
     } = ctx;
     let mut out = EditorHeaderOutput::default();
     let mode_changed = &mut out.mode_changed;
+    let word_wrap_toggled = &mut out.word_wrap_toggled;
     let pin_renamed = &mut out.pin_renamed;
     let mut header_action = None;
     ui.horizontal(|ui| {
@@ -774,6 +810,11 @@ fn show_editor_header(
                     {
                         header_action = Some(EditorHeaderAction::SendCurrent);
                     }
+                    ui.add_space(2.0);
+                    if show_word_wrap_button(ui, editor_word_wrap, p) {
+                        *word_wrap_toggled = true;
+                        ui.ctx().request_repaint();
+                    }
                 }
                 ui.add_space(4.0);
                 let summary = cached_doc.and_then(|doc| cards.header_summary(buffer.path(), doc));
@@ -809,6 +850,11 @@ fn show_editor_header(
                     }
                     ui.add_space(4.0);
                 }
+                if show_word_wrap_button(ui, editor_word_wrap, p) {
+                    *word_wrap_toggled = true;
+                    ui.ctx().request_repaint();
+                }
+                ui.add_space(4.0);
                 ui.label(
                     egui::RichText::new(format!(
                         "line {}",

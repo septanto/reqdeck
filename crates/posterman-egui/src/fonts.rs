@@ -17,6 +17,14 @@ use std::{
 const USER_MONO_FONT_KEY: &str = "posterman_user_mono";
 const MAX_CACHED_FONT_FILES: usize = 4;
 
+/// Emoji-only fonts (such as `Noto Color Emoji` or `Apple Color Emoji`) often report
+/// `monospaced = true` because emoji glyphs share a square advance width, and they map
+/// ASCII `#`, `*`, and `0`–`9` (keycap bases) to un-tinted wide glyphs while falling back
+/// to another font for letters. Exclude them from the editor font catalog and loader.
+fn is_excluded_editor_family(lower_name: &str) -> bool {
+    lower_name.contains("emoji")
+}
+
 const GEIST_TTF: &[u8] = include_bytes!("../assets/fonts/Geist-Regular.ttf");
 const INTER_TTF: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
 const IBM_PLEX_SANS_TTF: &[u8] = include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf");
@@ -120,6 +128,9 @@ impl SystemFontCatalog {
                 continue;
             }
             let key = trimmed.to_ascii_lowercase();
+            if is_excluded_editor_family(&key) {
+                continue;
+            }
             families
                 .entry(key)
                 .and_modify(|(_, is_mono)| *is_mono |= face.monospaced)
@@ -191,6 +202,9 @@ impl SystemFontCatalog {
 
     /// Resolve `family` to shared [`FontData`], preferring Regular/Normal weight and style.
     pub fn load_family(&self, family: &str) -> Option<FontData> {
+        if is_excluded_editor_family(&family.trim().to_ascii_lowercase()) {
+            return None;
+        }
         let id = self
             .db
             .query(&fontdb::Query {
@@ -500,5 +514,17 @@ mod tests {
         let cache = catalog.file_cache.lock().unwrap();
         assert_eq!(cache.len(), MAX_CACHED_FONT_FILES);
         assert!(!cache.iter().any(|(p, _)| p == &paths[0]));
+    }
+
+    #[test]
+    fn emoji_families_are_excluded_from_editor_fonts() {
+        assert!(is_excluded_editor_family("noto color emoji"));
+        assert!(is_excluded_editor_family("apple color emoji"));
+        assert!(is_excluded_editor_family("segoe ui emoji"));
+        assert!(!is_excluded_editor_family("liberation mono"));
+        assert!(!is_excluded_editor_family("jetbrains mono"));
+
+        let catalog = SystemFontCatalog::from_database(fontdb::Database::new());
+        assert!(catalog.load_family("Noto Color Emoji").is_none());
     }
 }

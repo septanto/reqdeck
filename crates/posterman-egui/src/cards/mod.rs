@@ -91,6 +91,7 @@ pub struct CardShowContext<'a> {
     pub any_sending: bool,
     pub sending_block: Option<usize>,
     pub pinned_blocks: &'a BTreeSet<usize>,
+    pub raw_word_wrap: bool,
 }
 
 impl CardViewState {
@@ -312,6 +313,7 @@ impl CardViewState {
             any_sending,
             sending_block,
             pinned_blocks,
+            raw_word_wrap,
         } = ctx;
 
         self.ensure_cache_file(root, buffer.path());
@@ -388,7 +390,12 @@ impl CardViewState {
                 });
             });
             ui.add_space(2.0);
-            egui::ScrollArea::both()
+            let scroll = if raw_word_wrap {
+                egui::ScrollArea::vertical()
+            } else {
+                egui::ScrollArea::both()
+            };
+            scroll
                 .id_salt((root, buffer.path()))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -402,6 +409,7 @@ impl CardViewState {
                             known_rev: Some(known_rev),
                             cached_responses: Some(cached_responses),
                             responses_rev: Some(responses_rev),
+                            word_wrap: raw_word_wrap,
                         },
                     );
                     if let Some(range) = output.cursor_range {
