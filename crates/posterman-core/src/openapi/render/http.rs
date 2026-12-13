@@ -3,7 +3,8 @@ use crate::openapi::{
     OpenApiSpec,
     resolve::Resolver,
     sanitize_var_name,
-    schema::{parameter_example, synthesize_media_value},
+    schema::{parameter_example, synthesize_media_value, synthesize_schema},
+    slugify,
 };
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
@@ -572,10 +573,16 @@ fn extract_request_body(
     }
 
     if chosen_mt.eq_ignore_ascii_case("multipart/form-data") {
+        return render_multipart_request_body(resolver, media_type_obj, context);
+    }
+
+    if chosen_mt.eq_ignore_ascii_case("application/octet-stream")
+        || media_type_is_binary(resolver, media_type_obj, context)
+    {
         resolver.warn(format!(
-            "Media type 'multipart/form-data' in {context} requires manual body formatting"
+            "Replace placeholder file path in {context}: ./payload.bin"
         ));
-        return (Some(chosen_mt), None);
+        return (Some(chosen_mt), Some("< ./payload.bin".into()));
     }
 
     let value = synthesize_media_value(resolver, media_type_obj, context);
@@ -591,6 +598,123 @@ fn extract_request_body(
     (Some(chosen_mt), rendered)
 }
 
+fn schema_is_binary(resolver: &mut Resolver<'_>, raw_schema: &Value, context: &str) -> bool {
+    let schema = resolver.resolve(raw_schema, context);
+    let Some(obj) = schema.as_object() else {
+        return false;
+    };
+    if obj
+        .get("format")
+        .and_then(Value::as_str)
+        .is_some_and(|fmt| fmt.eq_ignore_ascii_case("binary"))
+    {
+        return true;
+    }
+    if obj.get("contentMediaType").is_some() {
+        return true;
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("array")
+        && let Some(items) = obj.get("items")
+    {
+        return schema_is_binary(resolver, items, context);
+    }
+    false
+}
+
+fn media_type_is_binary(resolver: &mut Resolver<'_>, media_type_obj: &Value, context: &str) -> bool {
+    media_type_obj
+        .get("schema")
+        .is_some_and(|schema| schema_is_binary(resolver, schema, context))
+}
+
+fn render_multipart_request_body(
+    resolver: &mut Resolver<'_>,
+    media_type_obj: &Value,
+    context: &str,
+) -> (Option<String>, Option<String>) {
+    const BOUNDARY: &str = "PostermanBoundary";
+    let mut body = String::new();
+    let mut placeholders: Vec<String> = Vec::new();
+    let mut part_count = 0usize;
+
+    if let Some(raw_schema) = media_type_obj.get("schema") {
+        let schema = resolver.resolve(raw_schema, context).into_owned();
+        if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            for (prop_name, raw_prop_schema) in props {
+                let prop_schema = resolver.resolve(raw_prop_schema, context).into_owned();
+                if prop_schema
+                    .get("readOnly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let escaped_name = prop_name.replace('"', "\\\"");
+                part_count += 1;
+                body.push_str(&format!("--{BOUNDARY}\n"));
+                if schema_is_binary(resolver, &prop_schema, context) {
+                    let filename = format!("{}.bin", slugify(prop_name, "file"));
+                    let rel = format!("./{filename}");
+                    body.push_str(&format!(
+                        "Content-Disposition: form-data; name=\"{escaped_name}\"; filename=\"{filename}\"\n\
+                         Content-Type: application/octet-stream\n\n\
+                         < {rel}\n"
+                    ));
+                    placeholders.push(rel);
+                } else {
+                    let value = synthesize_schema(resolver, &prop_schema, true, context);
+                    match value {
+                        Value::Object(_) | Value::Array(_) => {
+                            let pretty =
+                                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
+                            body.push_str(&format!(
+                                "Content-Disposition: form-data; name=\"{escaped_name}\"\n\
+                                 Content-Type: application/json\n\n\
+                                 {pretty}\n"
+                            ));
+                        }
+                        Value::String(s) => {
+                            body.push_str(&format!(
+                                "Content-Disposition: form-data; name=\"{escaped_name}\"\n\n\
+                                 {s}\n"
+                            ));
+                        }
+                        other => {
+                            body.push_str(&format!(
+                                "Content-Disposition: form-data; name=\"{escaped_name}\"\n\n\
+                                 {other}\n"
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if part_count == 0 {
+        body.push_str(&format!(
+            "--{BOUNDARY}\n\
+             Content-Disposition: form-data; name=\"file\"; filename=\"file.bin\"\n\
+             Content-Type: application/octet-stream\n\n\
+             < ./file.bin\n"
+        ));
+        placeholders.push("./file.bin".into());
+    }
+
+    body.push_str(&format!("--{BOUNDARY}--"));
+    if !placeholders.is_empty() {
+        resolver.warn(format!(
+            "Replace placeholder file path(s) in {context}: {}",
+            placeholders.join(", ")
+        ));
+    }
+
+    (
+        Some(format!("multipart/form-data; boundary={BOUNDARY}")),
+        Some(body),
+    )
+}
+
 fn pick_request_media_type(content: &Map<String, Value>) -> String {
     if content.contains_key("application/json") {
         return "application/json".into();
@@ -602,6 +726,7 @@ fn pick_request_media_type(content: &Map<String, Value>) -> String {
         "application/x-www-form-urlencoded",
         "text/plain",
         "multipart/form-data",
+        "application/octet-stream",
     ] {
         if let Some(key) = content.keys().find(|k| k.eq_ignore_ascii_case(preferred)) {
             return key.clone();
