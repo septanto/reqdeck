@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::BTreeSet,
-    path::PathBuf,
     rc::Rc,
     sync::{
         Arc, Mutex, Weak,
@@ -96,8 +95,8 @@ pub(crate) fn spawn_scripted(
 }
 
 /// Run the full request + script pipeline synchronously on the current thread.
-fn execute_pipeline(prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> ScriptOutcome {
-    let Some(plan) = prepared.script else {
+fn execute_pipeline(mut prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> ScriptOutcome {
+    let Some(plan) = prepared.script.take() else {
         let effective_method = prepared.request.method.clone();
         let effective_url = prepared.request.url.clone();
         let response = http::execute_prepared(
@@ -119,6 +118,7 @@ fn execute_pipeline(prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> Scrip
 
     let exec_ctx = prepared
         .script_context
+        .take()
         .unwrap_or_else(|| ScriptExecutionContext {
             variables: env::Variables::from_layers_with_overlay(
                 Default::default(),
@@ -135,17 +135,7 @@ fn execute_pipeline(prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> Scrip
             environment_label: None,
         });
 
-    execute_with_script(
-        prepared.request,
-        prepared.prepared_body,
-        prepared.name,
-        prepared.request_id,
-        prepared.workspace_root,
-        prepared.file_path,
-        plan,
-        exec_ctx,
-        cancel,
-    )
+    execute_with_script(prepared, plan, exec_ctx, cancel)
 }
 
 #[derive(Deserialize)]
@@ -192,16 +182,20 @@ struct ResponseMetaPayload<'a> {
 }
 
 fn execute_with_script(
-    initial_request: parser::Request,
-    prepared_body: crate::body::PreparedBody,
-    request_name: String,
-    request_id: Option<String>,
-    workspace_root: PathBuf,
-    file_path: PathBuf,
+    prepared: PreparedRequest,
     plan: ScriptPlan,
     exec_ctx: ScriptExecutionContext,
     cancel: Arc<AtomicBool>,
 ) -> ScriptOutcome {
+    let PreparedRequest {
+        request: initial_request,
+        prepared_body,
+        name: request_name,
+        request_id,
+        file_path,
+        workspace_root,
+        ..
+    } = prepared;
     let mut effective_method = initial_request.method.clone();
     let mut effective_url = initial_request.url.clone();
     let script_filename = plan.posix_path();

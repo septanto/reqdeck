@@ -220,6 +220,14 @@ Content-Type: application/json
   comment-like lines are sent literally, including any final newline. `###`
   still marks a new block. Malformed neighbouring blocks do not prevent a valid
   block from being sent.
+- **Binary & multipart request bodies**: use `< ./path/to/file.bin` to send raw
+  file bytes (no variable expansion on file contents) or `<@ ./path/to/template.json`
+  to load a UTF-8 text file (up to 8 MiB) with `{{variable}}` interpolation. For
+  `Content-Type: multipart/form-data; boundary=<name>`, parts separated by
+  `--<name>` / `--<name>--` can mix inline text, `< ./file.bin`, and `<@ ./file.json`
+  and are framed with RFC 7578 CRLF delimiters on the wire (up to 32 MiB total).
+  Paths resolve relative to the `.http` file's folder and must remain inside the
+  workspace (symlinks, absolute paths, `.git`, and `.posterman` are rejected).
 - File-level `@var = value` declarations and `{{variable}}` references are supported
   (see below). Undefined variables prevent sending rather than being sent literally.
 - Sending autosaves first; save errors prevent network execution. One request

@@ -318,9 +318,15 @@ pub fn read_template_file(
     file_path: &Path,
     reference: &str,
 ) -> Result<String> {
-    let (abs, rel) = fs_safe::resolve_relative_file_in_workspace(workspace_root, file_path, reference)?;
+    let (abs, rel) =
+        fs_safe::resolve_relative_file_in_workspace(workspace_root, file_path, reference)?;
     let display = fs_safe::format_posix_path(&rel);
-    fs_safe::read_utf8_bounded(&abs, fs_safe::MAX_TEXT_FILE_BYTES, &display, TEMPLATE_LIMIT_DESC)
+    fs_safe::read_utf8_bounded(
+        &abs,
+        fs_safe::MAX_TEXT_FILE_BYTES,
+        &display,
+        TEMPLATE_LIMIT_DESC,
+    )
 }
 
 /// Assemble the final HTTP wire bytes right before sending, resolving any `< path` file
@@ -464,8 +470,20 @@ mod tests {
             })
         );
         // XML/HTML tags or empty paths must never match.
-        for non_dir in ["<html>", "<root/>", "<!DOCTYPE html>", "<", "<@", "<   ", "<@  "] {
-            assert_eq!(parse_file_directive(non_dir), None, "unexpected match: {non_dir}");
+        for non_dir in [
+            "<html>",
+            "<root/>",
+            "<!DOCTYPE html>",
+            "<",
+            "<@",
+            "<   ",
+            "<@  ",
+        ] {
+            assert_eq!(
+                parse_file_directive(non_dir),
+                None,
+                "unexpected match: {non_dir}"
+            );
         }
         // Whole-body requires a single non-empty line.
         assert!(parse_whole_body_file_directive("< ./a.bin\n\n").is_some());
@@ -494,7 +512,10 @@ Content-Type: image/png
 ";
         let parts = parse_multipart_body(body, "WebAppBoundary").unwrap();
         assert_eq!(parts.len(), 2);
-        assert_eq!(parts[0].content, MultipartPartContent::Text("My Avatar".into()));
+        assert_eq!(
+            parts[0].content,
+            MultipartPartContent::Text("My Avatar".into())
+        );
         assert_eq!(
             parts[1].content,
             MultipartPartContent::BinaryFile("./avatar.png".into())

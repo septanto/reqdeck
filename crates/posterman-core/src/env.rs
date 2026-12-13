@@ -862,11 +862,8 @@ impl Variables {
                     MultipartPartContent::TemplateFile(path) => {
                         let resolved_path =
                             interpolate(&path).context("Could not resolve multipart file path")?;
-                        let template = body::read_template_file(
-                            workspace_root,
-                            current_file,
-                            &resolved_path,
-                        )?;
+                        let template =
+                            body::read_template_file(workspace_root, current_file, &resolved_path)?;
                         let expanded = interpolate(&template)
                             .context("Could not resolve multipart template file")?;
                         PreparedPartContent::Text(expanded)
@@ -890,9 +887,12 @@ impl Variables {
             let resolved_path =
                 interpolate(directive.path).context("Could not resolve file reference path")?;
             match directive.kind {
-                FileDirectiveKind::Binary => {
-                    (None, PreparedBody::BinaryFile { path: resolved_path })
-                }
+                FileDirectiveKind::Binary => (
+                    None,
+                    PreparedBody::BinaryFile {
+                        path: resolved_path,
+                    },
+                ),
                 FileDirectiveKind::Template => {
                     let template =
                         body::read_template_file(workspace_root, current_file, &resolved_path)?;

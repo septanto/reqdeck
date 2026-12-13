@@ -701,10 +701,10 @@ paths:
         );
 
         let raw = blocks[1].request.as_ref().unwrap();
-        assert!(raw.headers.contains(&(
-            "Content-Type".into(),
-            "application/octet-stream".into()
-        )));
+        assert!(
+            raw.headers
+                .contains(&("Content-Type".into(), "application/octet-stream".into()))
+        );
         let directive =
             crate::body::parse_whole_body_file_directive(raw.body.as_deref().unwrap()).unwrap();
         assert_eq!(directive.kind, crate::body::FileDirectiveKind::Binary);

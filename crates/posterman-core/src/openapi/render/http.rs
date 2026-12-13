@@ -621,7 +621,11 @@ fn schema_is_binary(resolver: &mut Resolver<'_>, raw_schema: &Value, context: &s
     false
 }
 
-fn media_type_is_binary(resolver: &mut Resolver<'_>, media_type_obj: &Value, context: &str) -> bool {
+fn media_type_is_binary(
+    resolver: &mut Resolver<'_>,
+    media_type_obj: &Value,
+    context: &str,
+) -> bool {
     media_type_obj
         .get("schema")
         .is_some_and(|schema| schema_is_binary(resolver, schema, context))
@@ -665,8 +669,8 @@ fn render_multipart_request_body(
                     let value = synthesize_schema(resolver, &prop_schema, true, context);
                     match value {
                         Value::Object(_) | Value::Array(_) => {
-                            let pretty =
-                                serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into());
+                            let pretty = serde_json::to_string_pretty(&value)
+                                .unwrap_or_else(|_| "{}".into());
                             body.push_str(&format!(
                                 "Content-Disposition: form-data; name=\"{escaped_name}\"\n\
                                  Content-Type: application/json\n\n\

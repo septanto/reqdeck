@@ -210,7 +210,12 @@ fn push_file_directive_line(
 
     push_span(spans, offset, offset + leading, TokenKind::Plain);
     push_span(spans, offset + leading, offset + op_end, TokenKind::Method);
-    push_span(spans, offset + op_end, offset + path_start, TokenKind::Plain);
+    push_span(
+        spans,
+        offset + op_end,
+        offset + path_start,
+        TokenKind::Plain,
+    );
     push_variables(
         spans,
         offset + path_start,
@@ -219,7 +224,12 @@ fn push_file_directive_line(
         known,
         responses,
     );
-    push_span(spans, offset + path_end, offset + line.len(), TokenKind::Plain);
+    push_span(
+        spans,
+        offset + path_end,
+        offset + line.len(),
+        TokenKind::Plain,
+    );
     true
 }
 

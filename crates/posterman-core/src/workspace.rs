@@ -75,8 +75,8 @@ where
         source,
         &script_vars.as_values(),
     )?;
-    let (resolved, prepared_body, accessed_process_vars) = variables
-        .resolve_request_with_body_tracking(request, root, file_path, cached_responses)?;
+    let (resolved, prepared_body, accessed_process_vars) =
+        variables.resolve_request_with_body_tracking(request, root, file_path, cached_responses)?;
     let script = if cfg!(feature = "scripting") && load_scripts {
         script::discover::load(root, file_path)?
     } else {
