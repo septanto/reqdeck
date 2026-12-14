@@ -174,7 +174,10 @@ fn execute_inner(
         builder = builder.body(body);
     }
     let started = Instant::now();
-    let mut response = builder.send().context("Request failed")?;
+    let mut response = builder
+        .send()
+        .map_err(reqwest::Error::without_url)
+        .context("Request failed")?;
     let status = response.status();
     let url = response.url().to_string();
     let headers: Vec<(String, String)> = response
@@ -281,6 +284,21 @@ mod tests {
             headers: Vec::new(),
             body: None,
         }
+    }
+
+    #[test]
+    fn transport_errors_do_not_leak_url_secrets() {
+        let port = {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let request = request(format!(
+            "http://user:pw-secret@127.0.0.1:{port}/p?api_key=query-secret"
+        ));
+        let err = execute(&request, Duration::from_secs(2)).unwrap_err();
+        let text = format!("{err:#} {err:?}");
+        assert!(!text.contains("query-secret"), "{text}");
+        assert!(!text.contains("pw-secret"), "{text}");
     }
 
     #[test]
