@@ -318,19 +318,21 @@ pub fn read_template_file(
     file_path: &Path,
     reference: &str,
 ) -> Result<String> {
-    let (abs, rel) =
-        fs_safe::resolve_relative_file_in_workspace(workspace_root, file_path, reference)?;
-    let display = fs_safe::format_posix_path(&rel);
-    fs_safe::read_utf8_bounded(
-        &abs,
+    fs_safe::read_relative_utf8_bounded(
+        workspace_root,
+        file_path,
+        reference,
         fs_safe::MAX_TEXT_FILE_BYTES,
-        &display,
         TEMPLATE_LIMIT_DESC,
     )
 }
 
 /// Assemble the final HTTP wire bytes right before sending, resolving any `< path` file
-/// references through `fs_safe` and enforcing [`MAX_REQUEST_BYTES`] (32 MiB).
+/// references through `fs_safe` without following symlinks and enforcing [`MAX_REQUEST_BYTES`]
+/// (32 MiB).
+///
+/// Multipart boundaries and part headers are always framed with CRLF (`\r\n`) per RFC 7578,
+/// while inline text parts and `<@` template contents preserve their source line endings.
 pub fn materialize_wire_body(
     inline_body: Option<&str>,
     prepared_body: &PreparedBody,
@@ -348,11 +350,13 @@ pub fn materialize_wire_body(
             None => Ok(None),
         },
         PreparedBody::BinaryFile { path } => {
-            let (abs, rel) =
-                fs_safe::resolve_relative_file_in_workspace(workspace_root, file_path, path)?;
-            let display = fs_safe::format_posix_path(&rel);
-            let bytes =
-                fs_safe::read_bytes_bounded(&abs, MAX_REQUEST_BYTES, &display, REQUEST_LIMIT_DESC)?;
+            let bytes = fs_safe::read_relative_bytes_bounded(
+                workspace_root,
+                file_path,
+                path,
+                MAX_REQUEST_BYTES,
+                REQUEST_LIMIT_DESC,
+            )?;
             Ok(Some(bytes))
         }
         PreparedBody::Multipart { boundary, parts } => {
@@ -373,17 +377,12 @@ pub fn materialize_wire_body(
                         push_checked(&mut out, text.as_bytes())?;
                     }
                     PreparedPartContent::BinaryFile(path) => {
-                        let (abs, rel) = fs_safe::resolve_relative_file_in_workspace(
+                        let remaining = MAX_REQUEST_BYTES.saturating_sub(out.len() as u64);
+                        let bytes = fs_safe::read_relative_bytes_bounded(
                             workspace_root,
                             file_path,
                             path,
-                        )?;
-                        let display = fs_safe::format_posix_path(&rel);
-                        let remaining = MAX_REQUEST_BYTES.saturating_sub(out.len() as u64);
-                        let bytes = fs_safe::read_bytes_bounded(
-                            &abs,
                             remaining,
-                            &display,
                             REQUEST_LIMIT_DESC,
                         )?;
                         push_checked(&mut out, &bytes)?;

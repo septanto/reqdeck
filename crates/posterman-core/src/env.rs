@@ -127,9 +127,9 @@ fn read_env_source(root: &Path, relative: &Path, optional: bool) -> Result<Optio
             relative.display()
         );
     }
-    let canonical = fs_safe::resolve_existing_in_workspace(root, relative)?;
-    let source = fs_safe::read_utf8_bounded(
-        &canonical,
+    let source = fs_safe::read_workspace_utf8_bounded(
+        root,
+        relative,
         MAX_FILE_BYTES,
         &relative.display().to_string(),
         "8 MiB environment file limit",
@@ -813,6 +813,29 @@ impl Variables {
         current_file: &Path,
         responses: &ResponseCache,
     ) -> Result<(Request, crate::body::PreparedBody, BTreeSet<String>)> {
+        self.resolve_request_core(
+            request,
+            Some((current_file, responses)),
+            Some(workspace_root),
+        )
+    }
+
+    fn resolve_request_inner(
+        &self,
+        request: Request,
+        response_ctx: Option<(&Path, &ResponseCache)>,
+    ) -> Result<(Request, BTreeSet<String>)> {
+        let (resolved, _, accessed_process) =
+            self.resolve_request_core(request, response_ctx, None)?;
+        Ok((resolved, accessed_process))
+    }
+
+    fn resolve_request_core(
+        &self,
+        request: Request,
+        response_ctx: Option<(&Path, &ResponseCache)>,
+        body_workspace_root: Option<&Path>,
+    ) -> Result<(Request, crate::body::PreparedBody, BTreeSet<String>)> {
         use crate::body::{
             self, FileDirectiveKind, MultipartPartContent, PreparedBody, PreparedMultipartPart,
             PreparedPartContent,
@@ -820,7 +843,7 @@ impl Variables {
 
         let mut accessed_process = BTreeSet::new();
         let mut state = ExpandState {
-            response_ctx: Some((current_file, responses)),
+            response_ctx,
             accessed_process: Some(&mut accessed_process),
             ..ExpandState::default()
         };
@@ -837,8 +860,9 @@ impl Variables {
             headers.push((resolved_name, resolved_value));
         }
 
-        let (body, prepared_body) = if let Some(boundary) =
-            body::extract_multipart_boundary(&headers)
+        let body_ctx = body_workspace_root.zip(response_ctx.map(|(file, _)| file));
+        let (body, prepared_body) = if let Some((workspace_root, current_file)) = body_ctx
+            && let Some(boundary) = body::extract_multipart_boundary(&headers)
             && let Some(raw_body) = request.body.as_deref()
         {
             let parsed_parts = body::parse_multipart_body(raw_body, &boundary)?;
@@ -881,7 +905,8 @@ impl Variables {
                     parts: prepared_parts,
                 },
             )
-        } else if let Some(raw_body) = request.body.as_deref()
+        } else if let Some((workspace_root, current_file)) = body_ctx
+            && let Some(raw_body) = request.body.as_deref()
             && let Some(directive) = body::parse_whole_body_file_directive(raw_body)
         {
             let resolved_path =
@@ -919,46 +944,6 @@ impl Variables {
                 body,
             },
             prepared_body,
-            accessed_process,
-        ))
-    }
-
-    fn resolve_request_inner(
-        &self,
-        request: Request,
-        response_ctx: Option<(&Path, &ResponseCache)>,
-    ) -> Result<(Request, BTreeSet<String>)> {
-        let mut accessed_process = BTreeSet::new();
-        let mut state = ExpandState {
-            response_ctx,
-            accessed_process: Some(&mut accessed_process),
-            ..ExpandState::default()
-        };
-        let mut interpolate = |text: &str| {
-            state.stack.clear();
-            self.expand(text, &mut state)
-        };
-        let method = interpolate(&request.method).context("Could not resolve request method")?;
-        let url = interpolate(&request.url).context("Could not resolve request URL")?;
-        let mut headers = Vec::with_capacity(request.headers.len());
-        for (name, value) in &request.headers {
-            let resolved_name = interpolate(name).context("Could not resolve header name")?;
-            let resolved_value = interpolate(value).context("Could not resolve header value")?;
-            headers.push((resolved_name, resolved_value));
-        }
-        let body = request
-            .body
-            .as_deref()
-            .map(|body| interpolate(body).context("Could not resolve request body"))
-            .transpose()?;
-        Ok((
-            Request {
-                method,
-                url,
-                version: request.version,
-                headers,
-                body,
-            },
             accessed_process,
         ))
     }

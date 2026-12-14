@@ -61,9 +61,9 @@ pub struct EditorBuffer {
 
 impl EditorBuffer {
     pub fn load(root: &Path, relative: &Path) -> Result<Self> {
-        let path = fs_safe::resolve_existing_in_workspace(root, relative)?;
-        let original_bytes = fs_safe::read_bytes_bounded(
-            &path,
+        let original_bytes = fs_safe::read_workspace_bytes_bounded(
+            root,
+            relative,
             fs_safe::MAX_TEXT_FILE_BYTES,
             &relative.display().to_string(),
             "8 MiB editable text file limit",
@@ -171,9 +171,9 @@ impl EditorBuffer {
     }
 
     pub fn ensure_unchanged(&self, root: &Path) -> Result<()> {
-        let path = fs_safe::resolve_existing_in_workspace(root, &self.path)?;
-        let disk_bytes = fs_safe::read_bytes_bounded(
-            &path,
+        let disk_bytes = fs_safe::read_workspace_bytes_bounded(
+            root,
+            &self.path,
             fs_safe::MAX_TEXT_FILE_BYTES,
             &self.path.display().to_string(),
             "8 MiB editor limit",
@@ -192,7 +192,7 @@ impl EditorBuffer {
             return Ok(false);
         }
         let path = fs_safe::resolve_existing_in_workspace(root, &self.path)?;
-        let disk_bytes = fs_safe::read_bytes_bounded(
+        let disk_bytes = fs_safe::read_bytes_bounded_no_follow(
             &path,
             fs_safe::MAX_TEXT_FILE_BYTES,
             &self.path.display().to_string(),

@@ -70,6 +70,31 @@ pub(crate) fn execute_prepared(
     if cancel.load(Ordering::Relaxed) {
         bail!("Request cancelled");
     }
+    if let crate::body::PreparedBody::Multipart { boundary, .. } = prepared_body {
+        let mut content_types = request
+            .headers
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+        if content_types.next().is_none() {
+            bail!(
+                "Multipart request is missing its Content-Type header (expected boundary '{boundary}')"
+            );
+        }
+        if content_types.next().is_some() {
+            bail!(
+                "Multipart request has multiple Content-Type headers; keep a single Content-Type with boundary '{boundary}'"
+            );
+        }
+        match crate::body::extract_multipart_boundary(&request.headers) {
+            Some(actual) if actual == *boundary => {}
+            Some(actual) => bail!(
+                "Multipart Content-Type boundary '{actual}' does not match prepared body boundary '{boundary}'"
+            ),
+            None => bail!(
+                "Multipart Content-Type header was changed without replacing the request body (expected boundary '{boundary}')"
+            ),
+        }
+    }
     let wire_body = crate::body::materialize_wire_body(
         request.body.as_deref(),
         prepared_body,
@@ -522,5 +547,76 @@ mod tests {
             started.elapsed()
         );
         server.join().unwrap();
+    }
+
+    #[test]
+    fn execute_prepared_rejects_mismatched_multipart_content_type_before_sending() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(false);
+        let prepared_body = crate::body::PreparedBody::Multipart {
+            boundary: "B1".into(),
+            parts: vec![crate::body::PreparedMultipartPart {
+                headers: vec![("Content-Disposition".into(), "form-data; name=\"a\"".into())],
+                content: crate::body::PreparedPartContent::Text("val".into()),
+            }],
+        };
+
+        struct Case<'a> {
+            label: &'a str,
+            headers: &'a [(&'a str, &'a str)],
+            expected_msg: &'a str,
+        }
+        let cases = [
+            Case {
+                label: "missing",
+                headers: &[],
+                expected_msg: "missing its Content-Type header",
+            },
+            Case {
+                label: "non-multipart",
+                headers: &[("Content-Type", "application/json")],
+                expected_msg: "was changed without replacing",
+            },
+            Case {
+                label: "wrong-boundary",
+                headers: &[("Content-Type", "multipart/form-data; boundary=OTHER")],
+                expected_msg: "does not match prepared body boundary 'B1'",
+            },
+            Case {
+                label: "duplicate-ct",
+                headers: &[
+                    ("Content-Type", "multipart/form-data; boundary=B1"),
+                    ("Content-Type", "text/plain"),
+                ],
+                expected_msg: "multiple Content-Type headers",
+            },
+        ];
+
+        for Case {
+            label,
+            headers,
+            expected_msg,
+        } in cases
+        {
+            let mut req = request("http://127.0.0.1:1/never-sent".into());
+            req.method = "POST".into();
+            req.headers = headers
+                .iter()
+                .map(|(k, v)| ((*k).into(), (*v).into()))
+                .collect();
+            let err = execute_prepared(
+                &req,
+                &prepared_body,
+                dir.path(),
+                std::path::Path::new("upload.http"),
+                Duration::from_secs(1),
+                &cancel,
+            )
+            .unwrap_err();
+            assert!(
+                format!("{err:#}").contains(expected_msg),
+                "case {label}: expected '{expected_msg}', got: {err:#}"
+            );
+        }
     }
 }
