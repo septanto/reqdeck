@@ -1036,3 +1036,42 @@ fn raw_mode_shows_contextual_send_button_in_editor_header() {
     assert_eq!(received.method, "GET");
     assert_eq!(received.path, "/raw-ping");
 }
+
+#[test]
+fn raw_mode_word_wrap_toggle_wraps_lines_and_persists() {
+    let long_url = format!(
+        "https://api.example.test/v1/items?token={}",
+        "a".repeat(260)
+    );
+    let dir = workspace(&[
+        ("long.http", &format!("### Long URL\nGET {long_url}\n")),
+        ("notes.txt", "plain text file\n"),
+    ]);
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+
+    {
+        let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
+        click(&mut h, "long.http");
+
+        // Word wrap button is only shown in Raw mode, not Cards mode.
+        assert!(h.query_by_label("Editor word wrap").is_none());
+
+        click(&mut h, "Raw");
+        assert!(!h.state().editor_word_wrap);
+        assert_eq!(h.query_all_by_label("Editor word wrap").count(), 1);
+
+        click(&mut h, "Editor word wrap");
+        assert!(h.state().editor_word_wrap);
+
+        // Non-.http files also render exactly one word wrap button.
+        click(&mut h, "notes.txt");
+        assert_eq!(h.query_all_by_label("Editor word wrap").count(), 1);
+
+        // Reloading with the same state file restores word wrap and Raw mode.
+    }
+
+    let h = harness_with_state(Some(dir.path()), Some(&state_path));
+    assert!(h.state().editor_word_wrap);
+    assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+}

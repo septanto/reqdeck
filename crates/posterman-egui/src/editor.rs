@@ -92,9 +92,14 @@ pub struct HighlightCache {
     /// Retained token spans matching the cached galley, enabling hover hit-testing
     /// (e.g. variable provenance tooltips) without re-lexing the buffer.
     spans: Vec<Span>,
+    /// For wrapped galleys, maps each visual row index to `Some(logical_line)` (0-based)
+    /// when that row starts a logical line, or `None` for wrapped continuation rows.
+    /// Empty when unwrapped (where row `i` always begins logical line `i`).
+    row_logical_lines: Vec<Option<usize>>,
     font: Option<FontId>,
     font_revision: u64,
     pixels_per_point_bits: u32,
+    wrap_width_bits: Option<u32>,
     dark: bool,
     syntax: SliceSyntax,
     known_rev: Option<u64>,
@@ -103,6 +108,32 @@ pub struct HighlightCache {
     responses_rev: Option<u64>,
     current_file: Option<PathBuf>,
     cached_responses: BTreeSet<(PathBuf, String)>,
+    #[cfg(test)]
+    highlight_count: usize,
+}
+
+fn quantize_wrap_width(width: f32) -> f32 {
+    if width.is_finite() {
+        width.max(40.0).floor()
+    } else {
+        f32::INFINITY
+    }
+}
+
+fn compute_row_logical_lines(galley: &egui::Galley) -> Vec<Option<usize>> {
+    let mut rows = Vec::with_capacity(galley.rows.len());
+    let mut logical_line = 0;
+    let mut starts_line = true;
+    for row in &galley.rows {
+        rows.push(starts_line.then_some(logical_line));
+        if row.ends_with_newline {
+            logical_line += 1;
+            starts_line = true;
+        } else {
+            starts_line = false;
+        }
+    }
+    rows
 }
 
 impl HighlightCache {
@@ -134,12 +165,15 @@ impl HighlightCache {
             font,
             dark,
             syntax,
+            wrap_width,
             known,
             known_rev,
             responses,
             responses_rev,
         } = req;
         let ppp_bits = ui.ctx().pixels_per_point().to_bits();
+        let wrap_width = wrap_width.map(quantize_wrap_width);
+        let wrap_width_bits = wrap_width.map(f32::to_bits);
         let font_revision = crate::fonts::revision(ui.ctx());
         let trust_known = known.is_some();
         let known_changed = match (known_rev, self.known_rev) {
@@ -165,86 +199,111 @@ impl HighlightCache {
             _ => true,
         };
 
-        if let Some(galley) = &self.galley
-            && galley.job.text == content
-            && self.font.as_ref() == Some(font)
+        let highlight_valid = self.galley.as_ref().is_some_and(|galley| {
+            galley.job.text == content
+                && self.font.as_ref() == Some(font)
+                && self.dark == dark
+                && &self.syntax == syntax
+                && !known_changed
+                && !responses_changed
+        });
+
+        if highlight_valid
             && self.font_revision == font_revision
             && self.pixels_per_point_bits == ppp_bits
-            && self.dark == dark
-            && &self.syntax == syntax
-            && !known_changed
-            && !responses_changed
+            && self.wrap_width_bits == wrap_width_bits
+            && let Some(galley) = &self.galley
         {
             return Arc::clone(galley);
         }
 
-        let (job, spans) = match syntax {
-            SliceSyntax::File(SyntaxKind::Http) => crate::highlight::http_layout_with_spans(
-                content,
-                font.clone(),
-                dark,
-                known,
-                responses,
-            ),
-            SliceSyntax::File(SyntaxKind::Env) => {
-                crate::highlight::env_layout_with_spans(content, font.clone(), dark, known)
+        let mut job = if highlight_valid && let Some(galley) = &self.galley {
+            // Highlighting inputs are unchanged; reuse the highlighted LayoutJob and only
+            // re-run text layout (e.g. when resizing a wrapped editor or changing zoom/fonts).
+            (*galley.job).clone()
+        } else {
+            let (job, spans) = match syntax {
+                SliceSyntax::File(SyntaxKind::Http) => crate::highlight::http_layout_with_spans(
+                    content,
+                    font.clone(),
+                    dark,
+                    known,
+                    responses,
+                ),
+                SliceSyntax::File(SyntaxKind::Env) => {
+                    crate::highlight::env_layout_with_spans(content, font.clone(), dark, known)
+                }
+                SliceSyntax::File(SyntaxKind::Js) => {
+                    crate::highlight::js_layout_with_spans(content, font.clone(), dark)
+                }
+                SliceSyntax::File(SyntaxKind::Plain) => (
+                    crate::highlight::plain_layout(content, font.clone(), dark),
+                    Vec::new(),
+                ),
+                SliceSyntax::Body {
+                    json_content_type,
+                    multipart_boundary,
+                } => crate::highlight::body_layout_with_spans(
+                    content,
+                    font.clone(),
+                    dark,
+                    *json_content_type,
+                    multipart_boundary.as_deref(),
+                    known,
+                    responses,
+                ),
+                SliceSyntax::Variable(base_kind) => crate::highlight::variable_layout_with_spans(
+                    content,
+                    font.clone(),
+                    dark,
+                    *base_kind,
+                    known,
+                    responses,
+                ),
+            };
+            self.spans = spans;
+            #[cfg(test)]
+            {
+                self.highlight_count += 1;
             }
-            SliceSyntax::File(SyntaxKind::Js) => {
-                crate::highlight::js_layout_with_spans(content, font.clone(), dark)
-            }
-            SliceSyntax::File(SyntaxKind::Plain) => (
-                crate::highlight::plain_layout(content, font.clone(), dark),
-                Vec::new(),
-            ),
-            SliceSyntax::Body {
-                json_content_type,
-                multipart_boundary,
-            } => crate::highlight::body_layout_with_spans(
-                content,
-                font.clone(),
-                dark,
-                *json_content_type,
-                multipart_boundary.as_deref(),
-                known,
-                responses,
-            ),
-            SliceSyntax::Variable(base_kind) => crate::highlight::variable_layout_with_spans(
-                content,
-                font.clone(),
-                dark,
-                *base_kind,
-                known,
-                responses,
-            ),
+            job
         };
+        job.wrap.max_width = wrap_width.unwrap_or(f32::INFINITY);
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        self.row_logical_lines = if wrap_width.is_some() {
+            compute_row_logical_lines(&galley)
+        } else {
+            Vec::new()
+        };
         self.galley = Some(Arc::clone(&galley));
-        self.spans = spans;
-        self.font = Some(font.clone());
         self.font_revision = font_revision;
         self.pixels_per_point_bits = ppp_bits;
-        self.dark = dark;
-        self.syntax = syntax.clone();
-        self.trust_known = trust_known;
-        self.known_rev = known_rev;
-        if known_rev.is_some() {
-            self.known.clear();
-        } else if let Some(known) = known {
-            self.known.clone_from(known);
-        } else {
-            self.known.clear();
-        }
-        self.responses_rev = responses_rev;
-        if let Some(ctx) = responses {
-            self.current_file = Some(ctx.current_file.to_path_buf());
-            if responses_rev.is_some() {
-                self.cached_responses.clear();
+        self.wrap_width_bits = wrap_width_bits;
+        if !highlight_valid {
+            self.font = Some(font.clone());
+            self.dark = dark;
+            self.syntax = syntax.clone();
+            self.trust_known = trust_known;
+            self.known_rev = known_rev;
+            if known_rev.is_some() {
+                self.known.clear();
+            } else if let Some(known) = known {
+                self.known.clone_from(known);
             } else {
-                self.cached_responses.clone_from(ctx.cached_responses);
+                self.known.clear();
             }
-        } else {
-            self.current_file = None;
-            self.cached_responses.clear();
+            self.responses_rev = responses_rev;
+            if let Some(ctx) = responses {
+                self.current_file = Some(ctx.current_file.to_path_buf());
+                if responses_rev.is_some() {
+                    self.cached_responses.clear();
+                } else {
+                    self.cached_responses.clone_from(ctx.cached_responses);
+                }
+            } else {
+                self.current_file = None;
+                self.cached_responses.clear();
+            }
         }
         galley
     }
@@ -261,8 +320,28 @@ pub struct SliceConfig<'a> {
     pub desired_rows: usize,
     pub min_gutter_digits: usize,
     pub show_line_numbers: bool,
+    pub word_wrap: bool,
     pub hint_text: Option<&'a str>,
     pub frame: bool,
+}
+
+/// Map a 0-based logical line number to the visual row index in `galley` where that
+/// logical line begins (handles both wrapped and unwrapped galleys).
+pub fn logical_line_row(galley: &egui::Galley, logical_line: usize) -> Option<usize> {
+    if logical_line == 0 {
+        return (!galley.rows.is_empty()).then_some(0);
+    }
+    let mut current_line = 0;
+    for (index, row) in galley.rows.iter().enumerate() {
+        if row.ends_with_newline {
+            current_line += 1;
+            if current_line == logical_line {
+                let next = index + 1;
+                return (next < galley.rows.len()).then_some(next);
+            }
+        }
+    }
+    None
 }
 
 /// Merge disk/process variable names with file-level `@var` declarations.
@@ -283,6 +362,7 @@ struct LayoutRequest<'a> {
     font: &'a FontId,
     dark: bool,
     syntax: &'a SliceSyntax,
+    wrap_width: Option<f32>,
     known: Option<&'a BTreeSet<String>>,
     known_rev: Option<u64>,
     responses: Option<ResponseHighlightContext<'a>>,
@@ -296,9 +376,10 @@ pub struct EditorHighlightContext<'a> {
     pub known_rev: Option<u64>,
     pub cached_responses: Option<&'a BTreeSet<(PathBuf, String)>>,
     pub responses_rev: Option<u64>,
+    pub word_wrap: bool,
 }
-/// One unwrapped row per logical line. The gutter uses the TextEdit's actual
-/// galley positions, so edits, empty lines, and scrolling cannot desynchronise it.
+/// Full-file code editor with syntax highlighting, optional soft word wrap, and a
+/// line-number gutter anchored to the TextEdit's actual galley rows.
 ///
 /// `highlight.known` is the pre-merged disk, process, and file variable snapshot (`None` means
 /// the environment snapshot failed to load, so unknown names are not painted red).
@@ -333,6 +414,7 @@ pub fn show(
                 desired_rows: 30,
                 min_gutter_digits: 1,
                 show_line_numbers: true,
+                word_wrap: highlight.word_wrap,
                 hint_text: None,
                 frame: true,
             },
@@ -353,55 +435,55 @@ pub fn show_slice<T: egui::TextBuffer>(
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let dark = ui.visuals().dark_mode;
     let syntax = config.syntax;
-    let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _width: f32| {
-        cache.layout_cached(
-            ui,
-            LayoutRequest {
-                content: buf.as_str(),
-                font: &font,
-                dark,
-                syntax: &syntax,
-                known: config.known,
-                known_rev: config.known_rev,
-                responses: config.responses,
-                responses_rev: config.responses_rev,
-            },
-        )
+    let word_wrap = config.word_wrap;
+    let show_edit = |ui: &mut egui::Ui, text: &mut T, cache: &mut HighlightCache| {
+        let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, width: f32| {
+            let wrap_width = word_wrap.then(|| quantize_wrap_width(width));
+            cache.layout_cached(
+                ui,
+                LayoutRequest {
+                    content: buf.as_str(),
+                    font: &font,
+                    dark,
+                    syntax: &syntax,
+                    wrap_width,
+                    known: config.known,
+                    known_rev: config.known_rev,
+                    responses: config.responses,
+                    responses_rev: config.responses_rev,
+                },
+            )
+        };
+        let mut edit = egui::TextEdit::multiline(text)
+            .id(config.id)
+            .font(font.clone())
+            .code_editor()
+            .desired_width(f32::INFINITY)
+            .desired_rows(config.desired_rows)
+            .cursor_at_end(false)
+            .lock_focus(true)
+            .layouter(&mut layouter);
+        if !config.frame {
+            edit = edit.frame(egui::Frame::NONE);
+        }
+        if let Some(hint) = config.hint_text {
+            edit = edit.hint_text(hint);
+        }
+        edit.show(ui)
     };
-
-    let line_count = if config.show_line_numbers {
-        text.as_str().bytes().filter(|&byte| byte == b'\n').count() + 1
-    } else {
-        0
-    };
-
-    let mut edit = egui::TextEdit::multiline(text)
-        .id(config.id)
-        .font(font.clone())
-        .code_editor()
-        .desired_width(f32::INFINITY)
-        .desired_rows(config.desired_rows)
-        .cursor_at_end(false)
-        .lock_focus(true)
-        .layouter(&mut layouter);
-    if !config.frame {
-        edit = edit.frame(egui::Frame::NONE);
-    }
-    if let Some(hint) = config.hint_text {
-        edit = edit.hint_text(hint);
-    }
 
     if !config.show_line_numbers {
-        return edit.show(ui);
+        return show_edit(ui, text, cache);
     }
 
+    let line_count = text.as_str().bytes().filter(|&byte| byte == b'\n').count() + 1;
     let max_line = config.first_line_number + line_count.saturating_sub(1);
     let digits = (max_line.max(1).ilog10() as usize + 1).max(config.min_gutter_digits);
     let gutter_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0')) * digits as f32 + 16.0;
 
     ui.horizontal_top(|ui| {
         let (_, gutter) = ui.allocate_space(egui::vec2(gutter_width, 0.0));
-        let output = edit.show(ui);
+        let output = show_edit(ui, text, cache);
         let clip_y = ui.clip_rect().y_range();
         let galley_y = output.galley_pos.y;
         let first_visible = output
@@ -409,20 +491,61 @@ pub fn show_slice<T: egui::TextBuffer>(
             .rows
             .partition_point(|row| galley_y + row.rect().bottom() < clip_y.min);
         let gutter_color = crate::theme::Palette::of(ui.ctx()).gutter_line_number();
-        for (index, row) in output.galley.rows.iter().enumerate().skip(first_visible) {
-            let row_rect = row.rect();
-            if galley_y + row_rect.top() > clip_y.max {
-                break;
+        let use_cached_rows = word_wrap
+            && cache
+                .galley
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(cached, &output.galley))
+            && cache.row_logical_lines.len() == output.galley.rows.len();
+        if use_cached_rows {
+            for (index, row) in output.galley.rows.iter().enumerate().skip(first_visible) {
+                let row_rect = row.rect();
+                if galley_y + row_rect.top() > clip_y.max {
+                    break;
+                }
+                if let Some(logical_line) = cache.row_logical_lines[index]
+                    && galley_y + row_rect.bottom() >= clip_y.min
+                {
+                    let y = galley_y + row_rect.center().y;
+                    ui.painter().text(
+                        egui::pos2(gutter.right() - 6.0, y),
+                        egui::Align2::RIGHT_CENTER,
+                        (config.first_line_number + logical_line).to_string(),
+                        font.clone(),
+                        gutter_color,
+                    );
+                }
             }
-            if galley_y + row_rect.bottom() >= clip_y.min {
-                let y = galley_y + row_rect.center().y;
-                ui.painter().text(
-                    egui::pos2(gutter.right() - 6.0, y),
-                    egui::Align2::RIGHT_CENTER,
-                    (config.first_line_number + index).to_string(),
-                    font.clone(),
-                    gutter_color,
-                );
+        } else {
+            let mut line_num = if word_wrap {
+                config.first_line_number
+                    + output.galley.rows[..first_visible]
+                        .iter()
+                        .filter(|row| row.ends_with_newline)
+                        .count()
+            } else {
+                config.first_line_number + first_visible
+            };
+            for (index, row) in output.galley.rows.iter().enumerate().skip(first_visible) {
+                let row_rect = row.rect();
+                if galley_y + row_rect.top() > clip_y.max {
+                    break;
+                }
+                let starts_logical_line =
+                    !word_wrap || index == 0 || output.galley.rows[index - 1].ends_with_newline;
+                if starts_logical_line && galley_y + row_rect.bottom() >= clip_y.min {
+                    let y = galley_y + row_rect.center().y;
+                    ui.painter().text(
+                        egui::pos2(gutter.right() - 6.0, y),
+                        egui::Align2::RIGHT_CENTER,
+                        line_num.to_string(),
+                        font.clone(),
+                        gutter_color,
+                    );
+                }
+                if !word_wrap || row.ends_with_newline {
+                    line_num += 1;
+                }
             }
         }
         output
@@ -461,6 +584,7 @@ pub fn show_variable_singleline<T: egui::TextBuffer>(
                 font: &font,
                 dark,
                 syntax: &syntax,
+                wrap_width: None,
                 known: config.known,
                 known_rev: config.known_rev,
                 responses: config.responses,
@@ -523,6 +647,191 @@ mod tests {
     }
 
     #[test]
+    fn editor_word_wrap_wraps_long_lines_and_maps_logical_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = format!(
+            "### Test\nGET http://localhost/{}\nX-Test: 1\n",
+            "x".repeat(300)
+        );
+        fs::write(dir.path().join("test.http"), &text).unwrap();
+        let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
+        let mut cache = HighlightCache::default();
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut wrapped_rows = 0;
+        let mut wrapped_width = 0.0;
+        let mut line0_row = None;
+        let mut line1_row = None;
+        let mut line2_row = None;
+        let mut galley_at_400 = None;
+        ctx.run_ui(input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let output = show(
+                    ui,
+                    &mut buffer,
+                    &mut cache,
+                    egui::Id::unique("test_wrap"),
+                    EditorHighlightContext {
+                        word_wrap: true,
+                        ..EditorHighlightContext::default()
+                    },
+                );
+                wrapped_rows = output.galley.rows.len();
+                wrapped_width = output.galley.size().x;
+                line0_row = logical_line_row(&output.galley, 0);
+                line1_row = logical_line_row(&output.galley, 1);
+                line2_row = logical_line_row(&output.galley, 2);
+                galley_at_400 = Some(Arc::clone(&output.galley));
+            });
+        })
+        .textures_delta
+        .clear();
+
+        assert_eq!(cache.highlight_count, 1);
+        assert!(
+            wrapped_rows > 4,
+            "long line should wrap into multiple visual rows, got {wrapped_rows}"
+        );
+        assert!(
+            wrapped_width <= 400.0,
+            "wrapped galley should fit within viewport width, got {wrapped_width}"
+        );
+        assert_eq!(line0_row, Some(0));
+        assert_eq!(line1_row, Some(1));
+        assert!(
+            line2_row.is_some_and(|row| row > 2),
+            "logical line 2 should start after wrapped continuation rows of line 1, got {line2_row:?}"
+        );
+        assert_eq!(cache.row_logical_lines.len(), wrapped_rows);
+        assert_eq!(cache.row_logical_lines[0], Some(0));
+        assert_eq!(cache.row_logical_lines[1], Some(1));
+        assert_eq!(cache.row_logical_lines[2], None);
+        assert_eq!(cache.row_logical_lines[line2_row.unwrap()], Some(2));
+
+        // Sub-point width jitter quantizes to the same whole-point width and reuses the galley.
+        let mut galley_jitter = None;
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(400.4, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let output = show(
+                        ui,
+                        &mut buffer,
+                        &mut cache,
+                        egui::Id::unique("test_wrap"),
+                        EditorHighlightContext {
+                            word_wrap: true,
+                            ..EditorHighlightContext::default()
+                        },
+                    );
+                    galley_jitter = Some(Arc::clone(&output.galley));
+                });
+            },
+        )
+        .textures_delta
+        .clear();
+        assert_eq!(cache.highlight_count, 1);
+        assert!(Arc::ptr_eq(
+            galley_at_400.as_ref().unwrap(),
+            galley_jitter.as_ref().unwrap()
+        ));
+
+        // Resizing narrower re-lays out the galley without re-highlighting.
+        let mut narrower_rows = 0;
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(220.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let output = show(
+                        ui,
+                        &mut buffer,
+                        &mut cache,
+                        egui::Id::unique("test_wrap"),
+                        EditorHighlightContext {
+                            word_wrap: true,
+                            ..EditorHighlightContext::default()
+                        },
+                    );
+                    narrower_rows = output.galley.rows.len();
+                });
+            },
+        )
+        .textures_delta
+        .clear();
+        assert_eq!(cache.highlight_count, 1);
+        assert!(
+            narrower_rows > wrapped_rows,
+            "narrower viewport should wrap into more rows ({narrower_rows} vs {wrapped_rows})"
+        );
+        assert_eq!(cache.row_logical_lines.len(), narrower_rows);
+
+        // Disabling word wrap re-lays out to 1 visual row per line without re-highlighting.
+        let mut unwrapped_rows = 0;
+        ctx.run_ui(input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let output = show(
+                    ui,
+                    &mut buffer,
+                    &mut cache,
+                    egui::Id::unique("test_wrap"),
+                    EditorHighlightContext {
+                        word_wrap: false,
+                        ..EditorHighlightContext::default()
+                    },
+                );
+                unwrapped_rows = output.galley.rows.len();
+            });
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(cache.highlight_count, 1);
+        assert_eq!(unwrapped_rows, 4);
+        assert!(cache.row_logical_lines.is_empty());
+        // Trailing empty line (line 3 after final `\n`) and out-of-range lines.
+        let mut trailing_line_row = None;
+        let mut oob_line_row = None;
+        ctx.run_ui(input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let output = show(
+                    ui,
+                    &mut buffer,
+                    &mut cache,
+                    egui::Id::unique("test_wrap"),
+                    EditorHighlightContext {
+                        word_wrap: false,
+                        ..EditorHighlightContext::default()
+                    },
+                );
+                trailing_line_row = logical_line_row(&output.galley, 3);
+                oob_line_row = logical_line_row(&output.galley, 4);
+            });
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(trailing_line_row, Some(3));
+        assert_eq!(oob_line_row, None);
+    }
+
+    #[test]
     fn show_slice_without_line_numbers_omits_gutter_space() {
         let ctx = egui::Context::default();
         let mut with_gutter_x = 0.0;
@@ -560,6 +869,7 @@ mod tests {
                             desired_rows: 3,
                             min_gutter_digits: 2,
                             show_line_numbers: true,
+                            word_wrap: false,
                             hint_text: None,
                             frame: false,
                         },
@@ -584,6 +894,7 @@ mod tests {
                             desired_rows: 3,
                             min_gutter_digits: 2,
                             show_line_numbers: false,
+                            word_wrap: false,
                             hint_text: Some("Request body…"),
                             frame: false,
                         },
@@ -631,6 +942,7 @@ mod tests {
                             desired_rows: 2,
                             min_gutter_digits: 1,
                             show_line_numbers: false,
+                            word_wrap: false,
                             hint_text: None,
                             frame: false,
                         },

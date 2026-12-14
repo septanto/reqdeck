@@ -63,6 +63,7 @@ pub struct PostermanApp {
     font_warning: Option<String>,
     styled: bool,
     split: SplitDirection,
+    editor_word_wrap: bool,
 }
 
 fn format_origin_prefix(root: &Path, rel_path: &Path) -> String {
@@ -122,6 +123,7 @@ impl PostermanApp {
             font_warning: None,
             styled: false,
             split,
+            editor_word_wrap: prefs.editor_word_wrap,
         };
         if let Some(path) = initial_workspace {
             let result = app.open_workspace(&path);
@@ -290,6 +292,7 @@ impl PostermanApp {
                 EditorViewMode::Cards => EditorModePreference::Cards,
                 EditorViewMode::Raw => EditorModePreference::Raw,
             },
+            editor_word_wrap: self.editor_word_wrap,
             fonts: self.fonts.clone(),
         };
         if self.state.set_ui_preferences(prefs) {

@@ -151,6 +151,7 @@ pub(super) fn show_card_multiline_field(
                             desired_rows: line_count.max(field.min_rows),
                             min_gutter_digits: 1,
                             show_line_numbers: false,
+                            word_wrap: false,
                             hint_text: field.hint_text,
                             frame: false,
                         },
