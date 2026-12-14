@@ -913,6 +913,54 @@ afterEach(() => {
     }
 
     #[test]
+    fn prelude_survives_hijacked_globals_cycles_and_null_prototype_values() {
+        let server = TestServer::start(200, "text/plain", "ok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("prim.http"),
+            format!("GET {}/prim\nX-A: 1\n", server.url),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("prim.http.js"),
+            r#"
+const boom = () => { throw new Error("hijacked"); };
+Array.isArray = boom;
+JSON.stringify = boom;
+Object.freeze = boom;
+Object.defineProperty = boom;
+Array.from = boom;
+Array.prototype.map = boom;
+Array.prototype.filter = boom;
+String = boom;
+beforeEach((req) => {
+  req.removeHeader("X-A");
+  req.setHeader("X-B", "2");
+  req.setJson({ a: 1 });
+  const a = {}; a.self = a;
+  const b = {}; b.self = b;
+  expect(a).toEqual(b);
+  const n = Object.create(null); n.self = n;
+  log("cyclic", n);
+  expect(1).toBe(1);
+});
+"#,
+        )
+        .unwrap();
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("prim.http")).unwrap();
+        let outcome = run_outcome(
+            ws.prepare_request().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let report = outcome.report.unwrap();
+        assert!(report.first_error().is_none(), "{}", report.format_text());
+        assert!(outcome.response.is_ok());
+        assert_eq!(report.logs.len(), 1);
+    }
+
+    #[test]
     fn cancel_interrupts_host_callback_loop_and_skips_after_hooks() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
