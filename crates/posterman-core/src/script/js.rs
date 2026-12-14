@@ -116,9 +116,36 @@ pub fn eval_with_filename<'js, V: FromJs<'js>>(
     options.global = true;
     options.strict = true;
     options.filename = Some(filename.to_owned());
-    ctx.eval_with_options(source, options)
+    let value = ctx
+        .eval_with_options(source, options)
         .catch(ctx)
-        .map_err(|caught| map_caught_error(caught, Some(filename), interrupt))
+        .map_err(|caught| map_caught_error(caught, Some(filename), interrupt))?;
+    fail_if_interrupted(interrupt)?;
+    Ok(value)
+}
+
+/// Host-callback interrupts surface as catchable JS exceptions, so a script can swallow
+/// them and return normally. Treat any latched timeout/cancellation as a failure even when
+/// evaluation itself returned `Ok`.
+pub fn fail_if_interrupted(
+    interrupt: &InterruptController,
+) -> std::result::Result<(), ScriptError> {
+    if interrupt.was_cancelled() {
+        return Err(ScriptError::new(
+            ScriptErrorKind::Cancelled,
+            "Script execution was cancelled",
+        ));
+    }
+    if interrupt.was_timed_out() {
+        return Err(ScriptError::new(
+            ScriptErrorKind::Timeout,
+            format!(
+                "Script hook ran past its {} ms time limit",
+                interrupt.timeout_ms()
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Convert a QuickJS `CaughtError` into a structured [`ScriptError`] with workspace-relative

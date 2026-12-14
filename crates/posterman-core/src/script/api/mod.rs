@@ -794,6 +794,48 @@ beforeEach(() => {
     }
 
     #[test]
+    fn swallowed_host_interrupt_still_times_out_and_discards_vars() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("swallow.http"),
+            "GET http://127.0.0.1:1/never\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("swallow.http.js"),
+            r#"
+// @timeout 80
+beforeEach(() => {
+  vars.set("leaked", "committed");
+  // Straight-line host work that outlasts the deadline without any loop back-edge, so only
+  // the (catchable) host-callback check can observe the timeout.
+  const big = "x".repeat(16 * 1024 * 1024);
+  try { crypto.sha256(big); } catch (_e) {}
+  try { crypto.sha256(big); } catch (_e) {}
+  try { crypto.sha256(big); } catch (_e) {}
+  try { crypto.sha256(big); } catch (_e) {}
+  try { crypto.sha256(big); } catch (_e) {}
+  try { crypto.sha256(big); } catch (_e) {}
+});
+"#,
+        )
+        .unwrap();
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("swallow.http")).unwrap();
+        let outcome = run_outcome(
+            ws.prepare_request().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(outcome.response.is_err());
+        assert_eq!(
+            outcome.report.unwrap().first_error().unwrap().kind,
+            ScriptErrorKind::Timeout
+        );
+        assert!(outcome.overlay.is_empty());
+    }
+
+    #[test]
     fn cancel_interrupts_host_callback_loop_and_skips_after_hooks() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(
