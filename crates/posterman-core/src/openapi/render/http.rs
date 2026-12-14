@@ -3,7 +3,7 @@ use crate::openapi::{
     OpenApiSpec,
     resolve::Resolver,
     sanitize_var_name,
-    schema::{parameter_example, synthesize_media_value, synthesize_schema},
+    schema::{MAX_SCHEMA_DEPTH, parameter_example, synthesize_media_value, synthesize_schema},
     slugify,
 };
 use serde_json::{Map, Value};
@@ -308,8 +308,14 @@ where
         }
         Some(AuthKind::ApiKeyHeader(name)) => {
             let name = collapse_whitespace(name);
-            emitted_headers.insert(name.to_ascii_lowercase());
-            headers.push((name, "{{apiKey}}".into()));
+            if let Some(err) = crate::parser::validate_header_name(&name) {
+                resolver.warn(format!(
+                    "Skipped invalid API key header name '{name}' in {context}: {err}"
+                ));
+            } else {
+                emitted_headers.insert(name.to_ascii_lowercase());
+                headers.push((name, "{{apiKey}}".into()));
+            }
         }
         Some(AuthKind::ApiKeyCookie(name)) => {
             cookie_params.push((collapse_whitespace(name), "{{apiKey}}".into()));
@@ -320,6 +326,12 @@ where
     for (name, value) in header_params {
         let name = collapse_whitespace(&name);
         let value = collapse_whitespace(&value);
+        if let Some(err) = crate::parser::validate_header_name(&name) {
+            resolver.warn(format!(
+                "Skipped invalid header parameter '{name}' in {context}: {err}"
+            ));
+            continue;
+        }
         let lower = name.to_ascii_lowercase();
         if emitted_headers.contains(&lower) {
             continue;
@@ -538,8 +550,15 @@ fn extract_request_body(
                 })
                 .collect::<Vec<_>>()
                 .join("&"),
-            Some(Value::String(s)) => s,
-            Some(other) => other.to_string(),
+            Some(Value::String(s)) => {
+                escape_http_separators(resolver, &s, "Example form-urlencoded body", context)
+            }
+            Some(other) => escape_http_separators(
+                resolver,
+                &other.to_string(),
+                "Example form-urlencoded body",
+                context,
+            ),
             None => String::new(),
         };
         return (Some(chosen_mt), (!form.is_empty()).then_some(form));
@@ -552,24 +571,9 @@ fn extract_request_body(
             Some(other) => other.to_string(),
             None => "text".into(),
         };
-        let mut had_separator = false;
-        let sanitized: Vec<String> = raw_text
-            .split('\n')
-            .map(|line| {
-                if line.trim_start().starts_with("###") {
-                    had_separator = true;
-                    line.replacen("###", "## #", 1)
-                } else {
-                    line.to_owned()
-                }
-            })
-            .collect();
-        if had_separator {
-            resolver.warn(format!(
-                "Example text/plain body in {context} contained a '###' line that was escaped to avoid splitting the .http block"
-            ));
-        }
-        return (Some(chosen_mt), Some(sanitized.join("\n")));
+        let sanitized =
+            escape_http_separators(resolver, &raw_text, "Example text/plain body", context);
+        return (Some(chosen_mt), Some(sanitized));
     }
 
     if chosen_mt.eq_ignore_ascii_case("multipart/form-data") {
@@ -587,7 +591,9 @@ fn extract_request_body(
 
     let value = synthesize_media_value(resolver, media_type_obj, context);
     let rendered = value.map(|v| match v {
-        Value::String(s) => s,
+        Value::String(s) => {
+            escape_http_separators(resolver, &s, &format!("Example {chosen_mt} body"), context)
+        }
         other => serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string()),
     });
     if rendered.is_none() {
@@ -598,9 +604,60 @@ fn extract_request_body(
     (Some(chosen_mt), rendered)
 }
 
+fn escape_http_separators(
+    resolver: &mut Resolver<'_>,
+    raw_text: &str,
+    label: &str,
+    context: &str,
+) -> String {
+    let mut had_separator = false;
+    let sanitized: Vec<String> = raw_text
+        .split('\n')
+        .map(|line| {
+            if line.trim_start().starts_with("###") {
+                had_separator = true;
+                line.replacen("###", "## #", 1)
+            } else {
+                line.to_owned()
+            }
+        })
+        .collect();
+    if had_separator {
+        resolver.warn(format!(
+            "{label} in {context} contained a '###' line that was escaped to avoid splitting the .http block"
+        ));
+    }
+    sanitized.join("\n")
+}
+
 fn schema_is_binary(resolver: &mut Resolver<'_>, raw_schema: &Value, context: &str) -> bool {
-    let schema = resolver.resolve(raw_schema, context);
-    let Some(obj) = schema.as_object() else {
+    let mut visited = Vec::new();
+    schema_is_binary_inner(resolver, raw_schema, 0, &mut visited, context)
+}
+
+fn schema_is_binary_inner(
+    resolver: &mut Resolver<'_>,
+    raw_schema: &Value,
+    depth: usize,
+    visited: &mut Vec<String>,
+    context: &str,
+) -> bool {
+    if depth >= MAX_SCHEMA_DEPTH {
+        return false;
+    }
+    if let Some(ref_str) = raw_schema.get("$ref").and_then(Value::as_str) {
+        if visited.iter().any(|s| s == ref_str) {
+            return false;
+        }
+        let Some(resolved) = resolver.resolve_one(raw_schema, visited, context) else {
+            return false;
+        };
+        visited.push(ref_str.to_owned());
+        let out = schema_is_binary_inner(resolver, &resolved, depth, visited, context);
+        visited.pop();
+        return out;
+    }
+    let Some(obj) = raw_schema.as_object() else {
         return false;
     };
     if obj
@@ -616,7 +673,7 @@ fn schema_is_binary(resolver: &mut Resolver<'_>, raw_schema: &Value, context: &s
     if obj.get("type").and_then(Value::as_str) == Some("array")
         && let Some(items) = obj.get("items")
     {
-        return schema_is_binary(resolver, items, context);
+        return schema_is_binary_inner(resolver, items, depth + 1, visited, context);
     }
     false
 }
@@ -676,27 +733,11 @@ fn render_multipart_request_body(
                             ));
                         }
                         Value::String(s) => {
-                            let mut had_separator = false;
-                            let sanitized: Vec<String> = s
-                                .split('\n')
-                                .map(|line| {
-                                    if line.trim_start().starts_with("###") {
-                                        had_separator = true;
-                                        line.replacen("###", "## #", 1)
-                                    } else {
-                                        line.to_owned()
-                                    }
-                                })
-                                .collect();
-                            if had_separator {
-                                resolver.warn(format!(
-                                    "Example multipart part '{escaped_name}' in {context} contained a '###' line that was escaped to avoid splitting the .http block"
-                                ));
-                            }
+                            let label = format!("Example multipart part '{escaped_name}'");
+                            let sanitized = escape_http_separators(resolver, &s, &label, context);
                             rendered_parts.push(format!(
                                 "Content-Disposition: form-data; name=\"{escaped_name}\"\n\n\
-                                 {}\n",
-                                sanitized.join("\n")
+                                 {sanitized}\n",
                             ));
                         }
                         other => {

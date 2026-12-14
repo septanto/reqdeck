@@ -865,6 +865,15 @@ impl Variables {
             && let Some(boundary) = body::extract_multipart_boundary(&headers)
             && let Some(raw_body) = request.body.as_deref()
         {
+            let content_type_count = headers
+                .iter()
+                .filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"))
+                .count();
+            if content_type_count > 1 {
+                bail!(
+                    "Multipart request has multiple Content-Type headers; keep a single Content-Type with boundary '{boundary}'"
+                );
+            }
             let parsed_parts = body::parse_multipart_body(raw_body, &boundary)?;
             let mut prepared_parts = Vec::with_capacity(parsed_parts.len());
             for part in parsed_parts {
@@ -874,6 +883,7 @@ impl Variables {
                         interpolate(h_name).context("Could not resolve multipart part header")?;
                     let resolved_val =
                         interpolate(h_val).context("Could not resolve multipart part header")?;
+                    body::validate_multipart_part_header(&resolved_name, &resolved_val)?;
                     part_headers.push((resolved_name, resolved_val));
                 }
                 let content = match part.content {
@@ -1457,5 +1467,60 @@ mod tests {
             .unwrap();
         assert_eq!(expanded, "token=env-tok user=os-user");
         assert!(accessed.contains("USER"));
+    }
+
+    #[test]
+    fn resolve_request_rejects_multipart_crlf_injection_and_duplicate_content_type() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut file_vars = Values::new();
+        file_vars.insert("bad_name".into(), "x.txt\r\nEvil: 1".into());
+        let vars = Variables::from_layers(file_vars, Values::new(), Values::new(), Values::new());
+        let responses = crate::response_ref::ResponseCache::default();
+
+        let req_crlf = crate::parser::Request {
+            method: "POST".into(),
+            url: "https://example.com/upload".into(),
+            version: None,
+            headers: vec![(
+                "Content-Type".into(),
+                "multipart/form-data; boundary=B".into(),
+            )],
+            body: Some(
+                "--B\nContent-Disposition: form-data; name=\"f\"; filename=\"{{bad_name}}\"\n\nhi\n--B--"
+                    .into(),
+            ),
+        };
+        let err = vars
+            .resolve_request_with_body_tracking(req_crlf, root, Path::new("api.http"), &responses)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("Invalid multipart part header value"),
+            "{err:#}"
+        );
+
+        let req_dup_ct = crate::parser::Request {
+            method: "POST".into(),
+            url: "https://example.com/upload".into(),
+            version: None,
+            headers: vec![
+                (
+                    "Content-Type".into(),
+                    "multipart/form-data; boundary=B".into(),
+                ),
+                (
+                    "Content-Type".into(),
+                    "multipart/form-data; boundary=B".into(),
+                ),
+            ],
+            body: Some("--B\nContent-Disposition: form-data; name=\"a\"\n\nhi\n--B--".into()),
+        };
+        let err = vars
+            .resolve_request_with_body_tracking(req_dup_ct, root, Path::new("api.http"), &responses)
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("multiple Content-Type headers"),
+            "{err:#}"
+        );
     }
 }

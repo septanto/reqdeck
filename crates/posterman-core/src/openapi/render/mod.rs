@@ -756,4 +756,76 @@ paths:
         assert!(parts[0].headers[0].1.contains(r#"name="bad \"name\"""#));
         assert!(plan.warnings.iter().any(|w| w.contains("###")));
     }
+
+    #[test]
+    fn recursive_array_schema_in_schema_is_binary_does_not_overflow_and_hardens_http_output() {
+        let yaml = r##"
+openapi: 3.0.3
+info:
+  title: Safety Test
+  version: "1.0"
+components:
+  schemas:
+    NestedArray:
+      type: array
+      items:
+        $ref: '#/components/schemas/NestedArray'
+paths:
+  /upload:
+    post:
+      operationId: uploadNested
+      description: "@name bad name with spaces"
+      parameters:
+        - name: "#evil"
+          in: header
+          schema:
+            type: string
+        - name: "X-Good"
+          in: header
+          schema:
+            type: string
+            example: ok
+      requestBody:
+        content:
+          application/xml:
+            schema:
+              $ref: '#/components/schemas/NestedArray'
+            example: "<root>\n### split\n</root>"
+      responses:
+        "200":
+          description: ok
+  /form:
+    post:
+      operationId: submitForm
+      requestBody:
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: string
+            example: "a=1\n### split"
+      responses:
+        "200":
+          description: ok
+"##;
+        let spec = openapi::load_spec_str(yaml, Some("safety"), false).unwrap();
+        let plan = openapi::plan_import(&spec, &openapi::default_options(&spec)).unwrap();
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("Skipped invalid header parameter '#evil'"))
+        );
+        let http_file = plan.files.iter().find(|f| !f.is_env).unwrap();
+        let parsed = crate::parser::parse_document(&http_file.contents);
+        assert_eq!(parsed.blocks.len(), 2, "body ### must not split blocks");
+        for block in &parsed.blocks {
+            assert!(
+                block.request.is_ok(),
+                "unexpected error: {:?}",
+                block.request
+            );
+        }
+        let req = parsed.blocks[0].request.as_ref().unwrap();
+        assert!(req.headers.iter().any(|(k, _)| k == "X-Good"));
+        assert!(!req.headers.iter().any(|(k, _)| k == "#evil"));
+    }
 }
