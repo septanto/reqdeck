@@ -163,14 +163,27 @@ pub fn validate_header_name(raw: &str) -> Option<&'static str> {
         Some("Header name cannot start with '#' or '//'")
     } else if trimmed.starts_with(['?', '&']) {
         Some("Header name cannot start with '?' or '&'")
-    } else if trimmed
-        .chars()
-        .any(|ch| ch.is_whitespace() || ch.is_control())
+    } else if trimmed.chars().any(char::is_control) || has_whitespace_outside_placeholders(trimmed)
     {
         Some("Header name cannot contain whitespace or control characters")
     } else {
         None
     }
+}
+
+fn has_whitespace_outside_placeholders(text: &str) -> bool {
+    let mut rest = text;
+    while let Some(start) = rest.find("{{") {
+        if rest[..start].chars().any(char::is_whitespace) {
+            return true;
+        }
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            return rest[start..].chars().any(char::is_whitespace);
+        };
+        rest = &after_open[end + 2..];
+    }
+    rest.chars().any(char::is_whitespace)
 }
 
 fn detect_eol(source: &str) -> &'static str {
@@ -585,11 +598,14 @@ mod tests {
     fn header_name_validation_rejects_whitespace_and_control_chars() {
         assert!(validate_header_name("X-Custom-Header").is_none());
         assert!(validate_header_name("X-{{env}}-Key").is_none());
+        assert!(validate_header_name("X-{{ env }}-Key").is_none());
+        assert!(validate_header_name("{{ token }}").is_none());
         assert!(validate_header_name("X-Foo X-Bar").is_some());
         assert!(validate_header_name("X-Foo\tBar").is_some());
         assert!(validate_header_name("X-Foo\nX-Bar").is_some());
         assert!(validate_header_name("X-Foo\rX-Bar").is_some());
         assert!(validate_header_name("X-Foo\0Bar").is_some());
+        assert!(validate_header_name("X-{{\nenv}}-Key").is_some());
 
         let mut source = "GET https://example.com\nX-One: 1\n".to_owned();
         let doc = parse_document(&source);
@@ -614,5 +630,14 @@ mod tests {
             "2"
         ));
         assert_eq!(source, "GET https://example.com\nX-One: 1\n");
+
+        assert!(set_request_header(
+            &mut source,
+            &doc.blocks[0],
+            0,
+            "X-{{ env }}-Key",
+            "2"
+        ));
+        assert_eq!(source, "GET https://example.com\nX-{{ env }}-Key: 2\n");
     }
 }
