@@ -636,10 +636,8 @@ fn render_multipart_request_body(
     media_type_obj: &Value,
     context: &str,
 ) -> (Option<String>, Option<String>) {
-    const BOUNDARY: &str = "PostermanBoundary";
-    let mut body = String::new();
+    let mut rendered_parts: Vec<String> = Vec::new();
     let mut placeholders: Vec<String> = Vec::new();
-    let mut part_count = 0usize;
 
     if let Some(raw_schema) = media_type_obj.get("schema") {
         let schema = resolver.resolve(raw_schema, context).into_owned();
@@ -653,13 +651,13 @@ fn render_multipart_request_body(
                 {
                     continue;
                 }
-                let escaped_name = prop_name.replace('"', "\\\"");
-                part_count += 1;
-                body.push_str(&format!("--{BOUNDARY}\n"));
+                let escaped_name = collapse_whitespace(prop_name)
+                    .replace('\\', "\\\\")
+                    .replace('"', "\\\"");
                 if schema_is_binary(resolver, &prop_schema, context) {
                     let filename = format!("{}.bin", slugify(prop_name, "file"));
                     let rel = format!("./{filename}");
-                    body.push_str(&format!(
+                    rendered_parts.push(format!(
                         "Content-Disposition: form-data; name=\"{escaped_name}\"; filename=\"{filename}\"\n\
                          Content-Type: application/octet-stream\n\n\
                          < {rel}\n"
@@ -671,20 +669,38 @@ fn render_multipart_request_body(
                         Value::Object(_) | Value::Array(_) => {
                             let pretty = serde_json::to_string_pretty(&value)
                                 .unwrap_or_else(|_| "{}".into());
-                            body.push_str(&format!(
+                            rendered_parts.push(format!(
                                 "Content-Disposition: form-data; name=\"{escaped_name}\"\n\
                                  Content-Type: application/json\n\n\
                                  {pretty}\n"
                             ));
                         }
                         Value::String(s) => {
-                            body.push_str(&format!(
+                            let mut had_separator = false;
+                            let sanitized: Vec<String> = s
+                                .split('\n')
+                                .map(|line| {
+                                    if line.trim_start().starts_with("###") {
+                                        had_separator = true;
+                                        line.replacen("###", "## #", 1)
+                                    } else {
+                                        line.to_owned()
+                                    }
+                                })
+                                .collect();
+                            if had_separator {
+                                resolver.warn(format!(
+                                    "Example multipart part '{escaped_name}' in {context} contained a '###' line that was escaped to avoid splitting the .http block"
+                                ));
+                            }
+                            rendered_parts.push(format!(
                                 "Content-Disposition: form-data; name=\"{escaped_name}\"\n\n\
-                                 {s}\n"
+                                 {}\n",
+                                sanitized.join("\n")
                             ));
                         }
                         other => {
-                            body.push_str(&format!(
+                            rendered_parts.push(format!(
                                 "Content-Disposition: form-data; name=\"{escaped_name}\"\n\n\
                                  {other}\n"
                             ));
@@ -695,17 +711,31 @@ fn render_multipart_request_body(
         }
     }
 
-    if part_count == 0 {
-        body.push_str(&format!(
-            "--{BOUNDARY}\n\
-             Content-Disposition: form-data; name=\"file\"; filename=\"file.bin\"\n\
+    if rendered_parts.is_empty() {
+        rendered_parts.push(
+            "Content-Disposition: form-data; name=\"file\"; filename=\"file.bin\"\n\
              Content-Type: application/octet-stream\n\n\
              < ./file.bin\n"
-        ));
+                .into(),
+        );
         placeholders.push("./file.bin".into());
     }
 
-    body.push_str(&format!("--{BOUNDARY}--"));
+    // Pick a boundary that does not appear anywhere inside the rendered parts so
+    // example values can never inject a fake boundary line.
+    let mut boundary = String::from("PostermanBoundary");
+    let mut suffix = 1usize;
+    while rendered_parts.iter().any(|part| part.contains(&boundary)) {
+        boundary = format!("PostermanBoundary{suffix}");
+        suffix += 1;
+    }
+
+    let mut body = String::new();
+    for part in &rendered_parts {
+        body.push_str(&format!("--{boundary}\n"));
+        body.push_str(part);
+    }
+    body.push_str(&format!("--{boundary}--"));
     if !placeholders.is_empty() {
         resolver.warn(format!(
             "Replace placeholder file path(s) in {context}: {}",
@@ -714,7 +744,7 @@ fn render_multipart_request_body(
     }
 
     (
-        Some(format!("multipart/form-data; boundary={BOUNDARY}")),
+        Some(format!("multipart/form-data; boundary={boundary}")),
         Some(body),
     )
 }

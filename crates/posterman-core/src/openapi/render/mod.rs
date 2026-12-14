@@ -713,4 +713,47 @@ paths:
         assert!(plan.warnings.iter().any(|w| w.contains("./file.bin")));
         assert!(plan.warnings.iter().any(|w| w.contains("./payload.bin")));
     }
+
+    #[test]
+    fn multipart_openapi_import_avoids_boundary_collision_and_sanitizes_names_and_separators() {
+        let yaml = r#"
+openapi: 3.0.3
+info:
+  title: Collision API
+  version: "1.0"
+paths:
+  /notes:
+    post:
+      tags: [notes]
+      summary: Submit notes
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                "bad\n\"name\"":
+                  type: string
+                  example: |
+                    line1
+                    --PostermanBoundary
+                    ### Fake Block
+                    line2
+"#;
+        let spec = openapi::load_spec_str(yaml, Some("col"), false).unwrap();
+        let plan = openapi::plan_import(&spec, &openapi::default_options(&spec)).unwrap();
+        let http = plan.files.iter().find(|f| !f.is_env).unwrap();
+        let blocks = parser::parse(&http.contents);
+        // `### Fake Block` was escaped so the file still has exactly 1 request block.
+        assert_eq!(blocks.len(), 1);
+        let req = blocks[0].request.as_ref().unwrap();
+        let boundary = crate::body::extract_multipart_boundary(&req.headers).unwrap();
+        assert_ne!(boundary, "PostermanBoundary");
+        let parts = crate::body::parse_multipart_body(req.body.as_deref().unwrap(), &boundary)
+            .expect("generated multipart body must parse cleanly");
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].headers[0].1.contains(r#"name="bad \"name\"""#));
+        assert!(plan.warnings.iter().any(|w| w.contains("###")));
+    }
 }

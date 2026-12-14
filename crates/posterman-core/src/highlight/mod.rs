@@ -958,5 +958,30 @@ mod tests {
             kind_at(&spans, text.find("./tpl.json").unwrap()),
             TokenKind::Url
         );
+
+        // A `<@` line inside a multipart part with no blank line stays in the header section
+        // and must NOT be highlighted as a file directive.
+        let malformed = concat!(
+            "POST https://api.test/upload\n",
+            "Content-Type: multipart/form-data; boundary=B1\n",
+            "\n",
+            "--B1\n",
+            "Content-Disposition: form-data; name=\"meta\"\n",
+            "<@ ./no_blank.json\n",
+            "--B1--\n",
+        );
+        let malformed_spans = http_spans(malformed, None);
+        assert_full_coverage(malformed, &malformed_spans);
+        assert_eq!(
+            kind_at(
+                &malformed_spans,
+                malformed.find("<@ ./no_blank.json").unwrap()
+            ),
+            TokenKind::Plain
+        );
+        assert_eq!(
+            kind_at(&malformed_spans, malformed.find("./no_blank.json").unwrap()),
+            TokenKind::Plain
+        );
     }
 }

@@ -681,5 +681,75 @@ Content-Type: image/png
         assert!(sent.starts_with(b"--B1\r\nContent-Disposition: form-data; name=\"meta\"\r\nContent-Type: application/json\r\n\r\n{\"user\":\"Ada\"}\r\n--B1\r\n"));
         assert!(sent.windows(raw_bin.len()).any(|w| w == raw_bin));
         assert!(sent.ends_with(b"\r\n--B1--\r\n"));
+
+        // 5. Multipart `<@` template path with variable interpolation.
+        let (url5, server5) = capture_raw_body_server();
+        fs::write(
+            root.join("api/multi_tpl_var.http"),
+            format!(
+                "@who = Grace\n@tpl = tpl.json\n### Upload Tpl Var\nPOST {url5}\n\
+                 Content-Type: multipart/form-data; boundary=B2\n\n\
+                 --B2\n\
+                 Content-Disposition: form-data; name=\"meta\"\n\
+                 Content-Type: application/json\n\n\
+                 <@ ../fixtures/{{{{tpl}}}}\n\
+                 --B2--\n"
+            ),
+        )
+        .unwrap();
+        ws.select(Path::new("api/multi_tpl_var.http")).unwrap();
+        let prepared5 = ws.prepare_request_by_index(0).unwrap();
+        let outcome5 = crate::script::spawn(prepared5, Arc::new(AtomicBool::new(false)), || {})
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(outcome5.response.unwrap().status, 200);
+        assert_eq!(
+            server5.join().unwrap(),
+            b"--B2\r\nContent-Disposition: form-data; name=\"meta\"\r\nContent-Type: application/json\r\n\r\n{\"user\":\"Grace\"}\r\n--B2--\r\n"
+        );
+    }
+
+    #[test]
+    fn enforces_32_mib_limit_on_multipart_text_and_binary_parts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("api")).unwrap();
+        fs::write(root.join("api/tiny.bin"), b"0123456789abcdef").unwrap();
+
+        // 1. Multipart text parts whose combined size + framing exceeds MAX_REQUEST_BYTES.
+        let big_text = "x".repeat(MAX_REQUEST_BYTES as usize);
+        let over_text = PreparedBody::Multipart {
+            boundary: "B".into(),
+            parts: vec![PreparedMultipartPart {
+                headers: vec![("Content-Disposition".into(), "form-data; name=\"a\"".into())],
+                content: PreparedPartContent::Text(big_text),
+            }],
+        };
+        let err = materialize_wire_body(None, &over_text, root, Path::new("api/upload.http"))
+            .unwrap_err();
+        assert!(format!("{err:#}").contains(REQUEST_LIMIT_DESC), "{err:#}");
+
+        // 2. Binary file part that pushes the assembled multipart body past MAX_REQUEST_BYTES.
+        let near_cap = "x".repeat((MAX_REQUEST_BYTES - 128) as usize);
+        let over_bin = PreparedBody::Multipart {
+            boundary: "B".into(),
+            parts: vec![
+                PreparedMultipartPart {
+                    headers: vec![("Content-Disposition".into(), "form-data; name=\"a\"".into())],
+                    content: PreparedPartContent::Text(near_cap),
+                },
+                PreparedMultipartPart {
+                    headers: vec![(
+                        "Content-Disposition".into(),
+                        "form-data; name=\"f\"; filename=\"tiny.bin\"".into(),
+                    )],
+                    content: PreparedPartContent::BinaryFile("./tiny.bin".into()),
+                },
+            ],
+        };
+        let err =
+            materialize_wire_body(None, &over_bin, root, Path::new("api/upload.http")).unwrap_err();
+        assert!(format!("{err:#}").contains(REQUEST_LIMIT_DESC), "{err:#}");
     }
 }
