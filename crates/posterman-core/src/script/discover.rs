@@ -60,7 +60,7 @@ pub fn load(root: &Path, http_path: &Path) -> Result<Option<ScriptPlan>> {
         return Ok(None);
     };
     let display = fs_safe::format_posix_path(&sidecar);
-    let source = fs_safe::read_utf8_bounded(
+    let source = fs_safe::read_utf8_bounded_no_follow(
         &full_path,
         MAX_SCRIPT_BYTES,
         &display,

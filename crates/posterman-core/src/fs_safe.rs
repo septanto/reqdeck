@@ -114,6 +114,7 @@ pub fn resolve_existing_in_workspace(root: &Path, relative: &Path) -> Result<Pat
     let path = current
         .canonicalize()
         .with_context(|| format!("Could not open {}", relative.display()))?;
+    check_root_safe(&path)?;
     if !path.starts_with(&canonical_root) {
         bail!("{} is outside the workspace", relative.display());
     }
@@ -160,7 +161,241 @@ pub fn resolve_regular_no_symlinks(root: &Path, relative: &Path) -> Result<Optio
     Ok(Some(path))
 }
 
-/// Read up to `max_bytes` from a regular file as UTF-8 text.
+/// Normalize a file reference (such as `./avatar.png` or `../fixtures/data.bin`) relative to
+/// `base_file`'s parent directory inside the workspace, rejecting absolute paths, drive prefixes,
+/// NUL bytes, workspace escapes, and `.git`/`.posterman` segments.
+pub fn normalize_relative_file_in_workspace(base_file: &Path, reference: &str) -> Result<PathBuf> {
+    let trimmed = reference.trim();
+    if trimmed.is_empty() {
+        bail!("File reference path cannot be empty");
+    }
+    if trimmed.contains('\0') {
+        bail!("File reference path contains a NUL byte");
+    }
+    let bytes = trimmed.as_bytes();
+    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    if trimmed.starts_with('/')
+        || trimmed.starts_with('\\')
+        || has_drive_prefix
+        || Path::new(trimmed).is_absolute()
+    {
+        bail!("File reference '{trimmed}' must be a workspace-relative path");
+    }
+
+    let mut stack: Vec<String> = Vec::new();
+    if let Some(parent) = base_file.parent() {
+        for component in parent.components() {
+            match component {
+                Component::Normal(name) => stack.push(name.to_string_lossy().into_owned()),
+                Component::CurDir => {}
+                _ => bail!("Invalid base file path"),
+            }
+        }
+    }
+
+    for segment in trimmed.split(['/', '\\']) {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            if stack.pop().is_none() {
+                bail!("File reference '{trimmed}' escapes the workspace");
+            }
+            continue;
+        }
+        if segment.eq_ignore_ascii_case(".git") || segment.eq_ignore_ascii_case(".posterman") {
+            bail!("Git internals and .posterman cache cannot be read");
+        }
+        stack.push(segment.to_owned());
+    }
+
+    if stack.is_empty() {
+        bail!("File reference '{trimmed}' does not name a file");
+    }
+
+    Ok(stack.iter().collect())
+}
+
+/// Normalize a file reference (such as `./avatar.png` or `../fixtures/data.bin`) relative to
+/// `base_file`'s parent directory inside `root`, then resolve it as an existing regular file
+/// without following any symlinks.
+///
+/// Returns `(resolved_absolute_path, workspace_relative_path)`.
+pub fn resolve_relative_file_in_workspace(
+    root: &Path,
+    base_file: &Path,
+    reference: &str,
+) -> Result<(PathBuf, PathBuf)> {
+    check_root_safe(root)?;
+    let relative = normalize_relative_file_in_workspace(base_file, reference)?;
+    let abs = resolve_existing_in_workspace(root, &relative)?;
+    let metadata = fs::symlink_metadata(&abs)
+        .with_context(|| format!("Could not inspect {}", format_posix_path(&relative)))?;
+    if !metadata.is_file() {
+        bail!("{} is not a regular file", format_posix_path(&relative));
+    }
+    Ok((abs, relative))
+}
+
+#[cfg(target_os = "linux")]
+fn open_regular_no_follow(path: &Path, display_name: &str) -> Result<fs::File> {
+    let fd = rustix::fs::open(
+        path,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|err| {
+        if err == rustix::io::Errno::LOOP {
+            anyhow::anyhow!("{display_name} cannot be opened through a symlink")
+        } else {
+            anyhow::Error::new(std::io::Error::from(err))
+                .context(format!("Could not open {display_name}"))
+        }
+    })?;
+    Ok(fs::File::from(fd))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_regular_no_follow(path: &Path, display_name: &str) -> Result<fs::File> {
+    let metadata =
+        fs::symlink_metadata(path).with_context(|| format!("Could not read {display_name}"))?;
+    if metadata.file_type().is_symlink() {
+        bail!("{display_name} cannot be opened through a symlink");
+    }
+    if !metadata.is_file() {
+        bail!("{display_name} is not a regular file");
+    }
+    fs::File::open(path).with_context(|| format!("Could not open {display_name}"))
+}
+
+#[cfg(target_os = "linux")]
+fn open_workspace_file_no_follow(
+    root: &Path,
+    relative: &Path,
+    display_name: &str,
+) -> Result<fs::File> {
+    check_root_safe(root)?;
+    if relative.as_os_str().is_empty() || relative.is_absolute() {
+        bail!("Invalid workspace-relative path");
+    }
+    let mut parts = Vec::new();
+    for part in relative.components() {
+        let Component::Normal(name) = part else {
+            bail!("Invalid workspace-relative path");
+        };
+        if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".posterman") {
+            bail!("Git internals and .posterman cache cannot be modified");
+        }
+        parts.push(name);
+    }
+    let Some((last, dirs)) = parts.split_last() else {
+        bail!("Invalid workspace-relative path");
+    };
+    let canonical_root = root
+        .canonicalize()
+        .context("Workspace folder is no longer available")?;
+    check_root_safe(&canonical_root)?;
+
+    let mut dir = rustix::fs::open(
+        &canonical_root,
+        rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|err| {
+        anyhow::Error::new(std::io::Error::from(err))
+            .context("Workspace folder is no longer available")
+    })?;
+
+    for name in dirs {
+        dir = rustix::fs::openat(
+            &dir,
+            *name,
+            rustix::fs::OFlags::RDONLY
+                | rustix::fs::OFlags::DIRECTORY
+                | rustix::fs::OFlags::NOFOLLOW
+                | rustix::fs::OFlags::CLOEXEC,
+            rustix::fs::Mode::empty(),
+        )
+        .map_err(|err| {
+            if err == rustix::io::Errno::LOOP {
+                anyhow::anyhow!("{display_name} cannot be opened through a symlink")
+            } else {
+                anyhow::Error::new(std::io::Error::from(err))
+                    .context(format!("Could not open {display_name}"))
+            }
+        })?;
+    }
+
+    let fd = rustix::fs::openat(
+        &dir,
+        *last,
+        rustix::fs::OFlags::RDONLY
+            | rustix::fs::OFlags::NOFOLLOW
+            | rustix::fs::OFlags::CLOEXEC
+            | rustix::fs::OFlags::NONBLOCK,
+        rustix::fs::Mode::empty(),
+    )
+    .map_err(|err| {
+        if err == rustix::io::Errno::LOOP {
+            anyhow::anyhow!("{display_name} cannot be opened through a symlink")
+        } else {
+            anyhow::Error::new(std::io::Error::from(err))
+                .context(format!("Could not open {display_name}"))
+        }
+    })?;
+    Ok(fs::File::from(fd))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn open_workspace_file_no_follow(
+    root: &Path,
+    relative: &Path,
+    display_name: &str,
+) -> Result<fs::File> {
+    let abs = resolve_existing_in_workspace(root, relative)?;
+    open_regular_no_follow(&abs, display_name)
+}
+
+fn read_file_bytes_bounded(
+    file: fs::File,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<Vec<u8>> {
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Could not read {display_name}"))?;
+    if !metadata.is_file() {
+        bail!("{display_name} is not a regular file");
+    }
+    if metadata.len() > max_bytes {
+        bail!("{display_name} exceeds the {limit_desc}");
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Could not read {display_name}"))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("{display_name} exceeds the {limit_desc}");
+    }
+    Ok(bytes)
+}
+
+fn read_file_utf8_bounded(
+    file: fs::File,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<String> {
+    let bytes = read_file_bytes_bounded(file, max_bytes, display_name, limit_desc)?;
+    String::from_utf8(bytes).with_context(|| format!("{display_name} must be UTF-8 text"))
+}
+
+/// Read up to `max_bytes` from a regular file as UTF-8 text (follows symlinks; intended for
+/// user-selected external files such as OpenAPI specs).
 pub fn read_utf8_bounded(
     path: &Path,
     max_bytes: u64,
@@ -175,17 +410,11 @@ pub fn read_utf8_bounded(
         bail!("{display_name} exceeds the {limit_desc}");
     }
     let file = fs::File::open(path).with_context(|| format!("Could not open {display_name}"))?;
-    let mut source = String::new();
-    file.take(max_bytes + 1)
-        .read_to_string(&mut source)
-        .with_context(|| format!("{display_name} must be UTF-8 text"))?;
-    if source.len() as u64 > max_bytes {
-        bail!("{display_name} exceeds the {limit_desc}");
-    }
-    Ok(source)
+    read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)
 }
 
-/// Read up to `max_bytes` raw bytes from a regular file.
+/// Read up to `max_bytes` raw bytes from a regular file (follows symlinks; intended for
+/// user-local files outside workspaces).
 pub fn read_bytes_bounded(
     path: &Path,
     max_bytes: u64,
@@ -193,18 +422,90 @@ pub fn read_bytes_bounded(
     limit_desc: &str,
 ) -> Result<Vec<u8>> {
     let metadata = fs::metadata(path).with_context(|| format!("Could not read {display_name}"))?;
-    if !metadata.is_file() || metadata.len() > max_bytes {
+    if !metadata.is_file() {
+        bail!("{display_name} is not a regular file");
+    }
+    if metadata.len() > max_bytes {
         bail!("{display_name} exceeds the {limit_desc}");
     }
     let file = fs::File::open(path).with_context(|| format!("Could not open {display_name}"))?;
-    let mut bytes = Vec::new();
-    file.take(max_bytes + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("Could not read {display_name}"))?;
-    if bytes.len() as u64 > max_bytes {
-        bail!("{display_name} exceeds the {limit_desc}");
-    }
-    Ok(bytes)
+    read_file_bytes_bounded(file, max_bytes, display_name, limit_desc)
+}
+
+/// Read up to `max_bytes` from a regular file as UTF-8 text without following a symlink at `path`.
+pub fn read_utf8_bounded_no_follow(
+    path: &Path,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<String> {
+    let file = open_regular_no_follow(path, display_name)?;
+    read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)
+}
+
+/// Read up to `max_bytes` raw bytes from a regular file without following a symlink at `path`.
+pub fn read_bytes_bounded_no_follow(
+    path: &Path,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<Vec<u8>> {
+    let file = open_regular_no_follow(path, display_name)?;
+    read_file_bytes_bounded(file, max_bytes, display_name, limit_desc)
+}
+
+/// Open and read up to `max_bytes` raw bytes from a workspace-relative regular file without
+/// following symlinks at any path component (using `openat` + `O_NOFOLLOW` on Linux).
+pub fn read_workspace_bytes_bounded(
+    root: &Path,
+    relative: &Path,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<Vec<u8>> {
+    let file = open_workspace_file_no_follow(root, relative, display_name)?;
+    read_file_bytes_bounded(file, max_bytes, display_name, limit_desc)
+}
+
+/// Open and read up to `max_bytes` UTF-8 text from a workspace-relative regular file without
+/// following symlinks at any path component (using `openat` + `O_NOFOLLOW` on Linux).
+pub fn read_workspace_utf8_bounded(
+    root: &Path,
+    relative: &Path,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<String> {
+    let file = open_workspace_file_no_follow(root, relative, display_name)?;
+    read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)
+}
+
+/// Normalize a file reference relative to `base_file` inside `root` and read up to `max_bytes`
+/// raw bytes without following symlinks at any component.
+pub fn read_relative_bytes_bounded(
+    root: &Path,
+    base_file: &Path,
+    reference: &str,
+    max_bytes: u64,
+    limit_desc: &str,
+) -> Result<Vec<u8>> {
+    let relative = normalize_relative_file_in_workspace(base_file, reference)?;
+    let display = format_posix_path(&relative);
+    read_workspace_bytes_bounded(root, &relative, max_bytes, &display, limit_desc)
+}
+
+/// Normalize a file reference relative to `base_file` inside `root` and read up to `max_bytes`
+/// UTF-8 text without following symlinks at any component.
+pub fn read_relative_utf8_bounded(
+    root: &Path,
+    base_file: &Path,
+    reference: &str,
+    max_bytes: u64,
+    limit_desc: &str,
+) -> Result<String> {
+    let relative = normalize_relative_file_in_workspace(base_file, reference)?;
+    let display = format_posix_path(&relative);
+    read_workspace_utf8_bounded(root, &relative, max_bytes, &display, limit_desc)
 }
 
 /// Atomically replace `path` using a sibling `NamedTempFile`, optionally preserving existing
@@ -367,6 +668,125 @@ mod tests {
         {
             std::os::unix::fs::symlink(root.join("users.http"), root.join("alias.http")).unwrap();
             assert!(resolve_existing_in_workspace(root, Path::new("alias.http")).is_err());
+        }
+    }
+
+    #[test]
+    fn resolve_relative_file_handles_siblings_parents_and_rejects_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("api/users")).unwrap();
+        fs::create_dir_all(root.join("fixtures")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("api/users/avatar.png"), b"\x89PNG").unwrap();
+        fs::write(root.join("fixtures/payload.bin"), b"\x00\x01\x02").unwrap();
+        fs::write(root.join(".git/config"), "[core]\n").unwrap();
+
+        let base = Path::new("api/users/upload.http");
+
+        // Sibling relative path.
+        let (_, rel) = resolve_relative_file_in_workspace(root, base, "./avatar.png").unwrap();
+        assert_eq!(rel, PathBuf::from("api/users/avatar.png"));
+
+        // Parent traversal staying inside the workspace.
+        let (_, rel) =
+            resolve_relative_file_in_workspace(root, base, "../../fixtures/payload.bin").unwrap();
+        assert_eq!(rel, PathBuf::from("fixtures/payload.bin"));
+
+        // Escaping workspace, absolute paths, drive prefixes, directories, .git, and empty.
+        for bad in [
+            "",
+            "   ",
+            ".",
+            "./",
+            "../../../etc/passwd",
+            "/etc/passwd",
+            "C:\\Windows\\win.ini",
+            "C:/Windows/win.ini",
+            "../../fixtures",
+            "../../.git/config",
+            "../../.git/../fixtures/payload.bin",
+            "missing.bin",
+        ] {
+            assert!(
+                resolve_relative_file_in_workspace(root, base, bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(
+                root.join("fixtures/payload.bin"),
+                root.join("api/users/link.bin"),
+            )
+            .unwrap();
+            assert!(resolve_relative_file_in_workspace(root, base, "./link.bin").is_err());
+        }
+    }
+
+    #[test]
+    fn no_follow_and_workspace_reads_reject_symlinks_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("api/nested")).unwrap();
+        fs::create_dir_all(root.join("fixtures")).unwrap();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join("fixtures/data.bin"), b"\x00\x01hello").unwrap();
+        fs::write(root.join("fixtures/tpl.txt"), "hello utf8").unwrap();
+        fs::write(root.join(".git/config"), "[core]\n").unwrap();
+
+        let base = Path::new("api/nested/req.http");
+        assert_eq!(
+            read_relative_bytes_bounded(root, base, "../../fixtures/data.bin", 64, "64 B limit")
+                .unwrap(),
+            b"\x00\x01hello"
+        );
+        assert_eq!(
+            read_relative_utf8_bounded(root, base, "../../fixtures/tpl.txt", 64, "64 B limit")
+                .unwrap(),
+            "hello utf8"
+        );
+        // Oversized, non-UTF-8, directory, and .git are rejected.
+        assert!(
+            read_relative_bytes_bounded(root, base, "../../fixtures/data.bin", 3, "3 B limit")
+                .is_err()
+        );
+        assert!(
+            read_relative_utf8_bounded(root, base, "../../fixtures", 64, "64 B limit").is_err()
+        );
+        assert!(
+            read_relative_bytes_bounded(root, base, "../../.git/config", 64, "64 B limit").is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            // Leaf file symlink rejected directly by no_follow and workspace reads.
+            let file_link = root.join("api/nested/file_link.bin");
+            std::os::unix::fs::symlink(root.join("fixtures/data.bin"), &file_link).unwrap();
+            let err = read_bytes_bounded_no_follow(&file_link, 64, "file_link.bin", "64 B limit")
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("symlink"),
+                "expected symlink error, got: {err:#}"
+            );
+            let err = read_relative_bytes_bounded(root, base, "./file_link.bin", 64, "64 B limit")
+                .unwrap_err();
+            assert!(
+                format!("{err:#}").contains("symlink"),
+                "expected symlink error, got: {err:#}"
+            );
+
+            // Intermediate directory symlink rejected by workspace reads.
+            std::os::unix::fs::symlink(root.join("fixtures"), root.join("api/dir_link")).unwrap();
+            assert!(
+                read_relative_bytes_bounded(root, base, "../dir_link/data.bin", 64, "64 B limit")
+                    .is_err()
+            );
+            assert!(
+                read_relative_utf8_bounded(root, base, "../dir_link/tpl.txt", 64, "64 B limit")
+                    .is_err()
+            );
         }
     }
 }

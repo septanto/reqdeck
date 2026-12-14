@@ -635,4 +635,125 @@ paths:
                 .contains(&("Authorization".into(), "Bearer {{token}}".into()))
         );
     }
+
+    #[test]
+    fn imports_multipart_and_binary_request_bodies_with_placeholder_warnings() {
+        let yaml = r#"
+openapi: 3.0.3
+info:
+  title: Upload API
+  version: 1.0.0
+servers:
+  - url: https://api.example.com
+paths:
+  /avatar:
+    post:
+      summary: Upload avatar
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                title:
+                  type: string
+                  example: Profile Photo
+                file:
+                  type: string
+                  format: binary
+      responses:
+        '200':
+          description: ok
+  /raw:
+    put:
+      summary: Upload raw bytes
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: ok
+"#;
+        let spec = openapi::load_spec_str(yaml, None, false).unwrap();
+        let plan = openapi::plan_import(&spec, &openapi::default_options(&spec)).unwrap();
+        let http = plan.files.iter().find(|f| !f.is_env).unwrap();
+        let blocks = parser::parse(&http.contents);
+        assert_eq!(blocks.len(), 2);
+
+        let multi = blocks[0].request.as_ref().unwrap();
+        let boundary = crate::body::extract_multipart_boundary(&multi.headers).unwrap();
+        assert_eq!(boundary, "PostermanBoundary");
+        let parts =
+            crate::body::parse_multipart_body(multi.body.as_deref().unwrap(), &boundary).unwrap();
+        assert_eq!(parts.len(), 2);
+        assert_eq!(
+            parts[0].content,
+            crate::body::MultipartPartContent::Text("Profile Photo".into())
+        );
+        assert_eq!(
+            parts[1].content,
+            crate::body::MultipartPartContent::BinaryFile("./file.bin".into())
+        );
+
+        let raw = blocks[1].request.as_ref().unwrap();
+        assert!(
+            raw.headers
+                .contains(&("Content-Type".into(), "application/octet-stream".into()))
+        );
+        let directive =
+            crate::body::parse_whole_body_file_directive(raw.body.as_deref().unwrap()).unwrap();
+        assert_eq!(directive.kind, crate::body::FileDirectiveKind::Binary);
+        assert_eq!(directive.path, "./payload.bin");
+
+        assert!(plan.warnings.iter().any(|w| w.contains("./file.bin")));
+        assert!(plan.warnings.iter().any(|w| w.contains("./payload.bin")));
+    }
+
+    #[test]
+    fn multipart_openapi_import_avoids_boundary_collision_and_sanitizes_names_and_separators() {
+        let yaml = r#"
+openapi: 3.0.3
+info:
+  title: Collision API
+  version: "1.0"
+paths:
+  /notes:
+    post:
+      tags: [notes]
+      summary: Submit notes
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              properties:
+                "bad\n\"name\"":
+                  type: string
+                  example: |
+                    line1
+                    --PostermanBoundary
+                    ### Fake Block
+                    line2
+"#;
+        let spec = openapi::load_spec_str(yaml, Some("col"), false).unwrap();
+        let plan = openapi::plan_import(&spec, &openapi::default_options(&spec)).unwrap();
+        let http = plan.files.iter().find(|f| !f.is_env).unwrap();
+        let blocks = parser::parse(&http.contents);
+        // `### Fake Block` was escaped so the file still has exactly 1 request block.
+        assert_eq!(blocks.len(), 1);
+        let req = blocks[0].request.as_ref().unwrap();
+        let boundary = crate::body::extract_multipart_boundary(&req.headers).unwrap();
+        assert_ne!(boundary, "PostermanBoundary");
+        let parts = crate::body::parse_multipart_body(req.body.as_deref().unwrap(), &boundary)
+            .expect("generated multipart body must parse cleanly");
+        assert_eq!(parts.len(), 1);
+        assert!(parts[0].headers[0].1.contains(r#"name="bad \"name\"""#));
+        assert!(plan.warnings.iter().any(|w| w.contains("###")));
+    }
 }

@@ -462,8 +462,14 @@ pub fn spawn(
             .spawn(move || {
                 let effective_method = prepared.request.method.clone();
                 let effective_url = prepared.request.url.clone();
-                let response =
-                    http::execute_resolved(&prepared.request, http::REQUEST_TIMEOUT, &cancel);
+                let response = http::execute_prepared(
+                    &prepared.request,
+                    &prepared.prepared_body,
+                    &prepared.workspace_root,
+                    &prepared.file_path,
+                    http::REQUEST_TIMEOUT,
+                    &cancel,
+                );
                 let _ = sender.send(ScriptOutcome {
                     response,
                     report: None,

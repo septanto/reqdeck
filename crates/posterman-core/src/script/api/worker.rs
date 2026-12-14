@@ -14,7 +14,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     collections::BTreeSet,
-    path::PathBuf,
     rc::Rc,
     sync::{
         Arc, Mutex, Weak,
@@ -96,11 +95,18 @@ pub(crate) fn spawn_scripted(
 }
 
 /// Run the full request + script pipeline synchronously on the current thread.
-fn execute_pipeline(prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> ScriptOutcome {
-    let Some(plan) = prepared.script else {
+fn execute_pipeline(mut prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> ScriptOutcome {
+    let Some(plan) = prepared.script.take() else {
         let effective_method = prepared.request.method.clone();
         let effective_url = prepared.request.url.clone();
-        let response = http::execute_resolved(&prepared.request, http::REQUEST_TIMEOUT, &cancel);
+        let response = http::execute_prepared(
+            &prepared.request,
+            &prepared.prepared_body,
+            &prepared.workspace_root,
+            &prepared.file_path,
+            http::REQUEST_TIMEOUT,
+            &cancel,
+        );
         return ScriptOutcome {
             response,
             report: None,
@@ -112,6 +118,7 @@ fn execute_pipeline(prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> Scrip
 
     let exec_ctx = prepared
         .script_context
+        .take()
         .unwrap_or_else(|| ScriptExecutionContext {
             variables: env::Variables::from_layers_with_overlay(
                 Default::default(),
@@ -128,15 +135,7 @@ fn execute_pipeline(prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> Scrip
             environment_label: None,
         });
 
-    execute_with_script(
-        prepared.request,
-        prepared.name,
-        prepared.request_id,
-        prepared.file_path,
-        plan,
-        exec_ctx,
-        cancel,
-    )
+    execute_with_script(prepared, plan, exec_ctx, cancel)
 }
 
 #[derive(Deserialize)]
@@ -167,6 +166,8 @@ struct RequestPayload {
     url: String,
     headers: Vec<(String, String)>,
     body: Option<String>,
+    #[serde(default)]
+    body_overridden: bool,
 }
 
 #[derive(Serialize)]
@@ -181,14 +182,20 @@ struct ResponseMetaPayload<'a> {
 }
 
 fn execute_with_script(
-    initial_request: parser::Request,
-    request_name: String,
-    request_id: Option<String>,
-    file_path: PathBuf,
+    prepared: PreparedRequest,
     plan: ScriptPlan,
     exec_ctx: ScriptExecutionContext,
     cancel: Arc<AtomicBool>,
 ) -> ScriptOutcome {
+    let PreparedRequest {
+        request: initial_request,
+        prepared_body,
+        name: request_name,
+        request_id,
+        file_path,
+        workspace_root,
+        ..
+    } = prepared;
     let mut effective_method = initial_request.method.clone();
     let mut effective_url = initial_request.url.clone();
     let script_filename = plan.posix_path();
@@ -336,6 +343,7 @@ fn execute_with_script(
             url: initial_request.url.clone(),
             headers: initial_request.headers.clone(),
             body: initial_request.body.clone(),
+            body_overridden: false,
         })
         .expect("serialize req");
 
@@ -474,7 +482,20 @@ fn execute_with_script(
             body: final_payload.body,
         };
 
-        let http_result = http::execute_resolved(&final_request, http::REQUEST_TIMEOUT, &cancel);
+        let effective_body = if final_payload.body_overridden {
+            crate::body::PreparedBody::Inline
+        } else {
+            prepared_body
+        };
+
+        let http_result = http::execute_prepared(
+            &final_request,
+            &effective_body,
+            &workspace_root,
+            &file_path,
+            http::REQUEST_TIMEOUT,
+            &cancel,
+        );
 
         // 6. If cancelled during HTTP, skip post-send hooks and exit cleanly.
         if cancel.load(Ordering::Relaxed) {

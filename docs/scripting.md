@@ -192,7 +192,7 @@ Mutable in `beforeEach` and `request.before` hooks; read-only in `after`, `after
 |---|---|
 | `req.method` | HTTP method string (get/set). |
 | `req.url` | Full URL string (get/set). |
-| `req.body` | Request body string or `null` (get/set). |
+| `req.body` | Request body string or `null` (get/set). Binary (`< path`) and multipart bodies appear as `null`; calling `req.setBody(...)` / `req.setJson(...)` overrides them with a literal text body (never interpreting `< path`). For multipart requests, do not change, duplicate, or remove `Content-Type` (or its `boundary`) without also replacing the body—mismatched multipart headers fail before sending. |
 | `req.headers` | Frozen object of lowercased header names to values (duplicate values joined with `", "`). |
 | `req.header(name)` | First header value matching `name` (case-insensitive), or `undefined`. |
 | `req.allHeaders(name)` | Array of all values for `name` (case-insensitive). |

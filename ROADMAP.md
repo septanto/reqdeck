@@ -32,7 +32,7 @@ All work preserves Posterman's core guarantees:
 - [ ] **Scripting V2 (deferred)**: `req.mock`, `# @script` path overrides, workspace-level shared hooks/helper includes, opt-in `vars.persist`, and killable child-process isolation.
 - [ ] **cURL import & export**: paste a `curl` command to append a formatted `.http` request block, and copy any request (with or without resolved variables) as a `curl` command.
 - [ ] **Authentication helpers**: first-class ergonomic workflows for Bearer tokens, Basic auth, API keys, and OAuth2 token inspection while keeping credentials strictly in `.env.local` or process env.
-- [ ] **Multipart & binary request bodies**: support `multipart/form-data` file uploads (`< ./file.bin`) and binary payload references with workspace-containment safety checks.
+- [x] **Multipart & binary request bodies**: support `multipart/form-data` file uploads (`< ./file.bin`), template file includes (`<@ ./template.json`), and binary payload references with workspace-containment safety checks, syntax highlighting, and OpenAPI import templates.
 - [ ] **Configurable HTTP options**: per-request or session toggles for following redirects, custom timeouts, proxy support, and TLS certificate options.
 
 ---

@@ -127,9 +127,9 @@ fn read_env_source(root: &Path, relative: &Path, optional: bool) -> Result<Optio
             relative.display()
         );
     }
-    let canonical = fs_safe::resolve_existing_in_workspace(root, relative)?;
-    let source = fs_safe::read_utf8_bounded(
-        &canonical,
+    let source = fs_safe::read_workspace_utf8_bounded(
+        root,
+        relative,
         MAX_FILE_BYTES,
         &relative.display().to_string(),
         "8 MiB environment file limit",
@@ -803,11 +803,44 @@ impl Variables {
         self.resolve_request_inner(request, Some((current_file, responses)))
     }
 
+    /// Resolve a request, parsing any `< path` / `<@ path` file references and multipart
+    /// structure *before* variable interpolation so variable values cannot inject file
+    /// directives or spoof multipart boundaries.
+    pub fn resolve_request_with_body_tracking(
+        &self,
+        request: Request,
+        workspace_root: &Path,
+        current_file: &Path,
+        responses: &ResponseCache,
+    ) -> Result<(Request, crate::body::PreparedBody, BTreeSet<String>)> {
+        self.resolve_request_core(
+            request,
+            Some((current_file, responses)),
+            Some(workspace_root),
+        )
+    }
+
     fn resolve_request_inner(
         &self,
         request: Request,
         response_ctx: Option<(&Path, &ResponseCache)>,
     ) -> Result<(Request, BTreeSet<String>)> {
+        let (resolved, _, accessed_process) =
+            self.resolve_request_core(request, response_ctx, None)?;
+        Ok((resolved, accessed_process))
+    }
+
+    fn resolve_request_core(
+        &self,
+        request: Request,
+        response_ctx: Option<(&Path, &ResponseCache)>,
+        body_workspace_root: Option<&Path>,
+    ) -> Result<(Request, crate::body::PreparedBody, BTreeSet<String>)> {
+        use crate::body::{
+            self, FileDirectiveKind, MultipartPartContent, PreparedBody, PreparedMultipartPart,
+            PreparedPartContent,
+        };
+
         let mut accessed_process = BTreeSet::new();
         let mut state = ExpandState {
             response_ctx,
@@ -826,11 +859,82 @@ impl Variables {
             let resolved_value = interpolate(value).context("Could not resolve header value")?;
             headers.push((resolved_name, resolved_value));
         }
-        let body = request
-            .body
-            .as_deref()
-            .map(|body| interpolate(body).context("Could not resolve request body"))
-            .transpose()?;
+
+        let body_ctx = body_workspace_root.zip(response_ctx.map(|(file, _)| file));
+        let (body, prepared_body) = if let Some((workspace_root, current_file)) = body_ctx
+            && let Some(boundary) = body::extract_multipart_boundary(&headers)
+            && let Some(raw_body) = request.body.as_deref()
+        {
+            let parsed_parts = body::parse_multipart_body(raw_body, &boundary)?;
+            let mut prepared_parts = Vec::with_capacity(parsed_parts.len());
+            for part in parsed_parts {
+                let mut part_headers = Vec::with_capacity(part.headers.len());
+                for (h_name, h_val) in &part.headers {
+                    let resolved_name =
+                        interpolate(h_name).context("Could not resolve multipart part header")?;
+                    let resolved_val =
+                        interpolate(h_val).context("Could not resolve multipart part header")?;
+                    part_headers.push((resolved_name, resolved_val));
+                }
+                let content = match part.content {
+                    MultipartPartContent::Text(text) => PreparedPartContent::Text(
+                        interpolate(&text).context("Could not resolve multipart part body")?,
+                    ),
+                    MultipartPartContent::BinaryFile(path) => PreparedPartContent::BinaryFile(
+                        interpolate(&path).context("Could not resolve multipart file path")?,
+                    ),
+                    MultipartPartContent::TemplateFile(path) => {
+                        let resolved_path =
+                            interpolate(&path).context("Could not resolve multipart file path")?;
+                        let template =
+                            body::read_template_file(workspace_root, current_file, &resolved_path)?;
+                        let expanded = interpolate(&template)
+                            .context("Could not resolve multipart template file")?;
+                        PreparedPartContent::Text(expanded)
+                    }
+                };
+                prepared_parts.push(PreparedMultipartPart {
+                    headers: part_headers,
+                    content,
+                });
+            }
+            (
+                None,
+                PreparedBody::Multipart {
+                    boundary,
+                    parts: prepared_parts,
+                },
+            )
+        } else if let Some((workspace_root, current_file)) = body_ctx
+            && let Some(raw_body) = request.body.as_deref()
+            && let Some(directive) = body::parse_whole_body_file_directive(raw_body)
+        {
+            let resolved_path =
+                interpolate(directive.path).context("Could not resolve file reference path")?;
+            match directive.kind {
+                FileDirectiveKind::Binary => (
+                    None,
+                    PreparedBody::BinaryFile {
+                        path: resolved_path,
+                    },
+                ),
+                FileDirectiveKind::Template => {
+                    let template =
+                        body::read_template_file(workspace_root, current_file, &resolved_path)?;
+                    let expanded =
+                        interpolate(&template).context("Could not resolve template file body")?;
+                    (Some(expanded), PreparedBody::Inline)
+                }
+            }
+        } else {
+            let body = request
+                .body
+                .as_deref()
+                .map(|body| interpolate(body).context("Could not resolve request body"))
+                .transpose()?;
+            (body, PreparedBody::Inline)
+        };
+
         Ok((
             Request {
                 method,
@@ -839,6 +943,7 @@ impl Variables {
                 headers,
                 body,
             },
+            prepared_body,
             accessed_process,
         ))
     }

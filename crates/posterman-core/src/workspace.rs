@@ -20,6 +20,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct PreparedRequest {
     pub request: parser::Request,
+    pub prepared_body: crate::body::PreparedBody,
     pub name: String,
     pub request_id: Option<String>,
     pub file_path: PathBuf,
@@ -74,8 +75,8 @@ where
         source,
         &script_vars.as_values(),
     )?;
-    let (resolved, accessed_process_vars) =
-        variables.resolve_request_with_responses_tracking(request, file_path, cached_responses)?;
+    let (resolved, prepared_body, accessed_process_vars) =
+        variables.resolve_request_with_body_tracking(request, root, file_path, cached_responses)?;
     let script = if cfg!(feature = "scripting") && load_scripts {
         script::discover::load(root, file_path)?
     } else {
@@ -104,6 +105,7 @@ where
     });
     Ok(PreparedRequest {
         request: resolved,
+        prepared_body,
         name: block.name.clone(),
         request_id: block.request_id.clone(),
         file_path: file_path.to_path_buf(),
@@ -603,7 +605,7 @@ impl Workspace {
         self.save()?;
         let full_http = fs_safe::resolve_regular_no_symlinks(&root, http_path)?
             .with_context(|| format!("Paired file {} does not exist", http_path.display()))?;
-        let source = fs_safe::read_utf8_bounded(
+        let source = fs_safe::read_utf8_bounded_no_follow(
             &full_http,
             fs_safe::MAX_TEXT_FILE_BYTES,
             &http_path.display().to_string(),

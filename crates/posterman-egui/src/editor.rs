@@ -70,10 +70,13 @@ impl egui::TextBuffer for EditBuffer<'_> {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum SliceSyntax {
     File(SyntaxKind),
-    Body { json_content_type: Option<bool> },
+    Body {
+        json_content_type: Option<bool>,
+        multipart_boundary: Option<String>,
+    },
     Variable(TokenKind),
 }
 
@@ -200,7 +203,7 @@ impl HighlightCache {
             galley.job.text == content
                 && self.font.as_ref() == Some(font)
                 && self.dark == dark
-                && self.syntax == syntax
+                && &self.syntax == syntax
                 && !known_changed
                 && !responses_changed
         });
@@ -237,21 +240,23 @@ impl HighlightCache {
                     crate::highlight::plain_layout(content, font.clone(), dark),
                     Vec::new(),
                 ),
-                SliceSyntax::Body { json_content_type } => {
-                    crate::highlight::body_layout_with_spans(
-                        content,
-                        font.clone(),
-                        dark,
-                        json_content_type,
-                        known,
-                        responses,
-                    )
-                }
+                SliceSyntax::Body {
+                    json_content_type,
+                    multipart_boundary,
+                } => crate::highlight::body_layout_with_spans(
+                    content,
+                    font.clone(),
+                    dark,
+                    *json_content_type,
+                    multipart_boundary.as_deref(),
+                    known,
+                    responses,
+                ),
                 SliceSyntax::Variable(base_kind) => crate::highlight::variable_layout_with_spans(
                     content,
                     font.clone(),
                     dark,
-                    base_kind,
+                    *base_kind,
                     known,
                     responses,
                 ),
@@ -277,7 +282,7 @@ impl HighlightCache {
         if !highlight_valid {
             self.font = Some(font.clone());
             self.dark = dark;
-            self.syntax = syntax;
+            self.syntax = syntax.clone();
             self.trust_known = trust_known;
             self.known_rev = known_rev;
             if known_rev.is_some() {
@@ -356,7 +361,7 @@ struct LayoutRequest<'a> {
     content: &'a str,
     font: &'a FontId,
     dark: bool,
-    syntax: SliceSyntax,
+    syntax: &'a SliceSyntax,
     wrap_width: Option<f32>,
     known: Option<&'a BTreeSet<String>>,
     known_rev: Option<u64>,
@@ -440,7 +445,7 @@ pub fn show_slice<T: egui::TextBuffer>(
                     content: buf.as_str(),
                     font: &font,
                     dark,
-                    syntax,
+                    syntax: &syntax,
                     wrap_width,
                     known: config.known,
                     known_rev: config.known_rev,
@@ -578,7 +583,7 @@ pub fn show_variable_singleline<T: egui::TextBuffer>(
                 content: buf.as_str(),
                 font: &font,
                 dark,
-                syntax,
+                syntax: &syntax,
                 wrap_width: None,
                 known: config.known,
                 known_rev: config.known_rev,
@@ -853,6 +858,7 @@ mod tests {
                         SliceConfig {
                             syntax: SliceSyntax::Body {
                                 json_content_type: Some(true),
+                                multipart_boundary: None,
                             },
                             id: egui::Id::unique("with_gutter"),
                             known: None,
@@ -877,6 +883,7 @@ mod tests {
                         SliceConfig {
                             syntax: SliceSyntax::Body {
                                 json_content_type: Some(true),
+                                multipart_boundary: None,
                             },
                             id: egui::Id::unique("without_gutter"),
                             known: None,

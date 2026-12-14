@@ -184,18 +184,180 @@ pub fn headers_json_content_type(headers: &[(String, String)]) -> Option<bool> {
     crate::response_format::header_content_type(headers).and_then(is_json_content_type)
 }
 
+/// Highlight a single `< path` or `<@ path` file directive line, returning `true` if matched.
+fn push_file_directive_line(
+    spans: &mut Vec<Span>,
+    offset: usize,
+    line: &str,
+    known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
+) -> bool {
+    let Some(directive) = crate::body::parse_file_directive(line) else {
+        return false;
+    };
+    let op = match directive.kind {
+        crate::body::FileDirectiveKind::Binary => "<",
+        crate::body::FileDirectiveKind::Template => "<@",
+    };
+    let trimmed_start = line.trim_start();
+    let leading = line.len() - trimmed_start.len();
+    let op_end = leading + op.len();
+    let after_op = &line[op_end..];
+    let path_trimmed_start = after_op.trim_start();
+    let ws_after_op = after_op.len() - path_trimmed_start.len();
+    let path_start = op_end + ws_after_op;
+    let path_end = path_start + directive.path.len();
+
+    push_span(spans, offset, offset + leading, TokenKind::Plain);
+    push_span(spans, offset + leading, offset + op_end, TokenKind::Method);
+    push_span(
+        spans,
+        offset + op_end,
+        offset + path_start,
+        TokenKind::Plain,
+    );
+    push_variables(
+        spans,
+        offset + path_start,
+        &line[path_start..path_end],
+        TokenKind::Url,
+        known,
+        responses,
+    );
+    push_span(
+        spans,
+        offset + path_end,
+        offset + line.len(),
+        TokenKind::Plain,
+    );
+    true
+}
+
+fn push_multipart_body(
+    spans: &mut Vec<Span>,
+    mut offset: usize,
+    body: &str,
+    boundary: &str,
+    known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
+) {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum PartSection {
+        Preamble,
+        Headers,
+        Body,
+    }
+
+    let delim = format!("--{boundary}");
+    let closing = format!("--{boundary}--");
+    let mut section = PartSection::Preamble;
+
+    for line in body.split_inclusive('\n') {
+        let stripped = line
+            .strip_suffix("\r\n")
+            .or_else(|| line.strip_suffix('\n'))
+            .unwrap_or(line);
+        if stripped == delim {
+            push_span(spans, offset, offset + line.len(), TokenKind::Separator);
+            section = PartSection::Headers;
+        } else if stripped == closing {
+            push_span(spans, offset, offset + line.len(), TokenKind::Separator);
+            section = PartSection::Preamble;
+        } else {
+            match section {
+                PartSection::Headers => {
+                    if stripped.trim().is_empty() {
+                        push_span(spans, offset, offset + line.len(), TokenKind::Plain);
+                        section = PartSection::Body;
+                    } else if let Some(colon) = line.find(':') {
+                        push_variables(
+                            spans,
+                            offset,
+                            &line[..colon + 1],
+                            TokenKind::Header,
+                            known,
+                            responses,
+                        );
+                        push_variables(
+                            spans,
+                            offset + colon + 1,
+                            &line[colon + 1..],
+                            TokenKind::Plain,
+                            known,
+                            responses,
+                        );
+                    } else {
+                        push_variables(spans, offset, line, TokenKind::Plain, known, responses);
+                    }
+                }
+                PartSection::Body => {
+                    if !push_file_directive_line(spans, offset, line, known, responses) {
+                        push_variables(spans, offset, line, TokenKind::Plain, known, responses);
+                    }
+                }
+                PartSection::Preamble => {
+                    push_variables(spans, offset, line, TokenKind::Plain, known, responses);
+                }
+            }
+        }
+        offset += line.len();
+    }
+}
+
+fn push_body_slice(
+    spans: &mut Vec<Span>,
+    offset: usize,
+    body: &str,
+    is_json: Option<bool>,
+    multipart_boundary: Option<&str>,
+    known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
+) {
+    if let Some(boundary) = multipart_boundary {
+        push_multipart_body(spans, offset, body, boundary, known, responses);
+        return;
+    }
+    if crate::body::parse_whole_body_file_directive(body).is_some() {
+        let mut cursor = offset;
+        for line in body.split_inclusive('\n') {
+            if !push_file_directive_line(spans, cursor, line, known, responses) {
+                push_span(spans, cursor, cursor + line.len(), TokenKind::Plain);
+            }
+            cursor += line.len();
+        }
+        return;
+    }
+    if is_json == Some(true) {
+        push_json(spans, offset, body, known, responses, true);
+    } else {
+        push_variables(spans, offset, body, TokenKind::Plain, known, responses);
+    }
+}
+
 /// Highlight a standalone request body (JSON when indicated by `Content-Type` or sniffed from
 /// the first non-empty line, otherwise plain text), including `{{variable}}` and response-ref
 /// placeholders.
 pub fn body_spans_with_responses(
     text: &str,
+    is_json: Option<bool>,
+    known: Option<&BTreeSet<String>>,
+    responses: Option<ResponseHighlightContext<'_>>,
+) -> Vec<Span> {
+    body_spans_with_multipart(text, is_json, None, known, responses)
+}
+
+/// Highlight a standalone request body with optional multipart boundary context, `< path` /
+/// `<@ path` file directives, JSON syntax, and `{{variable}}` placeholders.
+pub fn body_spans_with_multipart(
+    text: &str,
     mut is_json: Option<bool>,
+    multipart_boundary: Option<&str>,
     known: Option<&BTreeSet<String>>,
     responses: Option<ResponseHighlightContext<'_>>,
 ) -> Vec<Span> {
     let mut spans = Vec::new();
     let (offset, body) = split_leading_bom(&mut spans, text);
-    if is_json.is_none() {
+    if multipart_boundary.is_none() && is_json.is_none() {
         for line in body.split_inclusive('\n') {
             let trimmed = line.trim_start();
             if !trimmed.is_empty() {
@@ -204,11 +366,15 @@ pub fn body_spans_with_responses(
             }
         }
     }
-    if is_json == Some(true) {
-        push_json(&mut spans, offset, body, known, responses, true);
-    } else {
-        push_variables(&mut spans, offset, body, TokenKind::Plain, known, responses);
-    }
+    push_body_slice(
+        &mut spans,
+        offset,
+        body,
+        is_json,
+        multipart_boundary,
+        known,
+        responses,
+    );
     spans
 }
 
@@ -239,18 +405,19 @@ pub fn http_spans_with_responses(
     let mut spans = Vec::new();
     let _ = split_leading_bom(&mut spans, text);
     let mut json_content_type: Option<bool> = None;
-    let mut active_body: Option<(usize, Option<bool>)> = None;
+    let mut multipart_boundary: Option<String> = None;
+    let mut active_body: Option<(usize, Option<bool>, Option<String>)> = None;
 
-    let flush_body = |spans: &mut Vec<Span>, start: usize, end: usize, is_json: Option<bool>| {
+    let flush_body = |spans: &mut Vec<Span>,
+                      start: usize,
+                      end: usize,
+                      is_json: Option<bool>,
+                      boundary: Option<&str>| {
         if start >= end {
             return;
         }
         let slice = &text[start..end];
-        if is_json == Some(true) {
-            push_json(spans, start, slice, known, responses, true);
-        } else {
-            push_variables(spans, start, slice, TokenKind::Plain, known, responses);
-        }
+        push_body_slice(spans, start, slice, is_json, boundary, known, responses);
     };
 
     for scanned in scan_http_lines(text) {
@@ -258,10 +425,11 @@ pub fn http_spans_with_responses(
         let line = scanned.text;
         match scanned.kind {
             HttpLineKind::Separator => {
-                if let Some((start, is_json)) = active_body.take() {
-                    flush_body(&mut spans, start, offset, is_json);
+                if let Some((start, is_json, boundary)) = active_body.take() {
+                    flush_body(&mut spans, start, offset, is_json, boundary.as_deref());
                 }
                 json_content_type = None;
+                multipart_boundary = None;
                 push_span(
                     &mut spans,
                     offset,
@@ -324,6 +492,7 @@ pub fn http_spans_with_responses(
                     );
                 }
                 json_content_type = None;
+                multipart_boundary = None;
             }
             HttpLineKind::HeaderComment => {
                 push_span(&mut spans, offset, offset + line.len(), TokenKind::Comment);
@@ -334,7 +503,12 @@ pub fn http_spans_with_responses(
             HttpLineKind::Header => {
                 if let Some(colon) = line.find(':') {
                     if line[..colon].trim().eq_ignore_ascii_case("content-type") {
-                        json_content_type = is_json_content_type(&line[colon + 1..]);
+                        let header_val = &line[colon + 1..];
+                        json_content_type = is_json_content_type(header_val);
+                        multipart_boundary = crate::body::extract_multipart_boundary(&[(
+                            "Content-Type".to_owned(),
+                            header_val.trim().to_owned(),
+                        )]);
                     }
                     push_variables(
                         &mut spans,
@@ -358,12 +532,16 @@ pub fn http_spans_with_responses(
             }
             HttpLineKind::BodySeparator => {
                 push_span(&mut spans, offset, offset + line.len(), TokenKind::Plain);
-                active_body = Some((offset + line.len(), json_content_type));
+                active_body = Some((
+                    offset + line.len(),
+                    json_content_type,
+                    multipart_boundary.clone(),
+                ));
             }
             HttpLineKind::Body => {
-                if let Some((_, is_json)) = &mut active_body {
+                if let Some((_, is_json, boundary)) = &mut active_body {
                     let trimmed = line.trim_start();
-                    if is_json.is_none() && !trimmed.is_empty() {
+                    if boundary.is_none() && is_json.is_none() && !trimmed.is_empty() {
                         *is_json =
                             Some(!trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']));
                     }
@@ -371,8 +549,8 @@ pub fn http_spans_with_responses(
             }
         }
     }
-    if let Some((start, is_json)) = active_body {
-        flush_body(&mut spans, start, text.len(), is_json);
+    if let Some((start, is_json, boundary)) = active_body {
+        flush_body(&mut spans, start, text.len(), is_json, boundary.as_deref());
     }
     spans
 }

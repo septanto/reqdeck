@@ -545,16 +545,22 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
 
     if show_body {
         let (initial_body, trimmed_nl) = editable_body.unwrap_or(("", false));
-        let trimmed_start = initial_body.trim_start();
-        let is_json_badge = json_content_type == Some(true)
-            || (json_content_type.is_none()
-                && !trimmed_start.starts_with("{{")
-                && trimmed_start.starts_with(['{', '[']));
+        let multipart_boundary = posterman_core::body::extract_multipart_boundary(&req.headers);
+        let body_kind = posterman_core::body::classify_body(&req.headers, Some(initial_body));
 
         ui.horizontal(|ui| {
             theme::section(ui, "Body");
-            if is_json_badge {
-                theme::pill(ui, "JSON", p.accent, p.pill_bg(p.accent));
+            let pill_label = match body_kind {
+                posterman_core::body::BodyKind::Json => Some("JSON"),
+                posterman_core::body::BodyKind::Multipart => Some("Multipart"),
+                posterman_core::body::BodyKind::BinaryFile => Some("Binary"),
+                posterman_core::body::BodyKind::TemplateFile => Some("File"),
+                posterman_core::body::BodyKind::Empty | posterman_core::body::BodyKind::Text => {
+                    None
+                }
+            };
+            if let Some(label) = pill_label {
+                theme::pill(ui, label, p.accent, p.pill_bg(p.accent));
             }
         });
         ui.add_space(2.0);
@@ -566,7 +572,10 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
             CardMultilineField {
                 editor_id: egui::Id::unique(("card_body_editor", root, buffer_path, block_id)),
                 hscroll_id: egui::Id::unique(("card_body_hscroll", root, buffer_path, block_id)),
-                syntax: SliceSyntax::Body { json_content_type },
+                syntax: SliceSyntax::Body {
+                    json_content_type,
+                    multipart_boundary,
+                },
                 initial: initial_body,
                 first_line_number: 1,
                 min_rows: 3,
