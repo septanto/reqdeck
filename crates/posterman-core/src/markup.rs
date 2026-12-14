@@ -13,6 +13,8 @@ use std::collections::{HashMap, HashSet};
 
 /// Upper bound on input size; larger bodies are left raw.
 pub const MAX_MARKUP_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound on pretty-printed output size (matches JSON/YAML 32 MiB cap).
+pub const MAX_MARKUP_PRETTY_BYTES: usize = 32 * 1024 * 1024;
 /// Upper bound on nesting depth, guarding against pathological documents.
 pub const MAX_MARKUP_DEPTH: usize = 256;
 
@@ -113,15 +115,12 @@ pub struct MarkupDocument {
     pub text: String,
     pub folds: Vec<MarkupFold>,
     pub element_count: usize,
+    line_count: usize,
 }
 
 impl MarkupDocument {
     pub fn line_count(&self) -> usize {
-        if self.text.is_empty() {
-            0
-        } else {
-            self.text.lines().count()
-        }
+        self.line_count
     }
 }
 
@@ -292,8 +291,8 @@ pub(crate) fn next_markup_token(source: &str, start: usize) -> MarkupToken {
     let rest = &source[start..];
 
     if rest.starts_with("<!--") {
-        let (end, terminated) = match rest.find("-->") {
-            Some(offset) => (start + offset + 3, true),
+        let (end, terminated) = match source[start + 4..].find("-->") {
+            Some(offset) => (start + 4 + offset + 3, true),
             None => (len, false),
         };
         return MarkupToken {
@@ -317,8 +316,8 @@ pub(crate) fn next_markup_token(source: &str, start: usize) -> MarkupToken {
         };
     }
     if rest.starts_with("<?") {
-        let (end, terminated) = match rest.find("?>") {
-            Some(offset) => (start + offset + 2, true),
+        let (end, terminated) = match source[start + 2..].find("?>") {
+            Some(offset) => (start + 2 + offset + 2, true),
             None => (len, false),
         };
         return MarkupToken {
@@ -524,15 +523,17 @@ impl<'a> Parser<'a> {
                     }
                     if self.flavor == MarkupFlavor::Html && is_html_raw_text(name) {
                         // Copy the raw text content verbatim up to the matching end tag.
-                        match find_raw_text_close(source, name, end) {
-                            Some(close_start) => {
+                        match find_raw_text_close(source, name, end).and_then(|close_start| {
+                            find_tag_end(source, close_start + 2)
+                                .map(|close_end| (close_start, close_end))
+                        }) {
+                            Some((close_start, close_end)) => {
                                 if close_start > end {
                                     self.push_child_of(
                                         id,
                                         NodeKind::Text(source[end..close_start].to_owned()),
                                     );
                                 }
-                                let close_end = find_tag_end(source, close_start + 2)?;
                                 let close_raw = &source[close_start..close_end];
                                 if let NodeKind::Element(element) = &mut self.nodes[id].kind {
                                     element.close_tag = Some(close_raw.to_owned());
@@ -653,6 +654,9 @@ struct Renderer<'a> {
     nodes: &'a [Node],
     lines: Vec<String>,
     folds: Vec<MarkupFold>,
+    total_bytes: usize,
+    max_bytes: usize,
+    overflowed: bool,
 }
 
 impl Renderer<'_> {
@@ -660,11 +664,31 @@ impl Renderer<'_> {
         "  ".repeat(depth)
     }
 
+    fn push_line(&mut self, line: String) {
+        if self.overflowed {
+            return;
+        }
+        // Account for the line bytes plus the `\n` separator when joined.
+        let added = line
+            .len()
+            .saturating_add(usize::from(!self.lines.is_empty()));
+        let next_total = self.total_bytes.saturating_add(added);
+        if next_total > self.max_bytes {
+            self.overflowed = true;
+            return;
+        }
+        self.total_bytes = next_total;
+        self.lines.push(line);
+    }
+
     /// Append one or more lines, splitting embedded `\n`s so `self.lines.len()`
     /// always matches the 0-based line index in [`MarkupDocument::text`].
     fn push_lines(&mut self, text: &str) {
         for part in text.split('\n') {
-            self.lines.push(part.trim_end_matches('\r').to_owned());
+            self.push_line(part.trim_end_matches('\r').to_owned());
+            if self.overflowed {
+                return;
+            }
         }
     }
 
@@ -673,11 +697,17 @@ impl Renderer<'_> {
         if let Some(first) = lines.next() {
             let mut line = Self::indent(depth);
             line.push_str(first.trim_end_matches('\r'));
-            self.lines.push(line);
+            self.push_line(line);
+            if self.overflowed {
+                return;
+            }
         }
         for rest in lines {
             // Multi-line verbatim content keeps its own indentation.
-            self.lines.push(rest.trim_end_matches('\r').to_owned());
+            self.push_line(rest.trim_end_matches('\r').to_owned());
+            if self.overflowed {
+                return;
+            }
         }
     }
 
@@ -692,6 +722,9 @@ impl Renderer<'_> {
     }
 
     fn render_block(&mut self, id: usize, depth: usize) {
+        if self.overflowed {
+            return;
+        }
         let node = &self.nodes[id];
         match &node.kind {
             NodeKind::Element(element) => {
@@ -774,6 +807,14 @@ impl Renderer<'_> {
 /// Returns `None` when the input is too large, too deep, has no elements, or (for
 /// [`MarkupFlavor::Xml`]) is not well balanced.
 pub fn pretty_print(source: &str, flavor: MarkupFlavor) -> Option<MarkupDocument> {
+    pretty_print_limited(source, flavor, MAX_MARKUP_PRETTY_BYTES)
+}
+
+fn pretty_print_limited(
+    source: &str,
+    flavor: MarkupFlavor,
+    max_output_bytes: usize,
+) -> Option<MarkupDocument> {
     if source.len() > MAX_MARKUP_BYTES {
         return None;
     }
@@ -783,22 +824,30 @@ pub fn pretty_print(source: &str, flavor: MarkupFlavor) -> Option<MarkupDocument
         nodes: &nodes,
         lines: Vec::new(),
         folds: Vec::new(),
+        total_bytes: 0,
+        max_bytes: max_output_bytes,
+        overflowed: false,
     };
     for root in roots {
         match &nodes[root].kind {
             NodeKind::Text(root_text) if root_text.trim().is_empty() => {}
             _ => renderer.render_block(root, 0),
         }
+        if renderer.overflowed {
+            return None;
+        }
     }
-    if renderer.lines.is_empty() {
+    if renderer.overflowed || renderer.lines.is_empty() {
         return None;
     }
+    let line_count = renderer.lines.len();
     let mut folds = renderer.folds;
     folds.sort_by_key(|fold| (fold.open_line, fold.close_line));
     Some(MarkupDocument {
         text: renderer.lines.join("\n"),
         folds,
         element_count,
+        line_count,
     })
 }
 
@@ -1053,5 +1102,32 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn comment_and_pi_delimiters_skip_opening_prefix_and_lenient_html_keeps_unterminated_raw_close()
+    {
+        let comment = next_markup_token("<!-->hello-->", 0);
+        assert_eq!(comment.end, "<!-->hello-->".len());
+        assert!(comment.terminated);
+
+        let unterminated_comment = next_markup_token("<!-->", 0);
+        assert_eq!(unterminated_comment.end, 5);
+        assert!(!unterminated_comment.terminated);
+
+        let pi = next_markup_token("<?>hello?>", 0);
+        assert_eq!(pi.end, "<?>hello?>".len());
+        assert!(pi.terminated);
+
+        let unterminated_pi = next_markup_token("<?>", 0);
+        assert_eq!(unterminated_pi.end, 3);
+        assert!(!unterminated_pi.terminated);
+
+        let doc = html("<div><script>foo</script  ");
+        assert!(doc.text.contains("<div>"));
+        assert!(doc.text.contains("foo</script  "));
+
+        let small = "<r><a/></r>";
+        assert!(pretty_print_limited(small, MarkupFlavor::Xml, 10).is_none());
     }
 }

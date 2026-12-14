@@ -6,14 +6,204 @@
 //! keep the last value, matching `serde_json`'s map semantics.
 
 use crate::json_tree::JsonTree;
-use serde::Deserialize as _;
+use serde::de::{self, DeserializeSeed, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
 use serde_json::Value as JsonValue;
 use serde_yaml_ng::Value as YamlValue;
+use serde_yaml_ng::value::{Tag, TaggedValue};
+use std::fmt;
+use std::io::Write;
 use std::sync::Arc;
 
 /// Upper bound on YAML bodies prepared for inspection; larger bodies stay raw.
 pub const MAX_YAML_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_YAML_PRETTY_BYTES: usize = 32 * 1024 * 1024;
+/// Upper bound on deserialized YAML nodes/bytes to defeat anchor/alias bombs.
+pub const MAX_YAML_NODES: usize = 250_000;
+pub const MAX_YAML_EXPANDED_BYTES: usize = 32 * 1024 * 1024;
+
+struct YamlBudget {
+    nodes_left: usize,
+    bytes_left: usize,
+}
+
+impl YamlBudget {
+    fn new() -> Self {
+        Self {
+            nodes_left: MAX_YAML_NODES,
+            bytes_left: MAX_YAML_EXPANDED_BYTES,
+        }
+    }
+
+    fn take_node<E: de::Error>(&mut self) -> Result<(), E> {
+        if self.nodes_left == 0 {
+            return Err(E::custom("YAML node expansion limit exceeded"));
+        }
+        self.nodes_left -= 1;
+        Ok(())
+    }
+
+    fn take_bytes<E: de::Error>(&mut self, len: usize) -> Result<(), E> {
+        if len > self.bytes_left {
+            return Err(E::custom("YAML byte expansion limit exceeded"));
+        }
+        self.bytes_left -= len;
+        Ok(())
+    }
+}
+
+struct BoundedYamlSeed<'a>(&'a mut YamlBudget);
+
+impl<'de> DeserializeSeed<'de> for BoundedYamlSeed<'_> {
+    type Value = YamlValue;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(BoundedYamlVisitor(self.0))
+    }
+}
+
+struct TagSeed;
+
+impl<'de> DeserializeSeed<'de> for TagSeed {
+    type Value = Tag;
+
+    fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct TagVisitor;
+        impl Visitor<'_> for TagVisitor {
+            type Value = Tag;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a YAML tag")
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(Tag::new(v))
+            }
+        }
+        deserializer.deserialize_identifier(TagVisitor)
+    }
+}
+
+struct BoundedYamlVisitor<'a>(&'a mut YamlBudget);
+
+impl<'de> Visitor<'de> for BoundedYamlVisitor<'_> {
+    type Value = YamlValue;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any YAML value")
+    }
+
+    fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        self.0.take_node()?;
+        Ok(YamlValue::Bool(v))
+    }
+
+    fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        self.0.take_node()?;
+        Ok(YamlValue::Number(v.into()))
+    }
+
+    fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+        self.0.take_node()?;
+        Ok(YamlValue::Number(v.into()))
+    }
+
+    fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        self.0.take_node()?;
+        Ok(YamlValue::Number(v.into()))
+    }
+
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        self.0.take_node()?;
+        self.0.take_bytes(v.len())?;
+        Ok(YamlValue::String(v.to_owned()))
+    }
+
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+        self.0.take_node()?;
+        self.0.take_bytes(v.len())?;
+        Ok(YamlValue::String(v))
+    }
+
+    fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.0.take_node()?;
+        Ok(YamlValue::Null)
+    }
+
+    fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+        self.0.take_node()?;
+        Ok(YamlValue::Null)
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        self.0.take_node()?;
+        let mut out = Vec::new();
+        while let Some(elem) = seq.next_element_seed(BoundedYamlSeed(self.0))? {
+            out.push(elem);
+        }
+        Ok(YamlValue::Sequence(out))
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        self.0.take_node()?;
+        let mut out = serde_yaml_ng::Mapping::new();
+        while let Some(key) = map.next_key_seed(BoundedYamlSeed(self.0))? {
+            let val = map.next_value_seed(BoundedYamlSeed(self.0))?;
+            out.insert(key, val);
+        }
+        Ok(YamlValue::Mapping(out))
+    }
+
+    fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+        self.0.take_node()?;
+        let (tag, variant) = data.variant_seed(TagSeed)?;
+        let value = variant.newtype_variant_seed(BoundedYamlSeed(self.0))?;
+        Ok(YamlValue::Tagged(Box::new(TaggedValue { tag, value })))
+    }
+}
+
+struct LimitedBuffer {
+    buf: Vec<u8>,
+    max_bytes: usize,
+}
+
+impl LimitedBuffer {
+    fn new(max_bytes: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+        }
+    }
+}
+
+impl Write for LimitedBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(bytes.len()) > self.max_bytes {
+            return Err(std::io::Error::other("YAML pretty size limit exceeded"));
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Parse a single YAML document into `serde_json::Value` under node/byte expansion budgets.
+pub(crate) fn parse_yaml_str_to_json_bounded(
+    source: &str,
+) -> Result<JsonValue, serde_yaml_ng::Error> {
+    let mut budget = YamlBudget::new();
+    let yaml =
+        BoundedYamlSeed(&mut budget).deserialize(serde_yaml_ng::Deserializer::from_str(source))?;
+    Ok(yaml_to_json(yaml))
+}
 
 fn key_to_string(value: &YamlValue) -> String {
     match value {
@@ -80,9 +270,10 @@ fn parse_yaml_documents(body: &[u8]) -> Option<Vec<YamlValue>> {
     if body.is_empty() || body.len() > MAX_YAML_BYTES {
         return None;
     }
+    let mut budget = YamlBudget::new();
     let mut documents = Vec::new();
     for document in serde_yaml_ng::Deserializer::from_slice(body) {
-        let Ok(value) = YamlValue::deserialize(document) else {
+        let Ok(value) = BoundedYamlSeed(&mut budget).deserialize(document) else {
             return None;
         };
         documents.push(value);
@@ -99,28 +290,20 @@ pub fn prepare_yaml(body: &[u8]) -> (Option<String>, Option<Arc<JsonTree>>) {
         return (None, None);
     };
 
-    let pretty = if documents.len() == 1 {
-        serde_yaml_ng::to_string(&documents[0]).ok()
+    let mut buffer = LimitedBuffer::new(MAX_YAML_PRETTY_BYTES);
+    let write_ok = if documents.len() == 1 {
+        serde_yaml_ng::to_writer(&mut buffer, &documents[0]).is_ok()
     } else {
-        let mut text = String::new();
-        for document in &documents {
-            let Ok(rendered) = serde_yaml_ng::to_string(document) else {
-                return (None, None);
-            };
-            text.push_str("---\n");
-            text.push_str(&rendered);
-            if text.len() > MAX_YAML_PRETTY_BYTES {
-                return (None, None);
-            }
-        }
-        Some(text)
+        documents.iter().all(|document| {
+            buffer.write_all(b"---\n").is_ok()
+                && serde_yaml_ng::to_writer(&mut buffer, document).is_ok()
+        })
     };
-    if pretty
-        .as_ref()
-        .is_some_and(|text| text.len() > MAX_YAML_PRETTY_BYTES)
-    {
+    let pretty = if write_ok {
+        String::from_utf8(buffer.buf).ok()
+    } else {
         return (None, None);
-    }
+    };
 
     let json = if documents.len() == 1 {
         yaml_to_json(documents.into_iter().next().unwrap_or(YamlValue::Null))
@@ -229,5 +412,21 @@ mod tests {
         let rows = tree.visible_rows(&Default::default(), "");
         assert_eq!(tree.row_display_text(&rows[1]), "\"ratio\": 1.5,");
         assert_eq!(tree.row_display_text(&rows[2]), "\"big\": 9007199254740993");
+    }
+
+    #[test]
+    fn rejects_yaml_alias_bomb_within_budget() {
+        let bomb = "\
+a: &a [\"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\", \"lol\"]
+b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]
+c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
+d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]
+e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
+f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
+g: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f]
+";
+        let (pretty, tree) = prepare_yaml(bomb.as_bytes());
+        assert!(pretty.is_none() && tree.is_none());
+        assert!(parse_yaml_to_json(bomb.as_bytes()).is_none());
     }
 }

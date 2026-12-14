@@ -46,10 +46,11 @@ pub fn load_spec_str(source: &str, hint_stem: Option<&str>, is_json: bool) -> Re
         serde_json::from_str(trimmed).context("Invalid JSON in OpenAPI specification")?
     } else if first_non_ws == Some(b'{') {
         serde_json::from_str(trimmed)
-            .or_else(|_| serde_yaml_ng::from_str(trimmed))
+            .or_else(|_| crate::yaml::parse_yaml_str_to_json_bounded(trimmed))
             .context("Invalid JSON/YAML in OpenAPI specification")?
     } else {
-        serde_yaml_ng::from_str(trimmed).context("Invalid YAML in OpenAPI specification")?
+        crate::yaml::parse_yaml_str_to_json_bounded(trimmed)
+            .context("Invalid YAML in OpenAPI specification")?
     };
 
     let Some(obj) = root.as_object() else {
@@ -375,5 +376,25 @@ mod tests {
                 .iter()
                 .any(|w| w.contains("Could not resolve local $ref"))
         );
+    }
+
+    #[test]
+    fn rejects_yaml_alias_bomb_in_openapi_spec() {
+        let bomb = "\
+openapi: \"3.0.3\"
+info:
+  title: Bomb
+  version: \"1.0\"
+paths: {}
+x-a: &a [\"x\", \"x\", \"x\", \"x\", \"x\", \"x\", \"x\", \"x\", \"x\"]
+x-b: &b [*a, *a, *a, *a, *a, *a, *a, *a, *a]
+x-c: &c [*b, *b, *b, *b, *b, *b, *b, *b, *b]
+x-d: &d [*c, *c, *c, *c, *c, *c, *c, *c, *c]
+x-e: &e [*d, *d, *d, *d, *d, *d, *d, *d, *d]
+x-f: &f [*e, *e, *e, *e, *e, *e, *e, *e, *e]
+x-g: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f]
+";
+        let err = load_spec_str(bomb, None, false).unwrap_err();
+        assert!(format!("{err:#}").contains("Invalid YAML"), "{err:#}");
     }
 }
