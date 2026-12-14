@@ -10,8 +10,11 @@
   const objectKeys = Object.keys;
   const objectEntries = Object.entries;
   const objectCreate = Object.create;
+  const objectDefineProperty = Object.defineProperty;
+  const toStr = String;
   const hasOwn = Object.prototype.hasOwnProperty;
   const arrayIsArray = Array.isArray;
+  const arrayFrom = Array.from;
 
   class AssertionError extends Error {
     constructor(message) {
@@ -28,26 +31,43 @@
   }
 
   function isPlainObject(v) {
-    return v !== null && typeof v === "object" && !Array.isArray(v);
+    return v !== null && typeof v === "object" && !arrayIsArray(v);
+  }
+
+  function safeString(v) {
+    try {
+      return toStr(v);
+    } catch (_) {
+      return "[unprintable value]";
+    }
   }
 
   function formatValue(v) {
     if (typeof v === "string") return v;
     if (v === undefined) return "undefined";
     if (v === null) return "null";
-    if (typeof v === "symbol" || typeof v === "function") return String(v);
+    if (typeof v === "symbol" || typeof v === "function") return safeString(v);
     try {
-      return JSON.stringify(v);
+      const out = jsonStringify(v);
+      return out === undefined ? safeString(v) : out;
     } catch (_) {
-      return String(v);
+      return safeString(v);
     }
   }
 
   function formatLogArgs(args) {
-    return Array.from(args, formatValue).join(" ");
+    return arrayFrom(args, formatValue).join(" ");
   }
 
-  function deepEqual(a, b) {
+  function pairHeaders(pairs) {
+    const out = [];
+    for (let i = 0; i < pairs.length; i += 1) {
+      out[out.length] = [toStr(pairs[i][0]), toStr(pairs[i][1])];
+    }
+    return out;
+  }
+
+  function deepEqual(a, b, seen) {
     if (Object.is(a, b)) return true;
     if (
       a === null ||
@@ -57,6 +77,20 @@
     ) {
       return false;
     }
+    // Cycle guard: a pair already being compared higher up the stack is assumed equal.
+    const stack = seen || [];
+    for (let i = 0; i < stack.length; i += 1) {
+      if (stack[i][0] === a && stack[i][1] === b) return true;
+    }
+    stack[stack.length] = [a, b];
+    try {
+      return deepEqualInner(a, b, stack);
+    } finally {
+      stack.length -= 1;
+    }
+  }
+
+  function deepEqualInner(a, b, stack) {
     if (a instanceof Date || b instanceof Date) {
       return (
         a instanceof Date &&
@@ -78,7 +112,7 @@
     if (aArr) {
       if (a.length !== b.length) return false;
       for (let i = 0; i < a.length; i += 1) {
-        if (!deepEqual(a[i], b[i])) return false;
+        if (!deepEqual(a[i], b[i], stack)) return false;
       }
       return true;
     }
@@ -88,14 +122,14 @@
     for (let i = 0; i < keysA.length; i += 1) {
       const k = keysA[i];
       if (!hasOwn.call(b, k)) return false;
-      if (!deepEqual(a[k], b[k])) return false;
+      if (!deepEqual(a[k], b[k], stack)) return false;
     }
     return true;
   }
 
   function valueType(v) {
     if (v === null) return "null";
-    if (Array.isArray(v)) return "array";
+    if (arrayIsArray(v)) return "array";
     return typeof v;
   }
 
@@ -126,7 +160,7 @@
         let contains = false;
         if (typeof actual === "string") {
           contains = actual.includes(String(item));
-        } else if (Array.isArray(actual)) {
+        } else if (arrayIsArray(actual)) {
           contains = actual.some((el) => deepEqual(el, item));
         } else {
           throw new AssertionError(
@@ -172,7 +206,7 @@
         const has =
           actual !== null &&
           typeof actual === "object" &&
-          Object.prototype.hasOwnProperty.call(actual, keyStr);
+          hasOwn.call(actual, keyStr);
         check(
           has,
           `Expected ${formatValue(actual)} to have key ${formatValue(keyStr)}`,
@@ -183,7 +217,7 @@
         if (typeof expected !== "number" || !Number.isFinite(expected)) {
           throw new TypeError("toHaveLength() expects a finite number");
         }
-        if (typeof actual !== "string" && !Array.isArray(actual)) {
+        if (typeof actual !== "string" && !arrayIsArray(actual)) {
           throw new AssertionError(
             `Expected ${formatValue(actual)} to be a string or array for toHaveLength()`
           );
@@ -195,7 +229,7 @@
         );
       },
       toBeOneOf(list) {
-        if (!Array.isArray(list)) {
+        if (!arrayIsArray(list)) {
           throw new TypeError("toBeOneOf() expects an array");
         }
         const found = list.some((item) => Object.is(actual, item));
@@ -243,12 +277,12 @@
     };
 
     if (!negated) {
-      Object.defineProperty(matchers, "not", {
-        value: Object.freeze(makeMatchers(actual, true)),
+      objectDefineProperty(matchers, "not", {
+        value: objectFreeze(makeMatchers(actual, true)),
         enumerable: true,
       });
     }
-    return Object.freeze(matchers);
+    return objectFreeze(matchers);
   }
 
   function expect(actual) {
@@ -339,7 +373,7 @@
     host.log("log", formatLogArgs(args));
   }
 
-  const consoleApi = Object.freeze({
+  const consoleApi = objectFreeze({
     log(...args) {
       host.log("log", formatLogArgs(args));
     },
@@ -359,7 +393,7 @@
     throw new TypeError("vars.set() value must be a string, number, or boolean");
   }
 
-  const varsApi = Object.freeze({
+  const varsApi = objectFreeze({
     get(name) {
       if (typeof name !== "string") {
         throw new TypeError("vars.get() expects a variable name string");
@@ -399,7 +433,7 @@
     return val;
   }
 
-  const cryptoApi = Object.freeze({
+  const cryptoApi = objectFreeze({
     uuid() {
       return host.cryptoUuid();
     },
@@ -414,7 +448,7 @@
     },
   });
 
-  const base64Api = Object.freeze({
+  const base64Api = objectFreeze({
     encode(text) {
       return host.base64Encode(requireString(text, "base64.encode(text)"));
     },
@@ -423,7 +457,7 @@
     },
   });
 
-  const urlApi = Object.freeze({
+  const urlApi = objectFreeze({
     encode(text) {
       return host.urlEncode(requireString(text, "url.encode(text)"));
     },
@@ -437,39 +471,32 @@
   }
 
   function buildHeadersSnapshot(pairs) {
-    const map = Object.create(null);
+    const map = objectCreate(null);
     for (let i = 0; i < pairs.length; i += 1) {
       const key = pairs[i][0].toLowerCase();
       const val = pairs[i][1];
-      if (Object.prototype.hasOwnProperty.call(map, key)) {
+      if (hasOwn.call(map, key)) {
         map[key] = `${map[key]}, ${val}`;
       } else {
         map[key] = val;
       }
     }
-    return Object.freeze(map);
+    return objectFreeze(map);
   }
 
   function createRequestWrapper(initial) {
     let method = initial.method;
     let url = initial.url;
-    let headers = initial.headers.map(([k, v]) => [String(k), String(v)]);
+    let headers = pairHeaders(initial.headers);
     let body = initial.body === undefined ? null : initial.body;
     let bodyOverridden = false;
     let frozenAfterSend = false;
     let headersSnapshot = buildHeadersSnapshot(headers);
-    let parsedJsonReady = false;
-    let parsedJsonCache = undefined;
 
     function assertMutable(op) {
       if (frozenAfterSend) {
         throw new Error(`Cannot call ${op} after the request has been sent`);
       }
-    }
-
-    function invalidateBodyCache() {
-      parsedJsonReady = false;
-      parsedJsonCache = undefined;
     }
 
     const reqObj = {
@@ -511,7 +538,6 @@
           throw new TypeError("req.body must be a string or null");
         }
         bodyOverridden = true;
-        invalidateBodyCache();
       },
       json() {
         if (body === null || body.length === 0) {
@@ -571,7 +597,11 @@
       removeHeader(name) {
         assertMutable("req.removeHeader()");
         const lower = requireString(name, "req.removeHeader(name)").toLowerCase();
-        headers = headers.filter(([k]) => k.toLowerCase() !== lower);
+        const kept = [];
+        for (let i = 0; i < headers.length; i += 1) {
+          if (headers[i][0].toLowerCase() !== lower) kept[kept.length] = headers[i];
+        }
+        headers = kept;
         headersSnapshot = buildHeadersSnapshot(headers);
       },
       query(name) {
@@ -618,17 +648,15 @@
           throw new TypeError("req.setBody() expects a string or null");
         }
         bodyOverridden = true;
-        invalidateBodyCache();
       },
       setJson(value) {
         assertMutable("req.setJson()");
-        const serialized = JSON.stringify(value);
+        const serialized = jsonStringify(value);
         if (serialized === undefined) {
           throw new TypeError("req.setJson() value is not JSON-serializable");
         }
         body = serialized;
         bodyOverridden = true;
-        invalidateBodyCache();
         if (reqObj.header("content-type") === undefined) {
           reqObj.setHeader("Content-Type", "application/json");
         }
@@ -661,12 +689,10 @@
   }
 
   function createResponseWrapper(meta) {
-    const headers = meta.headers.map(([k, v]) => [String(k), String(v)]);
+    const headers = pairHeaders(meta.headers);
     const headersSnapshot = buildHeadersSnapshot(headers);
     let textLoaded = false;
     let textCache = "";
-    let jsonLoaded = false;
-    let jsonCache = undefined;
 
     function text() {
       if (!textLoaded) {
@@ -701,7 +727,7 @@
       return out;
     }
 
-    return Object.freeze({
+    return objectFreeze({
       status: meta.status,
       reason: meta.reason,
       url: meta.url,
@@ -806,7 +832,7 @@
     hasAnyRegistration = true;
   }
 
-  const postermanApi = Object.freeze({
+  const postermanApi = objectFreeze({
     version: host.version(),
   });
 

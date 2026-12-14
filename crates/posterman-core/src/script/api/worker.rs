@@ -323,7 +323,7 @@ fn execute_with_script(
         }
         for key in &inspect.request_keys {
             if !known_request_ids.contains(key) {
-                host_state.borrow_mut().report.warnings.push(format!(
+                host_state.borrow_mut().push_warning(format!(
                     "Script defines hooks for unknown request '# @name {key}'"
                 ));
             }
@@ -642,7 +642,8 @@ fn call_bridge_void<'js, A: rquickjs::function::IntoArgs<'js>>(
     interrupt: &InterruptController,
 ) -> std::result::Result<(), ScriptError> {
     let func: Function<'js> = map_js(bridge.get(method), ctx, Some(filename), interrupt)?;
-    map_js(func.call::<_, ()>(args), ctx, Some(filename), interrupt)
+    map_js(func.call::<_, ()>(args), ctx, Some(filename), interrupt)?;
+    js::fail_if_interrupted(interrupt)
 }
 
 fn call_bridge_json<'js, A: rquickjs::function::IntoArgs<'js>, T: serde::de::DeserializeOwned>(
@@ -655,6 +656,7 @@ fn call_bridge_json<'js, A: rquickjs::function::IntoArgs<'js>, T: serde::de::Des
 ) -> std::result::Result<T, ScriptError> {
     let func: Function<'js> = map_js(bridge.get(method), ctx, Some(filename), interrupt)?;
     let raw: String = map_js(func.call(args), ctx, Some(filename), interrupt)?;
+    js::fail_if_interrupted(interrupt)?;
     serde_json::from_str(&raw).map_err(|err| {
         ScriptError::new(
             ScriptErrorKind::Runtime,

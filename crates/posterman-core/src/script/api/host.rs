@@ -1,7 +1,8 @@
 use super::super::{
     HookExecution, HookPhase, HookReport, LogEntry, LogLevel, MAX_LOG_BYTES, MAX_LOG_ENTRIES,
-    OverlayOp, ScriptError, ScriptErrorKind, ScriptExecutionContext, ScriptOutcome, ScriptPlan,
-    ScriptVars, TestResult, js,
+    MAX_TEST_BYTES, MAX_TEST_ENTRIES, MAX_WARNING_BYTES, MAX_WARNING_ENTRIES, OverlayOp,
+    ScriptError, ScriptErrorKind, ScriptExecutionContext, ScriptOutcome, ScriptPlan, ScriptVars,
+    TestResult, js,
 };
 use crate::{
     env::{self, VarLayer},
@@ -28,8 +29,11 @@ pub(super) struct HostState {
     committed_ops: Vec<OverlayOp>,
     warned_shadowed: BTreeSet<String>,
     secret_mask_cache: Vec<String>,
+    observed_secrets: BTreeSet<String>,
     pub(super) report: HookReport,
     log_bytes: usize,
+    test_bytes: usize,
+    warning_bytes: usize,
     pub(super) response_body: Option<Vec<u8>>,
 }
 
@@ -59,11 +63,14 @@ impl HostState {
             committed_ops: Vec::new(),
             warned_shadowed: BTreeSet::new(),
             secret_mask_cache: Vec::new(),
+            observed_secrets: BTreeSet::new(),
             report: HookReport {
                 script_path: Some(plan.path.clone()),
                 ..HookReport::default()
             },
             log_bytes: 0,
+            test_bytes: 0,
+            warning_bytes: 0,
             response_body: None,
         };
         state.refresh_secret_mask();
@@ -82,9 +89,17 @@ impl HostState {
             .iter()
             .map(|(k, v)| (k.to_owned(), v.to_owned()))
             .collect();
-        self.secret_mask_cache = self
+        let current = self
             .variables
             .secret_mask_values(&self.accessed_process_vars, &overlay_values);
+        // Secrets stay masked for the whole send, even after `vars.set` overwrites/unsets them
+        // or a hook rolls back, because a JS closure may still hold the plaintext.
+        self.observed_secrets
+            .extend(current.into_iter().filter(|value| !value.is_empty()));
+        let mut mask: Vec<String> = self.observed_secrets.iter().cloned().collect();
+        // Longest first so a secret that contains another is fully masked.
+        mask.sort_by_key(|value| std::cmp::Reverse(value.len()));
+        self.secret_mask_cache = mask;
     }
 
     pub(super) fn begin_hook(&mut self) {
@@ -109,7 +124,7 @@ impl HostState {
                 && self.file_var_names.contains(name)
                 && self.warned_shadowed.insert(name.clone())
             {
-                self.report.warnings.push(format!(
+                self.push_warning(format!(
                     "Script variable '{name}' is shadowed by a file @{name} declaration"
                 ));
             }
@@ -131,6 +146,21 @@ impl HostState {
     pub(super) fn mask_error(&self, mut err: ScriptError) -> ScriptError {
         err.message = self.mask(&err.message);
         err
+    }
+
+    /// Record a warning, masking secrets and enforcing entry/byte caps.
+    pub(super) fn push_warning(&mut self, raw_message: String) {
+        if self.report.warnings.len() >= MAX_WARNING_ENTRIES {
+            self.report.warnings_truncated = true;
+            return;
+        }
+        let masked = self.mask(&raw_message);
+        if self.warning_bytes.saturating_add(masked.len()) > MAX_WARNING_BYTES {
+            self.report.warnings_truncated = true;
+            return;
+        }
+        self.warning_bytes = self.warning_bytes.saturating_add(masked.len());
+        self.report.warnings.push(masked);
     }
 
     pub(super) fn push_log(&mut self, level: LogLevel, raw_message: &str) {
@@ -223,6 +253,14 @@ impl HostState {
             .and_then(|stack| js::parse_stack_location(stack, Some(&self.script_filename)));
         let name = self.mask(&parsed.name);
         let error = parsed.error.map(|msg| self.mask(&msg));
+        let size = name.len() + error.as_ref().map_or(0, String::len);
+        if self.report.tests.len() >= MAX_TEST_ENTRIES
+            || self.test_bytes.saturating_add(size) > MAX_TEST_BYTES
+        {
+            self.report.tests_truncated = true;
+            return Ok(());
+        }
+        self.test_bytes = self.test_bytes.saturating_add(size);
         self.report.tests.push(TestResult {
             name,
             passed: parsed.passed,
