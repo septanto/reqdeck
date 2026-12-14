@@ -47,8 +47,16 @@ impl Request {
             out.push_str(eol);
         }
         for comment in fmt.comments {
-            out.push_str("# ");
-            out.push_str(&sanitize_single_line(comment));
+            let clean = sanitize_single_line(comment);
+            if clean
+                .strip_prefix("@name")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+            {
+                out.push_str("# - ");
+            } else {
+                out.push_str("# ");
+            }
+            out.push_str(&clean);
             out.push_str(eol);
         }
         if let Some(id) = fmt.request_id {
@@ -86,7 +94,9 @@ impl Request {
             }
             out.push_str(eol);
         }
-        if let Some(body) = &self.body {
+        if let Some(body) = &self.body
+            && !body.is_empty()
+        {
             out.push_str(eol);
             out.push_str(body);
             if !body.ends_with('\n') {
@@ -94,5 +104,35 @@ impl Request {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parser::parse_document;
+
+    #[test]
+    fn format_http_block_normalizes_empty_body_and_guards_at_name_comments() {
+        let req = Request {
+            method: "GET".into(),
+            url: "https://example.com".into(),
+            version: None,
+            headers: vec![("Accept".into(), "application/json".into())],
+            body: Some(String::new()),
+        };
+        let rendered = req.format_http_block(&HttpBlockFormat {
+            comments: &["@name not a directive".to_owned()],
+            ..HttpBlockFormat::default()
+        });
+        assert!(!rendered.ends_with("\n\n"));
+        let parsed = parse_document(&rendered);
+        assert!(
+            parsed.blocks[0].request.is_ok(),
+            "{:?}",
+            parsed.blocks[0].request
+        );
+        assert_eq!(parsed.blocks[0].request_id, None);
+        assert_eq!(parsed.blocks[0].request.as_ref().unwrap().body, None);
     }
 }
