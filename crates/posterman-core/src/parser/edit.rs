@@ -163,6 +163,11 @@ pub fn validate_header_name(raw: &str) -> Option<&'static str> {
         Some("Header name cannot start with '#' or '//'")
     } else if trimmed.starts_with(['?', '&']) {
         Some("Header name cannot start with '?' or '&'")
+    } else if trimmed
+        .chars()
+        .any(|ch| ch.is_whitespace() || ch.is_control())
+    {
+        Some("Header name cannot contain whitespace or control characters")
     } else {
         None
     }
@@ -316,11 +321,7 @@ fn sanitize_header_part(raw: &str) -> String {
 }
 
 fn is_valid_header_name(name: &str) -> bool {
-    !name.is_empty()
-        && !name.contains(':')
-        && !name.starts_with('#')
-        && !name.starts_with("//")
-        && !name.starts_with(['?', '&'])
+    validate_header_name(name).is_none()
 }
 
 /// Compute a [`TextEdit`] updating header `header_index` of a valid request block in place.
@@ -574,4 +575,44 @@ fn append_request_edit(source: &str, name: &str) -> TextEdit {
 pub fn append_request(source: &mut String, name: &str) -> usize {
     append_request_edit(source, name).apply(source);
     parse_document(source).blocks.len().saturating_sub(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_name_validation_rejects_whitespace_and_control_chars() {
+        assert!(validate_header_name("X-Custom-Header").is_none());
+        assert!(validate_header_name("X-{{env}}-Key").is_none());
+        assert!(validate_header_name("X-Foo X-Bar").is_some());
+        assert!(validate_header_name("X-Foo\tBar").is_some());
+        assert!(validate_header_name("X-Foo\nX-Bar").is_some());
+        assert!(validate_header_name("X-Foo\rX-Bar").is_some());
+        assert!(validate_header_name("X-Foo\0Bar").is_some());
+
+        let mut source = "GET https://example.com\nX-One: 1\n".to_owned();
+        let doc = parse_document(&source);
+        assert!(!set_request_header(
+            &mut source,
+            &doc.blocks[0],
+            0,
+            "X-Foo\nX-Bar",
+            "2"
+        ));
+        assert!(!set_request_header(
+            &mut source,
+            &doc.blocks[0],
+            0,
+            "X-Foo Bar",
+            "2"
+        ));
+        assert!(!add_request_header(
+            &mut source,
+            &doc.blocks[0],
+            "X-Foo\nX-Bar",
+            "2"
+        ));
+        assert_eq!(source, "GET https://example.com\nX-One: 1\n");
+    }
 }

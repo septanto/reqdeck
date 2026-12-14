@@ -1,7 +1,7 @@
 //! Multipart and file-backed (`< path`, `<@ path`) request body parsing and wire assembly.
 
 use crate::fs_safe;
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use std::path::Path;
 
 /// Maximum assembled request payload size (32 MiB).
@@ -86,22 +86,24 @@ pub enum PreparedPartContent {
 
 /// Extract the `boundary` parameter from a `Content-Type: multipart/...` header.
 ///
-/// Returns `None` if there is no `Content-Type` header, if the media type is not
-/// `multipart/*`, or if no non-empty `boundary` parameter is present.
+/// Uses the last `Content-Type` header (matching `response_format::header_content_type`),
+/// requires a non-empty `multipart/<subtype>` media type, and parses parameters
+/// with quote-aware `;` splitting. Returns `None` if no valid boundary is present.
 pub fn extract_multipart_boundary(headers: &[(String, String)]) -> Option<String> {
-    let value = headers
-        .iter()
-        .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
-        .map(|(_, v)| v.as_str())?;
-    let mut segments = value.split(';');
-    let media_type = segments.next()?.trim();
-    if !media_type
-        .get(..10)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("multipart/"))
+    let value = crate::response_format::header_content_type(headers)?;
+    let (raw_media, params) = match value.split_once(';') {
+        Some((media, rest)) => (media, rest),
+        None => (value, ""),
+    };
+    let media_type = raw_media.trim();
+    let (ty, subtype) = media_type.split_once('/')?;
+    if !ty.eq_ignore_ascii_case("multipart")
+        || subtype.is_empty()
+        || subtype.chars().any(char::is_whitespace)
     {
         return None;
     }
-    for param in segments {
+    for param in split_content_type_params(params) {
         let Some((key, raw_val)) = param.split_once('=') else {
             continue;
         };
@@ -110,15 +112,67 @@ pub fn extract_multipart_boundary(headers: &[(String, String)]) -> Option<String
         }
         let val = raw_val.trim();
         let unquoted = if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
-            &val[1..val.len() - 1]
+            unescape_quoted_param(&val[1..val.len() - 1])
         } else {
-            val
+            val.to_owned()
         };
         if !unquoted.is_empty() {
-            return Some(unquoted.to_owned());
+            return Some(unquoted);
         }
     }
     None
+}
+
+fn split_content_type_params(params: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for (idx, ch) in params.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_quotes && ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            in_quotes = !in_quotes;
+            continue;
+        }
+        if ch == ';' && !in_quotes {
+            out.push(&params[start..idx]);
+            start = idx + 1;
+        }
+    }
+    out.push(&params[start..]);
+    out
+}
+
+fn unescape_quoted_param(inner: &str) -> String {
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Validate a resolved multipart part header name and value before writing to the wire.
+///
+/// Rejects CRLF/NUL injection, invalid HTTP header names, and control characters.
+pub fn validate_multipart_part_header(name: &str, value: &str) -> Result<()> {
+    reqwest::header::HeaderName::from_bytes(name.as_bytes())
+        .context("Invalid multipart part header name")?;
+    reqwest::header::HeaderValue::from_str(value).context("Invalid multipart part header value")?;
+    Ok(())
 }
 
 /// Parse a single line as a `< path` or `<@ path` file directive.
@@ -282,7 +336,7 @@ pub fn parse_multipart_body(body: &str, boundary: &str) -> Result<Vec<MultipartP
         }
 
         // Strip the single line ending immediately preceding the boundary line (per RFC 2046).
-        let trimmed_content = strip_single_trailing_newline(&raw_content);
+        let trimmed_content = strip_line_ending(&raw_content);
         let content = match parse_whole_body_file_directive(trimmed_content) {
             Some(FileDirective {
                 kind: FileDirectiveKind::Binary,
@@ -360,12 +414,16 @@ pub fn materialize_wire_body(
             Ok(Some(bytes))
         }
         PreparedBody::Multipart { boundary, parts } => {
+            if boundary.is_empty() || boundary.contains(['\r', '\n', '\0']) {
+                bail!("Invalid multipart boundary");
+            }
             let mut out = Vec::new();
             for part in parts {
                 push_checked(&mut out, b"--")?;
                 push_checked(&mut out, boundary.as_bytes())?;
                 push_checked(&mut out, b"\r\n")?;
                 for (name, value) in &part.headers {
+                    validate_multipart_part_header(name, value)?;
                     push_checked(&mut out, name.as_bytes())?;
                     push_checked(&mut out, b": ")?;
                     push_checked(&mut out, value.as_bytes())?;
@@ -412,12 +470,6 @@ fn strip_line_ending(line: &str) -> &str {
         .unwrap_or(line)
 }
 
-fn strip_single_trailing_newline(text: &str) -> &str {
-    text.strip_suffix("\r\n")
-        .or_else(|| text.strip_suffix('\n'))
-        .unwrap_or(text)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -449,6 +501,83 @@ mod tests {
                 "application/json; boundary=ignored".into()
             )]),
             None
+        );
+        // Quoted boundary containing ';' and escaped quotes, plus empty subtype rejection and last-wins.
+        assert_eq!(
+            extract_multipart_boundary(&[(
+                "Content-Type".into(),
+                "multipart/form-data; boundary=\"a;b\"".into()
+            )]),
+            Some("a;b".into())
+        );
+        assert_eq!(
+            extract_multipart_boundary(&[(
+                "Content-Type".into(),
+                "multipart/form-data; boundary=\"a\\\"b\"".into()
+            )]),
+            Some("a\"b".into())
+        );
+        assert_eq!(
+            extract_multipart_boundary(&[(
+                "Content-Type".into(),
+                "multipart/; boundary=abc".into()
+            )]),
+            None
+        );
+        assert_eq!(
+            extract_multipart_boundary(&[
+                (
+                    "Content-Type".into(),
+                    "multipart/form-data; boundary=first".into()
+                ),
+                (
+                    "Content-Type".into(),
+                    "multipart/form-data; boundary=last".into()
+                ),
+            ]),
+            Some("last".into())
+        );
+        assert_eq!(
+            extract_multipart_boundary(&[
+                (
+                    "Content-Type".into(),
+                    "multipart/form-data; boundary=first".into()
+                ),
+                ("Content-Type".into(), "application/json".into()),
+            ]),
+            None
+        );
+    }
+
+    #[test]
+    fn rejects_crlf_and_invalid_multipart_part_headers_on_materialize() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bad_val = PreparedBody::Multipart {
+            boundary: "B".into(),
+            parts: vec![PreparedMultipartPart {
+                headers: vec![(
+                    "Content-Disposition".into(),
+                    "form-data; name=\"x\"; filename=\"a.txt\r\nEvil: 1\"".into(),
+                )],
+                content: PreparedPartContent::Text("hello".into()),
+            }],
+        };
+        assert!(
+            materialize_wire_body(None, &bad_val, root, Path::new("api.http")).is_err(),
+            "CRLF in part header value must be rejected"
+        );
+
+        let bad_name = PreparedBody::Multipart {
+            boundary: "B".into(),
+            parts: vec![PreparedMultipartPart {
+                headers: vec![("Bad Header".into(), "value".into())],
+                content: PreparedPartContent::Text("hello".into()),
+            }],
+        };
+        assert!(
+            materialize_wire_body(None, &bad_name, root, Path::new("api.http")).is_err(),
+            "invalid part header name must be rejected"
         );
     }
 
