@@ -323,7 +323,7 @@ fn execute_with_script(
         }
         for key in &inspect.request_keys {
             if !known_request_ids.contains(key) {
-                host_state.borrow_mut().report.warnings.push(format!(
+                host_state.borrow_mut().push_warning(format!(
                     "Script defines hooks for unknown request '# @name {key}'"
                 ));
             }

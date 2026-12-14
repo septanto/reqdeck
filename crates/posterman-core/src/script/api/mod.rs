@@ -836,6 +836,83 @@ beforeEach(() => {
     }
 
     #[test]
+    fn warnings_mask_secrets_and_overwritten_secrets_stay_masked() {
+        let server = TestServer::start(200, "text/plain", "ok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join(".env.local"),
+            "local_api_secret=my-super-local-secret\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("warn.http"),
+            format!("GET {}/warn\n", server.url),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("warn.http.js"),
+            r#"
+request(vars.require("local_api_secret"), { before() {} });
+beforeEach(() => {
+  vars.set("session_token", "script-bearer-xyz");
+  const held = vars.get("session_token");
+  vars.set("session_token", "replaced");
+  log("held=" + held);
+  throw new Error("boom " + held);
+});
+"#,
+        )
+        .unwrap();
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("warn.http")).unwrap();
+        let outcome = run_outcome(
+            ws.prepare_request().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let report = outcome.report.unwrap();
+        let text = report.format_text();
+        assert!(!text.contains("my-super-local-secret"), "{text}");
+        assert!(!text.contains("script-bearer-xyz"), "{text}");
+        assert!(!report.warnings.is_empty());
+        assert_eq!(report.logs[0].message, "held=***");
+    }
+
+    #[test]
+    fn test_results_and_warnings_are_capped() {
+        let server = TestServer::start(200, "text/plain", "ok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("cap.http"),
+            format!("GET {}/cap\n", server.url),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("cap.http.js"),
+            r#"
+afterEach(() => {
+  for (let i = 0; i < 2000; i += 1) {
+    test("t" + i + "-" + "x".repeat(200), () => {});
+  }
+});
+"#,
+        )
+        .unwrap();
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("cap.http")).unwrap();
+        let outcome = run_outcome(
+            ws.prepare_request().unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let report = outcome.report.unwrap();
+        assert!(report.tests_truncated);
+        assert!(report.tests.len() <= super::super::MAX_TEST_ENTRIES);
+        let bytes: usize = report.tests.iter().map(|t| t.name.len()).sum();
+        assert!(bytes <= super::super::MAX_TEST_BYTES);
+    }
+
+    #[test]
     fn cancel_interrupts_host_callback_loop_and_skips_after_hooks() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(

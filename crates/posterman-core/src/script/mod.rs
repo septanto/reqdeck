@@ -46,6 +46,14 @@ pub const MAX_SCRIPT_BODY_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_LOG_ENTRIES: usize = 256;
 /// Maximum total log bytes retained in a single [`HookReport`] (64 KiB).
 pub const MAX_LOG_BYTES: usize = 64 * 1024;
+/// Maximum test results retained in a single [`HookReport`].
+pub const MAX_TEST_ENTRIES: usize = 256;
+/// Maximum total test name/error bytes retained in a single [`HookReport`] (64 KiB).
+pub const MAX_TEST_BYTES: usize = 64 * 1024;
+/// Maximum warnings retained in a single [`HookReport`].
+pub const MAX_WARNING_ENTRIES: usize = 64;
+/// Maximum total warning bytes retained in a single [`HookReport`] (16 KiB).
+pub const MAX_WARNING_BYTES: usize = 16 * 1024;
 
 /// Resource limits applied to each script runtime / hook invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -334,7 +342,9 @@ pub struct HookReport {
     pub logs: Vec<LogEntry>,
     pub logs_truncated: bool,
     pub tests: Vec<TestResult>,
+    pub tests_truncated: bool,
     pub warnings: Vec<String>,
+    pub warnings_truncated: bool,
     pub aborted: Option<String>,
 }
 
@@ -399,6 +409,9 @@ impl HookReport {
             for warning in &self.warnings {
                 let _ = writeln!(out, "- {warning}");
             }
+            if self.warnings_truncated {
+                out.push_str("... (warnings truncated)\n");
+            }
         }
         if !self.tests.is_empty() {
             out.push_str("\nTests:\n");
@@ -414,6 +427,9 @@ impl HookReport {
                 } else {
                     let _ = writeln!(out, "FAIL {}", test.name);
                 }
+            }
+            if self.tests_truncated {
+                out.push_str("... (tests truncated)\n");
             }
         }
         if !self.logs.is_empty() {
