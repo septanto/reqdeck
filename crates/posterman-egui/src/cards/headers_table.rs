@@ -79,8 +79,13 @@ pub(super) fn show_headers_table(
                 .on_hover_text("Add an HTTP request header")
                 .clicked()
             {
-                file_state.set_active_id(Some(block_id));
-                *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
+                file_state.activate_block(
+                    cursor_index,
+                    buffer_rev,
+                    source,
+                    block_id,
+                    block_byte_start,
+                );
                 let draft = file_state.drafts.entry(block_id).or_default();
                 if draft.pending_header.is_none() {
                     draft.pending_header = Some((String::new(), String::new()));
@@ -178,14 +183,18 @@ pub(super) fn show_headers_table(
                         remove_clicked,
                     } = row_out;
 
-                    if name_resp.has_focus()
+                    if name_resp.gained_focus()
                         || name_resp.clicked()
-                        || val_output.response.has_focus()
+                        || val_output.response.gained_focus()
                         || val_output.response.clicked()
                     {
-                        file_state.set_active_id(Some(block_id));
-                        *cursor_index =
-                            file_state.char_offset_for(buffer_rev, source, block_byte_start);
+                        file_state.activate_block(
+                            cursor_index,
+                            buffer_rev,
+                            source,
+                            block_id,
+                            block_byte_start,
+                        );
                     }
 
                     let escape_revert = name_error_before.is_some()
@@ -195,9 +204,13 @@ pub(super) fn show_headers_table(
                             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
 
                     if remove_clicked {
-                        file_state.set_active_id(Some(block_id));
-                        *cursor_index =
-                            file_state.char_offset_for(buffer_rev, source, block_byte_start);
+                        file_state.activate_block(
+                            cursor_index,
+                            buffer_rev,
+                            source,
+                            block_id,
+                            block_byte_start,
+                        );
                         if let Some(draft) = file_state.drafts.get_mut(&block_id) {
                             draft.remove_header_at(h_idx);
                         }
@@ -332,14 +345,18 @@ pub(super) fn show_headers_table(
                         },
                     );
 
-                    if name_resp.has_focus()
+                    if name_resp.gained_focus()
                         || name_resp.clicked()
-                        || val_output.response.has_focus()
+                        || val_output.response.gained_focus()
                         || val_output.response.clicked()
                     {
-                        file_state.set_active_id(Some(block_id));
-                        *cursor_index =
-                            file_state.char_offset_for(buffer_rev, source, block_byte_start);
+                        file_state.activate_block(
+                            cursor_index,
+                            buffer_rev,
+                            source,
+                            block_id,
+                            block_byte_start,
+                        );
                     }
 
                     if cancel_clicked {

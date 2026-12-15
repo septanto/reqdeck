@@ -426,7 +426,18 @@ impl CardViewState {
                 file_state.raw_fallback = false;
                 let new_id = file_state.ensure_id(new_idx);
                 file_state.set_id_expanded(new_id, true);
-                file_state.set_active_id(Some(new_id));
+                let fresh = parser::parse_document(buffer.text());
+                let byte_start = fresh
+                    .blocks
+                    .get(new_idx)
+                    .map_or(buffer.text().len(), |block| block.bytes.start);
+                file_state.activate_block(
+                    cursor_index,
+                    buffer.revision(),
+                    buffer.text(),
+                    new_id,
+                    byte_start,
+                );
                 self.pending_focus_block = Some(new_id);
                 ui.ctx().request_repaint();
             }
@@ -644,7 +655,16 @@ impl CardViewState {
                                     );
                                     if let Some(hdr_action) = hdr.action {
                                         if matches!(hdr_action, CardAction::Send(_)) {
-                                            file_state.set_active_id(Some(block_id));
+                                            if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
+                                                ui.ctx().memory_mut(|m| m.surrender_focus(focused));
+                                            }
+                                            file_state.activate_block(
+                                                cursor_index,
+                                                buffer_rev,
+                                                buffer.text(),
+                                                block_id,
+                                                block.bytes.start,
+                                            );
                                         }
                                         action = Some(hdr_action);
                                     }
@@ -658,7 +678,16 @@ impl CardViewState {
                                         cancel_rename = true;
                                     }
                                     if hdr.toggled {
-                                        file_state.set_active_id(Some(block_id));
+                                        if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
+                                            ui.ctx().memory_mut(|m| m.surrender_focus(focused));
+                                        }
+                                        file_state.activate_block(
+                                            cursor_index,
+                                            buffer_rev,
+                                            buffer.text(),
+                                            block_id,
+                                            block.bytes.start,
+                                        );
                                         file_state.set_id_expanded(block_id, !is_expanded);
                                     }
 
@@ -764,25 +793,39 @@ impl CardViewState {
         let blocks_inserted = edit_outcome.blocks_inserted;
         let renamed_block = edit_outcome.renamed_block;
 
+        if let Some((new_idx, new_id)) = edit_outcome.appended_block {
+            let fresh = parser::parse_document(buffer.text());
+            let byte_start = fresh
+                .blocks
+                .get(new_idx)
+                .map_or(buffer.text().len(), |block| block.bytes.start);
+            file_state.activate_block(
+                cursor_index,
+                buffer.revision(),
+                buffer.text(),
+                new_id,
+                byte_start,
+            );
+        }
+
         if let Some((_, block_id)) = start_rename
             && let Some(index) = file_state.index_of(block_id)
         {
-            let initial = if buffer_mutated {
-                let fresh = parser::parse_document(buffer.text());
-                fresh
-                    .blocks
-                    .get(index)
-                    .and_then(|block| parser::explicit_block_title(buffer.text(), block))
-                    .unwrap_or("")
-                    .to_owned()
-            } else {
-                doc.blocks
-                    .get(index)
-                    .and_then(|block| parser::explicit_block_title(buffer.text(), block))
-                    .unwrap_or("")
-                    .to_owned()
-            };
-            file_state.set_active_id(Some(block_id));
+            let fresh = buffer_mutated.then(|| parser::parse_document(buffer.text()));
+            let active_doc = fresh.as_ref().unwrap_or(doc);
+            let block = active_doc.blocks.get(index);
+            let initial = block
+                .and_then(|block| parser::explicit_block_title(buffer.text(), block))
+                .unwrap_or("")
+                .to_owned();
+            let byte_start = block.map_or(0, |block| block.bytes.start);
+            file_state.activate_block(
+                cursor_index,
+                buffer.revision(),
+                buffer.text(),
+                block_id,
+                byte_start,
+            );
             self.renaming = Some(RenameState {
                 path: buffer.path().to_path_buf(),
                 block_id,

@@ -1035,8 +1035,11 @@ impl PostermanApp {
         self.sync_response_panel();
         self.show_response_panel(ui, modal_open, &p);
         let cursor_before = self.workspace.cursor_index();
+        let active_before = self.active_request_identity();
         let card_send_index = self.show_editor_panel(ui, &ctx, modal_open, &p);
-        if self.workspace.cursor_index() != cursor_before {
+        if self.workspace.cursor_index() != cursor_before
+            || self.active_request_identity() != active_before
+        {
             self.sync_response_panel();
             ctx.request_repaint();
         }
