@@ -26,23 +26,39 @@ pub fn is_windows_device_name(name: &str) -> bool {
         })
 }
 
+/// Returns `true` if `name` is a reserved workspace internal directory (`.git` or `.posterman`).
+pub fn is_reserved_name(name: &OsStr) -> bool {
+    name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".posterman")
+}
+
 /// Reject workspace roots that point inside `.git` or `.posterman` internals.
 pub fn check_root_safe(root: &Path) -> Result<()> {
-    if root.components().any(|part| {
-        matches!(part, Component::Normal(name)
-            if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".posterman"))
-    }) {
+    if root
+        .components()
+        .any(|part| matches!(part, Component::Normal(name) if is_reserved_name(name)))
+    {
         bail!("Git internals and .posterman cache cannot be modified");
     }
     Ok(())
 }
 
+/// Verify `root` is outside `.git`/`.posterman`, canonicalize it, and verify the canonical path
+/// is also outside `.git`/`.posterman`.
+pub fn canonical_safe_root(root: &Path) -> Result<PathBuf> {
+    check_root_safe(root)?;
+    let canonical_root = root
+        .canonicalize()
+        .context("Workspace folder is no longer available")?;
+    check_root_safe(&canonical_root)?;
+    Ok(canonical_root)
+}
+
 /// Validate a single workspace-relative path component for portability and safety.
 pub fn check_component_name(name: &OsStr) -> Result<()> {
-    let name_text = name.to_string_lossy();
-    if name_text.eq_ignore_ascii_case(".git") || name_text.eq_ignore_ascii_case(".posterman") {
+    if is_reserved_name(name) {
         bail!("Git internals and .posterman cache cannot be modified");
     }
+    let name_text = name.to_string_lossy();
     if is_windows_device_name(&name_text)
         || name_text.ends_with(['.', ' '])
         || name_text.chars().any(|ch| {
@@ -75,10 +91,10 @@ pub fn normal_components(relative: &Path) -> Result<Vec<&OsStr>> {
     Ok(names)
 }
 
-/// Resolve an existing file inside `root` without following symlinks, verifying `root` is safe
-/// and `relative` is a non-empty workspace-relative path outside `.git`/`.posterman`.
-pub fn resolve_existing_in_workspace(root: &Path, relative: &Path) -> Result<PathBuf> {
-    check_root_safe(root)?;
+/// Extract normal components from a non-empty workspace-relative path, rejecting
+/// parent traversal, absolute prefixes, and `.git`/`.posterman` segments.
+/// Does not enforce Windows portability rules so existing files on Unix can still be read.
+fn workspace_relative_parts(relative: &Path) -> Result<Vec<&OsStr>> {
     if relative.as_os_str().is_empty() || relative.is_absolute() {
         bail!("Invalid workspace-relative path");
     }
@@ -87,7 +103,7 @@ pub fn resolve_existing_in_workspace(root: &Path, relative: &Path) -> Result<Pat
         let Component::Normal(name) = part else {
             bail!("Invalid workspace-relative path");
         };
-        if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".posterman") {
+        if is_reserved_name(name) {
             bail!("Git internals and .posterman cache cannot be modified");
         }
         parts.push(name);
@@ -95,10 +111,14 @@ pub fn resolve_existing_in_workspace(root: &Path, relative: &Path) -> Result<Pat
     if parts.is_empty() {
         bail!("Invalid workspace-relative path");
     }
-    let canonical_root = root
-        .canonicalize()
-        .context("Workspace folder is no longer available")?;
-    check_root_safe(&canonical_root)?;
+    Ok(parts)
+}
+
+/// Resolve an existing file inside `root` without following symlinks, verifying `root` is safe
+/// and `relative` is a non-empty workspace-relative path outside `.git`/`.posterman`.
+pub fn resolve_existing_in_workspace(root: &Path, relative: &Path) -> Result<PathBuf> {
+    let parts = workspace_relative_parts(relative)?;
+    let canonical_root = canonical_safe_root(root)?;
     let mut current = canonical_root.clone();
     for name in &parts {
         current.push(name);
@@ -119,46 +139,6 @@ pub fn resolve_existing_in_workspace(root: &Path, relative: &Path) -> Result<Pat
         bail!("{} is outside the workspace", relative.display());
     }
     Ok(path)
-}
-
-/// Resolve an optional existing regular file inside `root` without following any symlink
-/// component (including workspace-internal symlinks). Returns `Ok(None)` when the file or
-/// an intermediate directory does not exist, and errors on symlinks, non-regular files,
-/// traversal, `.git`/`.posterman`, or nonportable names.
-pub fn resolve_regular_no_symlinks(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
-    check_root_safe(root)?;
-    let parts = normal_components(relative)?;
-    let mut path = root.to_path_buf();
-    for (index, name) in parts.iter().enumerate() {
-        path.push(name);
-        let is_last = index + 1 == parts.len();
-        match fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                if metadata.file_type().is_symlink() {
-                    bail!(
-                        "{} cannot be loaded through a symlink",
-                        format_posix_path(relative)
-                    );
-                }
-                if is_last {
-                    if !metadata.is_file() {
-                        bail!("{} is not a regular file", format_posix_path(relative));
-                    }
-                } else if !metadata.is_dir() {
-                    bail!(
-                        "Parent path of {} is not a folder",
-                        format_posix_path(relative)
-                    );
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => {
-                return Err(error)
-                    .with_context(|| format!("Could not inspect {}", format_posix_path(relative)));
-            }
-        }
-    }
-    Ok(Some(path))
 }
 
 /// Normalize a file reference (such as `./avatar.png` or `../fixtures/data.bin`) relative to
@@ -272,32 +252,16 @@ fn open_regular_no_follow(path: &Path, display_name: &str) -> Result<fs::File> {
 }
 
 #[cfg(target_os = "linux")]
-fn open_workspace_file_no_follow(
+fn open_workspace_file_no_follow_optional(
     root: &Path,
     relative: &Path,
     display_name: &str,
-) -> Result<fs::File> {
-    check_root_safe(root)?;
-    if relative.as_os_str().is_empty() || relative.is_absolute() {
-        bail!("Invalid workspace-relative path");
-    }
-    let mut parts = Vec::new();
-    for part in relative.components() {
-        let Component::Normal(name) = part else {
-            bail!("Invalid workspace-relative path");
-        };
-        if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".posterman") {
-            bail!("Git internals and .posterman cache cannot be modified");
-        }
-        parts.push(name);
-    }
+) -> Result<Option<fs::File>> {
+    let parts = workspace_relative_parts(relative)?;
     let Some((last, dirs)) = parts.split_last() else {
         bail!("Invalid workspace-relative path");
     };
-    let canonical_root = root
-        .canonicalize()
-        .context("Workspace folder is no longer available")?;
-    check_root_safe(&canonical_root)?;
+    let canonical_root = canonical_safe_root(root)?;
 
     let mut dir = rustix::fs::open(
         &canonical_root,
@@ -310,7 +274,7 @@ fn open_workspace_file_no_follow(
     })?;
 
     for name in dirs {
-        dir = rustix::fs::openat(
+        dir = match rustix::fs::openat(
             &dir,
             *name,
             rustix::fs::OFlags::RDONLY
@@ -318,18 +282,23 @@ fn open_workspace_file_no_follow(
                 | rustix::fs::OFlags::NOFOLLOW
                 | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::empty(),
-        )
-        .map_err(|err| {
-            if err == rustix::io::Errno::LOOP {
-                anyhow::anyhow!("{display_name} cannot be opened through a symlink")
-            } else {
-                anyhow::Error::new(std::io::Error::from(err))
-                    .context(format!("Could not open {display_name}"))
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(None),
+            Err(rustix::io::Errno::LOOP) => {
+                bail!("{display_name} cannot be opened through a symlink");
             }
-        })?;
+            Err(rustix::io::Errno::NOTDIR) => {
+                bail!("Parent path of {display_name} is not a folder");
+            }
+            Err(err) => {
+                return Err(anyhow::Error::new(std::io::Error::from(err))
+                    .context(format!("Could not open {display_name}")));
+            }
+        };
     }
 
-    let fd = rustix::fs::openat(
+    let fd = match rustix::fs::openat(
         &dir,
         *last,
         rustix::fs::OFlags::RDONLY
@@ -337,26 +306,81 @@ fn open_workspace_file_no_follow(
             | rustix::fs::OFlags::CLOEXEC
             | rustix::fs::OFlags::NONBLOCK,
         rustix::fs::Mode::empty(),
-    )
-    .map_err(|err| {
-        if err == rustix::io::Errno::LOOP {
-            anyhow::anyhow!("{display_name} cannot be opened through a symlink")
-        } else {
-            anyhow::Error::new(std::io::Error::from(err))
-                .context(format!("Could not open {display_name}"))
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(None),
+        Err(rustix::io::Errno::LOOP) => {
+            bail!("{display_name} cannot be opened through a symlink");
         }
-    })?;
-    Ok(fs::File::from(fd))
+        Err(rustix::io::Errno::ISDIR) => {
+            bail!("{display_name} is not a regular file");
+        }
+        Err(err) => {
+            return Err(anyhow::Error::new(std::io::Error::from(err))
+                .context(format!("Could not open {display_name}")));
+        }
+    };
+    let file = fs::File::from(fd);
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Could not read {display_name}"))?;
+    if !metadata.is_file() {
+        bail!("{display_name} is not a regular file");
+    }
+    Ok(Some(file))
 }
 
 #[cfg(not(target_os = "linux"))]
+fn open_workspace_file_no_follow_optional(
+    root: &Path,
+    relative: &Path,
+    display_name: &str,
+) -> Result<Option<fs::File>> {
+    let parts = workspace_relative_parts(relative)?;
+    let canonical_root = canonical_safe_root(root)?;
+    let mut current = canonical_root.clone();
+    for (index, name) in parts.iter().enumerate() {
+        current.push(name);
+        let is_last = index + 1 == parts.len();
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    bail!("{display_name} cannot be opened through a symlink");
+                }
+                if is_last {
+                    if !metadata.is_file() {
+                        bail!("{display_name} is not a regular file");
+                    }
+                } else if !metadata.is_dir() {
+                    bail!("Parent path of {display_name} is not a folder");
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("Could not open {display_name}"));
+            }
+        }
+    }
+    let canonical = current
+        .canonicalize()
+        .with_context(|| format!("Could not open {display_name}"))?;
+    check_root_safe(&canonical)?;
+    if !canonical.starts_with(&canonical_root) {
+        bail!("{display_name} is outside the workspace");
+    }
+    let file = open_regular_no_follow(&canonical, display_name)?;
+    Ok(Some(file))
+}
+
 fn open_workspace_file_no_follow(
     root: &Path,
     relative: &Path,
     display_name: &str,
 ) -> Result<fs::File> {
-    let abs = resolve_existing_in_workspace(root, relative)?;
-    open_regular_no_follow(&abs, display_name)
+    open_workspace_file_no_follow_optional(root, relative, display_name)?.ok_or_else(|| {
+        anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context(format!("Could not open {display_name}"))
+    })
 }
 
 fn read_file_bytes_bounded(
@@ -480,6 +504,29 @@ pub fn read_workspace_utf8_bounded(
     read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)
 }
 
+/// Open and read up to `max_bytes` UTF-8 text from an optional workspace-relative regular file
+/// without following symlinks at any path component (using `openat` + `O_NOFOLLOW` on Linux).
+/// Returns `Ok(None)` when the file or an intermediate directory does not exist.
+pub fn read_workspace_utf8_optional(
+    root: &Path,
+    relative: &Path,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<Option<String>> {
+    let Some(file) = open_workspace_file_no_follow_optional(root, relative, display_name)? else {
+        return Ok(None);
+    };
+    read_file_utf8_bounded(file, max_bytes, display_name, limit_desc).map(Some)
+}
+
+/// Check whether `relative` is an existing regular file inside `root` without following symlinks
+/// at any path component.
+pub fn workspace_regular_file_exists(root: &Path, relative: &Path) -> Result<bool> {
+    let display = format_posix_path(relative);
+    Ok(open_workspace_file_no_follow_optional(root, relative, &display)?.is_some())
+}
+
 /// Normalize a file reference relative to `base_file` inside `root` and read up to `max_bytes`
 /// raw bytes without following symlinks at any component.
 pub fn read_relative_bytes_bounded(
@@ -518,8 +565,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8], preserve_permissions: bool) -> Re
     let mut temp =
         tempfile::NamedTempFile::new_in(parent).context("Could not create temporary file")?;
     if preserve_permissions {
-        temp.as_file()
-            .set_permissions(fs::metadata(path)?.permissions())?;
+        let metadata = fs::symlink_metadata(path)
+            .with_context(|| format!("Could not inspect {}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            bail!("Refusing to overwrite symlink at {}", path.display());
+        }
+        temp.as_file().set_permissions(metadata.permissions())?;
     }
     temp.write_all(bytes).context("Could not write file")?;
     temp.as_file().sync_all().context("Could not sync file")?;
@@ -787,6 +838,69 @@ mod tests {
                 read_relative_utf8_bounded(root, base, "../dir_link/tpl.txt", 64, "64 B limit")
                     .is_err()
             );
+        }
+    }
+
+    #[test]
+    fn optional_workspace_reads_and_existence_allow_unix_names_and_reject_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("users.http"), "GET https://api.test\n").unwrap();
+
+        assert_eq!(
+            read_workspace_utf8_optional(
+                root,
+                Path::new("missing.http"),
+                64,
+                "missing.http",
+                "64 B limit"
+            )
+            .unwrap(),
+            None
+        );
+        assert!(!workspace_regular_file_exists(root, Path::new("missing.http")).unwrap());
+        assert!(workspace_regular_file_exists(root, Path::new("users.http")).unwrap());
+        assert_eq!(
+            read_workspace_utf8_optional(
+                root,
+                Path::new("users.http"),
+                64,
+                "users.http",
+                "64 B limit"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("GET https://api.test\n")
+        );
+
+        #[cfg(unix)]
+        {
+            // Windows-nonportable names on Unix still work for existing-file reads.
+            let colon_name = Path::new("v1:users.http");
+            fs::write(root.join(colon_name), "GET https://api.test/v1\n").unwrap();
+            assert!(workspace_regular_file_exists(root, colon_name).unwrap());
+            assert_eq!(
+                read_workspace_utf8_optional(root, colon_name, 64, "v1:users.http", "64 B limit")
+                    .unwrap()
+                    .as_deref(),
+                Some("GET https://api.test/v1\n")
+            );
+
+            // Symlinks are rejected both for reads and for write_atomic(preserve_permissions = true).
+            let link = root.join("link.http");
+            std::os::unix::fs::symlink(root.join("users.http"), &link).unwrap();
+            assert!(workspace_regular_file_exists(root, Path::new("link.http")).is_err());
+            assert!(
+                read_workspace_utf8_optional(
+                    root,
+                    Path::new("link.http"),
+                    64,
+                    "link.http",
+                    "64 B limit"
+                )
+                .is_err()
+            );
+            assert!(write_atomic(&link, b"new", true).is_err());
         }
     }
 }

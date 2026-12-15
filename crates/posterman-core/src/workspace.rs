@@ -603,14 +603,14 @@ impl Workspace {
     ) -> Result<(PreparedRequest, usize)> {
         let root = self.root.clone().context("Open a workspace first")?;
         self.save()?;
-        let full_http = fs_safe::resolve_regular_no_symlinks(&root, http_path)?
-            .with_context(|| format!("Paired file {} does not exist", http_path.display()))?;
-        let source = fs_safe::read_utf8_bounded_no_follow(
-            &full_http,
+        let source = fs_safe::read_workspace_utf8_optional(
+            &root,
+            http_path,
             fs_safe::MAX_TEXT_FILE_BYTES,
             &http_path.display().to_string(),
             "8 MiB editable text file limit",
-        )?;
+        )?
+        .with_context(|| format!("Paired file {} does not exist", http_path.display()))?;
         let mut chosen_index = 0usize;
         let prepared = prepare_request_from_source(
             SourceRequestContext {

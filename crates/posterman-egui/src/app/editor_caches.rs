@@ -203,8 +203,8 @@ impl EditorCaches {
         let paired_http = if buffer.syntax_kind() != SyntaxKind::Http {
             discover::http_path_for_sidecar(path).filter(|http_path| {
                 matches!(
-                    fs_safe::resolve_regular_no_symlinks(root, http_path),
-                    Ok(Some(_))
+                    fs_safe::workspace_regular_file_exists(root, http_path),
+                    Ok(true)
                 )
             })
         } else {
