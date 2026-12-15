@@ -7,7 +7,35 @@ use eframe::egui::{self, CornerRadius, Sense, Stroke, Vec2};
 use posterman_core::json_tree::contains_ascii_case_insensitive;
 
 impl ResponseView {
+    pub(super) fn ensure_headers_rows(&mut self) {
+        if !self.headers_rows_dirty {
+            return;
+        }
+        self.headers_rows_dirty = false;
+        self.headers_visible.clear();
+        let Some(response) = &self.state.response else {
+            return;
+        };
+        let query = self.headers_filter_query.trim();
+        if query.is_empty() {
+            self.headers_visible.extend(0..response.headers.len());
+        } else {
+            self.headers_visible.extend(
+                response
+                    .headers
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, (name, value))| {
+                        contains_ascii_case_insensitive(name, query)
+                            || contains_ascii_case_insensitive(value, query)
+                    })
+                    .map(|(idx, _)| idx),
+            );
+        }
+    }
+
     pub(super) fn show_headers_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
+        self.ensure_headers_rows();
         let key_color = highlight::json_colors(p.dark).key;
         let mut copy_text: Option<String> = None;
         let mut clear_filter_clicked = false;
@@ -17,18 +45,7 @@ impl ResponseView {
         if let Some(response) = &self.state.response {
             let url = response.url.as_str();
             let headers = response.headers.as_slice();
-            let query = self.headers_filter_query.trim();
-            let filtered: Vec<&(String, String)> = if query.is_empty() {
-                headers.iter().collect()
-            } else {
-                headers
-                    .iter()
-                    .filter(|(name, value)| {
-                        contains_ascii_case_insensitive(name, query)
-                            || contains_ascii_case_insensitive(value, query)
-                    })
-                    .collect()
-            };
+            let visible = self.headers_visible.as_slice();
 
             theme::response_card_frame(p).show(ui, |ui| {
                 egui::ScrollArea::vertical()
@@ -88,7 +105,7 @@ impl ResponseView {
                                 return;
                             }
 
-                            if filtered.is_empty() {
+                            if visible.is_empty() {
                                 if theme::empty_state(
                                     ui,
                                     Some(icons::SEARCH),
@@ -118,7 +135,10 @@ impl ResponseView {
 
                                 theme::kv_table_header(ui, "HEADER", "VALUE", cols, p);
 
-                                for (row_idx, (name, value)) in filtered.into_iter().enumerate() {
+                                for (row_idx, &header_idx) in visible.iter().enumerate() {
+                                    let Some((name, value)) = headers.get(header_idx) else {
+                                        continue;
+                                    };
                                     theme::hairline(ui, p);
                                     let row_bg_idx = ui.painter().add(egui::Shape::Noop);
                                     let row_h = ui.spacing().interact_size.y;
@@ -219,6 +239,7 @@ impl ResponseView {
 
         if clear_filter_clicked {
             self.headers_filter_query.clear();
+            self.headers_rows_dirty = true;
             self.focus_filter = true;
         }
         if let Some(text) = copy_text {

@@ -96,6 +96,13 @@ pub struct HighlightCache {
     /// when that row starts a logical line, or `None` for wrapped continuation rows.
     /// Empty when unwrapped (where row `i` always begins logical line `i`).
     row_logical_lines: Vec<Option<usize>>,
+    /// Starting byte offset in `galley.job.text` for each visual row in `galley.rows`.
+    /// Enables O(log rows + line_len) hover hit-testing in [`crate::variable_tooltip`].
+    row_byte_starts: Vec<usize>,
+    /// Cached logical line count (`\n` count + 1) for the current highlighted text.
+    logical_line_count: usize,
+    /// Monotonic buffer revision when the cached galley matches an [`EditorBuffer`] directly.
+    content_rev: Option<u64>,
     font: Option<FontId>,
     font_revision: u64,
     pixels_per_point_bits: u32,
@@ -136,6 +143,25 @@ fn compute_row_logical_lines(galley: &egui::Galley) -> Vec<Option<usize>> {
     rows
 }
 
+fn compute_row_byte_starts(galley: &egui::Galley) -> Vec<usize> {
+    let mut starts = Vec::with_capacity(galley.rows.len());
+    let mut chars = galley.job.text.char_indices();
+    let mut byte_pos = 0;
+    for row in &galley.rows {
+        starts.push(byte_pos);
+        let count = row.char_count_including_newline().0;
+        for _ in 0..count {
+            if let Some((idx, ch)) = chars.next() {
+                byte_pos = idx + ch.len_utf8();
+            } else {
+                byte_pos = galley.job.text.len();
+                break;
+            }
+        }
+    }
+    starts
+}
+
 impl HighlightCache {
     /// Drop cached galley, token spans, and variable snapshots (e.g. on workspace switch).
     pub fn clear(&mut self) {
@@ -143,8 +169,43 @@ impl HighlightCache {
     }
 
     /// The exact text string that the cached galley and token spans were computed from.
+    #[cfg(test)]
     pub fn cached_text(&self) -> Option<&str> {
         self.galley.as_deref().map(|g| g.job.text.as_str())
+    }
+
+    /// Whether `galley` is the exact cached [`egui::Galley`] instance (`O(1)` pointer check).
+    pub fn matches_galley(&self, galley: &Arc<egui::Galley>) -> bool {
+        self.galley
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(cached, galley))
+    }
+
+    /// Starting byte offset in the cached galley's text for visual row `row_index`.
+    pub fn row_byte_start(&self, row_index: usize) -> Option<usize> {
+        self.row_byte_starts.get(row_index).copied()
+    }
+
+    /// Cached logical line count when `content_rev` and `byte_len` match the cached galley.
+    fn logical_line_count_for(&self, content_rev: Option<u64>, byte_len: usize) -> Option<usize> {
+        let rev = content_rev?;
+        if self.content_rev == Some(rev)
+            && self
+                .galley
+                .as_deref()
+                .is_some_and(|g| g.job.text.len() == byte_len)
+        {
+            Some(self.logical_line_count)
+        } else {
+            None
+        }
+    }
+
+    /// Record the post-edit buffer revision when `galley` is the cached galley.
+    fn sync_content_rev(&mut self, galley: &Arc<egui::Galley>, rev: u64) {
+        if self.matches_galley(galley) {
+            self.content_rev = Some(rev);
+        }
     }
 
     /// Binary-search the retained highlight span covering `byte_offset`, if any.
@@ -167,6 +228,7 @@ impl HighlightCache {
     fn layout_cached(&mut self, ui: &egui::Ui, req: LayoutRequest<'_>) -> Arc<egui::Galley> {
         let LayoutRequest {
             content,
+            content_rev,
             font,
             dark,
             syntax,
@@ -205,7 +267,13 @@ impl HighlightCache {
         };
 
         let highlight_valid = self.galley.as_ref().is_some_and(|galley| {
-            galley.job.text == content
+            let content_matches = match (content_rev, self.content_rev) {
+                (Some(rev), Some(cached_rev)) if rev == cached_rev => {
+                    galley.job.text.len() == content.len()
+                }
+                _ => galley.job.text == content,
+            };
+            content_matches
                 && self.font.as_ref() == Some(font)
                 && self.dark == dark
                 && &self.syntax == syntax
@@ -219,6 +287,9 @@ impl HighlightCache {
             && self.wrap_width_bits == wrap_width_bits
             && let Some(galley) = &self.galley
         {
+            if content_rev.is_some() {
+                self.content_rev = content_rev;
+            }
             return Arc::clone(galley);
         }
 
@@ -280,11 +351,14 @@ impl HighlightCache {
         } else {
             Vec::new()
         };
+        self.row_byte_starts = compute_row_byte_starts(&galley);
         self.galley = Some(Arc::clone(&galley));
+        self.content_rev = content_rev;
         self.font_revision = font_revision;
         self.pixels_per_point_bits = ppp_bits;
         self.wrap_width_bits = wrap_width_bits;
         if !highlight_valid {
+            self.logical_line_count = content.bytes().filter(|&b| b == b'\n').count() + 1;
             self.font = Some(font.clone());
             self.dark = dark;
             self.syntax = syntax.clone();
@@ -317,6 +391,7 @@ impl HighlightCache {
 pub struct SliceConfig<'a> {
     pub syntax: SliceSyntax,
     pub id: egui::Id,
+    pub content_rev: Option<u64>,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: Option<u64>,
     pub responses: Option<ResponseHighlightContext<'a>>,
@@ -364,6 +439,7 @@ pub fn known_variables(
 
 struct LayoutRequest<'a> {
     content: &'a str,
+    content_rev: Option<u64>,
     font: &'a FontId,
     dark: bool,
     syntax: &'a SliceSyntax,
@@ -396,7 +472,8 @@ pub fn show(
     highlight: EditorHighlightContext<'_>,
 ) -> egui::text_edit::TextEditOutput {
     let kind = buffer.syntax_kind();
-    buffer.edit_text_if_changed(|path, text| {
+    let buffer_rev = buffer.revision();
+    let output = buffer.edit_text_if_changed(|path, text| {
         let responses =
             highlight
                 .cached_responses
@@ -411,6 +488,7 @@ pub fn show(
             SliceConfig {
                 syntax: SliceSyntax::File(kind),
                 id,
+                content_rev: Some(buffer_rev),
                 known: highlight.known,
                 known_rev: highlight.known_rev,
                 responses,
@@ -426,7 +504,11 @@ pub fn show(
         );
         let changed = output.response.changed();
         (output, changed)
-    })
+    });
+    if output.response.changed() {
+        cache.sync_content_rev(&output.galley, buffer.revision());
+    }
+    output
 }
 
 /// Full-file code editor with syntax highlighting and hover tooltips for `{{variable}}`
@@ -471,12 +553,22 @@ pub fn show_slice<T: egui::TextBuffer>(
     let syntax = config.syntax;
     let word_wrap = config.word_wrap;
     let show_edit = |ui: &mut egui::Ui, text: &mut T, cache: &mut HighlightCache| {
+        let mut first_layouter_call = true;
         let mut layouter = |ui: &egui::Ui, buf: &dyn egui::TextBuffer, width: f32| {
+            // `TextEdit::show` may invoke `layouter` a second time in the same frame after
+            // mutating `text` in-place; only the first call matches the pre-edit `content_rev`.
+            let content_rev = if first_layouter_call {
+                first_layouter_call = false;
+                config.content_rev
+            } else {
+                None
+            };
             let wrap_width = word_wrap.then(|| quantize_wrap_width(width));
             cache.layout_cached(
                 ui,
                 LayoutRequest {
                     content: buf.as_str(),
+                    content_rev,
                     font: &font,
                     dark,
                     syntax: &syntax,
@@ -510,7 +602,9 @@ pub fn show_slice<T: egui::TextBuffer>(
         return show_edit(ui, text, cache);
     }
 
-    let line_count = text.as_str().bytes().filter(|&byte| byte == b'\n').count() + 1;
+    let line_count = cache
+        .logical_line_count_for(config.content_rev, text.as_str().len())
+        .unwrap_or_else(|| text.as_str().bytes().filter(|&byte| byte == b'\n').count() + 1);
     let max_line = config.first_line_number + line_count.saturating_sub(1);
     let digits = (max_line.max(1).ilog10() as usize + 1).max(config.min_gutter_digits);
     let gutter_width = ui.fonts_mut(|fonts| fonts.glyph_width(&font, '0')) * digits as f32 + 16.0;
@@ -615,6 +709,7 @@ pub fn show_variable_singleline<T: egui::TextBuffer>(
             ui,
             LayoutRequest {
                 content: buf.as_str(),
+                content_rev: None,
                 font: &font,
                 dark,
                 syntax: &syntax,
@@ -895,6 +990,7 @@ mod tests {
                                 multipart_boundary: None,
                             },
                             id: egui::Id::unique("with_gutter"),
+                            content_rev: None,
                             known: None,
                             known_rev: None,
                             responses: None,
@@ -920,6 +1016,7 @@ mod tests {
                                 multipart_boundary: None,
                             },
                             id: egui::Id::unique("without_gutter"),
+                            content_rev: None,
                             known: None,
                             known_rev: None,
                             responses: None,
@@ -968,6 +1065,7 @@ mod tests {
                         SliceConfig {
                             syntax: SliceSyntax::File(SyntaxKind::Http),
                             id: egui::Id::unique("cached_slice"),
+                            content_rev: None,
                             known: Some(&known),
                             known_rev: Some(known_rev),
                             responses: None,
@@ -1018,5 +1116,105 @@ mod tests {
             .textures_delta
             .clear();
         }
+    }
+
+    #[test]
+    fn highlight_cache_tracks_buffer_rev_line_count_and_row_byte_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "### Café\nGET https://{{host}}/🚀\nX-Test: 1\n";
+        fs::write(dir.path().join("utf8.http"), text).unwrap();
+        let mut buffer = EditorBuffer::load(dir.path(), Path::new("utf8.http")).unwrap();
+        let mut cache = HighlightCache::default();
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(400.0, 300.0),
+            )),
+            ..Default::default()
+        };
+
+        let mut first_galley = None;
+        ctx.run_ui(input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let out = show(
+                    ui,
+                    &mut buffer,
+                    &mut cache,
+                    egui::Id::unique("rev_test"),
+                    EditorHighlightContext::default(),
+                );
+                first_galley = Some(Arc::clone(&out.galley));
+            });
+        })
+        .textures_delta
+        .clear();
+
+        assert_eq!(cache.highlight_count, 1);
+        assert_eq!(
+            cache.logical_line_count_for(Some(buffer.revision()), buffer.text().len()),
+            Some(4)
+        );
+        assert!(cache.matches_galley(first_galley.as_ref().unwrap()));
+        // Row 0: "### Café\n" (10 bytes: 'é' is 2 bytes)
+        // Row 1: "GET https://{{host}}/🚀\n" (26 bytes: '🚀' is 4 bytes)
+        // Row 2: "X-Test: 1\n" (10 bytes)
+        // Row 3: "" (trailing empty line)
+        assert_eq!(cache.row_byte_start(0), Some(0));
+        assert_eq!(cache.row_byte_start(1), Some("### Café\n".len()));
+        assert_eq!(
+            cache.row_byte_start(2),
+            Some("### Café\nGET https://{{host}}/🚀\n".len())
+        );
+        assert_eq!(cache.row_byte_start(3), Some(text.len()));
+
+        // Second frame with same revision reuses the exact galley Arc without re-highlighting.
+        let mut second_galley = None;
+        ctx.run_ui(input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let out = show(
+                    ui,
+                    &mut buffer,
+                    &mut cache,
+                    egui::Id::unique("rev_test"),
+                    EditorHighlightContext::default(),
+                );
+                second_galley = Some(Arc::clone(&out.galley));
+            });
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(cache.highlight_count, 1);
+        assert!(Arc::ptr_eq(
+            first_galley.as_ref().unwrap(),
+            second_galley.as_ref().unwrap()
+        ));
+
+        // Mutating the buffer bumps revision and updates cached line count and galley.
+        buffer.set_text("GET https://{{host}}\n");
+        let mut third_galley = None;
+        ctx.run_ui(input(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let out = show(
+                    ui,
+                    &mut buffer,
+                    &mut cache,
+                    egui::Id::unique("rev_test"),
+                    EditorHighlightContext::default(),
+                );
+                third_galley = Some(Arc::clone(&out.galley));
+            });
+        })
+        .textures_delta
+        .clear();
+        assert_eq!(cache.highlight_count, 2);
+        assert!(!Arc::ptr_eq(
+            first_galley.as_ref().unwrap(),
+            third_galley.as_ref().unwrap()
+        ));
+        assert_eq!(
+            cache.logical_line_count_for(Some(buffer.revision()), buffer.text().len()),
+            Some(2)
+        );
     }
 }

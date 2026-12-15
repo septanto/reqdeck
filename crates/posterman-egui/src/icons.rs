@@ -58,13 +58,35 @@ pub fn family() -> FontFamily {
         .clone()
 }
 
-/// Create [`RichText`] styled with the dedicated `"lucide"` font family when active.
-pub fn rich(ctx: &egui::Context, icon: &str) -> RichText {
+fn has_lucide_family_id() -> egui::Id {
+    egui::Id::unique("posterman_has_lucide_family")
+}
+
+/// Whether the dedicated `"lucide"` font family is active in `ctx`'s current font atlas.
+///
+/// Cached in `ctx`'s temp data so rendering many icons per frame avoids locking
+/// `ctx.fonts` and performing a `BTreeMap` lookup on every icon. Once active, the
+/// family stays present across all subsequent [`crate::fonts::apply`] calls; while
+/// inactive, re-checks at most once per pass.
+fn has_lucide_family(ctx: &egui::Context) -> bool {
+    let pass = ctx.cumulative_pass_nr();
+    if let Some((cached_pass, has_family)) =
+        ctx.data(|data| data.get_temp::<(u64, bool)>(has_lucide_family_id()))
+        && (has_family || cached_pass == pass)
+    {
+        return has_family;
+    }
     let lucide_family = family();
     let has_family = ctx.fonts(|fonts| fonts.definitions().families.contains_key(&lucide_family));
+    ctx.data_mut(|data| data.insert_temp(has_lucide_family_id(), (pass, has_family)));
+    has_family
+}
+
+/// Create [`RichText`] styled with the dedicated `"lucide"` font family when active.
+pub fn rich(ctx: &egui::Context, icon: &str) -> RichText {
     let text = RichText::new(icon);
-    if has_family {
-        text.family(lucide_family)
+    if has_lucide_family(ctx) {
+        text.family(family())
     } else {
         text
     }
@@ -76,12 +98,10 @@ pub fn rich(ctx: &egui::Context, icon: &str) -> RichText {
 /// lowest-priority fallback) while the dedicated family is not bound yet, e.g.
 /// when [`crate::fonts::apply`] ran earlier in the same frame.
 pub fn font(ctx: &egui::Context, size: f32) -> eframe::egui::FontId {
-    let lucide_family = family();
-    let has_family = ctx.fonts(|fonts| fonts.definitions().families.contains_key(&lucide_family));
     eframe::egui::FontId::new(
         size,
-        if has_family {
-            lucide_family
+        if has_lucide_family(ctx) {
+            family()
         } else {
             FontFamily::Proportional
         },
@@ -158,5 +178,16 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn font_falls_back_before_apply_and_activates_lucide_after_next_pass() {
+        let ctx = egui::Context::default();
+        assert_eq!(font(&ctx, 13.0).family, FontFamily::Proportional);
+        crate::fonts::apply_default(&ctx);
+        ctx.run_ui(egui::RawInput::default(), |_ui| {})
+            .textures_delta
+            .clear();
+        assert_eq!(font(&ctx, 13.0).family, family());
     }
 }

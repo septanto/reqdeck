@@ -112,10 +112,6 @@ impl ResponseView {
             return;
         }
         code.rows_dirty = false;
-        let text = Arc::clone(&code.text);
-        let (lines, max_chars) = posterman_core::response::index_lines(&text);
-        code.lines = lines;
-        code.max_line_chars = max_chars;
         let query = self.body_filter_query.trim();
         code.rows = if query.is_empty() {
             visible_code_rows(&code.folds, code.lines.len(), &code.collapsed)
@@ -126,7 +122,7 @@ impl ResponseView {
                 .enumerate()
                 .filter(|(_, range)| {
                     posterman_core::json_tree::contains_ascii_case_insensitive(
-                        &text[range.start..range.end],
+                        &code.text[range.start..range.end],
                         query,
                     )
                 })

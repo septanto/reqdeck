@@ -143,6 +143,7 @@ pub(super) fn show_card_multiline_field(
                         SliceConfig {
                             syntax: field.syntax,
                             id: field.editor_id,
+                            content_rev: None,
                             known: field.known,
                             known_rev: Some(field.known_rev),
                             responses: Some(field.response_highlight),
@@ -269,10 +270,10 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
     } else {
         p.border
     };
-    let mut selected_method = req.method.clone();
-    let method_color = theme::method_color(&selected_method, p);
+    let mut new_method: Option<String> = None;
+    let method_color = theme::method_color(&req.method, p);
 
-    let (combo_resp, url_output, url_changed, initial_url) = egui::Frame::new()
+    let (combo_resp, url_output, url_changed) = egui::Frame::new()
         .fill(p.text_edit)
         .corner_radius(7)
         .stroke(egui::Stroke::new(1.0, bar_stroke))
@@ -313,7 +314,7 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
                             ))
                             .width(82.0)
                             .selected_text(
-                                egui::RichText::new(&selected_method)
+                                egui::RichText::new(&req.method)
                                     .monospace()
                                     .strong()
                                     .color(method_color),
@@ -321,23 +322,28 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
                             .show_ui(ui, |ui| {
                                 for &method in STANDARD_METHODS {
                                     let color = theme::method_color(method, p);
-                                    ui.selectable_value(
-                                        &mut selected_method,
-                                        method.to_owned(),
-                                        egui::RichText::new(method)
-                                            .monospace()
-                                            .strong()
-                                            .color(color),
-                                    );
+                                    let selected = req.method == method;
+                                    if ui
+                                        .selectable_label(
+                                            selected,
+                                            egui::RichText::new(method)
+                                                .monospace()
+                                                .strong()
+                                                .color(color),
+                                        )
+                                        .clicked()
+                                        && !selected
+                                    {
+                                        new_method = Some(method.to_owned());
+                                    }
                                 }
                                 if !STANDARD_METHODS
                                     .iter()
                                     .any(|&m| m.eq_ignore_ascii_case(&req.method))
                                 {
                                     let color = theme::method_color(&req.method, p);
-                                    ui.selectable_value(
-                                        &mut selected_method,
-                                        req.method.clone(),
+                                    let _ = ui.selectable_label(
+                                        true,
                                         egui::RichText::new(&req.method)
                                             .monospace()
                                             .strong()
@@ -370,9 +376,8 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
                     .drafts
                     .get(&block_id)
                     .and_then(|d| d.url.as_deref())
-                    .unwrap_or(req.url.as_str())
-                    .to_owned();
-                let mut url_buf = EditBuffer::new(&initial_url);
+                    .unwrap_or(req.url.as_str());
+                let mut url_buf = EditBuffer::new(initial_url);
                 let url_output = egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(8, 2))
                     .show(ui, |ui| {
@@ -394,7 +399,7 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
                         )
                     })
                     .inner;
-                (combo_resp, url_output, url_buf.into_changed(), initial_url)
+                (combo_resp, url_output, url_buf.into_changed())
             })
             .inner
         })
@@ -403,16 +408,19 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
     if combo_resp.clicked() || combo_resp.gained_focus() {
         file_state.activate_block(cursor_index, buffer_rev, source, block_id, block_byte_start);
     }
-    if selected_method != req.method {
+    if let Some(method) = new_method {
         file_state.activate_block(cursor_index, buffer_rev, source, block_id, block_byte_start);
-        pending_edits.push(PendingEdit::SetMethod {
-            block_id,
-            method: selected_method,
-        });
+        pending_edits.push(PendingEdit::SetMethod { block_id, method });
     }
 
     if let Some(vars) = variables {
-        let current_url = url_changed.as_deref().unwrap_or(&initial_url);
+        let current_url = url_changed.as_deref().unwrap_or_else(|| {
+            file_state
+                .drafts
+                .get(&block_id)
+                .and_then(|d| d.url.as_deref())
+                .unwrap_or(req.url.as_str())
+        });
         let url_cache = &caches
             .get(&url_id)
             .expect("url highlight cache initialized above")
