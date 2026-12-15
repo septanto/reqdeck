@@ -79,23 +79,28 @@ pub struct ResolvedVar {
 /// Environment discovery is independent of explorer ignores: secret files may
 /// be gitignored and still be intentionally selected. Paths remain relative.
 pub fn discover(root: &Path) -> Result<Vec<PathBuf>> {
-    let directory = root.join("env");
-    match fs::symlink_metadata(&directory) {
+    let canonical_root = fs_safe::canonical_safe_root(root)?;
+    let directory = canonical_root.join("env");
+    let metadata = match fs::symlink_metadata(&directory) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error).context("Could not inspect env folder"),
-        Ok(_) => {}
+        Ok(metadata) => metadata,
+    };
+    if metadata.file_type().is_symlink() {
+        bail!("env cannot be opened through a symlink");
     }
-    let canonical_root = root
-        .canonicalize()
-        .context("Workspace folder is no longer available")?;
+    if !metadata.is_dir() {
+        bail!("env must be a folder inside the workspace");
+    }
     let canonical = directory
         .canonicalize()
         .context("Could not open env folder")?;
-    if !canonical.starts_with(&canonical_root) || !canonical.is_dir() {
+    fs_safe::check_root_safe(&canonical)?;
+    if !canonical.starts_with(&canonical_root) {
         bail!("env must be a folder inside the workspace");
     }
     let mut paths = Vec::new();
-    for entry in fs::read_dir(directory).context("Could not read env folder")? {
+    for entry in fs::read_dir(&canonical).context("Could not read env folder")? {
         let entry = entry?;
         if entry.file_type()?.is_file()
             && entry
@@ -111,30 +116,25 @@ pub fn discover(root: &Path) -> Result<Vec<PathBuf>> {
 }
 
 fn read_env_source(root: &Path, relative: &Path, optional: bool) -> Result<Option<String>> {
-    let path = root.join(relative);
-    let metadata = match fs::symlink_metadata(&path) {
-        Err(error) if optional && error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(None);
-        }
-        Err(error) => {
-            return Err(error).with_context(|| format!("Could not read {}", relative.display()));
-        }
-        Ok(metadata) => metadata,
-    };
-    if metadata.len() > MAX_FILE_BYTES {
-        bail!(
-            "{} exceeds the 8 MiB environment file limit",
-            relative.display()
-        );
+    let display = relative.display().to_string();
+    if optional {
+        fs_safe::read_workspace_utf8_optional(
+            root,
+            relative,
+            MAX_FILE_BYTES,
+            &display,
+            "8 MiB environment file limit",
+        )
+    } else {
+        fs_safe::read_workspace_utf8_bounded(
+            root,
+            relative,
+            MAX_FILE_BYTES,
+            &display,
+            "8 MiB environment file limit",
+        )
+        .map(Some)
     }
-    let source = fs_safe::read_workspace_utf8_bounded(
-        root,
-        relative,
-        MAX_FILE_BYTES,
-        &relative.display().to_string(),
-        "8 MiB environment file limit",
-    )?;
-    Ok(Some(source))
 }
 
 fn read_values(root: &Path, relative: &Path, optional: bool) -> Result<Values> {
@@ -1522,5 +1522,21 @@ mod tests {
             format!("{err:#}").contains("multiple Content-Type headers"),
             "{err:#}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn discover_rejects_symlinked_env_folder_even_inside_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::write(root.join(".git/secret.env"), "SECRET=1\n").unwrap();
+        std::os::unix::fs::symlink(root.join(".git"), root.join("env")).unwrap();
+
+        let err = discover(root).unwrap_err();
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+
+        // Also reject roots inside .git or .posterman.
+        assert!(discover(&root.join(".git")).is_err());
     }
 }
