@@ -25,22 +25,25 @@ pub struct FileTicket {
     fingerprint: Fingerprint,
 }
 
-enum ParentMode {
+enum ParentMode<'a> {
     /// All parent directories must already exist.
     MustExist,
     /// Missing parent directories are allowed; the final target must not already exist.
     AllowMissingParentsForNewFile,
+    /// Missing parent directories are created on disk safely (never following symlinks),
+    /// recording each newly created directory in creation order.
+    CreateMissingParents(&'a mut Vec<PathBuf>),
 }
 
 /// Walk each validated normal component of `relative` under `root`, rejecting symlinks,
 /// `.git`/`.posterman`, traversal, and nonportable names.
-fn walk_components(root: &Path, relative: &Path, mode: ParentMode) -> Result<PathBuf> {
+fn walk_components(root: &Path, relative: &Path, mut mode: ParentMode<'_>) -> Result<PathBuf> {
     let parts = fs_safe::normal_components(relative)?;
     let mut path = fs_safe::canonical_safe_root(root)?;
     for (index, name) in parts.iter().enumerate() {
         path.push(name);
         let is_last = index + 1 == parts.len();
-        match mode {
+        match &mut mode {
             ParentMode::MustExist => match fs::symlink_metadata(&path) {
                 Ok(metadata) if metadata.file_type().is_symlink() => {
                     bail!("File operations do not follow symlinks")
@@ -71,6 +74,24 @@ fn walk_components(root: &Path, relative: &Path, mode: ParentMode) -> Result<Pat
                 }
                 Err(error) => return Err(error).context("Could not inspect destination"),
             },
+            ParentMode::CreateMissingParents(created_dirs) => {
+                if !is_last {
+                    match fs::symlink_metadata(&path) {
+                        Ok(metadata) if metadata.file_type().is_symlink() => {
+                            bail!("File operations do not follow symlinks");
+                        }
+                        Ok(metadata) if metadata.is_dir() => {}
+                        Ok(_) => bail!("Parent path is not a folder"),
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            fs::create_dir(&path).with_context(|| {
+                                format!("Could not create folder for {}", relative.display())
+                            })?;
+                            created_dirs.push(path.clone());
+                        }
+                        Err(error) => return Err(error).context("Could not inspect parent folder"),
+                    }
+                }
+            }
         }
     }
     Ok(path)
@@ -98,6 +119,8 @@ pub fn validate_new_batch(root: &Path, paths: &[&Path]) -> Vec<(PathBuf, String)
     let mut seen_files: HashSet<String> = HashSet::new();
     let mut seen_dirs: HashSet<String> = HashSet::new();
     for &relative in paths {
+        // Unicode lowercase catches non-ASCII case collisions (e.g. `Café.http` vs `café.http`);
+        // NFC/NFD normalization differences are not folded.
         let normalized = fs_safe::format_posix_path(relative).to_lowercase();
         if !normalized.is_empty() {
             if seen_files.contains(&normalized) {
@@ -151,40 +174,18 @@ pub fn validate_new_batch(root: &Path, paths: &[&Path]) -> Vec<(PathBuf, String)
     errors
 }
 
-fn ensure_parents_safe_tracked(
-    root: &Path,
-    relative: &Path,
-    created_dirs: &mut Vec<PathBuf>,
-) -> Result<PathBuf> {
-    let parts = fs_safe::normal_components(relative)?;
-    let mut path = fs_safe::canonical_safe_root(root)?;
-    for (index, name) in parts.iter().enumerate() {
-        path.push(name);
-        let is_last = index + 1 == parts.len();
-        if !is_last {
-            match fs::symlink_metadata(&path) {
-                Ok(metadata) if metadata.file_type().is_symlink() => {
-                    bail!("File operations do not follow symlinks");
-                }
-                Ok(metadata) if metadata.is_dir() => {}
-                Ok(_) => bail!("Parent path is not a folder"),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                    fs::create_dir(&path).with_context(|| {
-                        format!("Could not create folder for {}", relative.display())
-                    })?;
-                    created_dirs.push(path.clone());
-                }
-                Err(error) => return Err(error).context("Could not inspect parent folder"),
-            }
-        }
-    }
-    Ok(path)
-}
-
 /// Atomically pre-flight validate and write a batch of brand-new files without
 /// ever overwriting existing files or following symlinks. Rolls back any files
 /// and folders created earlier in the batch if a later write fails.
 pub fn write_new_batch(root: &Path, files: &[(&Path, &str)]) -> Result<()> {
+    write_new_batch_with(root, files, |_| Ok(()))
+}
+
+fn write_new_batch_with(
+    root: &Path,
+    files: &[(&Path, &str)],
+    mut before_write: impl FnMut(&Path) -> Result<()>,
+) -> Result<()> {
     let paths: Vec<&Path> = files.iter().map(|(p, _)| *p).collect();
     let errors = validate_new_batch(root, &paths);
     if let Some((_, first)) = errors.first() {
@@ -195,7 +196,12 @@ pub fn write_new_batch(root: &Path, files: &[(&Path, &str)]) -> Result<()> {
     let mut created_dirs: Vec<PathBuf> = Vec::new();
     for &(relative, contents) in files {
         let write_result = (|| -> Result<()> {
-            let path = ensure_parents_safe_tracked(root, relative, &mut created_dirs)?;
+            let path = walk_components(
+                root,
+                relative,
+                ParentMode::CreateMissingParents(&mut created_dirs),
+            )?;
+            before_write(relative)?;
             let parent = path
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
@@ -409,6 +415,23 @@ fn same_file_identity(source: &Path, destination: &Path) -> Result<bool> {
     }
 }
 
+fn is_case_only_same_identity(
+    source_rel: &Path,
+    dest_rel: &Path,
+    source_abs: &Path,
+    dest_abs: &Path,
+) -> Result<bool> {
+    // Require both case-equivalent relative paths (ignoring NFC/NFD differences) and identical
+    // OS file identity so distinct hardlinks (`a.http` vs `b.http`) are never treated as a
+    // case-only rename.
+    let same_casefold = fs_safe::format_posix_path(source_rel).to_lowercase()
+        == fs_safe::format_posix_path(dest_rel).to_lowercase();
+    if !same_casefold {
+        return Ok(false);
+    }
+    same_file_identity(source_abs, dest_abs)
+}
+
 /// Pre-flight check for a rename destination: rejects existing files/folders unless
 /// `destination` refers to the exact same OS file/folder identity as `source` (a case-only
 /// rename on a case-insensitive filesystem).
@@ -423,7 +446,7 @@ pub fn check_rename_destination(root: &Path, source: &Path, destination: &Path) 
             if meta.file_type().is_symlink() {
                 bail!("File operations do not follow symlinks");
             }
-            if same_file_identity(&source_path, &destination_path)? {
+            if is_case_only_same_identity(source, destination, &source_path, &destination_path)? {
                 Ok(())
             } else {
                 bail!(
@@ -449,7 +472,7 @@ pub fn rename(root: &Path, ticket: &FileTicket, destination: &Path) -> Result<()
             if meta.file_type().is_symlink() {
                 bail!("File operations do not follow symlinks");
             }
-            if same_file_identity(&source, &destination_path)? {
+            if is_case_only_same_identity(&ticket.path, destination, &source, &destination_path)? {
                 return fs::rename(&source, &destination_path).with_context(|| {
                     format!(
                         "Could not rename {} to {}",
@@ -664,7 +687,7 @@ pub fn rename_dir(root: &Path, ticket: &DirTicket, destination: &Path) -> Result
             if meta.file_type().is_symlink() {
                 bail!("File operations do not follow symlinks");
             }
-            if same_file_identity(&source, &destination_path)? {
+            if is_case_only_same_identity(&ticket.path, destination, &source, &destination_path)? {
                 return fs::rename(&source, &destination_path).with_context(|| {
                     format!(
                         "Could not rename {} to {}",
@@ -1155,5 +1178,43 @@ mod tests {
             assert_eq!(fs::read_to_string(root.join("a.http")).unwrap(), "lower");
             assert_eq!(fs::read_to_string(root.join("A.http")).unwrap(), "upper");
         }
+    }
+
+    #[test]
+    fn write_new_batch_rolls_back_created_files_and_dirs_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let batch = [
+            (Path::new("nested/a/first.http"), "GET /1\n"),
+            (Path::new("nested/b/second.http"), "GET /2\n"),
+        ];
+
+        // Simulate a concurrent collision on the second file right after pre-flight validation.
+        let err = write_new_batch_with(root, &batch, |rel| {
+            if rel == Path::new("nested/b/second.http") {
+                fs::write(root.join(rel), "concurrent")?;
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("second.http"), "{err:#}");
+        assert!(!root.join("nested/a/first.http").exists());
+        assert!(!root.join("nested/a").exists());
+        assert!(root.join("nested/b/second.http").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rename_refuses_hardlink_with_different_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.http"), "hello").unwrap();
+        fs::hard_link(root.join("a.http"), root.join("b.http")).unwrap();
+
+        assert!(check_rename_destination(root, Path::new("a.http"), Path::new("b.http")).is_err());
+        let t = ticket(root, Path::new("a.http")).unwrap();
+        assert!(rename(root, &t, Path::new("b.http")).is_err());
+        assert!(root.join("a.http").exists());
+        assert!(root.join("b.http").exists());
     }
 }
