@@ -24,7 +24,6 @@ pub(super) struct InFlightRequest {
     pub(super) origin: String,
     pub(super) identity: Option<RequestIdentity>,
     pub(super) generation: u64,
-    pub(super) discarded: bool,
 }
 
 /// Owns the active HTTP/script worker, response panel view, per-request response cache,

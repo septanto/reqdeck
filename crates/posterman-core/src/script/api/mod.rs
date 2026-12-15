@@ -267,7 +267,7 @@ beforeEach((req) => {
         let report = outcome.report.unwrap();
         assert!(!report.has_failures(), "report={report:?}");
 
-        ws.apply_script_overlay(&root, None, &outcome.overlay)
+        ws.apply_script_overlay_in_session(ws.session_generation(), &root, &outcome.overlay)
             .unwrap();
         assert_eq!(ws.script_vars().get("module_scope"), Some("kept"));
         assert_eq!(ws.script_vars().get("from_hook"), Some("hook-value"));
@@ -305,9 +305,9 @@ beforeEach(() => {
         ws.set_environment(Some(PathBuf::from("env/dev.env")))
             .unwrap();
         let root = ws.root().unwrap().to_path_buf();
-        ws.apply_script_overlay(
+        ws.apply_script_overlay_in_session(
+            ws.session_generation(),
             &root,
-            Some(Path::new("env/dev.env")),
             &[OverlayOp::Set {
                 name: "token".into(),
                 value: "old".into(),
@@ -596,9 +596,9 @@ request("typo_name", {
         let mut ws = Workspace::default();
         ws.open(dir.path()).unwrap();
         let root = ws.root().unwrap().to_path_buf();
-        ws.record_named_response(
+        ws.record_named_response_in_session(
+            ws.session_generation(),
             &root,
-            None,
             PathBuf::from("flow.http"),
             "login".into(),
             &crate::http::HttpResponse {
@@ -1113,7 +1113,7 @@ request("create_user", {
         let login_report = login_outcome.report.unwrap();
         assert_eq!(login_report.passed_count(), 1);
         assert_eq!(login_report.failed_test_count(), 0);
-        ws.apply_script_overlay(&root, None, &login_outcome.overlay)
+        ws.apply_script_overlay_in_session(ws.session_generation(), &root, &login_outcome.overlay)
             .unwrap();
         assert_eq!(ws.script_vars().get("token"), Some("tok-abc-123"));
 
@@ -1126,7 +1126,7 @@ request("create_user", {
         let create_report = create_outcome.report.unwrap();
         assert_eq!(create_report.passed_count(), 1);
         assert_eq!(create_report.failed_test_count(), 0);
-        ws.apply_script_overlay(&root, None, &create_outcome.overlay)
+        ws.apply_script_overlay_in_session(ws.session_generation(), &root, &create_outcome.overlay)
             .unwrap();
         assert_eq!(ws.script_vars().get("last_user_id"), Some("usr_42"));
 
@@ -1360,9 +1360,9 @@ beforeEach((req) => {
         ws.set_environment(Some(PathBuf::from("env/dev.env")))
             .unwrap();
         let root = ws.root().unwrap().to_path_buf();
-        ws.apply_script_overlay(
+        ws.apply_script_overlay_in_session(
+            ws.session_generation(),
             &root,
-            Some(Path::new("env/dev.env")),
             &[OverlayOp::Set {
                 name: "token".into(),
                 value: "from-script".into(),

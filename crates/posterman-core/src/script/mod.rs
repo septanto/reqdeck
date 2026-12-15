@@ -467,11 +467,11 @@ pub struct ScriptOutcome {
 /// OS stack size. Scripted requests delegate to the QuickJS worker (`"posterman-script"`,
 /// 8 MiB stack) when the `scripting` feature is enabled.
 pub fn spawn(
-    prepared: PreparedRequest,
+    mut prepared: PreparedRequest,
     cancel: Arc<AtomicBool>,
     on_done: impl FnOnce() + Send + 'static,
 ) -> Result<mpsc::Receiver<ScriptOutcome>> {
-    if prepared.script.is_none() {
+    let Some(plan) = prepared.script.take() else {
         let (sender, receiver) = mpsc::channel();
         std::thread::Builder::new()
             .name("posterman-http".into())
@@ -497,16 +497,16 @@ pub fn spawn(
             })
             .context("Could not start HTTP worker")?;
         return Ok(receiver);
-    }
+    };
 
     #[cfg(feature = "scripting")]
     {
-        api::spawn_scripted(prepared, cancel, on_done)
+        api::spawn_scripted(prepared, plan, cancel, on_done)
     }
 
     #[cfg(not(feature = "scripting"))]
     {
-        let _ = (cancel, on_done);
+        let _ = (plan, cancel, on_done);
         bail!("Scripting support is not enabled in this build")
     }
 }

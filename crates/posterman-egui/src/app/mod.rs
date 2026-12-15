@@ -727,7 +727,6 @@ impl PostermanApp {
                     origin: full_origin,
                     identity: pending.identity,
                     generation: self.session.panel_generation,
-                    discarded: false,
                 });
                 self.session.sending_block = pending
                     .block_index
@@ -896,10 +895,6 @@ impl PostermanApp {
             return;
         };
         self.session.sending_block = None;
-        if in_flight.discarded {
-            self.status = "Response discarded · request was deleted".into();
-            return;
-        }
         if in_flight.generation != self.session.panel_generation {
             self.status = "Response discarded · workspace or environment changed".into();
             return;
@@ -1409,7 +1404,6 @@ mod tests {
             origin: "origin".into(),
             identity: None,
             generation: 0,
-            discarded: false,
         });
         app.session.sending_block = Some((PathBuf::from("a.http"), 0));
         app.pending_raw_jump = Some(RawJump {
