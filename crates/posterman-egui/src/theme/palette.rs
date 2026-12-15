@@ -303,30 +303,27 @@ fn visuals(p: &Palette) -> Visuals {
 
 /// Explorer-consistent file-type Lucide icon and tint color for a workspace file path.
 pub fn file_icon(path: &Path, is_active_env: bool, p: &Palette) -> (&'static str, Color32) {
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-
-    if ext == "http" {
-        (crate::icons::GLOBE, p.accent)
-    } else if ext == "env" || file_name == ".env" || file_name.starts_with(".env.") {
-        (
+    match posterman_core::editor::SyntaxKind::for_path(path) {
+        posterman_core::editor::SyntaxKind::Http => (crate::icons::GLOBE, p.accent),
+        posterman_core::editor::SyntaxKind::Env => (
             crate::icons::FILE_KEY,
             if is_active_env { p.success } else { p.warning },
-        )
-    } else if matches!(ext.as_str(), "json" | "yaml" | "yml" | "toml") {
-        (crate::icons::FILE_BRACES, p.weak)
-    } else if matches!(ext.as_str(), "md" | "txt") {
-        (crate::icons::FILE_TEXT, p.weak)
-    } else {
-        (crate::icons::FILE, p.weak)
+        ),
+        posterman_core::editor::SyntaxKind::Js => (crate::icons::CODE, p.weak),
+        posterman_core::editor::SyntaxKind::Plain => {
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(ext.as_str(), "json" | "yaml" | "yml" | "toml") {
+                (crate::icons::FILE_BRACES, p.weak)
+            } else if matches!(ext.as_str(), "md" | "txt") {
+                (crate::icons::FILE_TEXT, p.weak)
+            } else {
+                (crate::icons::FILE, p.weak)
+            }
+        }
     }
 }
 
@@ -365,5 +362,38 @@ mod tests {
             assert_eq!(status_color(404, &p), p.warning);
             assert_eq!(status_color(500, &p), p.danger);
         }
+    }
+
+    #[test]
+    fn file_icon_delegates_to_syntax_kind_and_covers_js_sidecars() {
+        let p = Palette::new(true);
+        assert_eq!(
+            file_icon(Path::new("api/users.http"), false, &p),
+            (crate::icons::GLOBE, p.accent)
+        );
+        assert_eq!(
+            file_icon(Path::new("env/prod.env"), true, &p),
+            (crate::icons::FILE_KEY, p.success)
+        );
+        assert_eq!(
+            file_icon(Path::new(".env.local"), false, &p),
+            (crate::icons::FILE_KEY, p.warning)
+        );
+        assert_eq!(
+            file_icon(Path::new("api/users.http.js"), false, &p),
+            (crate::icons::CODE, p.weak)
+        );
+        assert_eq!(
+            file_icon(Path::new("schema.yaml"), false, &p),
+            (crate::icons::FILE_BRACES, p.weak)
+        );
+        assert_eq!(
+            file_icon(Path::new("README.md"), false, &p),
+            (crate::icons::FILE_TEXT, p.weak)
+        );
+        assert_eq!(
+            file_icon(Path::new("notes.bin"), false, &p),
+            (crate::icons::FILE, p.weak)
+        );
     }
 }

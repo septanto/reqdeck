@@ -1,5 +1,7 @@
 use eframe::egui::{self, Color32, FontId, Vec2, text::LayoutJob};
-use std::path::Path;
+
+pub use posterman_core::fs_safe::format_workspace_path;
+pub use posterman_core::response::format_bytes;
 
 /// Primary shortcut modifier label for the current platform (`Cmd` on macOS, `Ctrl` elsewhere).
 pub const fn command_key_name() -> &'static str {
@@ -13,21 +15,6 @@ pub const fn command_key_name() -> &'static str {
 /// Format a primary shortcut hint such as `Ctrl+P` (or `Cmd+P` on macOS).
 pub fn shortcut_label(key: &str) -> String {
     format!("{}+{key}", command_key_name())
-}
-
-/// Format a byte count concisely for response size badges (`512 B`, `1.5 KB`, `2.00 MB`).
-pub fn format_bytes(bytes: usize) -> String {
-    if bytes < 1024 {
-        return format!("{bytes} B");
-    }
-    let kb = bytes as f64 / 1024.0;
-    // Switch to MB before one decimal of KB would round up to the next unit, so a body
-    // just under 1 MiB shows `1.00 MB` instead of `1024.0 KB`.
-    if kb < 1023.95 {
-        format!("{kb:.1} KB")
-    } else {
-        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
-    }
 }
 
 pub(crate) fn galley(
@@ -57,118 +44,10 @@ pub(crate) fn galley_truncated(
     ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
 }
 
-/// Formatted display metadata for an open workspace directory.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct WorkspaceDisplayPath {
-    /// Short basename shown as the primary title (e.g. `posterman-dev-wrkspc`).
-    pub folder_name: String,
-    /// Human-readable full path with Windows verbatim prefixes (`\\?\`, `\\?\UNC\`) stripped.
-    pub display_path: String,
-    /// Short uppercase-friendly location badge for the workspace popover (e.g. `WSL · archVCP` or `Workspace`).
-    pub location_badge: String,
-    /// Subtle one-line location subtitle for the sidebar workspace switcher.
-    pub subtitle: Option<String>,
-}
-
-/// Strip Windows extended-length verbatim prefixes (`\\?\UNC\...` -> `\\...`, `\\?\C:\...` -> `C:\...`)
-/// and extract clean folder name, WSL distro metadata, and parent subtitle for UI display.
-pub fn format_workspace_path(root: &Path) -> WorkspaceDisplayPath {
-    let raw = root.display().to_string();
-    let display_path = strip_windows_verbatim_prefix(&raw);
-
-    let wsl_distro = extract_wsl_distro(&display_path);
-    let folder_name = extract_basename(&display_path)
-        .filter(|name| !name.is_empty())
-        .map(str::to_owned)
-        .unwrap_or_else(|| display_path.clone());
-
-    let (location_badge, subtitle) = if let Some(distro) = wsl_distro {
-        let label = format!("WSL · {distro}");
-        (label.clone(), Some(label))
-    } else {
-        let subtitle = extract_parent_hint(&display_path);
-        ("Workspace".to_owned(), subtitle)
-    };
-
-    WorkspaceDisplayPath {
-        folder_name,
-        display_path,
-        location_badge,
-        subtitle,
-    }
-}
-
-fn strip_windows_verbatim_prefix(raw: &str) -> String {
-    if let Some(rest) = raw
-        .strip_prefix(r"\\?\UNC\")
-        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
-    {
-        format!(r"\\{rest}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_owned()
-    } else {
-        raw.to_owned()
-    }
-}
-
-fn extract_wsl_distro(display_path: &str) -> Option<&str> {
-    let lower = display_path.to_ascii_lowercase();
-    let prefix_len = if lower.starts_with(r"\\wsl.localhost\") {
-        r"\\wsl.localhost\".len()
-    } else if lower.starts_with(r"\\wsl$\") {
-        r"\\wsl$\".len()
-    } else {
-        return None;
-    };
-    let rest = &display_path[prefix_len..];
-    let distro = rest.split(['\\', '/']).next()?;
-    (!distro.is_empty()).then_some(distro)
-}
-
-fn extract_basename(display_path: &str) -> Option<&str> {
-    let trimmed = display_path.trim_end_matches(['/', '\\']);
-    if trimmed.is_empty() {
-        return None;
-    }
-    trimmed.rsplit(['/', '\\']).next()
-}
-
-fn extract_parent_hint(display_path: &str) -> Option<String> {
-    let sep = if display_path.contains('\\') && !display_path.contains('/') {
-        '\\'
-    } else {
-        '/'
-    };
-    let trimmed = display_path.trim_end_matches(['/', '\\']);
-    let idx = trimmed.rfind(['/', '\\'])?;
-    let parent = &trimmed[..idx];
-    if parent.is_empty() || parent == r"\" {
-        return Some(sep.to_string());
-    }
-    let parts: Vec<&str> = parent
-        .split(['/', '\\'])
-        .filter(|part| !part.is_empty())
-        .collect();
-    match parts.as_slice() {
-        [] => None,
-        [single] => Some(if parent.starts_with('/') {
-            format!("/{single}")
-        } else {
-            (*single).to_owned()
-        }),
-        [.., prev, last] => {
-            if parts.len() == 2 && !parent.starts_with('/') && !parent.starts_with(r"\\") {
-                Some(format!("{prev}{sep}{last}"))
-            } else {
-                Some(format!("…{sep}{prev}{sep}{last}"))
-            }
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     #[test]
     fn formats_byte_sizes_concisely() {

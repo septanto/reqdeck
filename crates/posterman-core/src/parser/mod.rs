@@ -79,6 +79,34 @@ pub struct RequestBlock {
     pub layout: Option<BlockLayout>,
 }
 
+impl RequestBlock {
+    /// Whether this request block matches a case-insensitive substring filter across its
+    /// title, `@name` identifier, HTTP method, or URL.
+    pub fn matches_filter(&self, filter: &str) -> bool {
+        let query = filter.trim();
+        if query.is_empty() {
+            return true;
+        }
+        if crate::json_tree::contains_ascii_case_insensitive(&self.name, query) {
+            return true;
+        }
+        if self
+            .request_id
+            .as_deref()
+            .is_some_and(|id| crate::json_tree::contains_ascii_case_insensitive(id, query))
+        {
+            return true;
+        }
+        if let Ok(req) = &self.request
+            && (crate::json_tree::contains_ascii_case_insensitive(&req.method, query)
+                || crate::json_tree::contains_ascii_case_insensitive(&req.url, query))
+        {
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Debug)]
 pub struct Document {
     pub preamble: Option<Preamble>,

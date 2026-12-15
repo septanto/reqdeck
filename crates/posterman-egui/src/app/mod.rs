@@ -202,7 +202,7 @@ impl PostermanApp {
         let char_index = self
             .workspace
             .buffer()
-            .map(|buf| line_start_char_index(buf.text(), target_line))
+            .map(|buf| posterman_core::editor::line_start_char_index(buf.text(), target_line))
             .unwrap_or(0);
         self.workspace.set_cursor_index(char_index);
         self.pending_raw_jump = Some(RawJump {
@@ -1067,24 +1067,6 @@ impl PostermanApp {
 
         self.show_active_modal(&ctx);
     }
-}
-
-fn line_start_char_index(text: &str, target_line: usize) -> usize {
-    if target_line == 0 {
-        return 0;
-    }
-    let mut line = 0usize;
-    let mut chars = 0usize;
-    for ch in text.chars() {
-        chars += 1;
-        if ch == '\n' {
-            line += 1;
-            if line == target_line {
-                return chars;
-            }
-        }
-    }
-    chars
 }
 
 fn format_outcome_status(

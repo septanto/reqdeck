@@ -945,27 +945,7 @@ fn show_cards_toolbar(
 }
 
 pub fn block_matches_filter(block: &RequestBlock, filter: &str) -> bool {
-    let query = filter.trim();
-    if query.is_empty() {
-        return true;
-    }
-    if contains_ascii_case_insensitive(&block.name, query) {
-        return true;
-    }
-    if block
-        .request_id
-        .as_deref()
-        .is_some_and(|id| contains_ascii_case_insensitive(id, query))
-    {
-        return true;
-    }
-    if let Ok(req) = &block.request
-        && (contains_ascii_case_insensitive(&req.method, query)
-            || contains_ascii_case_insensitive(&req.url, query))
-    {
-        return true;
-    }
-    false
+    block.matches_filter(filter)
 }
 
 #[cfg(test)]

@@ -355,6 +355,21 @@ pub fn hex_preview(bytes: &[u8]) -> String {
     text
 }
 
+/// Format a byte count concisely for response size badges (`512 B`, `1.5 KB`, `2.00 MB`).
+pub fn format_bytes(bytes: usize) -> String {
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let kb = bytes as f64 / 1024.0;
+    // Switch to MB before one decimal of KB would round up to the next unit, so a body
+    // just under 1 MiB shows `1.00 MB` instead of `1024.0 KB`.
+    if kb < 1023.95 {
+        format!("{kb:.1} KB")
+    } else {
+        format!("{:.2} MB", bytes as f64 / (1024.0 * 1024.0))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
