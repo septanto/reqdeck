@@ -197,7 +197,8 @@ pub(super) fn show_card_header(
 
                         if let Some(request_id) = &block.request_id {
                             let is_cached = cached_responses
-                                .contains(&(buffer_path.to_path_buf(), request_id.clone()));
+                                .iter()
+                                .any(|(path, id)| path == buffer_path && id == request_id);
                             let (fg, bg, tip) = if is_cached {
                                 (
                                     p.success,

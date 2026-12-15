@@ -361,7 +361,8 @@ fn show_response_reference(
     let target = reference.target_file(ctx.current_file);
     let cached = ctx
         .cached_responses
-        .contains(&(target.to_path_buf(), reference.request_id.clone()));
+        .iter()
+        .any(|(path, id)| path == target && id == &reference.request_id);
     ui.label(
         egui::RichText::new("Response reference")
             .small()
