@@ -10,7 +10,11 @@ use eframe::egui::{
     self, FontId, Sense, Vec2,
     text::{LayoutJob, TextWrapping},
 };
-use posterman_core::{highlight::json_spans, sse::SseEvent};
+use posterman_core::{
+    highlight::{Span, json_spans},
+    sse::SseEvent,
+};
+use std::collections::HashMap;
 
 const HEADER_HEIGHT: f32 = 22.0;
 const EVENT_GAP: f32 = 8.0;
@@ -34,8 +38,20 @@ impl EventCtx<'_> {
     }
 }
 
+/// Lazily compute and cache JSON syntax spans for event `index` (`None` for plain text).
+fn cached_data_spans<'a>(
+    cache: &'a mut HashMap<usize, Option<Vec<Span>>>,
+    index: usize,
+    event: &SseEvent,
+) -> Option<&'a [Span]> {
+    cache
+        .entry(index)
+        .or_insert_with(|| event.json_data().map(|_| json_spans(&event.data)))
+        .as_deref()
+}
+
 /// Highlighted payload job: JSON spans when the data looks like JSON, plain text otherwise.
-fn data_job(event: &SseEvent, ctx: &EventCtx<'_>) -> LayoutJob {
+fn data_job(event: &SseEvent, spans: Option<&[Span]>, ctx: &EventCtx<'_>) -> LayoutJob {
     let data = event.data.as_str();
     let mut job = LayoutJob {
         wrap: TextWrapping::wrap_at_width(ctx.wrap_width()),
@@ -44,12 +60,11 @@ fn data_job(event: &SseEvent, ctx: &EventCtx<'_>) -> LayoutJob {
     if data.is_empty() {
         return job;
     }
-    if event.json_data().is_some() {
-        let spans = json_spans(data);
+    if let Some(spans) = spans {
         highlight::append_spans(
             &mut job,
             data,
-            &spans,
+            spans,
             0..data.len(),
             ctx.mono_font,
             &ctx.p.syntax,
@@ -77,7 +92,12 @@ fn comment_job(comment: &str, ctx: &EventCtx<'_>) -> LayoutJob {
 }
 
 /// `(height, min_content_width)` of one event block for the current width and font.
-fn measure_event(ui: &egui::Ui, event: &SseEvent, ctx: &EventCtx<'_>) -> (f32, f32) {
+fn measure_event(
+    ui: &egui::Ui,
+    event: &SseEvent,
+    spans: Option<&[Span]>,
+    ctx: &EventCtx<'_>,
+) -> (f32, f32) {
     let mut height = HEADER_HEIGHT;
     let mut max_w = 220.0_f32;
     for comment in &event.comments {
@@ -88,7 +108,9 @@ fn measure_event(ui: &egui::Ui, event: &SseEvent, ctx: &EventCtx<'_>) -> (f32, f
         max_w = max_w.max(galley.size().x + 12.0);
     }
     if !event.data.is_empty() {
-        let galley = ui.ctx().fonts_mut(|f| f.layout_job(data_job(event, ctx)));
+        let galley = ui
+            .ctx()
+            .fonts_mut(|f| f.layout_job(data_job(event, spans, ctx)));
         height += 2.0 + galley.size().y.max(ctx.line_h);
         max_w = max_w.max(galley.size().x + 12.0);
     }
@@ -186,6 +208,7 @@ impl ResponseView {
         let total = visible.len();
         let events_heights = &mut sse.heights;
         let events_content_width = &mut sse.content_width;
+        let events_data_spans = &mut sse.data_spans;
 
         theme::response_card_frame(p).show(ui, |ui| {
             scroll_area
@@ -266,7 +289,14 @@ impl ResponseView {
                                         HeightMeasure::FastEstimate => {
                                             estimate_event(event, &ctx, char_w)
                                         }
-                                        HeightMeasure::Exact => measure_event(ui, event, &ctx),
+                                        HeightMeasure::Exact => {
+                                            let spans = cached_data_spans(
+                                                events_data_spans,
+                                                index,
+                                                event,
+                                            );
+                                            measure_event(ui, event, spans, &ctx)
+                                        }
                                     };
                                     y += event_h;
                                     max_content_w = max_content_w.max(event_w);
@@ -304,7 +334,11 @@ impl ResponseView {
                                         .id_salt(("response_event", index))
                                         .max_rect(rect),
                                     |ui| {
-                                        if let Some(text) = show_event(ui, index, event, &ctx) {
+                                        let spans =
+                                            cached_data_spans(events_data_spans, index, event);
+                                        if let Some(text) =
+                                            show_event(ui, index, event, spans, &ctx)
+                                        {
                                             copy_text = Some(text);
                                         }
                                     },
@@ -337,6 +371,7 @@ fn show_event(
     ui: &mut egui::Ui,
     index: usize,
     event: &SseEvent,
+    spans: Option<&[Span]>,
     ctx: &EventCtx<'_>,
 ) -> Option<String> {
     let p = ctx.p;
@@ -389,7 +424,7 @@ fn show_event(
         }
 
         if !event.data.is_empty() {
-            let label = egui::Label::new(data_job(event, ctx)).selectable(true);
+            let label = egui::Label::new(data_job(event, spans, ctx)).selectable(true);
             if ctx.word_wrap {
                 ui.scope(|ui| {
                     ui.set_max_width(ctx.text_width);
@@ -420,16 +455,22 @@ mod tests {
             word_wrap: false,
         };
         let stream = parse_sse("event: ping\ndata: {\"a\": 1}\n\ndata: plain text\n\n").unwrap();
-        let json_job = data_job(&stream.events[0], &ctx);
+        let mut cache = HashMap::new();
+        let json_spans_0 = cached_data_spans(&mut cache, 0, &stream.events[0]);
+        assert!(json_spans_0.is_some());
+        let json_job = data_job(&stream.events[0], json_spans_0, &ctx);
         assert_eq!(json_job.text, "{\"a\": 1}");
         assert!(json_job.sections.len() > 1);
-        let plain_job = data_job(&stream.events[1], &ctx);
+        let plain_spans_1 = cached_data_spans(&mut cache, 1, &stream.events[1]);
+        assert!(plain_spans_1.is_none());
+        let plain_job = data_job(&stream.events[1], plain_spans_1, &ctx);
         assert_eq!(plain_job.text, "plain text");
         assert_eq!(plain_job.sections.len(), 1);
+        assert_eq!(cache.len(), 2);
 
         // Empty payloads produce an empty job rather than a stray section.
         let empty = parse_sse(": keep-alive\n\n").unwrap();
-        assert!(data_job(&empty.events[0], &ctx).text.is_empty());
+        assert!(data_job(&empty.events[0], None, &ctx).text.is_empty());
         assert_eq!(comment_job("note", &ctx).text, ": note");
     }
 }

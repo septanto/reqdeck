@@ -4,7 +4,7 @@ use crate::{
     theme::{self, Palette},
 };
 use eframe::egui;
-use posterman_core::{json_tree::contains_ascii_case_insensitive, response::ResponseTab};
+use posterman_core::response::ResponseTab;
 
 impl ResponseView {
     pub(super) fn toggle_filter(&mut self) {
@@ -25,7 +25,10 @@ impl ResponseView {
             ResponseTab::Headers => {
                 if self.headers_filter_open {
                     self.headers_filter_open = false;
-                    self.headers_filter_query.clear();
+                    if !self.headers_filter_query.is_empty() {
+                        self.headers_filter_query.clear();
+                        self.headers_rows_dirty = true;
+                    }
                     self.focus_filter = false;
                 } else {
                     self.headers_filter_open = true;
@@ -399,13 +402,13 @@ impl ResponseView {
     pub(super) fn show_filter_bar(&mut self, ui: &mut egui::Ui, p: &Palette, kind: FilterTarget) {
         let input_id = self.scoped_id(("response_filter_input", kind.is_body()));
         let body = kind.is_body();
-        let trimmed_query = if body {
-            self.body_filter_query.trim().to_owned()
+        let has_query = if body {
+            !self.body_filter_query.trim().is_empty()
         } else {
-            self.headers_filter_query.trim().to_owned()
+            !self.headers_filter_query.trim().is_empty()
         };
 
-        let match_count = if trimmed_query.is_empty() {
+        let match_count = if !has_query {
             None
         } else {
             let count = match kind {
@@ -439,16 +442,10 @@ impl ResponseView {
                         _ => 0,
                     }
                 }
-                FilterTarget::Headers => self.state.response.as_ref().map_or(0, |response| {
-                    response
-                        .headers
-                        .iter()
-                        .filter(|(name, value)| {
-                            contains_ascii_case_insensitive(name, &trimmed_query)
-                                || contains_ascii_case_insensitive(value, &trimmed_query)
-                        })
-                        .count()
-                }),
+                FilterTarget::Headers => {
+                    self.ensure_headers_rows();
+                    self.headers_visible.len()
+                }
             };
             Some(count)
         };
@@ -498,8 +495,12 @@ impl ResponseView {
             },
             p,
         );
-        if res.changed && body {
-            self.mark_body_filter_dirty();
+        if res.changed {
+            if body {
+                self.mark_body_filter_dirty();
+            } else {
+                self.headers_rows_dirty = true;
+            }
         }
         if res.dismissed {
             if body {
@@ -507,6 +508,7 @@ impl ResponseView {
                 self.mark_body_filter_dirty();
             } else {
                 self.headers_filter_open = false;
+                self.headers_rows_dirty = true;
             }
         }
     }

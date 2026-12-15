@@ -120,10 +120,11 @@ pub(super) struct CodeViewState {
 
 impl CodeViewState {
     fn new(text: Arc<str>, folds: HashMap<usize, usize>, collapse_targets: Vec<usize>) -> Self {
+        let (lines, max_line_chars) = posterman_core::response::index_lines(&text);
         Self {
             text,
-            lines: Vec::new(),
-            max_line_chars: 0,
+            lines,
+            max_line_chars,
             folds,
             collapse_targets,
             rows: Vec::new(),
@@ -163,6 +164,8 @@ pub(super) struct SseViewState {
     pub rows_dirty: bool,
     pub heights: Option<WrappedHeightCache>,
     pub content_width: f32,
+    /// Lazily cached JSON syntax spans per event index (`None` = plain text, `Some` = JSON).
+    pub data_spans: HashMap<usize, Option<Vec<posterman_core::highlight::Span>>>,
 }
 
 impl SseViewState {
@@ -173,6 +176,7 @@ impl SseViewState {
             rows_dirty: true,
             heights: None,
             content_width: 0.0,
+            data_spans: HashMap::new(),
         }
     }
 }
@@ -213,6 +217,8 @@ pub struct ResponseView {
     pub body_filter_query: String,
     pub headers_filter_open: bool,
     pub headers_filter_query: String,
+    pub(super) headers_visible: Vec<usize>,
+    pub(super) headers_rows_dirty: bool,
     pub(super) focus_filter: bool,
     pub(super) copied_until: Option<f64>,
 }
@@ -230,6 +236,8 @@ impl Default for ResponseView {
             body_filter_query: String::new(),
             headers_filter_open: false,
             headers_filter_query: String::new(),
+            headers_visible: Vec::new(),
+            headers_rows_dirty: true,
             focus_filter: false,
             copied_until: None,
         }
@@ -311,6 +319,8 @@ impl ResponseView {
         self.body_filter_query.clear();
         self.headers_filter_open = false;
         self.headers_filter_query.clear();
+        self.headers_visible.clear();
+        self.headers_rows_dirty = true;
         self.focus_filter = false;
         self.copied_until = None;
     }
