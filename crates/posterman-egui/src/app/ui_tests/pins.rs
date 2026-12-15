@@ -317,3 +317,54 @@ fn pinned_method_badges_and_titles_align_across_get_delete_and_patch() {
         "pinned method badges should share the same right edge so titles align cleanly"
     );
 }
+
+#[test]
+fn pin_jump_miss_cleans_up_pending_jump_and_workspace_switch_clears_highlight_cache() {
+    let dir1 = workspace(&[
+        ("a.http", "### A\nGET https://api.test/a\n"),
+        ("b.http", "### B\nGET https://api.test/b\n"),
+    ]);
+    let dir2 = workspace(&[("c.http", "### C\nGET https://api.test/c\n")]);
+    let mut h = harness(dir1.path());
+
+    // Open a.http in Raw mode so `self.highlight` caches a galley for dir1.
+    click(&mut h, "a.http");
+    click(&mut h, "Raw");
+    assert!(
+        h.state().highlight.cached_text().is_some(),
+        "Raw view should populate HighlightCache"
+    );
+
+    // Switch back to Cards, pin B, then externally remove B's request block from b.http.
+    click(&mut h, "Cards");
+    click(&mut h, "b.http");
+    click(&mut h, "Pin");
+    click(&mut h, "a.http");
+    fs::write(dir1.path().join("b.http"), "# empty now\n").unwrap();
+
+    // Seed a stale pending_raw_jump before triggering the failing pin jump.
+    h.state_mut().pending_raw_jump = Some(super::super::RawJump {
+        path: PathBuf::from("a.http"),
+        char_index: 0,
+        line: 0,
+    });
+    click_leftmost(&mut h, "B");
+    assert!(
+        h.state()
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("no longer exists")
+    );
+    assert!(
+        h.state().pending_raw_jump.is_none(),
+        "Pin jump miss must clear stale pending_raw_jump"
+    );
+
+    // Switching workspaces must clear HighlightCache so dir1's galley is not retained.
+    h.state_mut().open_workspace(dir2.path()).unwrap();
+    assert!(
+        h.state().highlight.cached_text().is_none(),
+        "Switching workspaces must clear HighlightCache"
+    );
+}

@@ -20,15 +20,16 @@ pub(super) enum HeightMeasure {
 pub(crate) struct WrappedHeightCache {
     pub width_px: u32,
     pub font_bits: u32,
+    pub font_revision: u64,
     pub exact: bool,
     pub prefix_y: Vec<f32>,
 }
 
 impl WrappedHeightCache {
     /// Ensure `slot` contains up-to-date cumulative heights for `total_rows` rows at
-    /// `(width_px, font_bits)`. During active pointer drags on large lists (`> FAST_DRAG_THRESHOLD`),
-    /// invokes `build(HeightMeasure::FastEstimate)` and upgrades to `HeightMeasure::Exact` once
-    /// the pointer is released.
+    /// `(width_px, font_bits, font_revision)`. During active pointer drags on large lists
+    /// (`> FAST_DRAG_THRESHOLD`), invokes `build(HeightMeasure::FastEstimate)` and upgrades to
+    /// `HeightMeasure::Exact` once the pointer is released.
     pub(super) fn ensure<'a>(
         slot: &'a mut Option<Self>,
         ui: &egui::Ui,
@@ -37,11 +38,13 @@ impl WrappedHeightCache {
         font_bits: u32,
         build: impl FnOnce(HeightMeasure) -> Vec<f32>,
     ) -> &'a [f32] {
+        let font_revision = crate::fonts::revision(ui.ctx());
         let dragging = ui.ctx().input(|i| i.pointer.any_down());
         let fast_drag = dragging && total_rows > FAST_DRAG_THRESHOLD;
         let needs_rebuild = slot.as_ref().is_none_or(|cache| {
             cache.width_px != width_px
                 || cache.font_bits != font_bits
+                || cache.font_revision != font_revision
                 || cache.prefix_y.len() != total_rows + 1
                 || (!fast_drag && !cache.exact)
         });
@@ -55,6 +58,7 @@ impl WrappedHeightCache {
             *slot = Some(Self {
                 width_px,
                 font_bits,
+                font_revision,
                 exact: mode == HeightMeasure::Exact,
                 prefix_y,
             });
@@ -302,6 +306,49 @@ mod tests {
         assert_eq!(
             visible_range_variable(viewport(150.0, 300.0), 8.0, &prefix_y),
             4..5
+        );
+    }
+
+    #[test]
+    fn wrapped_height_cache_rebuilds_when_font_revision_changes() {
+        let ctx = egui::Context::default();
+        let mut slot: Option<WrappedHeightCache> = None;
+        let mut builds = 0usize;
+        let font_bits = 13.0f32.to_bits();
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = WrappedHeightCache::ensure(&mut slot, ui, 2, 400, font_bits, |_| {
+                builds += 1;
+                vec![0.0, 20.0, 40.0]
+            });
+            // Same parameters and font revision: cache hit.
+            let _ = WrappedHeightCache::ensure(&mut slot, ui, 2, 400, font_bits, |_| {
+                builds += 1;
+                vec![0.0, 20.0, 40.0]
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(builds, 1);
+
+        // Apply fonts (bumping fonts::revision) without changing size, width, or row count.
+        let _ = crate::fonts::apply(
+            &ctx,
+            &posterman_core::state::FontPreferences::default(),
+            None,
+        );
+        assert!(crate::fonts::revision(&ctx) > 0);
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let _ = WrappedHeightCache::ensure(&mut slot, ui, 2, 400, font_bits, |_| {
+                builds += 1;
+                vec![0.0, 22.0, 44.0]
+            });
+        });
+        out.textures_delta.clear();
+        assert_eq!(builds, 2);
+        assert_eq!(
+            slot.as_ref().unwrap().font_revision,
+            crate::fonts::revision(&ctx)
         );
     }
 }

@@ -137,6 +137,11 @@ fn compute_row_logical_lines(galley: &egui::Galley) -> Vec<Option<usize>> {
 }
 
 impl HighlightCache {
+    /// Drop cached galley, token spans, and variable snapshots (e.g. on workspace switch).
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// The exact text string that the cached galley and token spans were computed from.
     pub fn cached_text(&self) -> Option<&str> {
         self.galley.as_deref().map(|g| g.job.text.as_str())
@@ -422,6 +427,35 @@ pub fn show(
         let changed = output.response.changed();
         (output, changed)
     })
+}
+
+/// Full-file code editor with syntax highlighting and hover tooltips for `{{variable}}`
+/// placeholders (shared by Raw view and the Cards raw-fallback editor).
+pub fn show_with_tooltip(
+    ui: &mut egui::Ui,
+    buffer: &mut EditorBuffer,
+    cache: &mut HighlightCache,
+    id: egui::Id,
+    highlight: EditorHighlightContext<'_>,
+    variables: Option<&crate::variable_tooltip::LazyVariables>,
+) -> egui::text_edit::TextEditOutput {
+    let cached_responses = highlight.cached_responses;
+    let output = show(ui, buffer, cache, id, highlight);
+    if let (Some(variables), Some(cached_responses)) = (variables, cached_responses) {
+        crate::variable_tooltip::show(
+            ui,
+            &output,
+            cache,
+            buffer.text(),
+            crate::variable_tooltip::VariableTooltip {
+                variables,
+                file_source: buffer.text(),
+                current_file: buffer.path(),
+                cached_responses,
+            },
+        );
+    }
+    output
 }
 
 /// Render a syntax-highlighted `TextEdit` over an arbitrary `TextBuffer`, optionally with

@@ -5,6 +5,7 @@ pub(super) struct ApplyEditsOutcome {
     pub buffer_mutated: bool,
     pub blocks_inserted: Option<BlocksInserted>,
     pub renamed_block: Option<usize>,
+    pub appended_block: Option<(usize, BlockId)>,
 }
 
 pub(super) enum PendingEdit {
@@ -76,6 +77,7 @@ pub(super) fn apply_pending_edits(
 ) -> ApplyEditsOutcome {
     let mut blocks_inserted = None;
     let mut renamed_block = None;
+    let mut appended_block = None;
     let mut buffer_mutated = false;
     let mut current_doc: Option<Document> = None;
     let mut removed_headers: Vec<(BlockId, usize)> = Vec::new();
@@ -218,6 +220,7 @@ pub(super) fn apply_pending_edits(
                 let new_id = file_state.ensure_id(new_idx);
                 file_state.set_id_expanded(new_id, true);
                 file_state.set_active_id(Some(new_id));
+                appended_block = Some((new_idx, new_id));
                 *pending_focus_block = Some(new_id);
                 mutated = true;
             }
@@ -254,5 +257,6 @@ pub(super) fn apply_pending_edits(
         buffer_mutated,
         blocks_inserted,
         renamed_block,
+        appended_block,
     }
 }

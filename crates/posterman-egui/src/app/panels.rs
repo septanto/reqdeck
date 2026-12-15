@@ -8,7 +8,6 @@ use crate::{
     response::{ResponseAction, SplitDirection},
     theme::{self, Palette},
     toolbar::{self, ScriptVarRow, SidebarWorkspaceContext, ToolbarAction, ToolbarContext},
-    variable_tooltip::{self, VariableTooltip},
 };
 use eframe::egui;
 use posterman_core::{
@@ -185,8 +184,14 @@ impl PostermanApp {
                 ctx.request_repaint();
             }
             ToolbarAction::ClearAllSession => {
+                let was_sending = self.session.is_sending();
                 self.workspace.clear_session_state();
-                self.status = "Session variables and cached responses cleared".into();
+                self.session.reset_for_session_change(false);
+                self.status = if was_sending {
+                    "Session cleared · in-flight request cancelled".into()
+                } else {
+                    "Session variables and cached responses cleared".into()
+                };
                 ctx.request_repaint();
             }
             ToolbarAction::CopyWorkspacePath(root) => {
@@ -563,7 +568,7 @@ impl PostermanApp {
                                     ));
                                     state.store(ui.ctx(), id);
                                 }
-                                let output = editor::show(
+                                let output = editor::show_with_tooltip(
                                     ui,
                                     buffer,
                                     &mut self.highlight,
@@ -575,21 +580,8 @@ impl PostermanApp {
                                         responses_rev: Some(responses_rev),
                                         word_wrap: self.editor_word_wrap,
                                     },
+                                    variable_inspector,
                                 );
-                                if let Some(variables) = variable_inspector {
-                                    variable_tooltip::show(
-                                        ui,
-                                        &output,
-                                        &self.highlight,
-                                        buffer.text(),
-                                        VariableTooltip {
-                                            variables,
-                                            file_source: buffer.text(),
-                                            current_file: buffer.path(),
-                                            cached_responses: &cached_keys,
-                                        },
-                                    );
-                                }
                                 if let Some((jump_char, jump_line)) = raw_jump {
                                     output.response.request_focus();
                                     cursor_index = jump_char;

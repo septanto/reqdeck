@@ -139,6 +139,20 @@ impl FileCardState {
         self.active_block = id;
     }
 
+    /// Mark `block_id` as active and synchronize `cursor_index` to `block_byte_start`
+    /// so the response panel and Raw view stay in sync with the active card.
+    pub(super) fn activate_block(
+        &mut self,
+        cursor_index: &mut usize,
+        buffer_rev: u64,
+        source: &str,
+        block_id: BlockId,
+        block_byte_start: usize,
+    ) {
+        self.set_active_id(Some(block_id));
+        *cursor_index = self.char_offset_for(buffer_rev, source, block_byte_start);
+    }
+
     /// Splice `delta` newly split/inserted blocks right after `after_index`.
     /// Existing blocks after `after_index` retain their stable [`BlockId`]s (keeping
     /// their expanded state, body visibility, heights, and drafts intact).

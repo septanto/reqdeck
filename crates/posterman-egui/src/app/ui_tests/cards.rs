@@ -1075,3 +1075,82 @@ fn raw_mode_word_wrap_toggle_wraps_lines_and_persists() {
     assert!(h.state().editor_word_wrap);
     assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
 }
+
+#[test]
+fn card_header_click_and_append_sync_cursor_and_response_panel() {
+    let server = TestServer::start(200, "application/json", r#"{"card":"first"}"#).unwrap();
+    let content = format!(
+        "### First\nGET {url}/first\n\n### Second\nGET {url}/second\n",
+        url = server.url
+    );
+    let second_offset = content.find("### Second").unwrap();
+    let dir = workspace(&[("multi.http", &content)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "multi.http");
+
+    // Send the first card (multi-block files open collapsed; click first Send button).
+    let mut sends: Vec<_> = h.get_all_by_label("Send").collect();
+    sends.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+    sends[0].click();
+    drop(sends);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    assert!(
+        h.state().session.response.response.is_some(),
+        "First card response should be shown"
+    );
+
+    // Clicking the second card's header must update cursor_index and sync the response panel.
+    click(&mut h, "Second");
+    assert_eq!(h.state().workspace.cursor_index(), second_offset);
+    assert!(
+        h.state().session.response.response.is_none(),
+        "Response panel should switch away from First when Second header is clicked"
+    );
+
+    // Clicking the first card's header restores cursor_index and First's cached response.
+    click(&mut h, "First");
+    assert_eq!(h.state().workspace.cursor_index(), 0);
+    assert!(
+        h.state().session.response.response.is_some(),
+        "Response panel should restore First's cached response on header click"
+    );
+
+    // Appending a new card must also update cursor_index to the newly appended block
+    // and clear the response panel.
+    click(&mut h, "+ Request");
+    let new_text = h.state().workspace.buffer().unwrap().text().to_owned();
+    let third_offset = new_text.find("### New request").unwrap();
+    assert!(
+        h.state().workspace.cursor_index() >= third_offset,
+        "cursor_index {} should be inside the newly appended block (starts at {third_offset})",
+        h.state().workspace.cursor_index()
+    );
+    assert!(h.state().session.response.response.is_none());
+}
+
+#[test]
+fn cards_raw_fallback_shows_variable_tooltip_on_hover() {
+    let dir = workspace(&[(
+        "draft.http",
+        "@base = https://api.test\n@url = {{base}}/items\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "draft.http");
+    assert_eq!(h.state().cards.mode, EditorViewMode::Cards);
+    assert!(
+        h.state()
+            .cards
+            .is_raw_fallback(h.state().workspace.buffer().unwrap().path())
+    );
+
+    let input_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    // Line 2 is `@url = {{base}}/items`; hover over `{{base}}` on the second line.
+    h.hover_at(egui::pos2(input_rect.min.x + 80.0, input_rect.min.y + 26.0));
+    h.run_steps(4);
+    assert!(
+        h.query_by_label("File variable · @var in this .http file")
+            .is_some(),
+        "Raw fallback editor in Cards view should show variable hover tooltip"
+    );
+}

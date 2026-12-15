@@ -400,13 +400,11 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
         })
         .inner;
 
-    if combo_resp.clicked() || combo_resp.has_focus() {
-        file_state.set_active_id(Some(block_id));
-        *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
+    if combo_resp.clicked() || combo_resp.gained_focus() {
+        file_state.activate_block(cursor_index, buffer_rev, source, block_id, block_byte_start);
     }
     if selected_method != req.method {
-        file_state.set_active_id(Some(block_id));
-        *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
+        file_state.activate_block(cursor_index, buffer_rev, source, block_id, block_byte_start);
         pending_edits.push(PendingEdit::SetMethod {
             block_id,
             method: selected_method,
@@ -445,9 +443,8 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
         url_output.response.response
     };
 
-    if url_resp.has_focus() || url_resp.gained_focus() || url_resp.clicked() {
-        file_state.set_active_id(Some(block_id));
-        *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
+    if url_resp.gained_focus() || url_resp.clicked() {
+        file_state.activate_block(cursor_index, buffer_rev, source, block_id, block_byte_start);
     }
     if *pending_focus_block == Some(block_id) {
         url_resp.request_focus();
@@ -599,12 +596,8 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
         {
             output.response.request_focus();
         }
-        if output.response.has_focus()
-            || output.response.gained_focus()
-            || output.response.clicked()
-        {
-            file_state.set_active_id(Some(block_id));
-            *cursor_index = file_state.char_offset_for(buffer_rev, source, block_byte_start);
+        if output.response.gained_focus() || output.response.clicked() {
+            file_state.activate_block(cursor_index, buffer_rev, source, block_id, block_byte_start);
         }
 
         if let Some(mut body_text) = body_out.changed {
@@ -627,9 +620,13 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
                     .on_hover_text("Add a request body")
                     .clicked()
                 {
-                    file_state.set_active_id(Some(block_id));
-                    *cursor_index =
-                        file_state.char_offset_for(buffer_rev, source, block_byte_start);
+                    file_state.activate_block(
+                        cursor_index,
+                        buffer_rev,
+                        source,
+                        block_id,
+                        block_byte_start,
+                    );
                     file_state.set_id_body_shown(block_id);
                     file_state.drafts.entry(block_id).or_default().focus_body = true;
                 }
@@ -715,13 +712,23 @@ pub(super) fn show_malformed_card_body(
     );
     let output = field_out.text_edit;
 
-    if output.response.has_focus() || output.response.gained_focus() || output.response.clicked() {
-        file_state.set_active_id(Some(block_id));
+    if output.response.gained_focus() || output.response.clicked() {
+        file_state.activate_block(
+            cursor_index,
+            buffer_rev,
+            source,
+            block_id,
+            block.body_bytes.start,
+        );
         if let Some(range) = output.cursor_range {
-            let prefix_chars =
-                file_state.char_offset_for(buffer_rev, source, block.body_bytes.start);
-            *cursor_index = prefix_chars + range.primary.index.0;
+            *cursor_index += range.primary.index.0;
         }
+    } else if is_active
+        && output.response.has_focus()
+        && let Some(range) = output.cursor_range
+    {
+        let prefix_chars = file_state.char_offset_for(buffer_rev, source, block.body_bytes.start);
+        *cursor_index = prefix_chars + range.primary.index.0;
     }
 
     if *pending_focus_block == Some(block_id) {
