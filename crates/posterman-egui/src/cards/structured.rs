@@ -143,6 +143,7 @@ pub(super) fn show_card_multiline_field(
                         SliceConfig {
                             syntax: field.syntax,
                             id: field.editor_id,
+                            content_rev: None,
                             known: field.known,
                             known_rev: Some(field.known_rev),
                             responses: Some(field.response_highlight),

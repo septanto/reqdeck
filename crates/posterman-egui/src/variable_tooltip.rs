@@ -141,24 +141,25 @@ fn byte_offset_at_pointer(
     galley: &egui::Galley,
     galley_pos: egui::Pos2,
     pointer: egui::Pos2,
-    text: &str,
+    cache: &HighlightCache,
 ) -> Option<usize> {
     let rel = pointer - galley_pos;
-    let mut char_start = 0usize;
-    for row in &galley.rows {
-        let rect = row.rect();
-        if rel.y < rect.top() || rel.y > rect.bottom() {
-            char_start += row.char_count_including_newline().0;
-            continue;
-        }
-        let x = rel.x - row.pos.x;
-        let glyph = row.glyphs.iter().position(|glyph| {
-            let rect = glyph.logical_rect();
-            x >= rect.left() && x < glyph.max_x()
-        })?;
-        return byte_offset_for_char(text, char_start + glyph);
+    let row_index = galley
+        .rows
+        .partition_point(|row| row.rect().bottom() < rel.y);
+    let row = galley.rows.get(row_index)?;
+    let rect = row.rect();
+    if rel.y < rect.top() || rel.y > rect.bottom() {
+        return None;
     }
-    None
+    let x = rel.x - row.pos.x;
+    let glyph = row.glyphs.iter().position(|glyph| {
+        let rect = glyph.logical_rect();
+        x >= rect.left() && x < glyph.max_x()
+    })?;
+    let row_byte_start = cache.row_byte_start(row_index)?;
+    let row_tail = galley.job.text.get(row_byte_start..)?;
+    Some(row_byte_start + byte_offset_for_char(row_tail, glyph)?)
 }
 
 /// Show the variable provenance tooltip when the pointer hovers a placeholder in `output`.
@@ -172,14 +173,14 @@ pub fn show(
     if !output.response.hovered() {
         return;
     }
-    if output.galley.job.text != text || cache.cached_text() != Some(text) {
+    if !cache.matches_galley(&output.galley) || output.galley.job.text.len() != text.len() {
         return;
     }
     let Some(pointer) = ui.ctx().pointer_hover_pos() else {
         return;
     };
     let Some(byte_offset) =
-        byte_offset_at_pointer(&output.galley, output.galley_pos, pointer, text)
+        byte_offset_at_pointer(&output.galley, output.galley_pos, pointer, cache)
     else {
         return;
     };
@@ -189,7 +190,7 @@ pub fn show(
     if !matches!(span.kind, TokenKind::Variable | TokenKind::MissingVariable) {
         return;
     }
-    let Some(raw) = text.get(span.range.clone()) else {
+    let Some(raw) = output.galley.job.text.get(span.range.clone()) else {
         return;
     };
     let Some(inner) = raw.strip_prefix("{{") else {
@@ -500,5 +501,52 @@ mod tests {
             response.value.as_deref(),
             Some("{{login.response.body.token}}")
         );
+    }
+
+    #[test]
+    fn byte_offset_at_pointer_resolves_utf8_rows_via_cached_row_starts() {
+        let dir = tempfile::tempdir().unwrap();
+        let text = "### Café\nGET https://{{host}}/🚀\n";
+        std::fs::write(dir.path().join("hover.http"), text).unwrap();
+        let mut buffer =
+            posterman_core::editor::EditorBuffer::load(dir.path(), Path::new("hover.http"))
+                .unwrap();
+        let mut cache = HighlightCache::default();
+        let ctx = egui::Context::default();
+        let mut captured = None;
+        ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(500.0, 300.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    let output = crate::editor::show(
+                        ui,
+                        &mut buffer,
+                        &mut cache,
+                        egui::Id::unique("hover_test"),
+                        crate::editor::EditorHighlightContext::default(),
+                    );
+                    captured = Some((Arc::clone(&output.galley), output.galley_pos));
+                });
+            },
+        )
+        .textures_delta
+        .clear();
+
+        let (galley, galley_pos) = captured.unwrap();
+        // Row 1 is "GET https://{{host}}/🚀\n"; glyph 14 is 'h' inside "{{host}}".
+        let row1 = &galley.rows[1];
+        let glyph = &row1.glyphs[14];
+        let pointer = egui::pos2(
+            galley_pos.x + row1.pos.x + (glyph.logical_rect().left() + glyph.max_x()) * 0.5,
+            galley_pos.y + row1.rect().center().y,
+        );
+        let offset = byte_offset_at_pointer(&galley, galley_pos, pointer, &cache).unwrap();
+        assert_eq!(&text[offset..offset + 4], "host");
     }
 }
