@@ -1324,3 +1324,54 @@ fn deleting_selected_env_file_resets_response_panel_cache() {
     assert!(h.state().session.response.response.is_none());
     assert!(h.state().session.response.body_text.is_empty());
 }
+
+#[test]
+fn clear_all_session_while_sending_cancels_in_flight_request() {
+    let fast_server =
+        TestServer::start(200, "application/json", r#"{"access_token":"tok-1"}"#).unwrap();
+    let (slow_url, slow_thread) = slow_server(
+        Duration::from_millis(600),
+        "application/json",
+        r#"{"access_token":"tok-2"}"#,
+    );
+    let dir = workspace(&[
+        (
+            "fast.http",
+            &format!("### Login\n# @name auth\nGET {}/login\n", fast_server.url),
+        ),
+        (
+            "slow.http",
+            &format!("### Slow\n# @name slowAuth\nGET {slow_url}/slow\n"),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Populate session cache with a completed @name request so the Session popover is visible.
+    click(&mut h, "fast.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = fast_server.received();
+    assert_eq!(h.state().workspace.cached_responses().len(), 1);
+
+    // Start a slow in-flight request on slow.http.
+    click(&mut h, "slow.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    assert!(h.state().session.http_worker.is_some());
+    let cancel_flag = Arc::clone(&h.state().session.http_worker.as_ref().unwrap().cancel);
+
+    // Clear all session state while the request is in flight: must cancel and detach the worker.
+    click(&mut h, "Session (1)");
+    click(&mut h, "Clear all");
+    assert!(cancel_flag.load(Ordering::Relaxed));
+    assert!(h.state().session.http_worker.is_none());
+    assert!(h.state().session.sending_block.is_none());
+    assert!(h.state().workspace.cached_responses().is_empty());
+    assert!(h.state().status.contains("in-flight request cancelled"));
+
+    slow_thread.join().unwrap();
+    h.run_steps(4);
+    assert!(h.state().workspace.cached_responses().is_empty());
+    assert!(h.state().session.response.response.is_none());
+}

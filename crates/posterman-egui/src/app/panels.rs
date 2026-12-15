@@ -185,8 +185,14 @@ impl PostermanApp {
                 ctx.request_repaint();
             }
             ToolbarAction::ClearAllSession => {
+                let was_sending = self.session.is_sending();
                 self.workspace.clear_session_state();
-                self.status = "Session variables and cached responses cleared".into();
+                self.session.reset_for_session_change(false);
+                self.status = if was_sending {
+                    "Session cleared · in-flight request cancelled".into()
+                } else {
+                    "Session variables and cached responses cleared".into()
+                };
                 ctx.request_repaint();
             }
             ToolbarAction::CopyWorkspacePath(root) => {
