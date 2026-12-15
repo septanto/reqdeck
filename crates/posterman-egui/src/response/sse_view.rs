@@ -290,11 +290,8 @@ impl ResponseView {
                                             estimate_event(event, &ctx, char_w)
                                         }
                                         HeightMeasure::Exact => {
-                                            let spans = cached_data_spans(
-                                                events_data_spans,
-                                                index,
-                                                event,
-                                            );
+                                            let spans =
+                                                cached_data_spans(events_data_spans, index, event);
                                             measure_event(ui, event, spans, &ctx)
                                         }
                                     };
