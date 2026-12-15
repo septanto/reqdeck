@@ -861,11 +861,8 @@ fn show_json_row(
         if let Some(req_id) = ctx.cached_as
             && ui.button("Copy response ref").clicked()
         {
-            let expr = if path == "$" {
-                format!("{{{{{req_id}.response.body}}}}")
-            } else {
-                format!("{{{{{req_id}.response.body.{path}}}}}")
-            };
+            let expr =
+                posterman_core::response_ref::ResponseRef::format_body_placeholder(req_id, &path);
             action = Some(JsonRowAction::CopyText(expr));
             ui.close();
         }

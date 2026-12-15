@@ -287,30 +287,6 @@ impl Workspace {
         &self.session.script_vars
     }
 
-    /// Store the latest HTTP response for a named (`# @name`) request if and only if
-    /// the workspace root and selected environment still match the snapshot taken at
-    /// send time. Returns `true` when stored.
-    pub fn record_named_response(
-        &mut self,
-        workspace_root: &Path,
-        selected_environment: Option<&Path>,
-        file_path: PathBuf,
-        request_id: String,
-        response: &HttpResponse,
-    ) -> bool {
-        if self.root.as_deref() != Some(workspace_root)
-            || self.session.selected_environment.as_deref() != selected_environment
-        {
-            return false;
-        }
-        self.session.cached_responses.insert(
-            file_path,
-            request_id,
-            CachedResponse::from_http(response),
-        );
-        true
-    }
-
     /// Store the latest HTTP response for a named (`# @name`) request if and only if the
     /// workspace root and monotonic [`Self::session_generation`] still match the send snapshot.
     pub fn record_named_response_in_session(
@@ -332,28 +308,6 @@ impl Workspace {
             CachedResponse::from_http(response),
         );
         true
-    }
-
-    /// Apply committed script overlay operations if and only if the workspace root and
-    /// selected environment still match the snapshot taken at send time. Refreshes
-    /// `env_names` when applied. Returns `Ok(true)` when applied, `Ok(false)` when stale.
-    pub fn apply_script_overlay(
-        &mut self,
-        workspace_root: &Path,
-        selected_environment: Option<&Path>,
-        ops: &[OverlayOp],
-    ) -> Result<bool> {
-        if self.root.as_deref() != Some(workspace_root)
-            || self.session.selected_environment.as_deref() != selected_environment
-        {
-            return Ok(false);
-        }
-        if ops.is_empty() {
-            return Ok(true);
-        }
-        self.session.script_vars.apply(ops)?;
-        let _ = self.reload_env_names();
-        Ok(true)
     }
 
     /// Apply committed script overlay operations if and only if the workspace root and
@@ -1493,9 +1447,10 @@ paths:
             format: crate::response_format::ResponseFormat::Plain,
             prepared: None,
         };
-        assert!(workspace.record_named_response(
+        let dev_gen = workspace.session_generation();
+        assert!(workspace.record_named_response_in_session(
+            dev_gen,
             &login.workspace_root,
-            login.selected_environment.as_deref(),
             login.file_path.clone(),
             login.request_id.clone().unwrap(),
             &fake_response,
@@ -1527,9 +1482,9 @@ paths:
             .set_environment(Some(PathBuf::from("env/prod.env")))
             .unwrap();
         assert!(workspace.cached_responses().is_empty());
-        assert!(!workspace.record_named_response(
+        assert!(!workspace.record_named_response_in_session(
+            dev_gen,
             &login.workspace_root,
-            login.selected_environment.as_deref(),
             login.file_path.clone(),
             login.request_id.clone().unwrap(),
             &fake_response,
@@ -1537,9 +1492,10 @@ paths:
         assert!(workspace.cached_responses().is_empty());
 
         // Switching workspace clears the cache and rejects stale in-flight responses.
-        assert!(workspace.record_named_response(
+        let prod_gen = workspace.session_generation();
+        assert!(workspace.record_named_response_in_session(
+            prod_gen,
             &login.workspace_root,
-            Some(Path::new("env/prod.env")),
             PathBuf::from("auth/token.http"),
             "getToken".into(),
             &fake_response,
@@ -1548,9 +1504,9 @@ paths:
         let other = tempfile::tempdir().unwrap();
         workspace.open(other.path()).unwrap();
         assert!(workspace.cached_responses().is_empty());
-        assert!(!workspace.record_named_response(
+        assert!(!workspace.record_named_response_in_session(
+            prod_gen,
             &login.workspace_root,
-            Some(Path::new("env/prod.env")),
             PathBuf::from("auth/token.http"),
             "getToken".into(),
             &fake_response,
@@ -1651,11 +1607,12 @@ paths:
 
         // Applying overlay updates env_names and resolves literally on subsequent sends.
         assert!(!workspace.env_names().unwrap().contains("token"));
+        let dev_gen = workspace.session_generation();
         assert!(
             workspace
-                .apply_script_overlay(
+                .apply_script_overlay_in_session(
+                    dev_gen,
                     &root,
-                    Some(Path::new("env/dev.env")),
                     &[OverlayOp::Set {
                         name: "token".into(),
                         value: "{{literal_not_expanded}}".into(),
@@ -1674,12 +1631,12 @@ paths:
             )]
         );
 
-        // Stale snapshot (wrong env) is ignored.
+        // Stale snapshot (wrong session generation) is ignored.
         assert!(
             !workspace
-                .apply_script_overlay(
+                .apply_script_overlay_in_session(
+                    dev_gen.wrapping_add(1),
                     &root,
-                    Some(Path::new("env/prod.env")),
                     &[OverlayOp::Set {
                         name: "leaked".into(),
                         value: "nope".into(),
@@ -1697,10 +1654,11 @@ paths:
         assert!(!workspace.env_names().unwrap().contains("token"));
 
         // Deleting the selected environment file also clears script_vars.
+        let prod_gen = workspace.session_generation();
         workspace
-            .apply_script_overlay(
+            .apply_script_overlay_in_session(
+                prod_gen,
                 &root,
-                Some(Path::new("env/prod.env")),
                 &[OverlayOp::Set {
                     name: "token".into(),
                     value: "abc".into(),

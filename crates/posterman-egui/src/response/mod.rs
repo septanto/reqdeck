@@ -269,6 +269,14 @@ impl ResponseView {
     }
 
     #[cfg(test)]
+    pub(crate) fn is_decoding_image(&self) -> bool {
+        matches!(
+            &self.body_view,
+            BodyViewState::Image(Some(image_view::ImageState::Decoding { .. }))
+        )
+    }
+
+    #[cfg(test)]
     pub(crate) fn events_heights(&self) -> Option<&WrappedHeightCache> {
         match &self.body_view {
             BodyViewState::Sse(sse) => sse.heights.as_ref(),

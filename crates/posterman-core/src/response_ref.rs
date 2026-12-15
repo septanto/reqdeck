@@ -264,6 +264,16 @@ pub struct ResponseRef {
 }
 
 impl ResponseRef {
+    /// Format a `{{<request_id>.response.body...}}` placeholder for a JSON path (`$` for the
+    /// whole body, or a JSONPath expression like `$.user.id`).
+    pub fn format_body_placeholder(request_id: &str, json_path: &str) -> String {
+        if json_path == "$" {
+            format!("{{{{{request_id}.response.body}}}}")
+        } else {
+            format!("{{{{{request_id}.response.body.{json_path}}}}}")
+        }
+    }
+
     /// Parse a placeholder body (trimmed text between `{{` and `}}`) as a response
     /// reference.
     ///

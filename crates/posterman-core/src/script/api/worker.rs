@@ -74,6 +74,7 @@ static DETACHED_WORKERS: DetachedWorkerTracker =
 /// `on_done` once the [`ScriptOutcome`] has been sent over the channel.
 pub(crate) fn spawn_scripted(
     prepared: PreparedRequest,
+    plan: ScriptPlan,
     cancel: Arc<AtomicBool>,
     on_done: impl FnOnce() + Send + 'static,
 ) -> Result<mpsc::Receiver<ScriptOutcome>> {
@@ -86,7 +87,7 @@ pub(crate) fn spawn_scripted(
         .stack_size(WORKER_STACK_BYTES)
         .spawn(move || {
             let _liveness = liveness;
-            let outcome = execute_pipeline(prepared, cancel);
+            let outcome = execute_pipeline(prepared, plan, cancel);
             let _ = sender.send(outcome);
             on_done();
         })
@@ -95,27 +96,11 @@ pub(crate) fn spawn_scripted(
 }
 
 /// Run the full request + script pipeline synchronously on the current thread.
-fn execute_pipeline(mut prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> ScriptOutcome {
-    let Some(plan) = prepared.script.take() else {
-        let effective_method = prepared.request.method.clone();
-        let effective_url = prepared.request.url.clone();
-        let response = http::execute_prepared(
-            &prepared.request,
-            &prepared.prepared_body,
-            &prepared.workspace_root,
-            &prepared.file_path,
-            http::REQUEST_TIMEOUT,
-            &cancel,
-        );
-        return ScriptOutcome {
-            response,
-            report: None,
-            overlay: Vec::new(),
-            effective_method,
-            effective_url,
-        };
-    };
-
+fn execute_pipeline(
+    mut prepared: PreparedRequest,
+    plan: ScriptPlan,
+    cancel: Arc<AtomicBool>,
+) -> ScriptOutcome {
     let exec_ctx = prepared
         .script_context
         .take()

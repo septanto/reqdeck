@@ -29,9 +29,15 @@ impl SyntaxKind {
         } else if path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("env"))
-            || path.file_name().is_some_and(|name| {
-                name.eq_ignore_ascii_case(".env") || name.eq_ignore_ascii_case(".env.local")
-            })
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case(".env")
+                        || name
+                            .get(..5)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env."))
+                })
         {
             Self::Env
         } else if path.extension().is_some_and(|ext| {
@@ -44,6 +50,26 @@ impl SyntaxKind {
             Self::Plain
         }
     }
+}
+
+/// Return the character index (0-based) where `target_line` (0-based) starts in `text`.
+/// If `target_line` is past the end of `text`, returns `text.chars().count()`.
+pub fn line_start_char_index(text: &str, target_line: usize) -> usize {
+    if target_line == 0 {
+        return 0;
+    }
+    let mut line = 0usize;
+    let mut chars = 0usize;
+    for ch in text.chars() {
+        chars += 1;
+        if ch == '\n' {
+            line += 1;
+            if line == target_line {
+                return chars;
+            }
+        }
+    }
+    chars
 }
 
 /// The only editor buffer. Its path is always relative to the workspace.
@@ -349,5 +375,47 @@ mod tests {
         fs::write(&target, "GET /secret").unwrap();
         std::os::unix::fs::symlink(target, dir.path().join("link.http")).unwrap();
         assert!(EditorBuffer::load(dir.path(), Path::new("link.http")).is_err());
+    }
+
+    #[test]
+    fn syntax_kind_for_path_classifies_workspace_files() {
+        assert_eq!(
+            SyntaxKind::for_path(Path::new("api/users.http")),
+            SyntaxKind::Http
+        );
+        assert_eq!(SyntaxKind::for_path(Path::new(".env")), SyntaxKind::Env);
+        assert_eq!(
+            SyntaxKind::for_path(Path::new(".env.local")),
+            SyntaxKind::Env
+        );
+        assert_eq!(
+            SyntaxKind::for_path(Path::new(".env.example")),
+            SyntaxKind::Env
+        );
+        assert_eq!(
+            SyntaxKind::for_path(Path::new("env/prod.env")),
+            SyntaxKind::Env
+        );
+        assert_eq!(
+            SyntaxKind::for_path(Path::new("api/users.http.js")),
+            SyntaxKind::Js
+        );
+        assert_eq!(
+            SyntaxKind::for_path(Path::new("helper.mjs")),
+            SyntaxKind::Js
+        );
+        assert_eq!(
+            SyntaxKind::for_path(Path::new("README.md")),
+            SyntaxKind::Plain
+        );
+    }
+
+    #[test]
+    fn line_start_char_index_handles_ascii_and_unicode() {
+        let text = "héllo\n世界\nend";
+        assert_eq!(line_start_char_index(text, 0), 0);
+        assert_eq!(line_start_char_index(text, 1), 6);
+        assert_eq!(line_start_char_index(text, 2), 9);
+        assert_eq!(line_start_char_index(text, 99), 12);
     }
 }

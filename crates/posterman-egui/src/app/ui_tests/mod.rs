@@ -98,7 +98,9 @@ fn wait_for_response(h: &mut Harness<'_, PostermanApp>) {
     for _ in 0..600 {
         if h.state().session.http_worker.is_none() {
             h.run_steps(2);
-            return;
+            if !h.state().session.response.is_decoding_image() {
+                return;
+            }
         }
         h.step();
         std::thread::sleep(Duration::from_millis(8));

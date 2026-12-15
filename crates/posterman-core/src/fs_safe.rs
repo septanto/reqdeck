@@ -618,6 +618,115 @@ pub fn encode_posix_relative(path: &Path) -> Option<String> {
     }
 }
 
+/// Formatted display metadata for an open workspace directory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspaceDisplayPath {
+    /// Short basename shown as the primary title (e.g. `posterman-dev-wrkspc`).
+    pub folder_name: String,
+    /// Human-readable full path with Windows verbatim prefixes (`\\?\`, `\\?\UNC\`) stripped.
+    pub display_path: String,
+    /// Short uppercase-friendly location badge for the workspace popover (e.g. `WSL · archVCP` or `Workspace`).
+    pub location_badge: String,
+    /// Subtle one-line location subtitle for the sidebar workspace switcher.
+    pub subtitle: Option<String>,
+}
+
+/// Strip Windows extended-length verbatim prefixes (`\\?\UNC\...` -> `\\...`, `\\?\C:\...` -> `C:\...`)
+/// and extract clean folder name, WSL distro metadata, and parent subtitle for UI display.
+pub fn format_workspace_path(root: &Path) -> WorkspaceDisplayPath {
+    let raw = root.display().to_string();
+    let display_path = strip_windows_verbatim_prefix(&raw);
+
+    let wsl_distro = extract_wsl_distro(&display_path);
+    let folder_name = extract_basename(&display_path)
+        .filter(|name| !name.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| display_path.clone());
+
+    let (location_badge, subtitle) = if let Some(distro) = wsl_distro {
+        let label = format!("WSL · {distro}");
+        (label.clone(), Some(label))
+    } else {
+        let subtitle = extract_parent_hint(&display_path);
+        ("Workspace".to_owned(), subtitle)
+    };
+
+    WorkspaceDisplayPath {
+        folder_name,
+        display_path,
+        location_badge,
+        subtitle,
+    }
+}
+
+fn strip_windows_verbatim_prefix(raw: &str) -> String {
+    if let Some(rest) = raw
+        .strip_prefix(r"\\?\UNC\")
+        .or_else(|| raw.strip_prefix(r"\\?\unc\"))
+    {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.to_owned()
+    }
+}
+
+fn extract_wsl_distro(display_path: &str) -> Option<&str> {
+    let lower = display_path.to_ascii_lowercase();
+    let prefix_len = if lower.starts_with(r"\\wsl.localhost\") {
+        r"\\wsl.localhost\".len()
+    } else if lower.starts_with(r"\\wsl$\") {
+        r"\\wsl$\".len()
+    } else {
+        return None;
+    };
+    let rest = &display_path[prefix_len..];
+    let distro = rest.split(['\\', '/']).next()?;
+    (!distro.is_empty()).then_some(distro)
+}
+
+fn extract_basename(display_path: &str) -> Option<&str> {
+    let trimmed = display_path.trim_end_matches(['/', '\\']);
+    if trimmed.is_empty() {
+        return None;
+    }
+    trimmed.rsplit(['/', '\\']).next()
+}
+
+fn extract_parent_hint(display_path: &str) -> Option<String> {
+    let sep = if display_path.contains('\\') && !display_path.contains('/') {
+        '\\'
+    } else {
+        '/'
+    };
+    let trimmed = display_path.trim_end_matches(['/', '\\']);
+    let idx = trimmed.rfind(['/', '\\'])?;
+    let parent = &trimmed[..idx];
+    if parent.is_empty() || parent == r"\" {
+        return Some(sep.to_string());
+    }
+    let parts: Vec<&str> = parent
+        .split(['/', '\\'])
+        .filter(|part| !part.is_empty())
+        .collect();
+    match parts.as_slice() {
+        [] => None,
+        [single] => Some(if parent.starts_with('/') {
+            format!("/{single}")
+        } else {
+            (*single).to_owned()
+        }),
+        [.., prev, last] => {
+            if parts.len() == 2 && !parent.starts_with('/') && !parent.starts_with(r"\\") {
+                Some(format!("{prev}{sep}{last}"))
+            } else {
+                Some(format!("…{sep}{prev}{sep}{last}"))
+            }
+        }
+    }
+}
+
 /// Decode a persisted POSIX/portable relative path, rejecting empty, absolute, drive-prefixed,
 /// NUL-containing, or parent-traversal paths.
 pub fn decode_posix_relative(raw: &str) -> Option<PathBuf> {
