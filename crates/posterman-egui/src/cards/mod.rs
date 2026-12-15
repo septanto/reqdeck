@@ -656,7 +656,8 @@ impl CardViewState {
                                     );
                                     if let Some(hdr_action) = hdr.action {
                                         if matches!(hdr_action, CardAction::Send(_)) {
-                                            if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
+                                            if let Some(focused) = ui.ctx().memory(|m| m.focused())
+                                            {
                                                 ui.ctx().memory_mut(|m| m.surrender_focus(focused));
                                             }
                                             file_state.activate_block(

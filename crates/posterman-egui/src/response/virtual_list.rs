@@ -331,7 +331,11 @@ mod tests {
         assert_eq!(builds, 1);
 
         // Apply fonts (bumping fonts::revision) without changing size, width, or row count.
-        let _ = crate::fonts::apply(&ctx, &posterman_core::state::FontPreferences::default(), None);
+        let _ = crate::fonts::apply(
+            &ctx,
+            &posterman_core::state::FontPreferences::default(),
+            None,
+        );
         assert!(crate::fonts::revision(&ctx) > 0);
 
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
