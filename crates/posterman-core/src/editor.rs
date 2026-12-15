@@ -188,8 +188,11 @@ impl EditorBuffer {
     }
 
     pub fn save(&mut self, root: &Path) -> Result<bool> {
-        if !self.is_dirty() {
+        if !self.is_dirty_cached() {
             return Ok(false);
+        }
+        if self.text.contains('\0') {
+            bail!("Binary files cannot be edited");
         }
         let path = fs_safe::resolve_existing_in_workspace(root, &self.path)?;
         let disk_bytes = fs_safe::read_bytes_bounded_no_follow(
@@ -220,7 +223,7 @@ impl EditorBuffer {
         }
         for (i, part) in self.text.split_inclusive('\n').enumerate() {
             if let Some(line) = part.strip_suffix('\n') {
-                output.push_str(line.strip_suffix('\r').unwrap_or(line));
+                output.push_str(line);
                 output.push_str(
                     self.endings
                         .get(i)
@@ -252,7 +255,8 @@ mod tests {
             let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
             assert!(!buffer.is_dirty());
             assert!(!buffer.save(dir.path()).unwrap());
-            buffer.text = buffer.text.replace("old", "new");
+            let replaced = buffer.text().replace("old", "new");
+            buffer.set_text(replaced);
             assert!(buffer.save(dir.path()).unwrap());
             assert_eq!(
                 fs::read_to_string(dir.path().join("test.http")).unwrap(),
@@ -267,7 +271,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("test.http"), "GET /\r\n").unwrap();
         let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
-        buffer.text.push_str("Header: new\n\n");
+        buffer.edit_text(|t| t.push_str("Header: new\n\n"));
         buffer.save(dir.path()).unwrap();
         assert_eq!(
             fs::read_to_string(dir.path().join("test.http")).unwrap(),
@@ -281,7 +285,7 @@ mod tests {
         let path = dir.path().join("test.http");
         fs::write(&path, "GET /old").unwrap();
         let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
-        buffer.text = "GET /mine".into();
+        buffer.set_text("GET /mine");
         fs::write(&path, "GET /external").unwrap();
         assert!(buffer.save(dir.path()).is_err());
         assert!(buffer.is_dirty());
@@ -296,6 +300,28 @@ mod tests {
         assert!(EditorBuffer::load(dir.path(), Path::new("../escape")).is_err());
     }
 
+    #[test]
+    fn rejects_saving_nul_bytes_and_preserves_bare_cr_before_crlf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.http");
+        fs::write(&path, "GET /\r\r\nHeader: old\r\n").unwrap();
+        let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
+        let replaced = buffer.text().replace("old", "new");
+        buffer.set_text(replaced);
+        assert!(buffer.save(dir.path()).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "GET /\r\r\nHeader: new\r\n"
+        );
+
+        buffer.set_text("GET /\0bad");
+        assert!(buffer.save(dir.path()).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "GET /\r\r\nHeader: new\r\n"
+        );
+    }
+
     #[cfg(unix)]
     #[test]
     fn atomic_save_preserves_permissions_and_leaves_no_temporary_files() {
@@ -305,7 +331,7 @@ mod tests {
         fs::write(&path, "GET /old\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
-        buffer.text = "GET /new\n".into();
+        buffer.set_text("GET /new\n");
         buffer.save(dir.path()).unwrap();
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,

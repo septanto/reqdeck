@@ -44,8 +44,8 @@ pub fn http_path_for_sidecar(path: &Path) -> Option<PathBuf> {
 pub fn has_sidecar(root: &Path, http_path: &Path) -> bool {
     let sidecar = sidecar_path(http_path);
     matches!(
-        fs_safe::resolve_regular_no_symlinks(root, &sidecar),
-        Ok(Some(_))
+        fs_safe::workspace_regular_file_exists(root, &sidecar),
+        Ok(true)
     )
 }
 
@@ -56,16 +56,17 @@ pub fn has_sidecar(root: &Path, http_path: &Path) -> bool {
 ///   blocking the send before any network access.
 pub fn load(root: &Path, http_path: &Path) -> Result<Option<ScriptPlan>> {
     let sidecar = sidecar_path(http_path);
-    let Some(full_path) = fs_safe::resolve_regular_no_symlinks(root, &sidecar)? else {
-        return Ok(None);
-    };
     let display = fs_safe::format_posix_path(&sidecar);
-    let source = fs_safe::read_utf8_bounded_no_follow(
-        &full_path,
+    let Some(source) = fs_safe::read_workspace_utf8_optional(
+        root,
+        &sidecar,
         MAX_SCRIPT_BYTES,
         &display,
         "1 MiB script file limit",
-    )?;
+    )?
+    else {
+        return Ok(None);
+    };
     if source.contains('\0') {
         bail!("{display} must be UTF-8 text (contains NUL bytes)");
     }

@@ -98,31 +98,32 @@ fn entry_matches(entry: &Entry, needle: &str) -> bool {
 }
 
 pub fn scan(root: &Path) -> Result<Vec<Entry>> {
+    crate::fs_safe::canonical_safe_root(root)?;
     // Verify the workspace root itself is readable before walking subdirectories.
     std::fs::read_dir(root).context("Could not read the workspace folder")?;
     let mut raw_entries = Vec::new();
     let mut known_dirs = HashSet::new();
     let walker = WalkBuilder::new(root)
         .hidden(false)
+        .parents(false)
         .require_git(false)
         .git_ignore(true)
         .git_global(false)
         .follow_links(false)
-        .filter_entry(|entry| {
-            !entry.file_name().eq_ignore_ascii_case(".git")
-                && !entry.file_name().eq_ignore_ascii_case(".posterman")
-        })
+        .filter_entry(|entry| !crate::fs_safe::is_reserved_name(entry.file_name()))
         .build();
     for result in walker {
         let entry = match result {
             Ok(entry) => entry,
             Err(err)
-                if err
-                    .io_error()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
+                if err.io_error().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::NotFound
+                    )
+                }) =>
             {
-                // Skip unreadable subdirectories (e.g. root-owned Docker volumes)
-                // instead of aborting the entire workspace scan.
+                // Skip unreadable or transiently removed entries instead of aborting the scan.
                 continue;
             }
             Err(err) => return Err(err).context("Could not read the workspace tree"),
@@ -337,5 +338,18 @@ mod tests {
         let tree = scan(dir.path()).unwrap();
         let paths = file_paths(&tree);
         assert_eq!(paths, vec![PathBuf::from("api/users.http")]);
+    }
+
+    #[test]
+    fn scan_ignores_parent_gitignore_and_rejects_reserved_roots() {
+        let outer = tempfile::tempdir().unwrap();
+        fs::write(outer.path().join(".gitignore"), "*.http\n").unwrap();
+        let workspace = outer.path().join("workspace");
+        fs::create_dir_all(workspace.join(".git")).unwrap();
+        fs::write(workspace.join("users.http"), "").unwrap();
+
+        let tree = scan(&workspace).unwrap();
+        assert_eq!(file_paths(&tree), vec![PathBuf::from("users.http")]);
+        assert!(scan(&workspace.join(".git")).is_err());
     }
 }
