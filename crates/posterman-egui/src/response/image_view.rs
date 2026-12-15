@@ -5,6 +5,7 @@ use crate::{
 };
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions, Vec2};
 use posterman_core::response_format::{ImageFormat, ResponseFormat};
+use std::sync::mpsc;
 
 /// Upper bound on decoded width/height, guarding against decompression bombs.
 const MAX_DIMENSION: u32 = 8192;
@@ -13,15 +14,34 @@ const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
 /// Upper bound on the rasterized SVG edge.
 const MAX_SVG_EDGE: f32 = 4096.0;
 
-/// Decoded preview of an image response body.
+/// CPU-decoded RGBA pixels produced on a background worker thread.
+pub(crate) struct DecodedRgba {
+    pixels: Vec<u8>,
+    pixel_w: u32,
+    pixel_h: u32,
+    logical_w: u32,
+    logical_h: u32,
+    format: ImageFormat,
+    scale: f32,
+}
+
+/// Decoded preview of an image response body uploaded as an egui texture.
 pub(crate) struct DecodedImage {
     pub texture: TextureHandle,
     pub width: u32,
     pub height: u32,
     pub format: ImageFormat,
+    /// DPI scale (`pixels_per_point`) used to rasterize an SVG. Ignored for raster formats.
+    pub scale: f32,
 }
 
 pub(crate) enum ImageState {
+    Decoding {
+        receiver: mpsc::Receiver<Result<DecodedRgba, String>>,
+        scale: f32,
+        /// Previous texture kept visible while re-rasterizing an SVG at a new DPI scale.
+        previous: Option<Box<DecodedImage>>,
+    },
     Ready(Box<DecodedImage>),
     Failed(String),
 }
@@ -101,34 +121,65 @@ fn rasterize_svg(body: &[u8], scale: f32) -> Result<(Vec<u8>, u32, u32, u32, u32
     ))
 }
 
-/// Decode `body` for inline preview, choosing the decoder from the detected format.
-pub(super) fn decode_image(
-    ctx: &egui::Context,
-    format: ImageFormat,
-    body: &[u8],
-    name: &str,
-) -> ImageState {
-    let decoded = match format {
-        ImageFormat::Svg => {
-            let scale = ctx.pixels_per_point().clamp(1.0, 4.0);
-            rasterize_svg(body, scale)
-        }
+/// Decode `body` into straight-alpha RGBA pixels on a worker thread.
+fn decode_rgba(format: ImageFormat, body: &[u8], scale: f32) -> Result<DecodedRgba, String> {
+    let (pixels, pixel_w, pixel_h, logical_w, logical_h) = match format {
+        ImageFormat::Svg => rasterize_svg(body, scale)?,
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::Webp => {
-            decode_raster(body).map(|(pixels, w, h)| (pixels, w, h, w, h))
+            let (pixels, w, h) = decode_raster(body)?;
+            (pixels, w, h, w, h)
         }
     };
-    match decoded {
-        Ok((pixels, pixel_w, pixel_h, logical_w, logical_h)) => {
-            let image =
-                ColorImage::from_rgba_unmultiplied([pixel_w as usize, pixel_h as usize], &pixels);
-            ImageState::Ready(Box::new(DecodedImage {
-                texture: ctx.load_texture(name.to_owned(), image, TextureOptions::LINEAR),
-                width: logical_w,
-                height: logical_h,
-                format,
-            }))
-        }
-        Err(error) => ImageState::Failed(error),
+    Ok(DecodedRgba {
+        pixels,
+        pixel_w,
+        pixel_h,
+        logical_w,
+        logical_h,
+        format,
+        scale,
+    })
+}
+
+/// Upload CPU-decoded RGBA pixels into an egui GPU texture on the UI thread.
+fn upload_texture(ctx: &egui::Context, decoded: DecodedRgba, name: &str) -> DecodedImage {
+    let image = ColorImage::from_rgba_unmultiplied(
+        [decoded.pixel_w as usize, decoded.pixel_h as usize],
+        &decoded.pixels,
+    );
+    DecodedImage {
+        texture: ctx.load_texture(name.to_owned(), image, TextureOptions::LINEAR),
+        width: decoded.logical_w,
+        height: decoded.logical_h,
+        format: decoded.format,
+        scale: decoded.scale,
+    }
+}
+
+/// Spawn a background thread to decode or rasterize `body` into RGBA pixels without
+/// blocking the UI thread, waking egui when ready.
+fn spawn_decode(
+    ctx: &egui::Context,
+    format: ImageFormat,
+    body: Vec<u8>,
+    scale: f32,
+    previous: Option<Box<DecodedImage>>,
+) -> ImageState {
+    let (sender, receiver) = mpsc::channel();
+    let ctx = ctx.clone();
+    match std::thread::Builder::new()
+        .name("posterman-image-decode".into())
+        .spawn(move || {
+            let result = decode_rgba(format, &body, scale);
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        }) {
+        Ok(_) => ImageState::Decoding {
+            receiver,
+            scale,
+            previous,
+        },
+        Err(error) => ImageState::Failed(format!("Could not start image decoder: {error}")),
     }
 }
 
@@ -172,22 +223,87 @@ fn paint_checkerboard(ui: &egui::Ui, rect: egui::Rect, p: &Palette) {
 }
 
 impl ResponseView {
-    /// Decode the image body once per response, caching the texture.
+    /// Start or poll background image decoding, uploading the texture on the UI thread once
+    /// ready. Re-rasterizes SVGs when `pixels_per_point` changes.
     fn ensure_image(&mut self, ctx: &egui::Context) {
         let super::BodyViewState::Image(slot) = &mut self.body_view else {
             return;
         };
-        if slot.is_some() {
-            return;
-        }
         let Some(response) = self.state.response.as_ref() else {
             return;
         };
         let ResponseFormat::Image(format) = response.format else {
             return;
         };
+        let scale = ctx.pixels_per_point().clamp(1.0, 4.0);
         let name = format!("posterman-response-image-{}", self.instance_id.value());
-        *slot = Some(decode_image(ctx, format, &response.body, &name));
+
+        match slot {
+            None => {
+                *slot = Some(spawn_decode(
+                    ctx,
+                    format,
+                    response.body.clone(),
+                    scale,
+                    None,
+                ));
+            }
+            Some(ImageState::Decoding {
+                receiver,
+                scale: active_scale,
+                previous,
+            }) => match receiver.try_recv() {
+                Ok(Ok(decoded)) => {
+                    let image = upload_texture(ctx, decoded, &name);
+                    if format == ImageFormat::Svg && (image.scale - scale).abs() > f32::EPSILON {
+                        *slot = Some(spawn_decode(
+                            ctx,
+                            format,
+                            response.body.clone(),
+                            scale,
+                            Some(Box::new(image)),
+                        ));
+                    } else {
+                        *slot = Some(ImageState::Ready(Box::new(image)));
+                    }
+                }
+                Ok(Err(error)) => {
+                    *slot = Some(ImageState::Failed(error));
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if format == ImageFormat::Svg && (*active_scale - scale).abs() > f32::EPSILON {
+                        let prev = previous.take();
+                        *slot = Some(spawn_decode(
+                            ctx,
+                            format,
+                            response.body.clone(),
+                            scale,
+                            prev,
+                        ));
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    *slot = Some(ImageState::Failed(
+                        "Image decoder worker terminated unexpectedly".to_owned(),
+                    ));
+                }
+            },
+            Some(ImageState::Ready(decoded)) => {
+                if format == ImageFormat::Svg && (decoded.scale - scale).abs() > f32::EPSILON {
+                    let Some(ImageState::Ready(previous)) = slot.take() else {
+                        unreachable!();
+                    };
+                    *slot = Some(spawn_decode(
+                        ctx,
+                        format,
+                        response.body.clone(),
+                        scale,
+                        Some(previous),
+                    ));
+                }
+            }
+            Some(ImageState::Failed(_)) => {}
+        }
     }
 
     pub(super) fn show_image_body_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
@@ -197,7 +313,23 @@ impl ResponseView {
             return;
         };
         let decoded = match state {
-            ImageState::Ready(decoded) => decoded,
+            ImageState::Ready(decoded)
+            | ImageState::Decoding {
+                previous: Some(decoded),
+                ..
+            } => decoded,
+            ImageState::Decoding { previous: None, .. } => {
+                theme::response_card_frame(p).show(ui, |ui| {
+                    theme::response_content_frame().show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.spinner();
+                            ui.label(egui::RichText::new("Decoding image…").small().color(p.weak));
+                        });
+                    });
+                });
+                return;
+            }
             ImageState::Failed(error) => {
                 // Fall back to the hex/raw view with a short explanation above it.
                 theme::response_card_frame(p).show(ui, |ui| {
@@ -332,12 +464,91 @@ mod tests {
     }
 
     #[test]
-    fn decode_image_returns_a_failed_state_for_unsupported_bodies() {
+    fn decode_rgba_returns_an_error_for_unsupported_bodies() {
+        assert!(decode_rgba(ImageFormat::Png, b"nope", 1.0).is_err());
+    }
+
+    #[test]
+    fn ensure_image_decodes_off_ui_thread_and_rerasterizes_svg_on_dpi_change() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#ff0000"/></svg>"##;
+        let mut state = posterman_core::response::ResponseState::default();
+        state.begin("test".into());
+        state.finish(Ok(posterman_core::http::HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            url: "http://localhost/vector.svg".into(),
+            elapsed: std::time::Duration::from_millis(1),
+            headers: vec![("content-type".into(), "image/svg+xml".into())],
+            body: svg.to_vec(),
+            pretty_json: None,
+            json_tree: None,
+            format: ResponseFormat::Image(ImageFormat::Svg),
+            prepared: posterman_core::response::prepare_body(
+                ResponseFormat::Image(ImageFormat::Svg),
+                svg,
+                Some("image/svg+xml"),
+            ),
+        }));
+        let mut view = ResponseView::default();
+        view.load_state(state);
+
         let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(1.0);
+        view.ensure_image(&ctx);
         assert!(matches!(
-            decode_image(&ctx, ImageFormat::Png, b"nope", "test-image"),
-            ImageState::Failed(_)
+            view.body_view,
+            super::super::BodyViewState::Image(Some(ImageState::Decoding { .. }))
         ));
+
+        for _ in 0..200 {
+            view.ensure_image(&ctx);
+            if matches!(
+                view.body_view,
+                super::super::BodyViewState::Image(Some(ImageState::Ready(_)))
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let super::super::BodyViewState::Image(Some(ImageState::Ready(first))) = &view.body_view
+        else {
+            panic!("initial SVG decode did not finish");
+        };
+        assert_eq!(first.texture.resolution(), [40, 20]);
+        assert!((first.scale - 1.0).abs() < f32::EPSILON);
+
+        // Changing pixels_per_point triggers background re-rasterization while keeping
+        // the previous texture visible until the higher-DPI texture is ready.
+        ctx.set_pixels_per_point(2.0);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        assert!((ctx.pixels_per_point() - 2.0).abs() < f32::EPSILON);
+        view.ensure_image(&ctx);
+        assert!(matches!(
+            view.body_view,
+            super::super::BodyViewState::Image(Some(ImageState::Decoding {
+                previous: Some(_),
+                ..
+            }))
+        ));
+
+        for _ in 0..200 {
+            view.ensure_image(&ctx);
+            if matches!(
+                view.body_view,
+                super::super::BodyViewState::Image(Some(ImageState::Ready(_)))
+            ) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let super::super::BodyViewState::Image(Some(ImageState::Ready(second))) = &view.body_view
+        else {
+            panic!("DPI re-rasterization did not finish");
+        };
+        assert_eq!(second.texture.resolution(), [80, 40]);
+        assert_eq!((second.width, second.height), (40, 20));
+        assert!((second.scale - 2.0).abs() < f32::EPSILON);
     }
 
     #[test]
