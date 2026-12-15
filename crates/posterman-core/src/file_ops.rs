@@ -30,16 +30,13 @@ enum ParentMode {
     MustExist,
     /// Missing parent directories are allowed; the final target must not already exist.
     AllowMissingParentsForNewFile,
-    /// Missing parent directories are created on disk safely (never following symlinks).
-    CreateMissingParents,
 }
 
 /// Walk each validated normal component of `relative` under `root`, rejecting symlinks,
 /// `.git`/`.posterman`, traversal, and nonportable names.
 fn walk_components(root: &Path, relative: &Path, mode: ParentMode) -> Result<PathBuf> {
-    fs_safe::check_root_safe(root)?;
     let parts = fs_safe::normal_components(relative)?;
-    let mut path = root.to_path_buf();
+    let mut path = fs_safe::canonical_safe_root(root)?;
     for (index, name) in parts.iter().enumerate() {
         path.push(name);
         let is_last = index + 1 == parts.len();
@@ -74,23 +71,6 @@ fn walk_components(root: &Path, relative: &Path, mode: ParentMode) -> Result<Pat
                 }
                 Err(error) => return Err(error).context("Could not inspect destination"),
             },
-            ParentMode::CreateMissingParents => {
-                if !is_last {
-                    match fs::symlink_metadata(&path) {
-                        Ok(metadata) if metadata.file_type().is_symlink() => {
-                            bail!("File operations do not follow symlinks");
-                        }
-                        Ok(metadata) if metadata.is_dir() => {}
-                        Ok(_) => bail!("Parent path is not a folder"),
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            fs::create_dir(&path).with_context(|| {
-                                format!("Could not create folder for {}", relative.display())
-                            })?;
-                        }
-                        Err(error) => return Err(error).context("Could not inspect parent folder"),
-                    }
-                }
-            }
         }
     }
     Ok(path)
@@ -118,7 +98,7 @@ pub fn validate_new_batch(root: &Path, paths: &[&Path]) -> Vec<(PathBuf, String)
     let mut seen_files: HashSet<String> = HashSet::new();
     let mut seen_dirs: HashSet<String> = HashSet::new();
     for &relative in paths {
-        let normalized = fs_safe::format_posix_path(relative).to_ascii_lowercase();
+        let normalized = fs_safe::format_posix_path(relative).to_lowercase();
         if !normalized.is_empty() {
             if seen_files.contains(&normalized) {
                 errors.push((
@@ -171,12 +151,39 @@ pub fn validate_new_batch(root: &Path, paths: &[&Path]) -> Vec<(PathBuf, String)
     errors
 }
 
-fn ensure_parents_safe(root: &Path, relative: &Path) -> Result<PathBuf> {
-    walk_components(root, relative, ParentMode::CreateMissingParents)
+fn ensure_parents_safe_tracked(
+    root: &Path,
+    relative: &Path,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<PathBuf> {
+    let parts = fs_safe::normal_components(relative)?;
+    let mut path = fs_safe::canonical_safe_root(root)?;
+    for (index, name) in parts.iter().enumerate() {
+        path.push(name);
+        let is_last = index + 1 == parts.len();
+        if !is_last {
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata.file_type().is_symlink() => {
+                    bail!("File operations do not follow symlinks");
+                }
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => bail!("Parent path is not a folder"),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&path).with_context(|| {
+                        format!("Could not create folder for {}", relative.display())
+                    })?;
+                    created_dirs.push(path.clone());
+                }
+                Err(error) => return Err(error).context("Could not inspect parent folder"),
+            }
+        }
+    }
+    Ok(path)
 }
 
 /// Atomically pre-flight validate and write a batch of brand-new files without
-/// ever overwriting existing files or following symlinks.
+/// ever overwriting existing files or following symlinks. Rolls back any files
+/// and folders created earlier in the batch if a later write fails.
 pub fn write_new_batch(root: &Path, files: &[(&Path, &str)]) -> Result<()> {
     let paths: Vec<&Path> = files.iter().map(|(p, _)| *p).collect();
     let errors = validate_new_batch(root, &paths);
@@ -184,32 +191,40 @@ pub fn write_new_batch(root: &Path, files: &[(&Path, &str)]) -> Result<()> {
         bail!("{first}");
     }
 
-    for (written, &(relative, contents)) in files.iter().enumerate() {
+    let mut created_files: Vec<PathBuf> = Vec::new();
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
+    for &(relative, contents) in files {
         let write_result = (|| -> Result<()> {
-            let path = ensure_parents_safe(root, relative)?;
-            let mut file = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&path)
+            let path = ensure_parents_safe_tracked(root, relative, &mut created_dirs)?;
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            let mut temp = tempfile::NamedTempFile::new_in(parent)
+                .with_context(|| format!("Could not create {}", relative.display()))?;
+            temp.write_all(contents.as_bytes())
+                .with_context(|| format!("Could not write {}", relative.display()))?;
+            temp.as_file()
+                .sync_all()
+                .with_context(|| format!("Could not sync {}", relative.display()))?;
+            temp.persist_noclobber(&path)
+                .map_err(|err| err.error)
                 .with_context(|| {
                     format!(
                         "Could not create {} (existing files are never overwritten)",
                         relative.display()
                     )
                 })?;
-            file.write_all(contents.as_bytes())
-                .with_context(|| format!("Could not write {}", relative.display()))?;
-            file.sync_all()
-                .with_context(|| format!("Could not sync {}", relative.display()))?;
+            created_files.push(path);
             Ok(())
         })();
 
         if let Err(err) = write_result {
-            if written > 0 {
-                bail!(
-                    "Failed writing {} after {written} file(s) had already been written: {err:#}",
-                    relative.display()
-                );
+            for file in created_files.iter().rev() {
+                let _ = fs::remove_file(file);
+            }
+            for dir in created_dirs.iter().rev() {
+                let _ = fs::remove_dir(dir);
             }
             return Err(err);
         }
@@ -285,18 +300,140 @@ pub fn check_ticket(root: &Path, ticket: &FileTicket) -> Result<()> {
     Ok(())
 }
 
-fn is_case_only_rename(source: &Path, destination: &Path) -> bool {
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        source != destination
-            && source
-                .to_string_lossy()
-                .eq_ignore_ascii_case(&destination.to_string_lossy())
+#[cfg(windows)]
+fn windows_file_id(path: &Path) -> Result<Option<(u32, u32, u32)>> {
+    use std::os::windows::ffi::OsStrExt;
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct FileTime {
+        dwLowDateTime: u32,
+        dwHighDateTime: u32,
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct ByHandleFileInformation {
+        dwFileAttributes: u32,
+        ftCreationTime: FileTime,
+        ftLastAccessTime: FileTime,
+        ftLastWriteTime: FileTime,
+        dwVolumeSerialNumber: u32,
+        nFileSizeHigh: u32,
+        nFileSizeLow: u32,
+        nNumberOfLinks: u32,
+        nFileIndexHigh: u32,
+        nFileIndexLow: u32,
+    }
+    unsafe extern "system" {
+        fn CreateFileW(
+            file_name: *const u16,
+            desired_access: u32,
+            share_mode: u32,
+            security_attributes: *mut core::ffi::c_void,
+            creation_disposition: u32,
+            flags_and_attributes: u32,
+            template_file: *mut core::ffi::c_void,
+        ) -> isize;
+        fn GetFileInformationByHandle(
+            file: isize,
+            file_information: *mut ByHandleFileInformation,
+        ) -> i32;
+        fn CloseHandle(object: isize) -> i32;
+    }
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const FILE_SHARE_ALL: u32 = 0x1 | 0x2 | 0x4;
+    const OPEN_EXISTING: u32 = 3;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_ALL,
+            core::ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            core::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Ok(None);
+    }
+    let mut info = core::mem::MaybeUninit::<ByHandleFileInformation>::uninit();
+    let ok = unsafe { GetFileInformationByHandle(handle, info.as_mut_ptr()) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 {
+        return Ok(None);
+    }
+    let info = unsafe { info.assume_init() };
+    Ok(Some((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    )))
+}
+
+fn same_file_identity(source: &Path, destination: &Path) -> Result<bool> {
+    let src_meta = fs::symlink_metadata(source).context("Source is no longer available")?;
+    let dst_meta = match fs::symlink_metadata(destination) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err).context("Could not inspect destination"),
+    };
+    if src_meta.file_type().is_symlink() || dst_meta.file_type().is_symlink() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
     {
-        let _ = (source, destination);
-        false
+        use std::os::unix::fs::MetadataExt;
+        Ok(src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino())
+    }
+    #[cfg(windows)]
+    {
+        let Some(src_id) = windows_file_id(source)? else {
+            return Ok(false);
+        };
+        let Some(dst_id) = windows_file_id(destination)? else {
+            return Ok(false);
+        };
+        Ok(src_id == dst_id)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Ok(false)
+    }
+}
+
+/// Pre-flight check for a rename destination: rejects existing files/folders unless
+/// `destination` refers to the exact same OS file/folder identity as `source` (a case-only
+/// rename on a case-insensitive filesystem).
+pub fn check_rename_destination(root: &Path, source: &Path, destination: &Path) -> Result<()> {
+    if source == destination {
+        return Ok(());
+    }
+    let source_path = checked_path(root, source)?;
+    let destination_path = checked_path(root, destination)?;
+    match fs::symlink_metadata(&destination_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("File operations do not follow symlinks");
+            }
+            if same_file_identity(&source_path, &destination_path)? {
+                Ok(())
+            } else {
+                bail!(
+                    "{} already exists; files are never overwritten",
+                    destination.display()
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("Could not inspect destination"),
     }
 }
 
@@ -307,17 +444,28 @@ pub fn rename(root: &Path, ticket: &FileTicket, destination: &Path) -> Result<()
         return Ok(());
     }
     let destination_path = checked_path(root, destination)?;
-    if is_case_only_rename(&ticket.path, destination) {
-        fs::rename(&source, &destination_path).with_context(|| {
-            format!(
-                "Could not rename {} to {}",
-                ticket.path.display(),
+    match fs::symlink_metadata(&destination_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("File operations do not follow symlinks");
+            }
+            if same_file_identity(&source, &destination_path)? {
+                return fs::rename(&source, &destination_path).with_context(|| {
+                    format!(
+                        "Could not rename {} to {}",
+                        ticket.path.display(),
+                        destination.display()
+                    )
+                });
+            }
+            bail!(
+                "{} already exists; files are never overwritten",
                 destination.display()
-            )
-        })?;
-        return Ok(());
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Could not inspect destination"),
     }
-    check_destination(root, destination)?;
     rename_noclobber(&source, &destination_path).with_context(|| {
         format!(
             "Could not rename {} to {}",
@@ -359,12 +507,12 @@ enum ChildKind {
 struct ChildStamp {
     name: String,
     kind: ChildKind,
+    length: u64,
+    modified: Option<SystemTime>,
     #[cfg(unix)]
     device: u64,
     #[cfg(unix)]
     inode: u64,
-    #[cfg(windows)]
-    modified: Option<SystemTime>,
 }
 
 /// A directory identity plus its direct children. Replacing the directory, or
@@ -375,6 +523,8 @@ struct DirFingerprint {
     device: u64,
     #[cfg(unix)]
     inode: u64,
+    #[cfg(windows)]
+    file_id: Option<(u32, u32, u32)>,
     children: Vec<ChildStamp>,
 }
 
@@ -397,27 +547,32 @@ fn child_stamp(path: &Path, name: String) -> Result<ChildStamp> {
     } else {
         ChildKind::Other
     };
+    let length = if kind == ChildKind::File {
+        metadata.len()
+    } else {
+        0
+    };
+    let modified = metadata.modified().ok();
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         Ok(ChildStamp {
             name,
             kind,
+            length,
+            modified,
             device: metadata.dev(),
             inode: metadata.ino(),
         })
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     {
         Ok(ChildStamp {
             name,
             kind,
-            modified: metadata.modified().ok(),
+            length,
+            modified,
         })
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        Ok(ChildStamp { name, kind })
     }
 }
 
@@ -448,7 +603,14 @@ fn dir_fingerprint(root: &Path, relative: &Path) -> Result<DirFingerprint> {
             children,
         })
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        Ok(DirFingerprint {
+            file_id: windows_file_id(&path)?,
+            children,
+        })
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         Ok(DirFingerprint { children })
     }
@@ -497,17 +659,28 @@ pub fn rename_dir(root: &Path, ticket: &DirTicket, destination: &Path) -> Result
     }
     let source = checked_path(root, &ticket.path)?;
     let destination_path = checked_path(root, destination)?;
-    if is_case_only_rename(&ticket.path, destination) {
-        fs::rename(&source, &destination_path).with_context(|| {
-            format!(
-                "Could not rename {} to {}",
-                ticket.path.display(),
+    match fs::symlink_metadata(&destination_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("File operations do not follow symlinks");
+            }
+            if same_file_identity(&source, &destination_path)? {
+                return fs::rename(&source, &destination_path).with_context(|| {
+                    format!(
+                        "Could not rename {} to {}",
+                        ticket.path.display(),
+                        destination.display()
+                    )
+                });
+            }
+            bail!(
+                "{} already exists; files are never overwritten",
                 destination.display()
-            )
-        })?;
-        return Ok(());
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error).context("Could not inspect destination"),
     }
-    check_destination(root, destination)?;
     rename_dir_noclobber(&source, &destination_path).with_context(|| {
         format!(
             "Could not rename {} to {}",
@@ -953,5 +1126,34 @@ mod tests {
             !err.contains(&dir.path().display().to_string()),
             "error leaked absolute workspace path: {err}"
         );
+    }
+
+    #[test]
+    fn validate_new_batch_detects_unicode_case_collisions() {
+        let dir = tempfile::tempdir().unwrap();
+        let errs = validate_new_batch(
+            dir.path(),
+            &[Path::new("api/Café.http"), Path::new("api/café.http")],
+        );
+        assert_eq!(errs.len(), 1);
+    }
+
+    #[test]
+    fn check_rename_destination_and_rename_refuse_distinct_case_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("a.http"), "lower").unwrap();
+        fs::write(root.join("A.http"), "upper").unwrap();
+
+        // Only runs the distinct-file assertion on case-sensitive filesystems where both exist.
+        if !same_file_identity(&root.join("a.http"), &root.join("A.http")).unwrap() {
+            assert!(
+                check_rename_destination(root, Path::new("a.http"), Path::new("A.http")).is_err()
+            );
+            let t = ticket(root, Path::new("a.http")).unwrap();
+            assert!(rename(root, &t, Path::new("A.http")).is_err());
+            assert_eq!(fs::read_to_string(root.join("a.http")).unwrap(), "lower");
+            assert_eq!(fs::read_to_string(root.join("A.http")).unwrap(), "upper");
+        }
     }
 }

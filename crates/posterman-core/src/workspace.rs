@@ -713,9 +713,7 @@ impl Workspace {
         destination: &Path,
     ) -> Result<Option<String>> {
         let root = self.root.clone().context("Open a workspace first")?;
-        if ticket.path != destination {
-            file_ops::check_destination(&root, destination)?;
-        }
+        file_ops::check_rename_destination(&root, &ticket.path, destination)?;
         file_ops::check_ticket(&root, ticket)?;
         self.save()?;
         let active = self
@@ -788,9 +786,7 @@ impl Workspace {
 
     pub fn rename_dir(&mut self, ticket: &DirTicket, destination: &Path) -> Result<Option<String>> {
         let root = self.root.clone().context("Open a workspace first")?;
-        if ticket.path != destination {
-            file_ops::check_destination(&root, destination)?;
-        }
+        file_ops::check_rename_destination(&root, &ticket.path, destination)?;
         file_ops::check_dir_ticket(&root, ticket)?;
         self.save()?;
         if let Some(buffer) = &self.buffer
