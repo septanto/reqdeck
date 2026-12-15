@@ -1128,3 +1128,29 @@ fn card_header_click_and_append_sync_cursor_and_response_panel() {
     );
     assert!(h.state().session.response.response.is_none());
 }
+
+#[test]
+fn cards_raw_fallback_shows_variable_tooltip_on_hover() {
+    let dir = workspace(&[(
+        "draft.http",
+        "@base = https://api.test\n@url = {{base}}/items\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "draft.http");
+    assert_eq!(h.state().cards.mode, EditorViewMode::Cards);
+    assert!(
+        h.state()
+            .cards
+            .is_raw_fallback(h.state().workspace.buffer().unwrap().path())
+    );
+
+    let input_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    // Line 2 is `@url = {{base}}/items`; hover over `{{base}}` on the second line.
+    h.hover_at(egui::pos2(input_rect.min.x + 80.0, input_rect.min.y + 26.0));
+    h.run_steps(4);
+    assert!(
+        h.query_by_label("File variable · @var in this .http file")
+            .is_some(),
+        "Raw fallback editor in Cards view should show variable hover tooltip"
+    );
+}

@@ -424,6 +424,35 @@ pub fn show(
     })
 }
 
+/// Full-file code editor with syntax highlighting and hover tooltips for `{{variable}}`
+/// placeholders (shared by Raw view and the Cards raw-fallback editor).
+pub fn show_with_tooltip(
+    ui: &mut egui::Ui,
+    buffer: &mut EditorBuffer,
+    cache: &mut HighlightCache,
+    id: egui::Id,
+    highlight: EditorHighlightContext<'_>,
+    variables: Option<&crate::variable_tooltip::LazyVariables>,
+) -> egui::text_edit::TextEditOutput {
+    let cached_responses = highlight.cached_responses;
+    let output = show(ui, buffer, cache, id, highlight);
+    if let (Some(variables), Some(cached_responses)) = (variables, cached_responses) {
+        crate::variable_tooltip::show(
+            ui,
+            &output,
+            cache,
+            buffer.text(),
+            crate::variable_tooltip::VariableTooltip {
+                variables,
+                file_source: buffer.text(),
+                current_file: buffer.path(),
+                cached_responses,
+            },
+        );
+    }
+    output
+}
+
 /// Render a syntax-highlighted `TextEdit` over an arbitrary `TextBuffer`, optionally with
 /// line numbers (used by full-file Raw view and expanded collapsible request/preamble cards).
 pub fn show_slice<T: egui::TextBuffer>(

@@ -399,7 +399,7 @@ impl CardViewState {
                 .id_salt((root, buffer.path()))
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
-                    let output = editor::show(
+                    let output = editor::show_with_tooltip(
                         ui,
                         buffer,
                         raw_cache,
@@ -411,6 +411,7 @@ impl CardViewState {
                             responses_rev: Some(responses_rev),
                             word_wrap: raw_word_wrap,
                         },
+                        variables,
                     );
                     if let Some(range) = output.cursor_range {
                         *cursor_index = range.primary.index.0;
