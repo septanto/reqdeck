@@ -137,6 +137,11 @@ fn compute_row_logical_lines(galley: &egui::Galley) -> Vec<Option<usize>> {
 }
 
 impl HighlightCache {
+    /// Drop cached galley, token spans, and variable snapshots (e.g. on workspace switch).
+    pub fn clear(&mut self) {
+        *self = Self::default();
+    }
+
     /// The exact text string that the cached galley and token spans were computed from.
     pub fn cached_text(&self) -> Option<&str> {
         self.galley.as_deref().map(|g| g.job.text.as_str())

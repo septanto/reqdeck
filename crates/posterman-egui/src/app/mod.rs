@@ -475,6 +475,7 @@ impl PostermanApp {
         self.cards.clear();
         self.explorer_ui.reset();
         self.caches.clear();
+        self.highlight.clear();
         self.pending_raw_jump = None;
         self.session.reset_for_session_change(true);
         self.modal = None;
@@ -517,9 +518,13 @@ impl PostermanApp {
                 let Some(buffer) = self.workspace.buffer() else {
                     return;
                 };
+                let path = buffer.path().to_path_buf();
                 let is_http = buffer.syntax_kind() == SyntaxKind::Http;
                 let doc = parser::parse_document(buffer.text());
+                self.cards.on_file_opened(&path);
                 let Some(block_index) = self.state.resolve_for_jump(index, &doc) else {
+                    self.pending_raw_jump = None;
+                    self.focus_editor = false;
                     self.error = Some(format!(
                         "Pinned request \"{}\" no longer exists in {}",
                         pin.name,
@@ -530,11 +535,9 @@ impl PostermanApp {
                 let block = &doc.blocks[block_index];
                 let char_index = buffer.text()[..block.bytes.start].chars().count();
                 let target_line = block.lines.start;
-                let path = buffer.path().to_path_buf();
                 let block_name = block.name.clone();
 
                 self.workspace.set_cursor_index(char_index);
-                self.cards.on_file_opened(&path);
                 if is_http && self.cards.mode == EditorViewMode::Cards {
                     self.cards.jump_to_block(&path, block_index, block);
                     self.pending_raw_jump = None;
