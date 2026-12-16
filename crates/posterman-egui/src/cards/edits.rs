@@ -1,10 +1,9 @@
-use super::{BlockId, BlocksInserted, FileCardState, RenameState};
+use super::{BlockId, BlockMutation, FileCardState, RenameState};
 use posterman_core::parser::{self, Document};
 
 pub(super) struct ApplyEditsOutcome {
     pub buffer_mutated: bool,
-    pub blocks_inserted: Option<BlocksInserted>,
-    pub renamed_block: Option<usize>,
+    pub mutations: Vec<BlockMutation>,
     pub appended_block: Option<(usize, BlockId)>,
 }
 
@@ -75,8 +74,7 @@ pub(super) fn apply_pending_edits(
     renaming: &mut Option<RenameState>,
     pending_focus_block: &mut Option<BlockId>,
 ) -> ApplyEditsOutcome {
-    let mut blocks_inserted = None;
-    let mut renamed_block = None;
+    let mut mutations = Vec::new();
     let mut appended_block = None;
     let mut buffer_mutated = false;
     let mut current_doc: Option<Document> = None;
@@ -95,7 +93,7 @@ pub(super) fn apply_pending_edits(
                     if parsed.blocks.len() > old_count {
                         let delta = parsed.blocks.len() - old_count;
                         file_state.on_blocks_prepended(delta);
-                        blocks_inserted = Some(BlocksInserted {
+                        mutations.push(BlockMutation::Inserted {
                             after_index: None,
                             delta,
                         });
@@ -116,7 +114,7 @@ pub(super) fn apply_pending_edits(
                     if parsed.blocks.len() > old_count {
                         let delta = parsed.blocks.len() - old_count;
                         file_state.on_blocks_inserted(index, delta);
-                        blocks_inserted = Some(BlocksInserted {
+                        mutations.push(BlockMutation::Inserted {
                             after_index: Some(index),
                             delta,
                         });
@@ -194,7 +192,7 @@ pub(super) fn apply_pending_edits(
                         if parsed.blocks.len() > old_count {
                             let delta = parsed.blocks.len() - old_count;
                             file_state.on_blocks_inserted(index, delta);
-                            blocks_inserted = Some(BlocksInserted {
+                            mutations.push(BlockMutation::Inserted {
                                 after_index: Some(index),
                                 delta,
                             });
@@ -212,7 +210,7 @@ pub(super) fn apply_pending_edits(
                     && let Some(block) = active_doc.blocks.get(index)
                     && parser::rename_block(text, block, &new_name)
                 {
-                    renamed_block = Some(index);
+                    mutations.push(BlockMutation::Renamed { index });
                 }
                 let new_idx = parser::append_request(text, "New request");
                 file_state.filter.clear();
@@ -248,15 +246,14 @@ pub(super) fn apply_pending_edits(
                 .is_some_and(|block| parser::rename_block(text, block, &new_name))
         };
         if changed {
-            renamed_block = Some(index);
+            mutations.push(BlockMutation::Renamed { index });
             buffer_mutated = true;
         }
     }
 
     ApplyEditsOutcome {
         buffer_mutated,
-        blocks_inserted,
-        renamed_block,
+        mutations,
         appended_block,
     }
 }

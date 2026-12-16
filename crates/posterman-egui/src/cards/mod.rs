@@ -28,8 +28,52 @@ use std::{
 };
 
 use header::CardHeaderParams;
-use preamble::PreambleParams;
-use structured::CardBodyCtx;
+
+/// Immutable per-frame environment shared across preamble, card bodies, header tables,
+/// and multiline card editors.
+#[derive(Clone, Copy)]
+struct CardRenderEnv<'a> {
+    root: Option<&'a Path>,
+    buffer_path: &'a Path,
+    buffer_rev: u64,
+    source: &'a str,
+    known: Option<&'a BTreeSet<String>>,
+    known_rev: u64,
+    variables: Option<&'a LazyVariables>,
+    response_highlight: ResponseHighlightContext<'a>,
+    responses_rev: u64,
+    current_frame: u64,
+}
+
+/// Per-card immutable identity/state passed into expanded card body renderers.
+#[derive(Clone, Copy)]
+struct CardBlockView<'a> {
+    block_id: BlockId,
+    block: &'a RequestBlock,
+    is_active: bool,
+}
+
+/// Mutable per-frame state shared across preamble and expanded card bodies.
+struct CardFrameState<'a> {
+    file_state: &'a mut FileCardState,
+    caches: &'a mut HashMap<egui::Id, (u64, HighlightCache)>,
+    cursor_index: &'a mut usize,
+    pending_focus_block: &'a mut Option<BlockId>,
+    focus_editor: &'a mut bool,
+    pending_edits: &'a mut Vec<PendingEdit>,
+}
+
+impl CardFrameState<'_> {
+    fn activate_block(&mut self, env: CardRenderEnv<'_>, block_id: BlockId, byte_offset: usize) {
+        self.file_state.activate_block(
+            self.cursor_index,
+            env.buffer_rev,
+            env.source,
+            block_id,
+            byte_offset,
+        );
+    }
+}
 
 pub(super) struct RenameState {
     pub path: PathBuf,
@@ -60,20 +104,23 @@ pub enum CardAction {
     TogglePin(usize),
 }
 
+/// Structural request-block mutations produced by Cards view edits so `PostermanApp`
+/// synchronizes pins and caches through a single handler.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct BlocksInserted {
-    /// Block index after which new blocks were inserted, or `None` if prepended before index 0.
-    pub after_index: Option<usize>,
-    pub delta: usize,
+pub enum BlockMutation {
+    /// New `###` blocks were inserted after `after_index` (or prepended before index 0 when `None`).
+    Inserted {
+        after_index: Option<usize>,
+        delta: usize,
+    },
+    /// The `###` heading of block `index` was renamed inline.
+    Renamed { index: usize },
 }
 
 #[derive(Default)]
 pub struct CardShowOutput {
     pub action: Option<CardAction>,
-    /// If a card body or preamble edit inserted new `###` blocks.
-    pub blocks_inserted: Option<BlocksInserted>,
-    /// If an inline card title rename committed this frame, the renamed block index.
-    pub renamed_block: Option<usize>,
+    pub mutations: Vec<BlockMutation>,
 }
 
 pub struct CardShowContext<'a> {
@@ -278,7 +325,6 @@ impl CardViewState {
 
         self.ensure_cache_file(root, buffer.path());
         let buffer_rev = buffer.revision();
-
         let raw_id = egui::Id::unique((root, buffer.path()));
         let raw_has_focus = ui.ctx().memory(|memory| memory.has_focus(raw_id));
 
@@ -286,148 +332,35 @@ impl CardViewState {
             .per_file
             .entry(buffer.path().to_path_buf())
             .or_default();
-        if file_state
-            .last_cards_rev
-            .is_some_and(|rev| rev != buffer_rev)
-        {
-            file_state.drafts.clear();
-        }
-        if !file_state.initialized {
-            file_state.initialized = true;
-            file_state.sync_block_count(doc.blocks.len());
-            match doc.blocks.len() {
-                0 => {
-                    file_state.raw_fallback = true;
-                    file_state.set_active_id(None);
-                }
-                1 => {
-                    file_state.raw_fallback = false;
-                    file_state.set_block_expanded(0, true);
-                    file_state.set_active_block(Some(0));
-                }
-                _ => {
-                    file_state.raw_fallback = false;
-                    file_state.preamble_expanded = false;
-                    file_state.expanded_blocks.clear();
-                    file_state.set_active_block(Some(0));
-                }
-            }
-        } else if doc.blocks.is_empty() {
-            file_state.sync_block_count(0);
-            file_state.raw_fallback = true;
-            file_state.set_active_id(None);
-        } else if file_state.raw_fallback && !raw_has_focus && !*focus_editor {
-            file_state.sync_block_count(doc.blocks.len());
-            file_state.raw_fallback = false;
-            if file_state.expanded_blocks.is_empty() && doc.blocks.len() == 1 {
-                file_state.set_block_expanded(0, true);
-            }
-            if file_state.active_block.is_none() {
-                file_state.set_active_block(Some(0));
-            }
-        } else {
-            file_state.sync_block_count(doc.blocks.len());
-        }
+        sync_file_state(file_state, doc, buffer_rev, raw_has_focus, *focus_editor);
 
         if file_state.raw_fallback {
             self.renaming = None;
-            let mut append_clicked = false;
-            ui.horizontal(|ui| {
-                if doc.blocks.is_empty() {
-                    ui.label(
-                        egui::RichText::new("Type a request below, or click + to add a card.")
-                            .small()
-                            .color(p.weak),
-                    );
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::accent_icon_button(ui, icons::PLUS, "+ Request", true, &p)
-                        .on_hover_text("Append a new request block")
-                        .clicked()
-                    {
-                        append_clicked = true;
-                    }
-                });
-            });
-            ui.add_space(2.0);
-            let scroll = if raw_word_wrap {
-                egui::ScrollArea::vertical()
-            } else {
-                egui::ScrollArea::both()
-            };
-            scroll
-                .id_salt((root, buffer.path()))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let output = editor::show_with_tooltip(
-                        ui,
-                        buffer,
-                        raw_cache,
-                        raw_id,
-                        editor::EditorHighlightContext {
-                            known,
-                            known_rev: Some(known_rev),
-                            cached_responses: Some(cached_responses),
-                            responses_rev: Some(responses_rev),
-                            word_wrap: raw_word_wrap,
-                        },
-                        variables,
-                    );
-                    if let Some(range) = output.cursor_range {
-                        *cursor_index = range.primary.index.0;
-                    }
-                    if *focus_editor {
-                        output.response.request_focus();
-                        *focus_editor = false;
-                    }
-                });
-            if append_clicked {
-                let new_idx = buffer.edit_text(|text| parser::append_request(text, "New request"));
-                file_state.filter.clear();
-                file_state.raw_fallback = false;
-                let new_id = file_state.ensure_id(new_idx);
-                file_state.set_id_expanded(new_id, true);
-                let fresh = parser::parse_document(buffer.text());
-                let byte_start = fresh
-                    .blocks
-                    .get(new_idx)
-                    .map_or(buffer.text().len(), |block| block.bytes.start);
-                file_state.activate_block(
+            show_raw_fallback(
+                ui,
+                &p,
+                file_state,
+                &mut self.pending_focus_block,
+                RawFallbackCtx {
+                    root,
+                    raw_id,
+                    buffer,
+                    doc,
+                    raw_cache,
+                    known,
+                    known_rev,
+                    variables,
+                    cached_responses,
+                    responses_rev,
                     cursor_index,
-                    buffer.revision(),
-                    buffer.text(),
-                    new_id,
-                    byte_start,
-                );
-                self.pending_focus_block = Some(new_id);
-                ui.ctx().request_repaint();
-            }
-            file_state.drafts.clear();
-            file_state.last_cards_rev = Some(buffer.revision());
+                    focus_editor,
+                    raw_word_wrap,
+                },
+            );
             return CardShowOutput::default();
         }
 
-        let needs_matching_rebuild = file_state
-            .cached_matching
-            .as_ref()
-            .is_none_or(|(rev, filter, _)| *rev != buffer_rev || filter != &file_state.filter);
-        if needs_matching_rebuild {
-            let computed: Vec<usize> = doc
-                .blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(index, block)| {
-                    block_matches_filter(block, &file_state.filter).then_some(index)
-                })
-                .collect();
-            file_state.cached_matching = Some((buffer_rev, file_state.filter.clone(), computed));
-        }
-        let matching: Vec<usize> = file_state
-            .cached_matching
-            .as_ref()
-            .map(|(_, _, list)| list.clone())
-            .unwrap_or_default();
-
+        let matching = matching_block_indices(file_state, doc, buffer_rev);
         if self.renaming.as_ref().is_some_and(|r| {
             r.path.as_path() != buffer.path()
                 || file_state
@@ -438,12 +371,6 @@ impl CardViewState {
         }
 
         let mut pending_edits: Vec<PendingEdit> = Vec::new();
-        let mut action: Option<CardAction> = None;
-        let mut start_rename: Option<(usize, BlockId)> = None;
-        let mut commit_rename = false;
-        let mut cancel_rename = false;
-
-        // Card action bar: inline filter + compact Lucide icon actions.
         let can_expand = matching
             .iter()
             .any(|&idx| !file_state.is_block_expanded(idx))
@@ -471,27 +398,39 @@ impl CardViewState {
         );
         ui.add_space(4.0);
 
-        let response_highlight = ResponseHighlightContext {
-            current_file: buffer.path(),
-            cached_responses,
+        let env = CardRenderEnv {
+            root,
+            buffer_path: buffer.path(),
+            buffer_rev,
+            source: buffer.text(),
+            known,
+            known_rev,
+            variables,
+            response_highlight: ResponseHighlightContext {
+                current_file: buffer.path(),
+                cached_responses,
+            },
+            responses_rev,
+            current_frame,
         };
-
         let show_preamble = doc.preamble.as_ref().is_some_and(|preamble| {
             let query = file_state.filter.trim();
-            if query.is_empty() {
-                return true;
-            }
-            preamble
-                .variable_names
-                .iter()
-                .any(|name| contains_ascii_case_insensitive(name, query))
+            query.is_empty()
+                || preamble
+                    .variable_names
+                    .iter()
+                    .any(|name| contains_ascii_case_insensitive(name, query))
         });
 
-        let pending_focus_block = &mut self.pending_focus_block;
-        let pending_scroll_block = &mut self.pending_scroll_block;
-        let caches = &mut self.caches;
-        let renaming = &mut self.renaming;
-        let last_title_click = &mut self.last_title_click;
+        let mut frame_state = CardFrameState {
+            file_state,
+            caches: &mut self.caches,
+            cursor_index,
+            pending_focus_block: &mut self.pending_focus_block,
+            focus_editor,
+            pending_edits: &mut pending_edits,
+        };
+        let mut frame_out = CardListOutcome::default();
         let now = ui.input(|i| i.time);
 
         egui::ScrollArea::vertical()
@@ -500,26 +439,7 @@ impl CardViewState {
             .show_viewport(ui, |ui, viewport| {
                 let scroll_origin_y = ui.cursor().top();
                 if show_preamble && let Some(preamble_doc) = &doc.preamble {
-                    preamble::show_preamble_card(
-                        ui,
-                        &p,
-                        PreambleParams {
-                            root,
-                            buffer_path: buffer.path(),
-                            source: buffer.text(),
-                            preamble: preamble_doc,
-                            known,
-                            known_rev,
-                            variables,
-                            response_highlight,
-                            responses_rev,
-                            current_frame,
-                            file_state,
-                            caches,
-                            cursor_index,
-                            pending_edits: &mut pending_edits,
-                        },
-                    );
+                    preamble::show_preamble_card(ui, &p, env, &mut frame_state, preamble_doc);
                 }
 
                 if matching.is_empty() {
@@ -531,189 +451,33 @@ impl CardViewState {
                         Some("Clear filter"),
                         &p,
                     ) {
-                        file_state.filter.clear();
+                        frame_state.file_state.filter.clear();
                     }
                 } else {
-                    let send_btn_size = theme::labeled_icon_button_size(ui, icons::SEND, "Send");
-                    let enable_culling = matching.len() > 20;
-                    let default_collapsed_h = if file_state.collapsed_card_height > 0.0 {
-                        file_state.collapsed_card_height
-                    } else {
-                        44.0
+                    let list_ctx = CardListRenderCtx {
+                        viewport,
+                        scroll_origin_y,
+                        enable_culling: matching.len() > 20,
+                        send_btn_size: theme::labeled_icon_button_size(ui, icons::SEND, "Send"),
+                        any_sending,
+                        sending_block,
+                        pinned_blocks,
+                        now,
                     };
-                    let default_expanded_h = if file_state.expanded_card_height > 0.0 {
-                        file_state.expanded_card_height
-                    } else {
-                        180.0
-                    };
-                    let overscan = 250.0_f32;
                     for &index in &matching {
-                        let block = &doc.blocks[index];
-                        let block_id = file_state.ensure_id(index);
-                        let is_expanded = file_state.is_id_expanded(block_id);
-                        let is_active = file_state.active_block == Some(block_id);
-                        let is_sending = sending_block == Some(index);
-                        let is_pinned = pinned_blocks.contains(&index);
-                        let is_renaming = renaming.as_ref().is_some_and(|r| r.block_id == block_id);
-
-                        if enable_culling
-                            && !is_renaming
-                            && *pending_scroll_block != Some(block_id)
-                            && *pending_focus_block != Some(block_id)
-                            && !(*focus_editor && is_active)
-                            && (!is_expanded || !is_active)
-                        {
-                            let est_h = if is_expanded {
-                                file_state
-                                    .expanded_card_heights
-                                    .get(&block_id)
-                                    .copied()
-                                    .unwrap_or(default_expanded_h)
-                            } else {
-                                file_state
-                                    .card_heights
-                                    .get(&block_id)
-                                    .copied()
-                                    .unwrap_or(default_collapsed_h)
-                            };
-                            let rel_y = ui.cursor().top() - scroll_origin_y;
-                            if rel_y + est_h < viewport.min.y - overscan
-                                || rel_y > viewport.max.y + overscan
-                            {
-                                ui.allocate_space(egui::vec2(ui.available_width().max(1.0), est_h));
-                                continue;
-                            }
-                        }
-
-                        let bg_idx = ui.painter().add(egui::Shape::Noop);
-                        let card_scope = ui.scope_builder(
-                            egui::UiBuilder::new()
-                                .id_salt(("card_box", root, buffer.path(), block_id))
-                                .sense(egui::Sense::hover()),
-                            |ui| {
-                                theme::card_container_frame().show(ui, |ui| {
-                                    let hdr = header::show_card_header(
-                                        ui,
-                                        &p,
-                                        CardHeaderParams {
-                                            root,
-                                            buffer_path: buffer.path(),
-                                            index,
-                                            block_id,
-                                            block,
-                                            is_active,
-                                            is_expanded,
-                                            is_sending,
-                                            any_sending,
-                                            is_pinned,
-                                            is_renaming,
-                                            send_btn_size,
-                                            cached_responses,
-                                            now,
-                                            renaming,
-                                            last_title_click,
-                                        },
-                                    );
-                                    if let Some(hdr_action) = hdr.action {
-                                        if matches!(hdr_action, CardAction::Send(_)) {
-                                            if let Some(focused) = ui.ctx().memory(|m| m.focused())
-                                            {
-                                                ui.ctx().memory_mut(|m| m.surrender_focus(focused));
-                                            }
-                                            file_state.activate_block(
-                                                cursor_index,
-                                                buffer_rev,
-                                                buffer.text(),
-                                                block_id,
-                                                block.bytes.start,
-                                            );
-                                        }
-                                        action = Some(hdr_action);
-                                    }
-                                    if hdr.start_rename {
-                                        start_rename = Some((index, block_id));
-                                    }
-                                    if hdr.commit_rename {
-                                        commit_rename = true;
-                                    }
-                                    if hdr.cancel_rename {
-                                        cancel_rename = true;
-                                    }
-                                    if hdr.toggled {
-                                        if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
-                                            ui.ctx().memory_mut(|m| m.surrender_focus(focused));
-                                        }
-                                        file_state.activate_block(
-                                            cursor_index,
-                                            buffer_rev,
-                                            buffer.text(),
-                                            block_id,
-                                            block.bytes.start,
-                                        );
-                                        file_state.set_id_expanded(block_id, !is_expanded);
-                                    }
-
-                                    if is_expanded {
-                                        ui.add_space(3.0);
-                                        theme::hairline(ui, &p);
-                                        ui.add_space(4.0);
-                                        let body_ctx = CardBodyCtx {
-                                            root,
-                                            buffer_path: buffer.path(),
-                                            buffer_rev,
-                                            source: buffer.text(),
-                                            block_id,
-                                            block,
-                                            is_active,
-                                            known,
-                                            known_rev,
-                                            variables,
-                                            response_highlight,
-                                            responses_rev,
-                                            current_frame,
-                                            file_state,
-                                            caches,
-                                            cursor_index,
-                                            pending_focus_block,
-                                            focus_editor,
-                                            pending_edits: &mut pending_edits,
-                                        };
-                                        match &block.request {
-                                            Ok(req) => structured::show_structured_card_body(
-                                                ui, &p, body_ctx, req,
-                                            ),
-                                            Err(err) => structured::show_malformed_card_body(
-                                                ui, &p, body_ctx, err,
-                                            ),
-                                        }
-                                    }
-                                });
-                            },
-                        );
-                        let card_resp = card_scope.response;
-                        theme::paint_card_surface(
-                            ui.painter(),
-                            bg_idx,
-                            card_resp.rect,
-                            is_active,
-                            card_resp.hovered(),
+                        show_card_item(
+                            ui,
                             &p,
+                            env,
+                            &list_ctx,
+                            index,
+                            &doc.blocks[index],
+                            &mut frame_state,
+                            &mut self.pending_scroll_block,
+                            &mut self.renaming,
+                            &mut self.last_title_click,
+                            &mut frame_out,
                         );
-                        let measured_h = card_resp.rect.height() + 5.0;
-                        if is_expanded {
-                            file_state
-                                .expanded_card_heights
-                                .insert(block_id, measured_h);
-                            file_state.expanded_card_height = measured_h;
-                        } else {
-                            file_state.card_heights.insert(block_id, measured_h);
-                            file_state.collapsed_card_height = measured_h;
-                        }
-                        if *pending_scroll_block == Some(block_id) {
-                            card_resp.scroll_to_me(Some(egui::Align::Center));
-                            *pending_scroll_block = None;
-                        }
-                        ui.add_space(5.0);
                     }
                 }
             });
@@ -725,89 +489,476 @@ impl CardViewState {
         // Clear any unconsumed focus request (e.g. when a multi-request file opens collapsed).
         *focus_editor = false;
 
-        let mut committed_rename = None;
-        if cancel_rename {
-            self.renaming = None;
-            ui.ctx().request_repaint();
-        } else if commit_rename && let Some(state) = self.renaming.take() {
-            if state.draft != state.initial && file_state.index_of(state.block_id).is_some() {
-                committed_rename = Some((state.block_id, state.draft));
-            }
-            ui.ctx().request_repaint();
-        }
-
-        // Apply any slice edits, renames, or appends AFTER rendering all cards so byte ranges in
-        // `doc` stay valid throughout the frame.
-        let edit_outcome = buffer.edit_text_if_changed(|_, text| {
-            let outcome = apply_pending_edits(
-                text,
-                doc,
-                file_state,
-                pending_edits,
-                committed_rename,
-                &mut self.renaming,
-                &mut self.pending_focus_block,
-            );
-            let mutated = outcome.buffer_mutated;
-            (outcome, mutated)
-        });
-        let buffer_mutated = edit_outcome.buffer_mutated;
-        let blocks_inserted = edit_outcome.blocks_inserted;
-        let renamed_block = edit_outcome.renamed_block;
-
-        if let Some((new_idx, new_id)) = edit_outcome.appended_block {
-            let fresh = parser::parse_document(buffer.text());
-            let byte_start = fresh
-                .blocks
-                .get(new_idx)
-                .map_or(buffer.text().len(), |block| block.bytes.start);
-            file_state.activate_block(
-                cursor_index,
-                buffer.revision(),
-                buffer.text(),
-                new_id,
-                byte_start,
-            );
-        }
-
-        if let Some((_, block_id)) = start_rename
-            && let Some(index) = file_state.index_of(block_id)
-        {
-            let fresh = buffer_mutated.then(|| parser::parse_document(buffer.text()));
-            let active_doc = fresh.as_ref().unwrap_or(doc);
-            let block = active_doc.blocks.get(index);
-            let initial = block
-                .and_then(|block| parser::explicit_block_title(buffer.text(), block))
-                .unwrap_or("")
-                .to_owned();
-            let byte_start = block.map_or(0, |block| block.bytes.start);
-            file_state.activate_block(
-                cursor_index,
-                buffer.revision(),
-                buffer.text(),
-                block_id,
-                byte_start,
-            );
-            self.renaming = Some(RenameState {
-                path: buffer.path().to_path_buf(),
-                block_id,
-                draft: initial.clone(),
-                initial,
-                needs_focus: true,
-            });
-            ui.ctx().request_repaint();
-        } else if buffer_mutated {
-            ui.ctx().request_repaint();
-        }
-
-        file_state.last_cards_rev = Some(buffer.revision());
+        let mutations = apply_frame_edits(
+            ui.ctx(),
+            buffer,
+            doc,
+            file_state,
+            pending_edits,
+            &mut self.renaming,
+            &mut self.pending_focus_block,
+            cursor_index,
+            &frame_out,
+        );
 
         CardShowOutput {
-            action,
-            blocks_inserted,
-            renamed_block,
+            action: frame_out.action,
+            mutations,
         }
     }
+}
+
+fn sync_file_state(
+    file_state: &mut FileCardState,
+    doc: &Document,
+    buffer_rev: u64,
+    raw_has_focus: bool,
+    focus_editor: bool,
+) {
+    if file_state
+        .last_cards_rev
+        .is_some_and(|rev| rev != buffer_rev)
+    {
+        file_state.drafts.clear();
+    }
+    if !file_state.initialized {
+        file_state.initialized = true;
+        file_state.sync_block_count(doc.blocks.len());
+        match doc.blocks.len() {
+            0 => {
+                file_state.raw_fallback = true;
+                file_state.set_active_id(None);
+            }
+            1 => {
+                file_state.raw_fallback = false;
+                file_state.set_block_expanded(0, true);
+                file_state.set_active_block(Some(0));
+            }
+            _ => {
+                file_state.raw_fallback = false;
+                file_state.preamble_expanded = false;
+                file_state.expanded_blocks.clear();
+                file_state.set_active_block(Some(0));
+            }
+        }
+    } else if doc.blocks.is_empty() {
+        file_state.sync_block_count(0);
+        file_state.raw_fallback = true;
+        file_state.set_active_id(None);
+    } else if file_state.raw_fallback && !raw_has_focus && !focus_editor {
+        file_state.sync_block_count(doc.blocks.len());
+        file_state.raw_fallback = false;
+        if file_state.expanded_blocks.is_empty() && doc.blocks.len() == 1 {
+            file_state.set_block_expanded(0, true);
+        }
+        if file_state.active_block.is_none() {
+            file_state.set_active_block(Some(0));
+        }
+    } else {
+        file_state.sync_block_count(doc.blocks.len());
+    }
+}
+
+fn matching_block_indices(
+    file_state: &mut FileCardState,
+    doc: &Document,
+    buffer_rev: u64,
+) -> Vec<usize> {
+    let needs_rebuild = file_state
+        .cached_matching
+        .as_ref()
+        .is_none_or(|(rev, filter, _)| *rev != buffer_rev || filter != &file_state.filter);
+    if needs_rebuild {
+        let computed: Vec<usize> = doc
+            .blocks
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| {
+                block_matches_filter(block, &file_state.filter).then_some(index)
+            })
+            .collect();
+        file_state.cached_matching = Some((buffer_rev, file_state.filter.clone(), computed));
+    }
+    file_state
+        .cached_matching
+        .as_ref()
+        .map(|(_, _, list)| list.clone())
+        .unwrap_or_default()
+}
+
+struct RawFallbackCtx<'a> {
+    root: Option<&'a Path>,
+    raw_id: egui::Id,
+    buffer: &'a mut EditorBuffer,
+    doc: &'a Document,
+    raw_cache: &'a mut HighlightCache,
+    known: Option<&'a BTreeSet<String>>,
+    known_rev: u64,
+    variables: Option<&'a LazyVariables>,
+    cached_responses: &'a BTreeSet<(PathBuf, String)>,
+    responses_rev: u64,
+    cursor_index: &'a mut usize,
+    focus_editor: &'a mut bool,
+    raw_word_wrap: bool,
+}
+
+fn show_raw_fallback(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    file_state: &mut FileCardState,
+    pending_focus_block: &mut Option<BlockId>,
+    ctx: RawFallbackCtx<'_>,
+) {
+    let mut append_clicked = false;
+    ui.horizontal(|ui| {
+        if ctx.doc.blocks.is_empty() {
+            ui.label(
+                egui::RichText::new("Type a request below, or click + to add a card.")
+                    .small()
+                    .color(p.weak),
+            );
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if theme::accent_icon_button(ui, icons::PLUS, "+ Request", true, p)
+                .on_hover_text("Append a new request block")
+                .clicked()
+            {
+                append_clicked = true;
+            }
+        });
+    });
+    ui.add_space(2.0);
+    let scroll = if ctx.raw_word_wrap {
+        egui::ScrollArea::vertical()
+    } else {
+        egui::ScrollArea::both()
+    };
+    scroll
+        .id_salt((ctx.root, ctx.buffer.path()))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let output = editor::show_with_tooltip(
+                ui,
+                ctx.buffer,
+                ctx.raw_cache,
+                ctx.raw_id,
+                editor::EditorHighlightContext {
+                    known: ctx.known,
+                    known_rev: Some(ctx.known_rev),
+                    cached_responses: Some(ctx.cached_responses),
+                    responses_rev: Some(ctx.responses_rev),
+                    word_wrap: ctx.raw_word_wrap,
+                },
+                ctx.variables,
+            );
+            if let Some(range) = output.cursor_range {
+                *ctx.cursor_index = range.primary.index.0;
+            }
+            if *ctx.focus_editor {
+                output.response.request_focus();
+                *ctx.focus_editor = false;
+            }
+        });
+    if append_clicked {
+        let new_idx = ctx
+            .buffer
+            .edit_text(|text| parser::append_request(text, "New request"));
+        file_state.filter.clear();
+        file_state.raw_fallback = false;
+        let new_id = file_state.ensure_id(new_idx);
+        file_state.set_id_expanded(new_id, true);
+        let fresh = parser::parse_document(ctx.buffer.text());
+        let byte_start = fresh
+            .blocks
+            .get(new_idx)
+            .map_or(ctx.buffer.text().len(), |block| block.bytes.start);
+        file_state.activate_block(
+            ctx.cursor_index,
+            ctx.buffer.revision(),
+            ctx.buffer.text(),
+            new_id,
+            byte_start,
+        );
+        *pending_focus_block = Some(new_id);
+        ui.ctx().request_repaint();
+    }
+    file_state.drafts.clear();
+    file_state.last_cards_rev = Some(ctx.buffer.revision());
+}
+
+struct CardListRenderCtx<'a> {
+    viewport: egui::Rect,
+    scroll_origin_y: f32,
+    enable_culling: bool,
+    send_btn_size: egui::Vec2,
+    any_sending: bool,
+    sending_block: Option<usize>,
+    pinned_blocks: &'a BTreeSet<usize>,
+    now: f64,
+}
+
+#[derive(Default)]
+struct CardListOutcome {
+    action: Option<CardAction>,
+    start_rename: Option<(usize, BlockId)>,
+    commit_rename: bool,
+    cancel_rename: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_card_item(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    env: CardRenderEnv<'_>,
+    list: &CardListRenderCtx<'_>,
+    index: usize,
+    block: &RequestBlock,
+    state: &mut CardFrameState<'_>,
+    pending_scroll_block: &mut Option<BlockId>,
+    renaming: &mut Option<RenameState>,
+    last_title_click: &mut Option<(PathBuf, BlockId, f64, egui::Pos2)>,
+    out: &mut CardListOutcome,
+) {
+    let block_id = state.file_state.ensure_id(index);
+    let is_expanded = state.file_state.is_id_expanded(block_id);
+    let is_active = state.file_state.active_block == Some(block_id);
+    let is_sending = list.sending_block == Some(index);
+    let is_pinned = list.pinned_blocks.contains(&index);
+    let is_renaming = renaming.as_ref().is_some_and(|r| r.block_id == block_id);
+
+    if list.enable_culling
+        && !is_renaming
+        && *pending_scroll_block != Some(block_id)
+        && *state.pending_focus_block != Some(block_id)
+        && !(*state.focus_editor && is_active)
+        && (!is_expanded || !is_active)
+    {
+        let est_h = if is_expanded {
+            let default_h = if state.file_state.expanded_card_height > 0.0 {
+                state.file_state.expanded_card_height
+            } else {
+                180.0
+            };
+            state
+                .file_state
+                .expanded_card_heights
+                .get(&block_id)
+                .copied()
+                .unwrap_or(default_h)
+        } else {
+            let default_h = if state.file_state.collapsed_card_height > 0.0 {
+                state.file_state.collapsed_card_height
+            } else {
+                44.0
+            };
+            state
+                .file_state
+                .card_heights
+                .get(&block_id)
+                .copied()
+                .unwrap_or(default_h)
+        };
+        let rel_y = ui.cursor().top() - list.scroll_origin_y;
+        let overscan = 250.0_f32;
+        if rel_y + est_h < list.viewport.min.y - overscan || rel_y > list.viewport.max.y + overscan
+        {
+            ui.allocate_space(egui::vec2(ui.available_width().max(1.0), est_h));
+            return;
+        }
+    }
+
+    let bg_idx = ui.painter().add(egui::Shape::Noop);
+    let card_scope = ui.scope_builder(
+        egui::UiBuilder::new()
+            .id_salt(("card_box", env.root, env.buffer_path, block_id))
+            .sense(egui::Sense::hover()),
+        |ui| {
+            theme::card_container_frame().show(ui, |ui| {
+                let hdr = header::show_card_header(
+                    ui,
+                    p,
+                    CardHeaderParams {
+                        root: env.root,
+                        buffer_path: env.buffer_path,
+                        index,
+                        block_id,
+                        block,
+                        is_active,
+                        is_expanded,
+                        is_sending,
+                        any_sending: list.any_sending,
+                        is_pinned,
+                        is_renaming,
+                        send_btn_size: list.send_btn_size,
+                        cached_responses: env.response_highlight.cached_responses,
+                        now: list.now,
+                        renaming,
+                        last_title_click,
+                    },
+                );
+                if let Some(hdr_action) = hdr.action {
+                    if matches!(hdr_action, CardAction::Send(_)) {
+                        if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
+                            ui.ctx().memory_mut(|m| m.surrender_focus(focused));
+                        }
+                        state.activate_block(env, block_id, block.bytes.start);
+                    }
+                    out.action = Some(hdr_action);
+                }
+                if hdr.start_rename {
+                    out.start_rename = Some((index, block_id));
+                }
+                if hdr.commit_rename {
+                    out.commit_rename = true;
+                }
+                if hdr.cancel_rename {
+                    out.cancel_rename = true;
+                }
+                if hdr.toggled {
+                    if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
+                        ui.ctx().memory_mut(|m| m.surrender_focus(focused));
+                    }
+                    state.activate_block(env, block_id, block.bytes.start);
+                    state.file_state.set_id_expanded(block_id, !is_expanded);
+                }
+
+                if is_expanded {
+                    ui.add_space(3.0);
+                    theme::hairline(ui, p);
+                    ui.add_space(4.0);
+                    let card = CardBlockView {
+                        block_id,
+                        block,
+                        is_active,
+                    };
+                    match &block.request {
+                        Ok(req) => {
+                            structured::show_structured_card_body(ui, p, env, state, card, req)
+                        }
+                        Err(err) => {
+                            structured::show_malformed_card_body(ui, p, env, state, card, err)
+                        }
+                    }
+                }
+            });
+        },
+    );
+    let card_resp = card_scope.response;
+    theme::paint_card_surface(
+        ui.painter(),
+        bg_idx,
+        card_resp.rect,
+        is_active,
+        card_resp.hovered(),
+        p,
+    );
+    let measured_h = card_resp.rect.height() + 5.0;
+    if is_expanded {
+        state
+            .file_state
+            .expanded_card_heights
+            .insert(block_id, measured_h);
+        state.file_state.expanded_card_height = measured_h;
+    } else {
+        state.file_state.card_heights.insert(block_id, measured_h);
+        state.file_state.collapsed_card_height = measured_h;
+    }
+    if *pending_scroll_block == Some(block_id) {
+        card_resp.scroll_to_me(Some(egui::Align::Center));
+        *pending_scroll_block = None;
+    }
+    ui.add_space(5.0);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_frame_edits(
+    ctx: &egui::Context,
+    buffer: &mut EditorBuffer,
+    doc: &Document,
+    file_state: &mut FileCardState,
+    pending_edits: Vec<PendingEdit>,
+    renaming: &mut Option<RenameState>,
+    pending_focus_block: &mut Option<BlockId>,
+    cursor_index: &mut usize,
+    frame_out: &CardListOutcome,
+) -> Vec<BlockMutation> {
+    let mut committed_rename = None;
+    if frame_out.cancel_rename {
+        *renaming = None;
+        ctx.request_repaint();
+    } else if frame_out.commit_rename
+        && let Some(state) = renaming.take()
+    {
+        if state.draft != state.initial && file_state.index_of(state.block_id).is_some() {
+            committed_rename = Some((state.block_id, state.draft));
+        }
+        ctx.request_repaint();
+    }
+
+    // Apply any slice edits, renames, or appends AFTER rendering all cards so byte ranges in
+    // `doc` stay valid throughout the frame.
+    let edit_outcome = buffer.edit_text_if_changed(|_, text| {
+        let outcome = apply_pending_edits(
+            text,
+            doc,
+            file_state,
+            pending_edits,
+            committed_rename,
+            renaming,
+            pending_focus_block,
+        );
+        let mutated = outcome.buffer_mutated;
+        (outcome, mutated)
+    });
+    let buffer_mutated = edit_outcome.buffer_mutated;
+
+    if let Some((new_idx, new_id)) = edit_outcome.appended_block {
+        let fresh = parser::parse_document(buffer.text());
+        let byte_start = fresh
+            .blocks
+            .get(new_idx)
+            .map_or(buffer.text().len(), |block| block.bytes.start);
+        file_state.activate_block(
+            cursor_index,
+            buffer.revision(),
+            buffer.text(),
+            new_id,
+            byte_start,
+        );
+    }
+
+    if let Some((_, block_id)) = frame_out.start_rename
+        && let Some(index) = file_state.index_of(block_id)
+    {
+        let fresh = buffer_mutated.then(|| parser::parse_document(buffer.text()));
+        let active_doc = fresh.as_ref().unwrap_or(doc);
+        let block = active_doc.blocks.get(index);
+        let initial = block
+            .and_then(|block| parser::explicit_block_title(buffer.text(), block))
+            .unwrap_or("")
+            .to_owned();
+        let byte_start = block.map_or(0, |block| block.bytes.start);
+        file_state.activate_block(
+            cursor_index,
+            buffer.revision(),
+            buffer.text(),
+            block_id,
+            byte_start,
+        );
+        *renaming = Some(RenameState {
+            path: buffer.path().to_path_buf(),
+            block_id,
+            draft: initial.clone(),
+            initial,
+            needs_focus: true,
+        });
+        ctx.request_repaint();
+    } else if buffer_mutated {
+        ctx.request_repaint();
+    }
+
+    file_state.last_cards_rev = Some(buffer.revision());
+    edit_outcome.mutations
 }
 
 struct CardsToolbarCtx<'a> {

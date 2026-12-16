@@ -5,7 +5,7 @@ mod request_session;
 mod response_cache;
 
 use crate::{
-    cards::{CardViewState, EditorViewMode},
+    cards::{BlockMutation, CardViewState, EditorViewMode},
     editor::HighlightCache,
     explorer::{self as explorer_ui, ExplorerState},
     file_dialog::FileDialog,
@@ -294,25 +294,56 @@ impl PostermanApp {
             .ensure_reconciled_document(&self.workspace, &mut self.state)
     }
 
+    /// Synchronize pinned requests after structural block edits in the active `.http` buffer.
+    /// Returns `true` when any pin metadata changed.
+    pub(super) fn apply_block_mutations(&mut self, mutations: &[BlockMutation]) -> bool {
+        if mutations.is_empty() {
+            return false;
+        }
+        let Some(path) = self.workspace.buffer().map(|b| b.path().to_path_buf()) else {
+            return false;
+        };
+        let mut pins_changed = false;
+        let mut doc: Option<Arc<parser::Document>> = None;
+        for &mutation in mutations {
+            match mutation {
+                BlockMutation::Inserted { after_index, delta } => match after_index {
+                    Some(idx) => self.state.on_blocks_inserted(&path, idx, delta),
+                    None => self.state.on_blocks_prepended(&path, delta),
+                },
+                BlockMutation::Renamed { index } => {
+                    let parsed = doc.get_or_insert_with(|| {
+                        self.cached_document().unwrap_or_else(|| {
+                            Arc::new(parser::parse_document(
+                                self.workspace.buffer().map_or("", EditorBuffer::text),
+                            ))
+                        })
+                    });
+                    if let Some(block) = parsed.blocks.get(index)
+                        && self.state.on_block_renamed(&path, index, block)
+                    {
+                        pins_changed = true;
+                    }
+                }
+            }
+        }
+        pins_changed
+    }
+
     fn reconcile_active_buffer(&mut self) {
-        let renamed = if let Some(buffer) = self.workspace.buffer_mut()
+        let mut mutations = Vec::new();
+        if let Some(buffer) = self.workspace.buffer_mut()
             && buffer.syntax_kind() == SyntaxKind::Http
-        {
-            buffer.edit_text_if_changed(|path, text| {
+            && let Some(index) = buffer.edit_text_if_changed(|path, text| {
                 let idx = self.cards.commit_active_rename(path, text);
                 let changed = idx.is_some();
                 (idx, changed)
             })
-        } else {
-            None
-        };
-        if let Some(doc) = self.cached_document() {
-            if let Some(index) = renamed
-                && let Some(block) = doc.blocks.get(index)
-                && let Some(path) = self.workspace.buffer().map(|b| b.path().to_path_buf())
-            {
-                self.state.on_block_renamed(&path, index, block);
-            }
+        {
+            mutations.push(BlockMutation::Renamed { index });
+        }
+        self.apply_block_mutations(&mutations);
+        if self.cached_document().is_some() {
             self.caches.reconcile_cached_if_needed(&mut self.state);
         }
     }

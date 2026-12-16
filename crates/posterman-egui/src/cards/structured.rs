@@ -1,20 +1,19 @@
-use super::{BlockId, FileCardState, PendingEdit, headers_table::show_headers_table};
+use super::{
+    CardBlockView, CardFrameState, CardRenderEnv, PendingEdit, headers_table::show_headers_table,
+};
 use crate::{
     editor::{self, EditBuffer, HighlightCache, SliceConfig, SliceSyntax, VariableFieldConfig},
     icons,
     theme::{self, Palette},
-    variable_tooltip::{self, LazyVariables, VariableTooltip},
+    variable_tooltip::{self, VariableTooltip},
 };
 use eframe::egui;
 use posterman_core::{
     editor::SyntaxKind,
-    highlight::{ResponseHighlightContext, TokenKind, headers_json_content_type},
-    parser::{self, Request, RequestBlock},
+    highlight::{TokenKind, headers_json_content_type},
+    parser::{self, Request},
 };
-use std::{
-    collections::{BTreeSet, HashMap},
-    path::Path,
-};
+use std::collections::HashMap;
 
 const STANDARD_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
@@ -82,14 +81,7 @@ pub(super) struct CardMultilineField<'a> {
     pub first_line_number: usize,
     pub min_rows: usize,
     pub hint_text: Option<&'a str>,
-    pub buffer_path: &'a Path,
-    pub file_source: &'a str,
-    pub known: Option<&'a BTreeSet<String>>,
-    pub known_rev: u64,
-    pub variables: Option<&'a LazyVariables>,
-    pub response_highlight: ResponseHighlightContext<'a>,
-    pub responses_rev: u64,
-    pub current_frame: u64,
+    pub env: CardRenderEnv<'a>,
 }
 
 pub(super) struct CardMultilineOutput {
@@ -127,7 +119,7 @@ pub(super) fn show_card_multiline_field(
     let line_count = field.initial.bytes().filter(|&b| b == b'\n').count() + 1;
     let editor_focused = ui.ctx().memory(|mem| mem.has_focus(field.editor_id));
     let entry = caches.entry(field.editor_id).or_default();
-    entry.0 = field.current_frame;
+    entry.0 = field.env.current_frame;
     let cache = &mut entry.1;
     let text_edit = theme::card_field_frame_focused(p, editor_focused)
         .show(ui, |ui| {
@@ -144,10 +136,10 @@ pub(super) fn show_card_multiline_field(
                             syntax: field.syntax,
                             id: field.editor_id,
                             content_rev: None,
-                            known: field.known,
-                            known_rev: Some(field.known_rev),
-                            responses: Some(field.response_highlight),
-                            responses_rev: Some(field.responses_rev),
+                            known: field.env.known,
+                            known_rev: Some(field.env.known_rev),
+                            responses: Some(field.env.response_highlight),
+                            responses_rev: Some(field.env.responses_rev),
                             first_line_number: field.first_line_number,
                             desired_rows: line_count.max(field.min_rows),
                             min_gutter_digits: 1,
@@ -161,7 +153,7 @@ pub(super) fn show_card_multiline_field(
                 .inner
         })
         .inner;
-    if let Some(vars) = field.variables {
+    if let Some(vars) = field.env.variables {
         variable_tooltip::show(
             ui,
             &text_edit,
@@ -169,9 +161,9 @@ pub(super) fn show_card_multiline_field(
             edit_buf.as_str(),
             VariableTooltip {
                 variables: vars,
-                file_source: field.file_source,
-                current_file: field.buffer_path,
-                cached_responses: field.response_highlight.cached_responses,
+                file_source: field.env.source,
+                current_file: field.env.buffer_path,
+                cached_responses: field.env.response_highlight.cached_responses,
             },
         );
     }
@@ -181,87 +173,40 @@ pub(super) fn show_card_multiline_field(
     }
 }
 
-pub(super) struct CardBodyCtx<'a> {
-    pub root: Option<&'a Path>,
-    pub buffer_path: &'a Path,
-    pub buffer_rev: u64,
-    pub source: &'a str,
-    pub block_id: BlockId,
-    pub block: &'a RequestBlock,
-    pub is_active: bool,
-    pub known: Option<&'a BTreeSet<String>>,
-    pub known_rev: u64,
-    pub variables: Option<&'a LazyVariables>,
-    pub response_highlight: ResponseHighlightContext<'a>,
-    pub responses_rev: u64,
-    pub current_frame: u64,
-    pub file_state: &'a mut FileCardState,
-    pub caches: &'a mut HashMap<egui::Id, (u64, HighlightCache)>,
-    pub cursor_index: &'a mut usize,
-    pub pending_focus_block: &'a mut Option<BlockId>,
-    pub focus_editor: &'a mut bool,
-    pub pending_edits: &'a mut Vec<PendingEdit>,
-}
-
 pub(super) fn show_structured_card_body(
     ui: &mut egui::Ui,
     p: &Palette,
-    mut ctx: CardBodyCtx<'_>,
+    env: CardRenderEnv<'_>,
+    state: &mut CardFrameState<'_>,
+    card: CardBlockView<'_>,
     req: &Request,
 ) {
-    show_method_and_url(ui, p, &mut ctx, req);
+    show_method_and_url(ui, p, env, state, card, req);
     ui.add_space(6.0);
-    show_headers_table(ui, p, &mut ctx, req);
+    show_headers_table(ui, p, env, state, card, req);
     ui.add_space(6.0);
-    show_request_body(ui, p, &mut ctx, req);
+    show_request_body(ui, p, env, state, card, req);
 }
 
-fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, req: &Request) {
-    let CardBodyCtx {
-        root,
-        buffer_path,
-        buffer_rev,
-        source,
-        block_id,
-        block,
-        is_active,
-        known,
-        known_rev,
-        variables,
-        response_highlight,
-        responses_rev,
-        current_frame,
-        file_state,
-        caches,
-        cursor_index,
-        pending_focus_block,
-        focus_editor,
-        pending_edits,
-    } = ctx;
-    let root = *root;
-    let buffer_path = *buffer_path;
-    let buffer_rev = *buffer_rev;
-    let source = *source;
-    let block_id = *block_id;
-    let is_active = *is_active;
-    let known = *known;
-    let known_rev = *known_rev;
-    let variables = *variables;
-    let response_highlight = *response_highlight;
-    let responses_rev = *responses_rev;
-    let current_frame = *current_frame;
-    let cursor_index = &mut **cursor_index;
-    let pending_focus_block = &mut **pending_focus_block;
-    let focus_editor = &mut **focus_editor;
-    let block_byte_start = block.body_bytes.start;
+fn show_method_and_url(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    env: CardRenderEnv<'_>,
+    state: &mut CardFrameState<'_>,
+    card: CardBlockView<'_>,
+    req: &Request,
+) {
+    let block_id = card.block_id;
+    let block_byte_start = card.block.body_bytes.start;
 
     // 1. Unified Method selector + URL input bar (`[METHOD ⌄ | URL]`).
-    let url_error_before = file_state
+    let url_error_before = state
+        .file_state
         .drafts
         .get(&block_id)
         .and_then(|d| d.url.as_deref())
         .and_then(validate_url_draft);
-    let url_id = egui::Id::unique(("card_url", root, buffer_path, block_id));
+    let url_id = egui::Id::unique(("card_url", env.root, env.buffer_path, block_id));
     let url_focused = ui.ctx().memory(|mem| mem.has_focus(url_id));
     let bar_stroke = if url_error_before.is_some() {
         p.danger
@@ -308,8 +253,8 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
 
                             egui::ComboBox::from_id_salt((
                                 "card_method",
-                                root,
-                                buffer_path,
+                                env.root,
+                                env.buffer_path,
                                 block_id,
                             ))
                             .width(82.0)
@@ -369,10 +314,11 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
 
                 // Right URL input segment.
                 let url_outer_w = ui.available_width().max(120.0);
-                let url_cache_entry = caches.entry(url_id).or_default();
-                url_cache_entry.0 = current_frame;
+                let url_cache_entry = state.caches.entry(url_id).or_default();
+                url_cache_entry.0 = env.current_frame;
                 let url_cache = &mut url_cache_entry.1;
-                let initial_url = file_state
+                let initial_url = state
+                    .file_state
                     .drafts
                     .get(&block_id)
                     .and_then(|d| d.url.as_deref())
@@ -388,10 +334,10 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
                             VariableFieldConfig {
                                 id: url_id,
                                 base_kind: TokenKind::Url,
-                                known,
-                                known_rev: Some(known_rev),
-                                responses: Some(response_highlight),
-                                responses_rev: Some(responses_rev),
+                                known: env.known,
+                                known_rev: Some(env.known_rev),
+                                responses: Some(env.response_highlight),
+                                responses_rev: Some(env.responses_rev),
                                 hint_text: "Request URL…",
                                 desired_width: (url_outer_w - 16.0).max(104.0),
                                 frame: false,
@@ -406,22 +352,26 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
         .inner;
 
     if combo_resp.clicked() || combo_resp.gained_focus() {
-        file_state.activate_block(cursor_index, buffer_rev, source, block_id, block_byte_start);
+        state.activate_block(env, block_id, block_byte_start);
     }
     if let Some(method) = new_method {
-        file_state.activate_block(cursor_index, buffer_rev, source, block_id, block_byte_start);
-        pending_edits.push(PendingEdit::SetMethod { block_id, method });
+        state.activate_block(env, block_id, block_byte_start);
+        state
+            .pending_edits
+            .push(PendingEdit::SetMethod { block_id, method });
     }
 
-    if let Some(vars) = variables {
+    if let Some(vars) = env.variables {
         let current_url = url_changed.as_deref().unwrap_or_else(|| {
-            file_state
+            state
+                .file_state
                 .drafts
                 .get(&block_id)
                 .and_then(|d| d.url.as_deref())
                 .unwrap_or(req.url.as_str())
         });
-        let url_cache = &caches
+        let url_cache = &state
+            .caches
             .get(&url_id)
             .expect("url highlight cache initialized above")
             .1;
@@ -432,9 +382,9 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
             current_url,
             VariableTooltip {
                 variables: vars,
-                file_source: source,
-                current_file: buffer_path,
-                cached_responses: response_highlight.cached_responses,
+                file_source: env.source,
+                current_file: env.buffer_path,
+                cached_responses: env.response_highlight.cached_responses,
             },
         );
     }
@@ -452,15 +402,15 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
     };
 
     if url_resp.gained_focus() || url_resp.clicked() {
-        file_state.activate_block(cursor_index, buffer_rev, source, block_id, block_byte_start);
+        state.activate_block(env, block_id, block_byte_start);
     }
-    if *pending_focus_block == Some(block_id) {
+    if *state.pending_focus_block == Some(block_id) {
         url_resp.request_focus();
         url_resp.scroll_to_me(Some(egui::Align::Center));
-        *pending_focus_block = None;
-    } else if *focus_editor && is_active {
+        *state.pending_focus_block = None;
+    } else if *state.focus_editor && card.is_active {
         url_resp.request_focus();
-        *focus_editor = false;
+        *state.focus_editor = false;
     }
 
     let escape_revert = url_error_before.is_some()
@@ -469,27 +419,27 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     if escape_revert {
-        if let Some(draft) = file_state.drafts.get_mut(&block_id) {
+        if let Some(draft) = state.file_state.drafts.get_mut(&block_id) {
             draft.url = None;
         }
     } else if let Some(url_text) = url_changed {
         if validate_url_draft(&url_text).is_some() {
-            file_state.drafts.entry(block_id).or_default().url = Some(url_text);
+            state.file_state.drafts.entry(block_id).or_default().url = Some(url_text);
         } else {
             let trimmed = url_text.trim();
             if url_text != trimmed {
-                file_state.drafts.entry(block_id).or_default().url = Some(url_text.clone());
-            } else if let Some(draft) = file_state.drafts.get_mut(&block_id) {
+                state.file_state.drafts.entry(block_id).or_default().url = Some(url_text.clone());
+            } else if let Some(draft) = state.file_state.drafts.get_mut(&block_id) {
                 draft.url = None;
             }
-            pending_edits.push(PendingEdit::SetUrl {
+            state.pending_edits.push(PendingEdit::SetUrl {
                 block_id,
                 url: trimmed.to_owned(),
             });
         }
     }
     if url_resp.lost_focus()
-        && let Some(draft) = file_state.drafts.get_mut(&block_id)
+        && let Some(draft) = state.file_state.drafts.get_mut(&block_id)
         && draft
             .url
             .as_deref()
@@ -497,7 +447,8 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
     {
         draft.url = None;
     }
-    if let Some(err) = file_state
+    if let Some(err) = state
+        .file_state
         .drafts
         .get(&block_id)
         .and_then(|d| d.url.as_deref())
@@ -507,45 +458,21 @@ fn show_method_and_url(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>
     }
 }
 
-fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, req: &Request) {
-    let CardBodyCtx {
-        root,
-        buffer_path,
-        buffer_rev,
-        source,
-        block_id,
-        block,
-        known,
-        known_rev,
-        variables,
-        response_highlight,
-        responses_rev,
-        current_frame,
-        file_state,
-        caches,
-        cursor_index,
-        pending_edits,
-        ..
-    } = ctx;
-    let root = *root;
-    let buffer_path = *buffer_path;
-    let buffer_rev = *buffer_rev;
-    let source = *source;
-    let block_id = *block_id;
-    let block = *block;
-    let known = *known;
-    let known_rev = *known_rev;
-    let variables = *variables;
-    let response_highlight = *response_highlight;
-    let responses_rev = *responses_rev;
-    let current_frame = *current_frame;
-    let cursor_index = &mut **cursor_index;
-    let block_byte_start = block.body_bytes.start;
+fn show_request_body(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    env: CardRenderEnv<'_>,
+    state: &mut CardFrameState<'_>,
+    card: CardBlockView<'_>,
+    req: &Request,
+) {
+    let block_id = card.block_id;
+    let block_byte_start = card.block.body_bytes.start;
 
-    let editable_body = parser::editable_request_body(source, block);
+    let editable_body = parser::editable_request_body(env.source, card.block);
     let has_body = editable_body.is_some();
     let show_body =
-        has_body || is_write_method(&req.method) || file_state.is_id_body_shown(block_id);
+        has_body || is_write_method(&req.method) || state.file_state.is_id_body_shown(block_id);
     let json_content_type = headers_json_content_type(&req.headers);
 
     if show_body {
@@ -573,10 +500,20 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
         let body_out = show_card_multiline_field(
             ui,
             p,
-            caches,
+            state.caches,
             CardMultilineField {
-                editor_id: egui::Id::unique(("card_body_editor", root, buffer_path, block_id)),
-                hscroll_id: egui::Id::unique(("card_body_hscroll", root, buffer_path, block_id)),
+                editor_id: egui::Id::unique((
+                    "card_body_editor",
+                    env.root,
+                    env.buffer_path,
+                    block_id,
+                )),
+                hscroll_id: egui::Id::unique((
+                    "card_body_hscroll",
+                    env.root,
+                    env.buffer_path,
+                    block_id,
+                )),
                 syntax: SliceSyntax::Body {
                     json_content_type,
                     multipart_boundary,
@@ -585,19 +522,13 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
                 first_line_number: 1,
                 min_rows: 3,
                 hint_text: Some("Request body…"),
-                buffer_path,
-                file_source: source,
-                known,
-                known_rev,
-                variables,
-                response_highlight,
-                responses_rev,
-                current_frame,
+                env,
             },
         );
         let output = body_out.text_edit;
 
-        if file_state
+        if state
+            .file_state
             .drafts
             .get_mut(&block_id)
             .is_some_and(|d| std::mem::take(&mut d.focus_body))
@@ -605,16 +536,16 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
             output.response.request_focus();
         }
         if output.response.gained_focus() || output.response.clicked() {
-            file_state.activate_block(cursor_index, buffer_rev, source, block_id, block_byte_start);
+            state.activate_block(env, block_id, block_byte_start);
         }
 
         if let Some(mut body_text) = body_out.changed {
             if body_text.is_empty() {
-                file_state.set_id_body_shown(block_id);
+                state.file_state.set_id_body_shown(block_id);
             } else if trimmed_nl {
                 body_text.push('\n');
             }
-            pending_edits.push(PendingEdit::SetBody {
+            state.pending_edits.push(PendingEdit::SetBody {
                 block_id,
                 new_body: body_text,
             });
@@ -628,15 +559,14 @@ fn show_request_body(ui: &mut egui::Ui, p: &Palette, ctx: &mut CardBodyCtx<'_>, 
                     .on_hover_text("Add a request body")
                     .clicked()
                 {
-                    file_state.activate_block(
-                        cursor_index,
-                        buffer_rev,
-                        source,
-                        block_id,
-                        block_byte_start,
-                    );
-                    file_state.set_id_body_shown(block_id);
-                    file_state.drafts.entry(block_id).or_default().focus_body = true;
+                    state.activate_block(env, block_id, block_byte_start);
+                    state.file_state.set_id_body_shown(block_id);
+                    state
+                        .file_state
+                        .drafts
+                        .entry(block_id)
+                        .or_default()
+                        .focus_body = true;
                 }
             });
         });
@@ -667,92 +597,66 @@ pub(super) fn show_validation_hint(ui: &mut egui::Ui, message: &str, color: egui
 pub(super) fn show_malformed_card_body(
     ui: &mut egui::Ui,
     p: &Palette,
-    ctx: CardBodyCtx<'_>,
+    env: CardRenderEnv<'_>,
+    state: &mut CardFrameState<'_>,
+    card: CardBlockView<'_>,
     err: &str,
 ) {
-    let CardBodyCtx {
-        root,
-        buffer_path,
-        buffer_rev,
-        source,
-        block_id,
-        block,
-        is_active,
-        known,
-        known_rev,
-        variables,
-        response_highlight,
-        responses_rev,
-        current_frame,
-        file_state,
-        caches,
-        cursor_index,
-        pending_focus_block,
-        focus_editor,
-        pending_edits,
-    } = ctx;
+    let block_id = card.block_id;
+    let block = card.block;
 
     ui.label(egui::RichText::new(err).small().color(p.danger));
     ui.add_space(4.0);
 
-    let (initial_slice, trimmed_nl) = trim_trailing_block_newline(source, block.body_bytes.clone());
+    let (initial_slice, trimmed_nl) =
+        trim_trailing_block_newline(env.source, block.body_bytes.clone());
     let field_out = show_card_multiline_field(
         ui,
         p,
-        caches,
+        state.caches,
         CardMultilineField {
-            editor_id: egui::Id::unique(("card_editor", root, buffer_path, block_id)),
-            hscroll_id: egui::Id::unique(("card_hscroll", root, buffer_path, block_id)),
+            editor_id: egui::Id::unique(("card_editor", env.root, env.buffer_path, block_id)),
+            hscroll_id: egui::Id::unique(("card_hscroll", env.root, env.buffer_path, block_id)),
             syntax: SliceSyntax::File(SyntaxKind::Http),
             initial: initial_slice,
             first_line_number: block.body_start_line + 1,
             min_rows: 3,
             hint_text: None,
-            buffer_path,
-            file_source: source,
-            known,
-            known_rev,
-            variables,
-            response_highlight,
-            responses_rev,
-            current_frame,
+            env,
         },
     );
     let output = field_out.text_edit;
 
     if output.response.gained_focus() || output.response.clicked() {
-        file_state.activate_block(
-            cursor_index,
-            buffer_rev,
-            source,
-            block_id,
-            block.body_bytes.start,
-        );
+        state.activate_block(env, block_id, block.body_bytes.start);
         if let Some(range) = output.cursor_range {
-            *cursor_index += range.primary.index.0;
+            *state.cursor_index += range.primary.index.0;
         }
-    } else if is_active
+    } else if card.is_active
         && output.response.has_focus()
         && let Some(range) = output.cursor_range
     {
-        let prefix_chars = file_state.char_offset_for(buffer_rev, source, block.body_bytes.start);
-        *cursor_index = prefix_chars + range.primary.index.0;
+        let prefix_chars =
+            state
+                .file_state
+                .char_offset_for(env.buffer_rev, env.source, block.body_bytes.start);
+        *state.cursor_index = prefix_chars + range.primary.index.0;
     }
 
-    if *pending_focus_block == Some(block_id) {
+    if *state.pending_focus_block == Some(block_id) {
         output.response.request_focus();
         output.response.scroll_to_me(Some(egui::Align::Center));
-        *pending_focus_block = None;
-    } else if *focus_editor && is_active {
+        *state.pending_focus_block = None;
+    } else if *state.focus_editor && card.is_active {
         output.response.request_focus();
-        *focus_editor = false;
+        *state.focus_editor = false;
     }
 
     if let Some(mut edit_text) = field_out.changed {
         if trimmed_nl {
             edit_text.push('\n');
         }
-        pending_edits.push(PendingEdit::BlockRaw {
+        state.pending_edits.push(PendingEdit::BlockRaw {
             block_id,
             new_body: edit_text,
         });

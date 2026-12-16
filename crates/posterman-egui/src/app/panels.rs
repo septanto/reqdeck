@@ -3,7 +3,7 @@ use super::{
     modals::{ActiveModal, OpenPathModal},
 };
 use crate::{
-    cards::{CardAction, CardShowContext, CardViewState, EditorViewMode},
+    cards::{BlockMutation, CardAction, CardShowContext, CardViewState, EditorViewMode},
     editor,
     explorer::{ExplorerContext, ExplorerUiAction},
     import_dialog::ImportDialog,
@@ -17,7 +17,7 @@ use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
     env, parser,
     script::discover,
-    state::{StateStore, UiPreferences},
+    state::UiPreferences,
 };
 use std::{
     path::{Path, PathBuf},
@@ -405,7 +405,7 @@ impl PostermanApp {
         let mut card_send_index: Option<usize> = None;
         let mut header_action: Option<EditorHeaderAction> = None;
         let mut pin_toggled: Option<bool> = None;
-        let mut pin_renamed = false;
+        let mut block_mutations: Vec<BlockMutation> = Vec::new();
         let mut prefs_dirty = false;
         let workspace_trusted = root
             .as_deref()
@@ -461,12 +461,11 @@ impl PostermanApp {
                         buffer,
                         &mut self.cards,
                         &mut self.prefs,
-                        &mut self.state,
                         p,
                     );
                     header_action = header_out.action;
                     prefs_dirty = header_out.prefs_changed;
-                    pin_renamed = header_out.pin_renamed;
+                    block_mutations.extend(header_out.mutations);
                     if let Some(error) = &env_names_error {
                         ui.colored_label(p.danger, error);
                     }
@@ -501,26 +500,7 @@ impl PostermanApp {
                                 raw_word_wrap: self.prefs.editor_word_wrap,
                             },
                         );
-                        if let Some(inserted) = card_output.blocks_inserted {
-                            match inserted.after_index {
-                                Some(idx) => self.state.on_blocks_inserted(
-                                    buffer.path(),
-                                    idx,
-                                    inserted.delta,
-                                ),
-                                None => self
-                                    .state
-                                    .on_blocks_prepended(buffer.path(), inserted.delta),
-                            }
-                        }
-                        if let Some(index) = card_output.renamed_block {
-                            let updated_doc = parser::parse_document(buffer.text());
-                            if let Some(block) = updated_doc.blocks.get(index)
-                                && self.state.on_block_renamed(buffer.path(), index, block)
-                            {
-                                pin_renamed = true;
-                            }
-                        }
+                        block_mutations.extend(card_output.mutations);
                         match card_output.action {
                             Some(CardAction::Send(index)) => {
                                 card_send_index = Some(index);
@@ -606,6 +586,7 @@ impl PostermanApp {
             self.caches.finish_variables(key, lazy);
         }
         self.workspace.set_cursor_index(cursor_index);
+        let pin_renamed = self.apply_block_mutations(&block_mutations);
         if prefs_dirty {
             self.persist_ui_preferences();
         }
@@ -680,7 +661,7 @@ struct EditorHeaderCtx<'a> {
 struct EditorHeaderOutput {
     action: Option<EditorHeaderAction>,
     prefs_changed: bool,
-    pin_renamed: bool,
+    mutations: Vec<BlockMutation>,
 }
 
 fn show_word_wrap_button(ui: &mut egui::Ui, active: bool, p: &Palette) -> bool {
@@ -707,7 +688,6 @@ fn show_editor_header(
     buffer: &mut EditorBuffer,
     cards: &mut CardViewState,
     prefs: &mut UiPreferences,
-    state: &mut StateStore,
     p: &Palette,
 ) -> EditorHeaderOutput {
     let EditorHeaderCtx {
@@ -725,7 +705,7 @@ fn show_editor_header(
     } = ctx;
     let mut out = EditorHeaderOutput::default();
     let prefs_changed = &mut out.prefs_changed;
-    let pin_renamed = &mut out.pin_renamed;
+    let mutations = &mut out.mutations;
     let mut header_action = None;
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -766,12 +746,7 @@ fn show_editor_header(
                             (renamed, changed)
                         })
                     {
-                        let updated_doc = parser::parse_document(buffer.text());
-                        if let Some(block) = updated_doc.blocks.get(index)
-                            && state.on_block_renamed(buffer.path(), index, block)
-                        {
-                            *pin_renamed = true;
-                        }
+                        mutations.push(BlockMutation::Renamed { index });
                     }
                     ui.ctx().request_repaint();
                 }
