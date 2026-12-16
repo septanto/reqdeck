@@ -1,6 +1,9 @@
 use super::{
     ResponseView,
-    virtual_list::{HeightMeasure, VirtualizedList, WrappedHeightCache},
+    virtual_list::{
+        HeightMeasure, VirtualizedList, WrappedHeightCache, mono_char_width,
+        show_filtered_empty_state,
+    },
 };
 use crate::{
     highlight, icons,
@@ -195,9 +198,7 @@ impl ResponseView {
         let mut clear_filter_clicked = false;
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
         let line_h = ui.ctx().fonts_mut(|f| f.row_height(&mono_font)).max(16.0);
-        let char_w = ui
-            .ctx()
-            .fonts_mut(|f| f.glyph_width(&mono_font, '0').max(7.0));
+        let char_w = mono_char_width(ui, &mono_font);
         let scroll_area = if word_wrap {
             egui::ScrollArea::vertical()
         } else {
@@ -241,12 +242,10 @@ impl ResponseView {
                         ui.add_space(6.0);
 
                         if total == 0 {
-                            if theme::empty_state(
+                            if show_filtered_empty_state(
                                 ui,
-                                Some(icons::SEARCH),
                                 "No matching events",
                                 Some("Try a different event query."),
-                                Some("Clear filter"),
                                 p,
                             ) {
                                 clear_filter_clicked = true;
@@ -356,9 +355,7 @@ impl ResponseView {
             self.copy_to_clipboard(ui.ctx(), text, now);
         }
         if clear_filter_clicked {
-            self.body_filter_query.clear();
-            self.focus_filter = true;
-            self.mark_body_filter_dirty();
+            self.clear_body_filter();
         }
     }
 }

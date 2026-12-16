@@ -195,7 +195,7 @@ impl PostermanApp {
         self.focus_editor = true;
         // Keep the paired `.http` response / Scripts report visible while fixing the error.
         self.session.response_identity = preserved_identity;
-        self.session.response.tab = ResponseTab::Scripts;
+        self.session.response.set_tab(ResponseTab::Scripts);
         self.status = format!("Jumped to {location}");
     }
 
@@ -943,11 +943,12 @@ impl PostermanApp {
                 self.session.panel_cache.insert(identity, state);
             }
             _ => {
-                self.session.response.origin = final_origin;
-                self.session
-                    .response
-                    .finish_with_script(outcome.response, outcome.report);
-                self.session.response.cached_as = cached_as;
+                self.session.response.finish_request(
+                    final_origin,
+                    outcome.response,
+                    outcome.report,
+                    cached_as,
+                );
             }
         }
     }

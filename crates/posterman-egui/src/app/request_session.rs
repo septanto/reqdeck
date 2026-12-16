@@ -53,10 +53,7 @@ impl RequestSession {
         };
         worker.cancel.store(true, Ordering::Relaxed);
         self.sending_block = None;
-        if self.response.pending {
-            self.response.pending = false;
-            self.response.origin.clear();
-        }
+        self.response.cancel_pending();
         true
     }
 
