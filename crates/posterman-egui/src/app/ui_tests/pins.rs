@@ -112,7 +112,7 @@ fn jumping_to_pin_in_raw_view_stays_raw_moves_cursor_and_sends_pinned_request() 
 
     // Switch to Raw view and open other.http.
     click(&mut h, "Raw");
-    assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+    assert_eq!(h.state().prefs.editor_mode, EditorViewMode::Raw);
     click(&mut h, "other.http");
     assert_eq!(
         h.state().workspace.buffer().unwrap().path(),
@@ -121,7 +121,7 @@ fn jumping_to_pin_in_raw_view_stays_raw_moves_cursor_and_sends_pinned_request() 
 
     // Click the "Target" pin in the sidebar: must STAY in Raw view and move cursor to block 1.
     click_leftmost(&mut h, "Target");
-    assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+    assert_eq!(h.state().prefs.editor_mode, EditorViewMode::Raw);
     assert_eq!(
         h.state().workspace.buffer().unwrap().path(),
         Path::new("users.http")

@@ -261,7 +261,7 @@ fn fonts_modal_adjusts_ui_preset_and_editor_size_and_persists_across_restarts() 
         let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
         assert_eq!(crate::fonts::revision(&h.ctx), 1);
         assert_eq!(
-            h.state().fonts.ui_font,
+            h.state().prefs.fonts.ui_font,
             posterman_core::state::UiFontPreset::Geist
         );
         click(&mut h, "Main menu");
@@ -274,12 +274,12 @@ fn fonts_modal_adjusts_ui_preset_and_editor_size_and_persists_across_restarts() 
         // Switch bundled UI font preset to IBM Plex and increase editor size twice (13.5 -> 14.5).
         click(&mut h, "IBM Plex");
         assert_eq!(
-            h.state().fonts.ui_font,
+            h.state().prefs.fonts.ui_font,
             posterman_core::state::UiFontPreset::IbmPlexSans
         );
         click(&mut h, "+");
         click(&mut h, "+");
-        assert_eq!(h.state().fonts.editor_font_size, 14.5);
+        assert_eq!(h.state().prefs.fonts.editor_font_size, 14.5);
 
         let style = h.ctx.global_style();
         assert_eq!(egui::TextStyle::Monospace.resolve(&style).size, 14.5);
@@ -292,10 +292,10 @@ fn fonts_modal_adjusts_ui_preset_and_editor_size_and_persists_across_restarts() 
     // Restart with the same state.json: custom UI preset and editor font size are restored.
     let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
     assert_eq!(
-        h.state().fonts.ui_font,
+        h.state().prefs.fonts.ui_font,
         posterman_core::state::UiFontPreset::IbmPlexSans
     );
-    assert_eq!(h.state().fonts.editor_font_size, 14.5);
+    assert_eq!(h.state().prefs.fonts.editor_font_size, 14.5);
     let mono_size = egui::TextStyle::Monospace
         .resolve(&h.ctx.global_style())
         .size;
@@ -306,7 +306,7 @@ fn fonts_modal_adjusts_ui_preset_and_editor_size_and_persists_across_restarts() 
     click(&mut h, "Fonts…");
     click(&mut h, "Reset defaults");
     assert_eq!(
-        h.state().fonts,
+        h.state().prefs.fonts,
         posterman_core::state::FontPreferences::default()
     );
     h.key_press(egui::Key::Escape);

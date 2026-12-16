@@ -42,12 +42,7 @@ fn next_response_view_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SplitDirection {
-    #[default]
-    Horizontal,
-    Vertical,
-}
+pub type SplitDirection = posterman_core::state::SplitPreference;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResponseAction {

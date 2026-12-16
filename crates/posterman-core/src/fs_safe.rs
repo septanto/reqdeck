@@ -437,6 +437,33 @@ pub fn read_utf8_bounded(
     read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)
 }
 
+/// Read up to `max_bytes` raw bytes from an optional regular file (follows symlinks; intended for
+/// user-local files outside workspaces). Returns `Ok(None)` if the file does not exist.
+pub fn read_bytes_bounded_optional(
+    path: &Path,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<Option<Vec<u8>>> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("Could not read {display_name}")),
+    };
+    if !metadata.is_file() {
+        bail!("{display_name} is not a regular file");
+    }
+    if metadata.len() > max_bytes {
+        bail!("{display_name} exceeds the {limit_desc}");
+    }
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("Could not open {display_name}")),
+    };
+    read_file_bytes_bounded(file, max_bytes, display_name, limit_desc).map(Some)
+}
+
 /// Read up to `max_bytes` raw bytes from a regular file (follows symlinks; intended for
 /// user-local files outside workspaces).
 pub fn read_bytes_bounded(
@@ -445,15 +472,10 @@ pub fn read_bytes_bounded(
     display_name: &str,
     limit_desc: &str,
 ) -> Result<Vec<u8>> {
-    let metadata = fs::metadata(path).with_context(|| format!("Could not read {display_name}"))?;
-    if !metadata.is_file() {
-        bail!("{display_name} is not a regular file");
-    }
-    if metadata.len() > max_bytes {
-        bail!("{display_name} exceeds the {limit_desc}");
-    }
-    let file = fs::File::open(path).with_context(|| format!("Could not open {display_name}"))?;
-    read_file_bytes_bounded(file, max_bytes, display_name, limit_desc)
+    read_bytes_bounded_optional(path, max_bytes, display_name, limit_desc)?.ok_or_else(|| {
+        anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context(format!("Could not read {display_name}"))
+    })
 }
 
 /// Read up to `max_bytes` from a regular file as UTF-8 text without following a symlink at `path`.

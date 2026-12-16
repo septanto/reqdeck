@@ -48,6 +48,7 @@ impl UiFontPreset {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct FontPreferences {
     pub ui_font: UiFontPreset,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +95,7 @@ pub enum EditorModePreference {
 
 /// User-level UI preferences persisted in `state.json`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct UiPreferences {
     pub dark: bool,
     pub split: SplitPreference,

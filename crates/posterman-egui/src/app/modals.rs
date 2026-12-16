@@ -228,27 +228,11 @@ impl PostermanApp {
             },
             ActiveModal::Fonts(mut dialog) => {
                 let catalog = fonts::poll_system_catalog(ctx);
-                let outcome = dialog.show(ctx, &mut self.fonts, catalog);
+                let outcome = dialog.show(ctx, &mut self.prefs.fonts, catalog);
                 if outcome.family_changed {
-                    if self.fonts.mono_family.is_none() {
-                        let _ = fonts::apply(ctx, &self.fonts, None);
-                        self.pending_custom_fonts = false;
-                        self.record_font_warning(None);
-                        dialog.warning = None;
-                    } else if let Some(cat) = catalog {
-                        let report = fonts::apply(ctx, &self.fonts, Some(cat));
-                        let warning = report.warning_message();
-                        self.pending_custom_fonts = false;
-                        self.record_font_warning(warning.clone());
-                        dialog.warning = warning;
-                    } else {
-                        let interim = posterman_core::state::FontPreferences {
-                            ui_font: self.fonts.ui_font,
-                            mono_family: None,
-                            editor_font_size: self.fonts.editor_font_size,
-                        };
-                        let _ = fonts::apply(ctx, &interim, None);
-                        self.pending_custom_fonts = true;
+                    self.apply_fonts(ctx, catalog);
+                    if !self.pending_custom_fonts {
+                        dialog.warning = self.font_warning.clone();
                     }
                 } else if !self.pending_custom_fonts && dialog.warning != self.font_warning {
                     dialog.warning = self.font_warning.clone();

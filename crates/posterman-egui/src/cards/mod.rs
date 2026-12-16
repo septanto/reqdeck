@@ -40,7 +40,6 @@ pub(super) struct RenameState {
 
 #[derive(Default)]
 pub struct CardViewState {
-    pub mode: EditorViewMode,
     per_file: HashMap<PathBuf, FileCardState>,
     caches: HashMap<egui::Id, (u64, HighlightCache)>,
     frame_counter: u64,

@@ -1,6 +1,6 @@
 use super::{PinnedRequest, UiPreferences};
 use crate::{fs_safe, parser::UNNAMED_REQUEST};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -48,12 +48,16 @@ pub fn default_storage_path() -> Option<PathBuf> {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct DiskState {
     pub(super) last_workspace: Option<PathBuf>,
     pub(super) ui: UiPreferences,
     pub(super) workspaces: BTreeMap<String, Vec<PinnedRequest>>,
     pub(super) trusted_workspaces: BTreeSet<String>,
+}
+
+pub(super) fn canonicalize_workspace_root(root: &Path) -> PathBuf {
+    fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf())
 }
 
 pub(super) fn workspace_key(root: &Path) -> String {
@@ -64,6 +68,7 @@ pub(super) fn workspace_key(root: &Path) -> String {
 struct StateFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_workspace: Option<String>,
+    #[serde(default)]
     ui: UiPreferences,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     workspaces: BTreeMap<String, WorkspacePins>,
@@ -126,18 +131,13 @@ pub(super) enum LoadOutcome {
 }
 
 pub(super) fn load_disk_state(path: &Path) -> Result<LoadOutcome> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LoadOutcome::Missing);
-        }
-        Err(error) => return Err(error).context("Could not inspect state file"),
+    let Some(bytes) =
+        fs_safe::read_bytes_bounded_optional(path, MAX_STATE_BYTES, "State file", "4 MiB limit")?
+    else {
+        return Ok(LoadOutcome::Missing);
     };
-    if !metadata.is_file() || metadata.len() > MAX_STATE_BYTES {
-        bail!("State file is not a regular file within size limits");
-    }
-    let bytes = fs_safe::read_bytes_bounded(path, MAX_STATE_BYTES, "State file", "4 MiB limit")?;
-    let raw: StateFile = match serde_json::from_slice(&bytes) {
+    let json_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let raw: StateFile = match serde_json::from_slice(json_bytes) {
         Ok(raw) => raw,
         Err(error) => {
             return Ok(LoadOutcome::Corrupt(format!(
