@@ -1,14 +1,19 @@
+mod session;
+
+pub use crate::request::{PreparedRequest, SourceRequestContext, prepare_request_from_source};
+pub use session::WorkspaceSession;
+
 use crate::{
-    editor::EditorBuffer,
+    editor::{EditorBuffer, SyntaxKind},
     env,
     explorer::{self, Entry},
     file_ops::{self, DirTicket, FileTicket},
-    fs_safe,
+    fs_safe::{self, PathMutation},
     http::HttpResponse,
     openapi::{ImportPlan, ImportSummary},
     parser,
-    response_ref::{CachedResponse, ResponseCache},
-    script::{self, OverlayOp, ScriptExecutionContext, ScriptPlan, ScriptVars},
+    response_ref::ResponseCache,
+    script::{self, OverlayOp, ScriptVars},
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -16,194 +21,6 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-
-#[derive(Clone, Debug)]
-pub struct PreparedRequest {
-    pub request: parser::Request,
-    pub prepared_body: crate::body::PreparedBody,
-    pub name: String,
-    pub request_id: Option<String>,
-    pub file_path: PathBuf,
-    pub workspace_root: PathBuf,
-    pub selected_environment: Option<PathBuf>,
-    pub script: Option<ScriptPlan>,
-    pub script_context: Option<ScriptExecutionContext>,
-}
-
-/// Borrowed inputs required to resolve a request directly from `.http` source text.
-pub struct SourceRequestContext<'a> {
-    pub root: &'a Path,
-    pub selected_environment: Option<&'a Path>,
-    pub file_path: &'a Path,
-    pub source: &'a str,
-    pub cached_responses: &'a ResponseCache,
-    pub script_vars: &'a ScriptVars,
-    pub load_scripts: bool,
-}
-
-/// Resolve a request directly from `.http` source text without requiring an [`EditorBuffer`]
-/// or autosave. Shared by GUI request execution and headless/CLI callers.
-pub fn prepare_request_from_source<F>(
-    ctx: SourceRequestContext<'_>,
-    select: F,
-) -> Result<PreparedRequest>
-where
-    F: for<'a> FnOnce(&'a str, &'a [parser::RequestBlock]) -> Result<&'a parser::RequestBlock>,
-{
-    let SourceRequestContext {
-        root,
-        selected_environment,
-        file_path,
-        source,
-        cached_responses,
-        script_vars,
-        load_scripts,
-    } = ctx;
-    if crate::editor::SyntaxKind::for_path(file_path) != crate::editor::SyntaxKind::Http {
-        bail!("Requests can only be sent from .http files");
-    }
-    let blocks = parser::parse(source);
-    let block = select(source, &blocks)?;
-    let request = block
-        .request
-        .as_ref()
-        .map_err(|error| anyhow::anyhow!("{error}"))?
-        .clone();
-    let variables = env::Variables::load_with_overlay(
-        root,
-        selected_environment,
-        source,
-        &script_vars.as_values(),
-    )?;
-    let (resolved, prepared_body, accessed_process_vars) =
-        variables.resolve_request_with_body_tracking(request, root, file_path, cached_responses)?;
-    let script = if cfg!(feature = "scripting") && load_scripts {
-        script::discover::load(root, file_path)?
-    } else {
-        None
-    };
-    let script_context = script.is_some().then(|| {
-        let known_request_ids = blocks
-            .iter()
-            .filter_map(|b| b.request_id.clone())
-            .collect::<BTreeSet<_>>();
-        let file_var_names = env::file_variable_names_lossy(source);
-        let environment_label = selected_environment.map(|path| {
-            path.file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        });
-        ScriptExecutionContext {
-            variables,
-            cached_responses: cached_responses.clone(),
-            known_request_ids,
-            file_var_names,
-            accessed_process_vars,
-            environment_label,
-        }
-    });
-    Ok(PreparedRequest {
-        request: resolved,
-        prepared_body,
-        name: block.name.clone(),
-        request_id: block.request_id.clone(),
-        file_path: file_path.to_path_buf(),
-        workspace_root: root.to_path_buf(),
-        selected_environment: selected_environment.map(Path::to_path_buf),
-        script,
-        script_context,
-    })
-}
-
-/// In-memory session state scoped to the active workspace and selected environment.
-///
-/// Bundling `selected_environment`, `cached_responses`, `script_vars`, and `generation`
-/// guarantees all session-scoped state resets together and invalidates in-flight worker
-/// outcomes across environment switches or session clears (preventing ABA races).
-#[derive(Default)]
-struct SessionState {
-    selected_environment: Option<PathBuf>,
-    /// In-memory cache of the latest HTTP response per `(file, @name)` request.
-    /// Cleared on workspace/environment switch and never persisted to disk.
-    cached_responses: ResponseCache,
-    /// In-memory session overlay of variables written by scripts (`vars.set` / `vars.unset`).
-    /// Shares the exact same lifetime as `cached_responses` and is never persisted to disk.
-    script_vars: ScriptVars,
-    generation: u64,
-}
-
-impl SessionState {
-    fn reset(&mut self, selected_environment: Option<PathBuf>) {
-        self.selected_environment = selected_environment;
-        self.cached_responses.clear();
-        self.script_vars.clear();
-        self.generation = self.generation.wrapping_add(1);
-    }
-
-    fn clear(&mut self) {
-        self.cached_responses.clear();
-        self.script_vars.clear();
-        self.generation = self.generation.wrapping_add(1);
-    }
-
-    fn set_environment(&mut self, selected: Option<PathBuf>) {
-        if self.selected_environment != selected {
-            self.reset(selected);
-        }
-    }
-
-    fn on_file_renamed(&mut self, from: &Path, to: &Path) -> bool {
-        self.cached_responses.rename_file(from, to);
-        if self.selected_environment.as_deref() == Some(from) {
-            if env::is_env_file_path(to) {
-                self.selected_environment = Some(to.to_path_buf());
-                return false;
-            }
-            self.reset(None);
-            return true;
-        }
-        false
-    }
-
-    fn on_file_deleted(&mut self, path: &Path) -> bool {
-        self.cached_responses.remove_file(path);
-        if self.selected_environment.as_deref() == Some(path) {
-            self.reset(None);
-            return true;
-        }
-        false
-    }
-
-    fn on_dir_renamed(&mut self, from: &Path, to: &Path) -> bool {
-        self.cached_responses.rename_dir(from, to);
-        if let Some(selected) = self.selected_environment.clone()
-            && let Ok(rest) = selected.strip_prefix(from)
-        {
-            let new_path = to.join(rest);
-            if env::is_env_file_path(&new_path) {
-                self.selected_environment = Some(new_path);
-                return false;
-            }
-            self.reset(None);
-            return true;
-        }
-        false
-    }
-
-    fn on_dir_deleted(&mut self, path: &Path) -> bool {
-        self.cached_responses.remove_dir(path);
-        if self
-            .selected_environment
-            .as_ref()
-            .is_some_and(|selected| selected.starts_with(path))
-        {
-            self.reset(None);
-            return true;
-        }
-        false
-    }
-}
 
 #[derive(Default)]
 pub struct Workspace {
@@ -219,7 +36,7 @@ pub struct Workspace {
     env_names_ok: bool,
     env_names_error: Option<String>,
     env_names_revision: u64,
-    session: SessionState,
+    session: WorkspaceSession,
 }
 
 impl Workspace {
@@ -255,12 +72,16 @@ impl Workspace {
         &self.environments
     }
 
+    pub fn session(&self) -> &WorkspaceSession {
+        &self.session
+    }
+
     pub fn selected_environment(&self) -> Option<&Path> {
-        self.session.selected_environment.as_deref()
+        self.session.selected_environment()
     }
 
     pub fn session_generation(&self) -> u64 {
-        self.session.generation
+        self.session.generation()
     }
 
     pub fn env_names(&self) -> Option<&BTreeSet<String>> {
@@ -280,11 +101,11 @@ impl Workspace {
     }
 
     pub fn cached_responses(&self) -> &ResponseCache {
-        &self.session.cached_responses
+        self.session.cached_responses()
     }
 
     pub fn script_vars(&self) -> &ScriptVars {
-        &self.session.script_vars
+        self.session.script_vars()
     }
 
     /// Store the latest HTTP response for a named (`# @name`) request if and only if the
@@ -298,15 +119,12 @@ impl Workspace {
         response: &HttpResponse,
     ) -> bool {
         if self.root.as_deref() != Some(workspace_root)
-            || self.session.generation != session_generation
+            || self.session.generation() != session_generation
         {
             return false;
         }
-        self.session.cached_responses.insert(
-            file_path,
-            request_id,
-            CachedResponse::from_http(response),
-        );
+        self.session
+            .record_named_response(file_path, request_id, response);
         true
     }
 
@@ -319,20 +137,20 @@ impl Workspace {
         ops: &[OverlayOp],
     ) -> Result<bool> {
         if self.root.as_deref() != Some(workspace_root)
-            || self.session.generation != session_generation
+            || self.session.generation() != session_generation
         {
             return Ok(false);
         }
         if ops.is_empty() {
             return Ok(true);
         }
-        self.session.script_vars.apply(ops)?;
+        self.session.apply_script_overlay(ops)?;
         let _ = self.reload_env_names();
         Ok(true)
     }
 
     pub fn remove_script_var(&mut self, name: &str) -> bool {
-        let removed = self.session.script_vars.unset(name);
+        let removed = self.session.remove_script_var(name);
         if removed {
             let _ = self.reload_env_names();
         }
@@ -340,20 +158,17 @@ impl Workspace {
     }
 
     pub fn clear_script_vars(&mut self) {
-        if !self.session.script_vars.is_empty() {
-            self.session.script_vars.clear();
-            self.session.generation = self.session.generation.wrapping_add(1);
+        if self.session.clear_script_vars() {
             let _ = self.reload_env_names();
         }
     }
 
     pub fn remove_cached_response(&mut self, file_path: &Path, request_id: &str) -> bool {
-        self.session.cached_responses.remove(file_path, request_id)
+        self.session.remove_cached_response(file_path, request_id)
     }
 
     pub fn clear_cached_responses(&mut self) {
-        self.session.cached_responses.clear();
-        self.session.generation = self.session.generation.wrapping_add(1);
+        self.session.clear_cached_responses();
     }
 
     /// Clear all in-memory session state (`cached_responses` and `script_vars`) and
@@ -410,7 +225,7 @@ impl Workspace {
         if saved
             && self.buffer.as_ref().is_some_and(|buffer| {
                 buffer.path().as_os_str().eq_ignore_ascii_case(".env.local")
-                    || self.session.selected_environment.as_deref() == Some(buffer.path())
+                    || self.session.selected_environment() == Some(buffer.path())
             })
         {
             // Keep syntax-highlight env names in sync when saving active env files.
@@ -460,9 +275,9 @@ impl Workspace {
         };
         match env::known_names_with_overlay(
             root,
-            self.session.selected_environment.as_deref(),
+            self.session.selected_environment(),
             "",
-            self.session.script_vars.keys(),
+            self.session.script_vars().keys(),
         ) {
             Ok(names) => {
                 self.env_names = Arc::new(names);
@@ -479,16 +294,7 @@ impl Workspace {
     }
 
     pub fn environment_label(&self) -> String {
-        self.session
-            .selected_environment
-            .as_ref()
-            .map(|path| {
-                path.file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            })
-            .unwrap_or_else(|| "None".into())
+        self.session.environment_label()
     }
 
     pub fn prepare_request(&mut self) -> Result<PreparedRequest> {
@@ -524,7 +330,7 @@ impl Workspace {
         F: for<'a> FnOnce(&'a str, &'a [parser::RequestBlock]) -> Result<&'a parser::RequestBlock>,
     {
         let buffer = self.buffer.as_ref().context("Select a .http file first")?;
-        if buffer.syntax_kind() != crate::editor::SyntaxKind::Http {
+        if buffer.syntax_kind() != SyntaxKind::Http {
             bail!("Requests can only be sent from .http files");
         }
         self.save()?;
@@ -533,11 +339,11 @@ impl Workspace {
         prepare_request_from_source(
             SourceRequestContext {
                 root,
-                selected_environment: self.session.selected_environment.as_deref(),
+                selected_environment: self.session.selected_environment(),
                 file_path: buffer.path(),
                 source: buffer.text(),
-                cached_responses: &self.session.cached_responses,
-                script_vars: &self.session.script_vars,
+                cached_responses: self.session.cached_responses(),
+                script_vars: self.session.script_vars(),
                 load_scripts,
             },
             select,
@@ -569,11 +375,11 @@ impl Workspace {
         let prepared = prepare_request_from_source(
             SourceRequestContext {
                 root: &root,
-                selected_environment: self.session.selected_environment.as_deref(),
+                selected_environment: self.session.selected_environment(),
                 file_path: http_path,
                 source: &source,
-                cached_responses: &self.session.cached_responses,
-                script_vars: &self.session.script_vars,
+                cached_responses: self.session.cached_responses(),
+                script_vars: self.session.script_vars(),
                 load_scripts,
             },
             |_text, blocks| {
@@ -596,6 +402,9 @@ impl Workspace {
         &mut self,
         http_path: &Path,
     ) -> Result<(PathBuf, Option<String>)> {
+        if SyntaxKind::for_path(http_path) != SyntaxKind::Http {
+            bail!("Script sidecars can only be created for .http files");
+        }
         let sidecar = script::discover::sidecar_path(http_path);
         let request_ids: Vec<String> = self
             .buffer
@@ -687,10 +496,15 @@ impl Workspace {
                 .unwrap()
                 .set_path(destination.to_path_buf());
         }
-        if self.session.on_file_renamed(&ticket.path, destination) {
+        let env_reset = self.session.apply_path_mutation(PathMutation::FileRenamed {
+            old: &ticket.path,
+            new: destination,
+        });
+        let warning = self.refresh_warning("File renamed");
+        if warning.is_some() && env_reset {
             let _ = self.reload_env_names();
         }
-        Ok(self.refresh_warning("File renamed"))
+        Ok(warning)
     }
 
     pub fn delete_file(&mut self, ticket: &FileTicket) -> Result<Option<String>> {
@@ -712,10 +526,14 @@ impl Workspace {
             self.buffer = None;
             self.cursor_index = 0;
         }
-        if self.session.on_file_deleted(&ticket.path) {
+        let env_reset = self
+            .session
+            .apply_path_mutation(PathMutation::FileDeleted(&ticket.path));
+        let warning = self.refresh_warning("File deleted");
+        if warning.is_some() && env_reset {
             let _ = self.reload_env_names();
         }
-        Ok(self.refresh_warning("File deleted"))
+        Ok(warning)
     }
 
     pub fn prepare_dir_action(&mut self, path: &Path) -> Result<DirTicket> {
@@ -742,13 +560,19 @@ impl Workspace {
         let root = self.root.clone().context("Open a workspace first")?;
         file_ops::check_rename_destination(&root, &ticket.path, destination)?;
         file_ops::check_dir_ticket(&root, ticket)?;
-        self.save()?;
-        if let Some(buffer) = &self.buffer
-            && buffer.path().starts_with(&ticket.path)
-        {
-            buffer.ensure_unchanged(&root)?;
+        let saved = self.save()?;
+        let buffer_in_dir = self
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.path().starts_with(&ticket.path));
+        if buffer_in_dir {
+            self.buffer.as_ref().unwrap().ensure_unchanged(&root)?;
         }
-        let current = file_ops::dir_ticket(&root, &ticket.path)?;
+        let current = if saved && buffer_in_dir {
+            file_ops::dir_ticket(&root, &ticket.path)?
+        } else {
+            ticket.clone()
+        };
         file_ops::rename_dir(&root, &current, destination)?;
         if let Some(buffer) = &mut self.buffer
             && let Ok(rest) = buffer.path().strip_prefix(&ticket.path)
@@ -756,35 +580,46 @@ impl Workspace {
             let next_path = destination.join(rest);
             buffer.set_path(next_path);
         }
-        if self.session.on_dir_renamed(&ticket.path, destination) {
+        let env_reset = self.session.apply_path_mutation(PathMutation::DirRenamed {
+            old: &ticket.path,
+            new: destination,
+        });
+        let warning = self.refresh_warning("Folder renamed");
+        if warning.is_some() && env_reset {
             let _ = self.reload_env_names();
         }
-        Ok(self.refresh_warning("Folder renamed"))
+        Ok(warning)
     }
 
     pub fn delete_dir(&mut self, ticket: &DirTicket) -> Result<Option<String>> {
         let root = self.root.clone().context("Open a workspace first")?;
         file_ops::check_dir_ticket(&root, ticket)?;
-        self.save()?;
-        if let Some(buffer) = &self.buffer
-            && buffer.path().starts_with(&ticket.path)
-        {
-            buffer.ensure_unchanged(&root)?;
-        }
-        let current = file_ops::dir_ticket(&root, &ticket.path)?;
-        file_ops::delete_dir(&root, &current)?;
-        if self
+        let saved = self.save()?;
+        let buffer_in_dir = self
             .buffer
             .as_ref()
-            .is_some_and(|buffer| buffer.path().starts_with(&ticket.path))
-        {
+            .is_some_and(|buffer| buffer.path().starts_with(&ticket.path));
+        if buffer_in_dir {
+            self.buffer.as_ref().unwrap().ensure_unchanged(&root)?;
+        }
+        let current = if saved && buffer_in_dir {
+            file_ops::dir_ticket(&root, &ticket.path)?
+        } else {
+            ticket.clone()
+        };
+        file_ops::delete_dir(&root, &current)?;
+        if buffer_in_dir {
             self.buffer = None;
             self.cursor_index = 0;
         }
-        if self.session.on_dir_deleted(&ticket.path) {
+        let env_reset = self
+            .session
+            .apply_path_mutation(PathMutation::DirDeleted(&ticket.path));
+        let warning = self.refresh_warning("Folder deleted");
+        if warning.is_some() && env_reset {
             let _ = self.reload_env_names();
         }
-        Ok(self.refresh_warning("Folder deleted"))
+        Ok(warning)
     }
 
     /// Pre-flight check all planned import destinations against the current workspace.
@@ -846,7 +681,7 @@ impl Workspace {
             None
         };
 
-        if self.session.selected_environment.is_none()
+        if self.session.selected_environment().is_none()
             && let Some(env_path) = &env_file
             && self.environments.contains(env_path)
         {
@@ -1823,5 +1658,17 @@ paths:
             "ping".into(),
             &dummy,
         ));
+    }
+
+    #[test]
+    fn create_sidecar_for_http_rejects_non_http_paths() {
+        let (_dir, mut ws) = workspace();
+        let err = ws
+            .create_sidecar_for_http(Path::new("notes.txt"))
+            .unwrap_err();
+        assert!(
+            format!("{err:#}").contains(".http"),
+            "expected .http validation error, got: {err:#}"
+        );
     }
 }
