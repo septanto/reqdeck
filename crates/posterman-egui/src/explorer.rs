@@ -3,7 +3,10 @@ use crate::{
     theme::{self, Palette},
 };
 use eframe::egui::{self, Color32, CornerRadius, FontId, Sense, Stroke, Vec2};
-use posterman_core::explorer::{self, Entry};
+use posterman_core::{
+    explorer::{self, Entry},
+    fs_safe::PathMutation,
+};
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
@@ -95,31 +98,38 @@ impl ExplorerState {
         }
     }
 
-    pub fn on_dir_renamed(&mut self, old: &Path, new: &Path) {
-        let updated: HashSet<PathBuf> = self
-            .collapsed
-            .drain()
-            .map(|path| {
-                if let Ok(rest) = path.strip_prefix(old) {
-                    if rest.as_os_str().is_empty() {
-                        new.to_path_buf()
-                    } else {
-                        new.join(rest)
-                    }
-                } else {
-                    path
+    pub fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
+        if mutation.is_noop() {
+            return;
+        }
+        match mutation {
+            PathMutation::DirRenamed { .. } => {
+                let mut changed = false;
+                let updated: HashSet<PathBuf> = self
+                    .collapsed
+                    .drain()
+                    .map(|path| match mutation.rewrite(&path) {
+                        Some(next) => {
+                            changed = true;
+                            next
+                        }
+                        None => path,
+                    })
+                    .collect();
+                self.collapsed = updated;
+                if changed {
+                    self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
                 }
-            })
-            .collect();
-        self.collapsed = updated;
-        self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
-    }
-
-    pub fn on_dir_deleted(&mut self, dir: &Path) {
-        let before = self.collapsed.len();
-        self.collapsed.retain(|path| !path.starts_with(dir));
-        if self.collapsed.len() != before {
-            self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
+            }
+            PathMutation::DirDeleted(_) => {
+                let before = self.collapsed.len();
+                self.collapsed
+                    .retain(|path| !mutation.matches_deleted(path));
+                if self.collapsed.len() != before {
+                    self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
+                }
+            }
+            PathMutation::FileRenamed { .. } | PathMutation::FileDeleted(_) => {}
         }
     }
 

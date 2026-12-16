@@ -17,6 +17,7 @@ use crate::{
 use eframe::egui;
 use posterman_core::{
     editor::EditorBuffer,
+    fs_safe::PathMutation,
     highlight::ResponseHighlightContext,
     json_tree::contains_ascii_case_insensitive,
     parser::{self, Document, RequestBlock},
@@ -130,81 +131,41 @@ impl CardViewState {
         self.last_title_click = None;
     }
 
-    pub fn on_file_renamed(&mut self, old: &Path, new: &Path) {
-        if let Some(state) = self.per_file.remove(old) {
-            self.per_file.insert(new.to_path_buf(), state);
+    pub fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
+        if mutation.is_noop() {
+            return;
         }
-        if self.renaming.as_ref().is_some_and(|r| r.path == old) {
-            self.renaming = None;
-        }
-        if self
-            .cached_file
-            .as_ref()
-            .is_some_and(|(_, path)| path == old)
-        {
-            self.caches.clear();
-            self.cached_file = None;
-        }
-    }
-
-    pub fn on_dir_renamed(&mut self, old: &Path, new: &Path) {
-        let mut migrated = Vec::new();
-        self.per_file.retain(|key, value| {
-            if let Ok(rest) = key.strip_prefix(old) {
-                migrated.push((new.join(rest), std::mem::take(value)));
-                false
-            } else {
-                true
+        match mutation {
+            PathMutation::FileDeleted(_) | PathMutation::DirDeleted(_) => {
+                self.per_file
+                    .retain(|key, _| !mutation.matches_deleted(key));
             }
-        });
-        for (key, value) in migrated {
-            self.per_file.insert(key, value);
+            PathMutation::FileRenamed { .. } | PathMutation::DirRenamed { .. } => {
+                let mut migrated = Vec::new();
+                self.per_file.retain(|key, value| {
+                    if let Some(next) = mutation.rewrite(key) {
+                        migrated.push((next, std::mem::take(value)));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for (key, value) in migrated {
+                    self.per_file.insert(key, value);
+                }
+            }
         }
         if self
             .renaming
             .as_ref()
-            .is_some_and(|r| r.path.starts_with(old))
+            .is_some_and(|r| mutation.affects(&r.path))
         {
             self.renaming = None;
         }
         if self
             .cached_file
             .as_ref()
-            .is_some_and(|(_, path)| path.starts_with(old))
-        {
-            self.caches.clear();
-            self.cached_file = None;
-        }
-    }
-
-    pub fn on_file_deleted(&mut self, path: &Path) {
-        self.per_file.remove(path);
-        if self.renaming.as_ref().is_some_and(|r| r.path == path) {
-            self.renaming = None;
-        }
-        if self
-            .cached_file
-            .as_ref()
-            .is_some_and(|(_, cached)| cached == path)
-        {
-            self.caches.clear();
-            self.cached_file = None;
-        }
-    }
-
-    pub fn on_dir_deleted(&mut self, path: &Path) {
-        self.per_file.retain(|key, _| !key.starts_with(path));
-        if self
-            .renaming
-            .as_ref()
-            .is_some_and(|r| r.path.starts_with(path))
-        {
-            self.renaming = None;
-        }
-        if self
-            .cached_file
-            .as_ref()
-            .is_some_and(|(_, cached)| cached.starts_with(path))
+            .is_some_and(|(_, path)| mutation.affects(path))
         {
             self.caches.clear();
             self.cached_file = None;

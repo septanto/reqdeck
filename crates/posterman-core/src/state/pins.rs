@@ -1,5 +1,8 @@
 use super::StateStore;
-use crate::parser::{Document, RequestBlock, UNNAMED_REQUEST};
+use crate::{
+    fs_safe::PathMutation,
+    parser::{Document, RequestBlock, UNNAMED_REQUEST},
+};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -313,52 +316,45 @@ impl StateStore {
         }
     }
 
-    pub fn on_file_renamed(&mut self, old: &Path, new: &Path) {
-        if old == new {
+    pub fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
+        if mutation.is_noop() {
             return;
         }
         let mut changed = false;
-        for pin in &mut self.pins {
-            if pin.path == old {
-                pin.path = new.to_path_buf();
-                changed = true;
+        match mutation {
+            PathMutation::FileDeleted(_) | PathMutation::DirDeleted(_) => {
+                let before = self.pins.len();
+                self.pins.retain(|pin| !mutation.matches_deleted(&pin.path));
+                changed = self.pins.len() != before;
+            }
+            PathMutation::FileRenamed { .. } | PathMutation::DirRenamed { .. } => {
+                for pin in &mut self.pins {
+                    if let Some(next) = mutation.rewrite(&pin.path) {
+                        pin.path = next;
+                        changed = true;
+                    }
+                }
             }
         }
         if changed {
             self.pins_dirty = true;
         }
+    }
+
+    pub fn on_file_renamed(&mut self, old: &Path, new: &Path) {
+        self.apply_path_mutation(PathMutation::FileRenamed { old, new });
     }
 
     pub fn on_dir_renamed(&mut self, old: &Path, new: &Path) {
-        if old == new {
-            return;
-        }
-        let mut changed = false;
-        for pin in &mut self.pins {
-            if let Ok(rest) = pin.path.strip_prefix(old) {
-                pin.path = new.join(rest);
-                changed = true;
-            }
-        }
-        if changed {
-            self.pins_dirty = true;
-        }
+        self.apply_path_mutation(PathMutation::DirRenamed { old, new });
     }
 
     pub fn on_file_deleted(&mut self, path: &Path) {
-        let before = self.pins.len();
-        self.pins.retain(|pin| pin.path != path);
-        if self.pins.len() != before {
-            self.pins_dirty = true;
-        }
+        self.apply_path_mutation(PathMutation::FileDeleted(path));
     }
 
     pub fn on_dir_deleted(&mut self, path: &Path) {
-        let before = self.pins.len();
-        self.pins.retain(|pin| !pin.path.starts_with(path));
-        if self.pins.len() != before {
-            self.pins_dirty = true;
-        }
+        self.apply_path_mutation(PathMutation::DirDeleted(path));
     }
 }
 

@@ -1,4 +1,7 @@
-use super::{PostermanApp, modals::ActiveModal};
+use super::{
+    PostermanApp,
+    modals::{ActiveModal, OpenPathModal},
+};
 use crate::{
     cards::{CardAction, CardShowContext, CardViewState, EditorViewMode},
     editor,
@@ -56,8 +59,7 @@ impl PostermanApp {
                     .iter()
                     .map(|(name, value)| ScriptVarRow {
                         name: name.to_owned(),
-                        value: value.to_owned(),
-                        is_secret: env::is_secret_name(name),
+                        value: (!env::is_secret_name(name)).then(|| value.to_owned()),
                         shadowed_by_file_var: open_file_vars.contains(name),
                     })
                     .collect()
@@ -104,11 +106,7 @@ impl PostermanApp {
                     .root()
                     .map(|path| theme::format_workspace_path(path).display_path)
                     .unwrap_or_default();
-                self.modal = Some(ActiveModal::OpenPath {
-                    path: initial,
-                    needs_focus: true,
-                    error: None,
-                });
+                self.modal = Some(ActiveModal::OpenPath(OpenPathModal::new(initial)));
             }
             ToolbarAction::Save => self.save(),
             ToolbarAction::ToggleFinder => self.toggle_finder(),

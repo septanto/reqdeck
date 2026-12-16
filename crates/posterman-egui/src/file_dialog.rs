@@ -98,8 +98,6 @@ impl FileDialog {
     }
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<DialogAction> {
-        let escape =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         // Enter submits path dialogs, but is never a shortcut for permanent deletion.
         let enter =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
@@ -207,7 +205,7 @@ impl FileDialog {
                 self.focus = false;
             },
         );
-        if escape || should_close {
+        if should_close {
             Some(DialogAction::Cancel)
         } else {
             action

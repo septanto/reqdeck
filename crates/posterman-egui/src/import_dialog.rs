@@ -289,9 +289,6 @@ impl ImportDialog {
             }
         }
 
-        let escape =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-
         let mut action = None;
         let (_, should_close) = crate::theme::show_modal(
             ctx,
@@ -503,7 +500,7 @@ impl ImportDialog {
             },
         );
 
-        if escape || should_close {
+        if should_close {
             self.picker = None;
             self.loader = None;
             Some(ImportAction::Cancel)

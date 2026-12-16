@@ -16,7 +16,7 @@ use crate::{
 use anyhow::{Context, Result};
 use editor_caches::EditorCaches;
 use eframe::egui;
-use modals::{ActiveModal, PendingTrustRequest};
+use modals::{ActiveModal, CloseFailedModal, PendingTrustRequest, TrustScriptsModal};
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
     explorer, parser,
@@ -157,7 +157,7 @@ impl PostermanApp {
 
     #[cfg(test)]
     pub(crate) fn has_open_path_modal(&self) -> bool {
-        matches!(self.modal, Some(ActiveModal::OpenPath { .. }))
+        matches!(self.modal, Some(ActiveModal::OpenPath(_)))
     }
 
     /// Returns the paired `.http` path when the open buffer is a `.http.js` sidecar whose
@@ -735,7 +735,9 @@ impl PostermanApp {
                 .state
                 .is_workspace_trusted(&pending.prepared.workspace_root)
         {
-            self.modal = Some(ActiveModal::TrustScripts(Box::new(pending)));
+            self.modal = Some(ActiveModal::TrustScripts(Box::new(TrustScriptsModal::new(
+                pending,
+            ))));
             ctx.request_repaint();
             return;
         }
@@ -967,7 +969,7 @@ impl PostermanApp {
             if let Err(error) = self.workspace.save() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.error = Some(format!("{error:#}"));
-                self.modal = Some(ActiveModal::CloseFailed);
+                self.modal = Some(ActiveModal::CloseFailed(CloseFailedModal));
             }
         }
 
