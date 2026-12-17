@@ -317,20 +317,13 @@ impl PostermanApp {
                     self.modal = Some(ActiveModal::Finder(finder));
                 }
             },
-            Some(FinderAction::OpenRequest {
-                path,
-                block_index,
-                request_id,
-                name,
-            }) => {
-                match self.jump_to_request(&path, block_index, request_id.as_deref(), Some(&name)) {
-                    Ok(()) => {}
-                    Err(error) => {
-                        finder.error = Some(format!("{error:#}"));
-                        self.modal = Some(ActiveModal::Finder(finder));
-                    }
+            Some(FinderAction::OpenRequest(target)) => match self.jump_to_request(&target) {
+                Ok(()) => {}
+                Err(error) => {
+                    finder.error = Some(format!("{error:#}"));
+                    self.modal = Some(ActiveModal::Finder(finder));
                 }
-            }
+            },
             Some(FinderAction::Cancel) => self.focus_editor = true,
             None => self.modal = Some(ActiveModal::Finder(finder)),
         }

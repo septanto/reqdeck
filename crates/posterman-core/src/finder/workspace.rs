@@ -2,7 +2,7 @@ use super::{
     MAX_RESULTS,
     index::{IndexedRequest, RequestIndexSnapshot},
 };
-use crate::fs_safe;
+use crate::{fs_safe, parser};
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use std::{
     cmp::Ordering,
@@ -75,6 +75,113 @@ impl RequestEntry {
             is_current_file,
         }
     }
+
+    pub fn to_target(&self) -> RequestTarget {
+        RequestTarget {
+            path: self.path.clone(),
+            block_index: self.block_index,
+            line: self.line,
+            name: self.name.clone(),
+            request_id: self.request_id.clone(),
+            method: self.method.clone(),
+            url: self.url.clone(),
+        }
+    }
+}
+
+/// Identifying snapshot of a request picked from [`WorkspaceFinder`], used to resolve the exact
+/// block even if the `.http` file shifted after indexing—and to fail cleanly if it was deleted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestTarget {
+    pub path: PathBuf,
+    pub block_index: usize,
+    pub line: usize,
+    pub name: String,
+    pub request_id: Option<String>,
+    pub method: Option<String>,
+    pub url: Option<String>,
+}
+
+fn block_method_url(block: &parser::RequestBlock) -> (Option<&str>, Option<&str>) {
+    match &block.request {
+        Ok(req) => (Some(req.method.as_str()), Some(req.url.as_str())),
+        Err(_) => (None, None),
+    }
+}
+
+/// Resolve `target` against a freshly parsed `blocks` slice.
+///
+/// Resolution order:
+/// 1. Exact match at `target.block_index` (`name`, `request_id`, `method`, `url`).
+/// 2. Match by `request_id` (tie-broken by matching content, then closest `line` and `block_index`).
+/// 3. Match by `(name, method, url)` (tie-broken by closest `line` and `block_index`).
+/// 4. Match by explicit `name` (excluding [`parser::UNNAMED_REQUEST`]), tie-broken by closest
+///    `line` and `block_index`.
+///
+/// Never falls back to an unrelated block at `target.block_index`; returns `None` when no block
+/// matches so callers can report that the request no longer exists.
+pub fn resolve_request_block(
+    blocks: &[parser::RequestBlock],
+    target: &RequestTarget,
+) -> Option<usize> {
+    let target_mu = (target.method.as_deref(), target.url.as_deref());
+
+    if let Some(block) = blocks.get(target.block_index)
+        && block.name == target.name
+        && block.request_id == target.request_id
+        && block_method_url(block) == target_mu
+    {
+        return Some(target.block_index);
+    }
+
+    let closest =
+        |iter: &mut dyn Iterator<Item = (usize, &parser::RequestBlock)>| -> Option<usize> {
+            iter.min_by_key(|(idx, b)| {
+                (
+                    b.lines.start.abs_diff(target.line),
+                    idx.abs_diff(target.block_index),
+                )
+            })
+            .map(|(idx, _)| idx)
+        };
+
+    if let Some(id) = target.request_id.as_deref() {
+        let by_id = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.request_id.as_deref() == Some(id));
+        if let Some((idx, _)) = by_id.min_by_key(|(idx, b)| {
+            let content_mismatch =
+                usize::from(b.name != target.name || block_method_url(b) != target_mu);
+            (
+                content_mismatch,
+                b.lines.start.abs_diff(target.line),
+                idx.abs_diff(target.block_index),
+            )
+        }) {
+            return Some(idx);
+        }
+    }
+
+    let mut by_content = blocks
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| b.name == target.name && block_method_url(b) == target_mu);
+    if let Some(idx) = closest(&mut by_content) {
+        return Some(idx);
+    }
+
+    if target.name != parser::UNNAMED_REQUEST {
+        let mut by_name = blocks
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| b.name == target.name);
+        if let Some(idx) = closest(&mut by_name) {
+            return Some(idx);
+        }
+    }
+
+    None
 }
 
 /// Unified entry in [`WorkspaceFinder`].
@@ -839,6 +946,89 @@ mod tests {
                 .file_name
                 .iter()
                 .all(|&i| i < file.file_name.chars().count())
+        );
+    }
+
+    #[test]
+    fn resolve_request_block_handles_duplicates_shifts_and_never_falls_back_to_unrelated_block() {
+        // File with two duplicate "Get user" blocks and a newly prepended block that shifted them.
+        let shifted = "\
+### Prepended
+GET https://example.test/health
+
+### Get user
+GET https://example.test/users/1
+
+### Get user
+GET https://example.test/users/2
+";
+        let doc = parser::parse_document(shifted);
+
+        // Picking the second "Get user" (which was at block_index 1, line 3 before prepending)
+        // resolves to index 2 by matching (name, method, url), not index 1.
+        let second_user = RequestTarget {
+            path: PathBuf::from("users.http"),
+            block_index: 1,
+            line: 3,
+            name: "Get user".into(),
+            request_id: None,
+            method: Some("GET".into()),
+            url: Some("https://example.test/users/2".into()),
+        };
+        assert_eq!(resolve_request_block(&doc.blocks, &second_user), Some(2));
+
+        // Even when duplicate blocks have identical name, method, and URL, line proximity picks the closer one.
+        let dup_same_url = "\
+### Get user
+GET https://example.test/users/1
+
+
+
+### Get user
+GET https://example.test/users/1
+";
+        let dup_doc = parser::parse_document(dup_same_url);
+        let near_second = RequestTarget {
+            path: PathBuf::from("users.http"),
+            block_index: 2, // shifted index
+            line: 5,
+            name: "Get user".into(),
+            request_id: None,
+            method: Some("GET".into()),
+            url: Some("https://example.test/users/1".into()),
+        };
+        assert_eq!(
+            resolve_request_block(&dup_doc.blocks, &near_second),
+            Some(1)
+        );
+
+        // If the target request was deleted and replaced by an unrelated request at the same index,
+        // resolution must return None instead of silently landing on the unrelated block.
+        let deleted = RequestTarget {
+            path: PathBuf::from("users.http"),
+            block_index: 0,
+            line: 0,
+            name: "Delete account".into(),
+            request_id: None,
+            method: Some("DELETE".into()),
+            url: Some("https://example.test/account".into()),
+        };
+        assert_eq!(resolve_request_block(&doc.blocks, &deleted), None);
+
+        // Unnamed requests must not match another unnamed request with a different URL.
+        let unnamed_doc = parser::parse_document("GET https://example.test/different\n");
+        let missing_unnamed = RequestTarget {
+            path: PathBuf::from("users.http"),
+            block_index: 0,
+            line: 0,
+            name: parser::UNNAMED_REQUEST.into(),
+            request_id: None,
+            method: Some("POST".into()),
+            url: Some("https://example.test/original".into()),
+        };
+        assert_eq!(
+            resolve_request_block(&unnamed_doc.blocks, &missing_unnamed),
+            None
         );
     }
 }

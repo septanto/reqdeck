@@ -4,7 +4,8 @@ use crate::{
 };
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Sense, Stroke, Vec2};
 use posterman_core::finder::{
-    FileEntry, FinderItem, FinderMatch, FinderScope, MatchHighlights, RequestEntry, WorkspaceFinder,
+    FileEntry, FinderItem, FinderMatch, FinderScope, MatchHighlights, RequestEntry, RequestTarget,
+    WorkspaceFinder,
 };
 use std::{
     ops::{Deref, DerefMut},
@@ -21,12 +22,7 @@ const PAGE_JUMP_ROWS: isize = 8;
 #[derive(Debug, PartialEq, Eq)]
 pub enum FinderAction {
     OpenFile(PathBuf),
-    OpenRequest {
-        path: PathBuf,
-        block_index: usize,
-        request_id: Option<String>,
-        name: String,
-    },
+    OpenRequest(RequestTarget),
     Cancel,
 }
 
@@ -34,12 +30,7 @@ impl FinderAction {
     pub(crate) fn from_item(item: &FinderItem) -> Self {
         match item {
             FinderItem::File(file) => Self::OpenFile(file.path.clone()),
-            FinderItem::Request(req) => Self::OpenRequest {
-                path: req.path.clone(),
-                block_index: req.block_index,
-                request_id: req.request_id.clone(),
-                name: req.name.clone(),
-            },
+            FinderItem::Request(req) => Self::OpenRequest(req.to_target()),
         }
     }
 }
@@ -913,12 +904,15 @@ mod tests {
         ctx.run_ui(key_event(egui::Key::Enter, egui::Modifiers::NONE), |ui| {
             assert_eq!(
                 finder.show(ui.ctx()),
-                Some(FinderAction::OpenRequest {
+                Some(FinderAction::OpenRequest(RequestTarget {
                     path: PathBuf::from("auth/login.http"),
                     block_index: 1,
-                    request_id: Some("refresh".into()),
+                    line: 6,
                     name: "Refresh token".into(),
-                })
+                    request_id: Some("refresh".into()),
+                    method: Some("POST".into()),
+                    url: Some("{{baseUrl}}/auth/refresh".into()),
+                }))
             );
         })
         .textures_delta

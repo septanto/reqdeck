@@ -597,52 +597,30 @@ impl PostermanApp {
         block_name
     }
 
-    /// Open `path` (autosaving any dirty buffer) and jump directly to the specified request block
-    /// in either Cards or Raw view.
+    /// Open `target.path` (autosaving any dirty buffer) and jump directly to the resolved request
+    /// block in either Cards or Raw view.
     pub(super) fn jump_to_request(
         &mut self,
-        path: &Path,
-        block_index: usize,
-        fallback_id: Option<&str>,
-        fallback_name: Option<&str>,
+        target: &posterman_core::finder::RequestTarget,
     ) -> Result<()> {
         self.reconcile_active_buffer();
-        self.workspace.select(path)?;
+        self.workspace.select(&target.path)?;
         let Some(buffer) = self.workspace.buffer() else {
-            anyhow::bail!("Could not open {}", path.display());
+            anyhow::bail!("Could not open {}", target.path.display());
         };
         let open_path = buffer.path().to_path_buf();
         let is_http = buffer.syntax_kind() == SyntaxKind::Http;
         let doc = parser::parse_document(buffer.text());
         self.cards.on_file_opened(&open_path);
 
-        let resolved_index = doc
-            .blocks
-            .get(block_index)
-            .filter(|block| {
-                fallback_id.is_none_or(|id| block.request_id.as_deref() == Some(id))
-                    && fallback_name.is_none_or(|name| block.name == name)
-            })
-            .map(|_| block_index)
-            .or_else(|| {
-                fallback_id.and_then(|id| {
-                    doc.blocks
-                        .iter()
-                        .position(|b| b.request_id.as_deref() == Some(id))
-                })
-            })
-            .or_else(|| {
-                fallback_name.and_then(|name| doc.blocks.iter().position(|b| b.name == name))
-            })
-            .or_else(|| (block_index < doc.blocks.len()).then_some(block_index));
-
-        let Some(target_index) = resolved_index else {
+        let Some(target_index) = posterman_core::finder::resolve_request_block(&doc.blocks, target)
+        else {
             self.pending_raw_jump = None;
             self.focus_editor = false;
             anyhow::bail!(
                 "Request \"{}\" no longer exists in {}",
-                fallback_name.unwrap_or("Unnamed request"),
-                posterman_core::fs_safe::format_posix_path(path)
+                target.name,
+                posterman_core::fs_safe::format_posix_path(&target.path)
             );
         };
 
