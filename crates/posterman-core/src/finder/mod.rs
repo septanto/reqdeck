@@ -1,3 +1,11 @@
+mod index;
+mod workspace;
+
+pub use index::{IndexedRequest, RequestIndex, RequestIndexSnapshot};
+pub use workspace::{
+    FileEntry, FinderItem, FinderMatch, FinderScope, MatchHighlights, RequestEntry, WorkspaceFinder,
+};
+
 use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
 use std::path::{Path, PathBuf};
 
