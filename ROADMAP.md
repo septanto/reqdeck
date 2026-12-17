@@ -53,7 +53,7 @@ All work preserves Posterman's core guarantees:
 - [x] **Explorer file & folder workflows**: inline file filtering, folder create/rename/delete, collapse/expand all folders, and gitignore-aware tree browsing.
 - [ ] **OpenAPI sync / re-import diff**: re-import an updated OpenAPI 3.0/3.1 spec with a preview of added, changed, or removed endpoints instead of requiring empty destination paths.
 - [ ] **Import from URL**: optionally fetch a remote OpenAPI specification URL directly in the import dialog.
-- [ ] **Workspace-wide request search**: extend `Ctrl+P` (or add a dedicated command) to fuzzy-search `###` request names and URLs across all `.http` files in the workspace.
+- [x] **Workspace-wide request search**: extend `Ctrl+P` to fuzzy-search `###` request names, `# @name` identifiers, HTTP methods, and raw URLs across all `.http` files in the workspace alongside files.
 - [ ] **Export collection**: generate an OpenAPI summary or portable archive from a workspace folder.
 
 ---

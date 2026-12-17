@@ -128,6 +128,125 @@ fn ctrl_p_opens_a_file_by_fuzzy_query() {
 }
 
 #[test]
+fn ctrl_p_searches_and_jumps_to_request_across_files_in_cards_mode() {
+    let dir = workspace(&[
+        ("a.http", "### Ping\nGET https://example.test/ping\n"),
+        (
+            "api/users.http",
+            "### List users\nGET {{baseUrl}}/users\n\n### Delete user\n# @name deleteUser\nDELETE {{baseUrl}}/users/42\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    h.state_mut().open_file(Path::new("a.http")).unwrap();
+    h.state_mut()
+        .workspace
+        .buffer_mut()
+        .unwrap()
+        .set_text("### Ping edited\nGET https://example.test/ping\n");
+    h.run_steps(2);
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+    h.run_steps(3);
+    assert!(h.state().finder().is_some());
+
+    h.event(egui::Event::Text("delete users".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+
+    let state = h.state();
+    assert!(state.finder().is_none());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("a.http")).unwrap(),
+        "### Ping edited\nGET https://example.test/ping\n"
+    );
+    let buffer = state.workspace.buffer().unwrap();
+    assert_eq!(buffer.path(), Path::new("api/users.http"));
+    assert_eq!(
+        state.cards.active_block(Path::new("api/users.http")),
+        Some(1)
+    );
+    assert!(state.status.contains("Jumped to Delete user"));
+}
+
+#[test]
+fn ctrl_p_jumps_to_request_by_at_name_in_raw_mode() {
+    let users_http = "### List users\nGET {{baseUrl}}/users\n\n### Create user\n# @name createUser\nPOST {{baseUrl}}/users\n";
+    let dir = workspace(&[
+        ("a.http", "### Ping\nGET https://example.test/ping\n"),
+        ("api/users.http", users_http),
+    ]);
+    let mut h = harness(dir.path());
+    h.state_mut().prefs.editor_mode = crate::cards::EditorViewMode::Raw;
+    h.state_mut().open_file(Path::new("a.http")).unwrap();
+    h.run_steps(2);
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+    h.run_steps(3);
+    h.event(egui::Event::Text("@createUser".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+
+    let state = h.state();
+    assert!(state.finder().is_none());
+    assert_eq!(state.prefs.editor_mode, crate::cards::EditorViewMode::Raw);
+    assert_eq!(
+        state.workspace.buffer().unwrap().path(),
+        Path::new("api/users.http")
+    );
+    let expected_char = users_http.find("### Create user").unwrap();
+    assert_eq!(state.workspace.cursor_index(), expected_char);
+    assert!(state.pending_raw_jump.is_none());
+}
+
+#[test]
+fn ctrl_p_indexes_unsaved_buffer_edits_and_supports_scope_tabs() {
+    use posterman_core::finder::FinderScope;
+
+    let dir = workspace(&[
+        ("a.http", "### Old\nGET https://example.test/old\n"),
+        ("notes.md", "# Notes\n"),
+    ]);
+    let mut h = harness(dir.path());
+    h.state_mut().open_file(Path::new("a.http")).unwrap();
+    // Unsaved edit adds a brand new request block.
+    h.state_mut().workspace.buffer_mut().unwrap().set_text(
+        "### Old\nGET https://example.test/old\n\n### Fresh endpoint\nPOST {{baseUrl}}/fresh\n",
+    );
+    h.run_steps(2);
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+    h.run_steps(3);
+    assert_eq!(h.state().finder().unwrap().scope(), FinderScope::All);
+
+    // Click Requests scope tab, then search for the unsaved request.
+    click(&mut h, "Requests");
+    assert_eq!(h.state().finder().unwrap().scope(), FinderScope::Requests);
+
+    h.event(egui::Event::Text("fresh".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+
+    let state = h.state();
+    assert!(state.finder().is_none());
+    assert_eq!(state.cards.active_block(Path::new("a.http")), Some(1));
+    assert!(state.status.contains("Jumped to Fresh endpoint"));
+
+    // Reopen and verify Tab cycles All -> Requests -> Files.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+    h.run_steps(3);
+    assert_eq!(h.state().finder().unwrap().scope(), FinderScope::All);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    assert_eq!(h.state().finder().unwrap().scope(), FinderScope::Requests);
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    assert_eq!(h.state().finder().unwrap().scope(), FinderScope::Files);
+}
+
+#[test]
 fn import_modal_loads_spec_imports_files_opens_first_and_selects_env() {
     let dir = workspace(&[("existing.http", "GET /ping\n")]);
     let spec_dir = tempfile::tempdir().unwrap();
