@@ -97,6 +97,13 @@ impl FinderItem {
         matches!(self, Self::Request(req) if req.is_current_file)
     }
 
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Request(req) => &req.path,
+            Self::File(file) => &file.path,
+        }
+    }
+
     fn posix_path(&self) -> &str {
         match self {
             Self::Request(req) => &req.posix_path,
@@ -333,6 +340,10 @@ impl WorkspaceFinder {
         self.matches
             .get(self.selected)
             .map(|m| &self.items[m.item_index])
+    }
+
+    pub fn selected_path(&self) -> Option<&Path> {
+        self.selected_item().map(FinderItem::path)
     }
 
     /// Move selection by `delta`, wrapping around at list boundaries.

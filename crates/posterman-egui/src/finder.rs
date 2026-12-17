@@ -1,5 +1,5 @@
 use eframe::egui;
-pub use posterman_core::finder::MAX_RESULTS;
+use posterman_core::finder::{FinderItem, WorkspaceFinder};
 use std::{
     ops::{Deref, DerefMut},
     path::PathBuf,
@@ -7,34 +7,54 @@ use std::{
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum FinderAction {
-    Open(PathBuf),
+    OpenFile(PathBuf),
+    OpenRequest {
+        path: PathBuf,
+        block_index: usize,
+        request_id: Option<String>,
+        name: String,
+    },
     Cancel,
 }
 
-pub struct FileFinder {
-    inner: posterman_core::finder::FileFinder,
+impl FinderAction {
+    pub(crate) fn from_item(item: &FinderItem) -> Self {
+        match item {
+            FinderItem::File(file) => Self::OpenFile(file.path.clone()),
+            FinderItem::Request(req) => Self::OpenRequest {
+                path: req.path.clone(),
+                block_index: req.block_index,
+                request_id: req.request_id.clone(),
+                name: req.name.clone(),
+            },
+        }
+    }
+}
+
+pub struct QuickFinder {
+    inner: WorkspaceFinder,
     focus_query: bool,
     pub error: Option<String>,
 }
 
-impl Deref for FileFinder {
-    type Target = posterman_core::finder::FileFinder;
+impl Deref for QuickFinder {
+    type Target = WorkspaceFinder;
 
     fn deref(&self) -> &Self::Target {
         &self.inner
     }
 }
 
-impl DerefMut for FileFinder {
+impl DerefMut for QuickFinder {
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.inner
     }
 }
 
-impl FileFinder {
-    pub fn new(paths: Vec<PathBuf>) -> Self {
+impl QuickFinder {
+    pub fn new(inner: WorkspaceFinder) -> Self {
         Self {
-            inner: posterman_core::finder::FileFinder::new(paths),
+            inner,
             focus_query: true,
             error: None,
         }
@@ -49,20 +69,19 @@ impl FileFinder {
         let down =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown));
         let mut action = None;
-        let mut cancel_focused = false;
         let (_, should_close) = crate::theme::show_modal(
             ctx,
             "file_finder",
-            520.0,
-            200.0,
-            "Find file",
+            560.0,
+            240.0,
+            "Find files & requests",
             false,
             |ui, p| {
                 let mut query = self.inner.query().to_owned();
                 let response = ui.add(
                     egui::TextEdit::singleline(&mut query)
                         .id_salt("query")
-                        .hint_text("Fuzzy search workspace-relative paths…")
+                        .hint_text("Search files and requests…")
                         .desired_width(f32::INFINITY),
                 );
                 if self.focus_query {
@@ -83,72 +102,48 @@ impl FileFinder {
                 if let Some(error) = &self.error {
                     ui.colored_label(p.danger, error);
                 }
-                ui.label(
-                    egui::RichText::new(format!(
-                        "Up / Down select · Enter opens · Esc cancels · {} toggles",
-                        crate::theme::shortcut_label("P")
-                    ))
-                    .small()
-                    .color(p.weak),
-                );
-                ui.add_space(4.0);
-                let match_count = self.inner.matched_paths().len();
+                let match_count = self.inner.matched_items().len();
                 if match_count == 0 {
-                    ui.label(
-                        egui::RichText::new(if self.inner.paths().is_empty() {
-                            "No visible files in this workspace."
-                        } else {
-                            "No matching files."
-                        })
-                        .color(p.weak),
-                    );
+                    ui.label(egui::RichText::new("No matching files or requests.").color(p.weak));
                 } else {
                     let mut scroll = egui::ScrollArea::vertical()
                         .id_salt("finder_results")
-                        .max_height(280.0);
+                        .max_height(300.0);
                     if initial || changed {
                         scroll = scroll.vertical_scroll_offset(0.0);
                     }
                     let selected = self.inner.selected_index();
                     scroll.show(ui, |ui| {
-                        for (row, path) in self.inner.matched_paths().enumerate() {
+                        for (row, entry) in self.inner.matched_items().enumerate() {
+                            let label = match entry.item {
+                                FinderItem::File(file) => file.posix_path.clone(),
+                                FinderItem::Request(req) => format!(
+                                    "{} {} · {}",
+                                    req.method.as_deref().unwrap_or("ERR"),
+                                    req.name,
+                                    req.posix_path
+                                ),
+                            };
                             let response = ui.selectable_label(
                                 row == selected,
-                                egui::RichText::new(path.display().to_string()).monospace(),
+                                egui::RichText::new(label).monospace(),
                             );
                             if row == selected && (up || down || changed) {
                                 response.scroll_to_me(Some(egui::Align::Center));
                             }
                             if response.clicked() {
-                                action = Some(FinderAction::Open(path.to_path_buf()));
+                                action = Some(FinderAction::from_item(entry.item));
                             }
                         }
                     });
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{match_count} result(s) shown · at most {MAX_RESULTS}",
-                        ))
-                        .small()
-                        .color(p.weak),
-                    );
-                }
-                ui.add_space(6.0);
-                let cancel = ui.button("Cancel");
-                cancel_focused = cancel.has_focus();
-                if cancel.clicked() {
-                    action = Some(FinderAction::Cancel);
                 }
             },
         );
         if should_close {
             return Some(FinderAction::Cancel);
         }
-        if enter {
-            if cancel_focused {
-                action = Some(FinderAction::Cancel);
-            } else if let Some(path) = self.inner.selected_path() {
-                action = Some(FinderAction::Open(path.to_path_buf()));
-            }
+        if enter && let Some(item) = self.inner.selected_item() {
+            action = Some(FinderAction::from_item(item));
         }
         action
     }
@@ -157,15 +152,18 @@ impl FileFinder {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use posterman_core::finder::RequestIndexSnapshot;
 
     #[test]
     fn modal_keyboard_enter_and_escape_are_tested_without_native_window() {
         let ctx = egui::Context::default();
-        let mut finder = FileFinder::new(
-            ["users.http", "auth/login.http", "env/dev.env", "users.http"]
-                .map(PathBuf::from)
-                .to_vec(),
+        let inner = WorkspaceFinder::from_snapshot(
+            &["users.http", "auth/login.http", "env/dev.env", "users.http"].map(PathBuf::from),
+            RequestIndexSnapshot::default(),
+            None,
+            None,
         );
+        let mut finder = QuickFinder::new(inner);
         ctx.run_ui(egui::RawInput::default(), |ui| {
             finder.show(ui.ctx());
         })
@@ -174,7 +172,7 @@ mod tests {
         for (key, expected) in [
             (
                 egui::Key::Enter,
-                FinderAction::Open(PathBuf::from("auth/login.http")),
+                FinderAction::OpenFile(PathBuf::from("auth/login.http")),
             ),
             (egui::Key::Escape, FinderAction::Cancel),
         ] {
@@ -194,49 +192,5 @@ mod tests {
             .textures_delta
             .clear();
         }
-    }
-
-    #[test]
-    fn enter_on_focused_cancel_button_cancels_finder() {
-        let ctx = egui::Context::default();
-        let mut finder = FileFinder::new(vec![PathBuf::from("users.http")]);
-        ctx.run_ui(egui::RawInput::default(), |ui| {
-            finder.show(ui.ctx());
-        })
-        .textures_delta
-        .clear();
-        // Tab from query input -> selectable result -> Cancel button.
-        for _ in 0..2 {
-            let tab = egui::RawInput {
-                events: vec![egui::Event::Key {
-                    key: egui::Key::Tab,
-                    physical_key: None,
-                    pressed: true,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                }],
-                ..Default::default()
-            };
-            ctx.run_ui(tab, |ui| {
-                finder.show(ui.ctx());
-            })
-            .textures_delta
-            .clear();
-        }
-        let enter = egui::RawInput {
-            events: vec![egui::Event::Key {
-                key: egui::Key::Enter,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        };
-        ctx.run_ui(enter, |ui| {
-            assert_eq!(finder.show(ui.ctx()), Some(FinderAction::Cancel));
-        })
-        .textures_delta
-        .clear();
     }
 }

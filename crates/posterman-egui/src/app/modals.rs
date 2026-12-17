@@ -1,7 +1,7 @@
 use super::{PostermanApp, response_cache::RequestIdentity};
 use crate::{
     file_dialog::{DialogAction, FileDialog, FileOperation},
-    finder::{FileFinder, FinderAction},
+    finder::{FinderAction, QuickFinder},
     fonts,
     fonts_dialog::FontsDialog,
     import_dialog::{ImportAction, ImportDialog},
@@ -246,7 +246,7 @@ impl CloseFailedModal {
 }
 
 pub(super) enum ActiveModal {
-    Finder(Box<FileFinder>),
+    Finder(Box<QuickFinder>),
     FileDialog(FileDialog),
     Import(Box<ImportDialog>),
     Fonts(Box<FontsDialog>),
@@ -308,15 +308,29 @@ impl PostermanApp {
         }
     }
 
-    fn handle_finder_modal(&mut self, ctx: &egui::Context, mut finder: Box<FileFinder>) {
+    fn handle_finder_modal(&mut self, ctx: &egui::Context, mut finder: Box<QuickFinder>) {
         match finder.show(ctx) {
-            Some(FinderAction::Open(path)) => match self.open_file(&path) {
+            Some(FinderAction::OpenFile(path)) => match self.open_file(&path) {
                 Ok(()) => self.report(Ok(()), "File opened · previous buffer saved"),
                 Err(error) => {
                     finder.error = Some(format!("{error:#}"));
                     self.modal = Some(ActiveModal::Finder(finder));
                 }
             },
+            Some(FinderAction::OpenRequest {
+                path,
+                block_index,
+                request_id,
+                name,
+            }) => {
+                match self.jump_to_request(&path, block_index, request_id.as_deref(), Some(&name)) {
+                    Ok(()) => {}
+                    Err(error) => {
+                        finder.error = Some(format!("{error:#}"));
+                        self.modal = Some(ActiveModal::Finder(finder));
+                    }
+                }
+            }
             Some(FinderAction::Cancel) => self.focus_editor = true,
             None => self.modal = Some(ActiveModal::Finder(finder)),
         }
