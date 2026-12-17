@@ -9,7 +9,7 @@ use crate::{
     editor::HighlightCache,
     explorer::{self as explorer_ui, ExplorerState},
     file_dialog::FileDialog,
-    finder::FileFinder,
+    finder::QuickFinder,
     pins::PinSidebarAction,
     theme::{self, Palette},
 };
@@ -19,7 +19,9 @@ use eframe::egui;
 use modals::{ActiveModal, CloseFailedModal, PendingTrustRequest, TrustScriptsModal};
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
-    explorer, parser,
+    explorer,
+    finder::{RequestIndex, WorkspaceFinder},
+    parser,
     response::{ResponseState, ResponseTab},
     script::{self, ScriptLocation, ScriptOutcome, discover},
     state::{FontPreferences, StateStore, UiPreferences},
@@ -45,6 +47,7 @@ pub struct PostermanApp {
     highlight: HighlightCache,
     cards: CardViewState,
     explorer_ui: ExplorerState,
+    request_index: RequestIndex,
     scripts_enabled: bool,
     error: Option<String>,
     error_from_flush: bool,
@@ -92,6 +95,7 @@ impl PostermanApp {
             highlight: HighlightCache::default(),
             cards: CardViewState::default(),
             explorer_ui: ExplorerState::default(),
+            request_index: RequestIndex::default(),
             scripts_enabled: true,
             error: None,
             error_from_flush: false,
@@ -124,7 +128,7 @@ impl PostermanApp {
     }
 
     #[cfg(test)]
-    pub(crate) fn finder(&self) -> Option<&FileFinder> {
+    pub(crate) fn finder(&self) -> Option<&QuickFinder> {
         match &self.modal {
             Some(ActiveModal::Finder(finder)) => Some(finder),
             _ => None,
@@ -132,7 +136,7 @@ impl PostermanApp {
     }
 
     #[cfg(test)]
-    pub(crate) fn finder_mut(&mut self) -> Option<&mut FileFinder> {
+    pub(crate) fn finder_mut(&mut self) -> Option<&mut QuickFinder> {
         match &mut self.modal {
             Some(ActiveModal::Finder(finder)) => Some(finder),
             _ => None,
@@ -491,6 +495,7 @@ impl PostermanApp {
         self.workspace.open(path)?;
         self.cards.clear();
         self.explorer_ui.reset();
+        self.request_index.clear();
         self.caches.clear();
         self.highlight.clear();
         self.pending_raw_jump = None;
@@ -551,27 +556,81 @@ impl PostermanApp {
                 };
                 let block = &doc.blocks[block_index];
                 let char_index = buffer.text()[..block.bytes.start].chars().count();
-                let target_line = block.lines.start;
-                let block_name = block.name.clone();
-
-                self.workspace.set_cursor_index(char_index);
-                if is_http && self.prefs.editor_mode == EditorViewMode::Cards {
-                    self.cards.jump_to_block(&path, block_index, block);
-                    self.pending_raw_jump = None;
-                    self.focus_editor = false;
-                } else {
-                    self.pending_raw_jump = Some(RawJump {
-                        path,
-                        char_index,
-                        line: target_line,
-                    });
-                    self.focus_editor = true;
-                }
+                let block_name = self.activate_block_in_open_buffer(
+                    path,
+                    is_http,
+                    char_index,
+                    block_index,
+                    block,
+                );
                 self.error = None;
                 self.status = format!("Jumped to {block_name}");
                 self.flush_state();
             }
         }
+    }
+
+    fn activate_block_in_open_buffer(
+        &mut self,
+        path: PathBuf,
+        is_http: bool,
+        char_index: usize,
+        block_index: usize,
+        block: &parser::RequestBlock,
+    ) -> String {
+        let target_line = block.lines.start;
+        let block_name = block.name.clone();
+
+        self.workspace.set_cursor_index(char_index);
+        if is_http && self.prefs.editor_mode == EditorViewMode::Cards {
+            self.cards.jump_to_block(&path, block_index, block);
+            self.pending_raw_jump = None;
+            self.focus_editor = false;
+        } else {
+            self.pending_raw_jump = Some(RawJump {
+                path,
+                char_index,
+                line: target_line,
+            });
+            self.focus_editor = true;
+        }
+        block_name
+    }
+
+    /// Open `target.path` (autosaving any dirty buffer) and jump directly to the resolved request
+    /// block in either Cards or Raw view.
+    pub(super) fn jump_to_request(
+        &mut self,
+        target: &posterman_core::finder::RequestTarget,
+    ) -> Result<()> {
+        self.reconcile_active_buffer();
+        self.workspace.select(&target.path)?;
+        let Some(buffer) = self.workspace.buffer() else {
+            anyhow::bail!("Could not open {}", target.path.display());
+        };
+        let open_path = buffer.path().to_path_buf();
+        let is_http = buffer.syntax_kind() == SyntaxKind::Http;
+        let doc = parser::parse_document(buffer.text());
+        self.cards.on_file_opened(&open_path);
+
+        let Some(target_index) = posterman_core::finder::resolve_request_block(&doc.blocks, target)
+        else {
+            self.pending_raw_jump = None;
+            self.focus_editor = false;
+            anyhow::bail!(
+                "Request \"{}\" no longer exists in {}",
+                target.name,
+                posterman_core::fs_safe::format_posix_path(&target.path)
+            );
+        };
+
+        let block = &doc.blocks[target_index];
+        let char_index = buffer.text()[..block.bytes.start].chars().count();
+        let block_name =
+            self.activate_block_in_open_buffer(open_path, is_http, char_index, target_index, block);
+        self.error = None;
+        self.status = format!("Jumped to {block_name}");
+        Ok(())
     }
 
     fn toggle_finder(&mut self) {
@@ -588,9 +647,25 @@ impl PostermanApp {
             .and_then(|_| self.workspace.refresh());
         match result {
             Ok(()) => {
-                self.modal = Some(ActiveModal::Finder(Box::new(FileFinder::new(
-                    explorer::file_paths(self.workspace.tree()),
-                ))));
+                let Some(root) = self.workspace.root().map(Path::to_path_buf) else {
+                    return;
+                };
+                let files = explorer::file_paths(self.workspace.tree());
+                let active_file = self.workspace.buffer().map(|b| b.path().to_path_buf());
+                let active_env = self.workspace.selected_environment().map(Path::to_path_buf);
+                let active_buffer = self
+                    .workspace
+                    .buffer()
+                    .filter(|b| b.syntax_kind() == SyntaxKind::Http)
+                    .map(|b| (b.path(), b.revision(), b.text()));
+                let snapshot = self.request_index.sync(&root, &files, active_buffer);
+                let inner = WorkspaceFinder::from_snapshot(
+                    &files,
+                    snapshot,
+                    active_file.as_deref(),
+                    active_env.as_deref(),
+                );
+                self.modal = Some(ActiveModal::Finder(Box::new(QuickFinder::new(inner))));
             }
             Err(error) => self.error = Some(format!("{error:#}")),
         }

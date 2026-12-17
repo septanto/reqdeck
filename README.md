@@ -112,7 +112,7 @@ its executable as a GitHub Actions artifact.
   respects `.gitignore` even outside a Git repository, and always excludes `.git`
   and `.posterman`. Symlinks are not followed.
 - **Ctrl+S / Save**: save the current buffer.
-- **Ctrl+P / Find…**: fuzzy-search workspace files without tabs.
+- **Ctrl+P / Find…**: fuzzy-search workspace files and `###` requests without tabs.
 - **Import…**: import a local OpenAPI 3.0 / 3.1 (`.yaml`, `.yml`, or `.json`)
   specification into tag-grouped `.http` files plus an `env/<name>.env` file.
 - **New… / Rename… / Delete…** in the explorer operate on files; right-click a
@@ -156,14 +156,21 @@ for backups; forced process termination cannot guarantee a save.
 
 ## Navigation and file actions
 
-**Ctrl+P** opens the file finder with the search field focused. Search is
-case-insensitive and fuzzy, matching the whole workspace-relative path. Use
-**↑ / ↓**, then **Enter**, or click a result to open it. **Esc**, **Cancel**, or
-**Ctrl+P** closes the finder. It lists the same gitignore-aware files as the
-explorer, shows at most 200 ranked results, and rescans on opening. If a file is
-missing, binary, or cannot be loaded/saved, the finder stays open with an error
-and retains the original editor buffer. Cancelling the finder does not save or
-discard edits; choosing a different file autosaves as usual.
+**Ctrl+P** opens the command-palette quick finder with the search field focused.
+Search is case-insensitive, tokenized, and fuzzy across both workspace files
+(filenames and POSIX paths) and `###` requests across all `.http` files (request
+titles, `# @name` identifiers, HTTP methods, raw unexpanded URLs, and file
+paths), including unsaved edits in the currently open `.http` buffer. Use
+**Tab** / **Shift+Tab** (or click the scope tabs) to filter between **All**,
+**Requests**, and **Files**, **↑ / ↓** or **PageUp / PageDown** to navigate, and
+**Enter** or click to open a file or jump directly to a request (expanding and
+scrolling to it in **Cards** view, or moving the cursor to its block line in
+**Raw** view). **Esc**, clicking outside, or **Ctrl+P** closes the finder. It
+respects `.gitignore`, shows at most 200 ranked results, and refreshes
+incrementally on opening. If a file is missing, binary, or cannot be
+loaded/saved, the finder stays open with an error and retains the original
+editor buffer. Cancelling the finder does not save or discard edits; choosing a
+different file autosaves as usual.
 
 - **New…** creates an empty file and opens it in the editor. Enter a relative
   path such as `auth/new.http`; parent folders must already exist. Directory

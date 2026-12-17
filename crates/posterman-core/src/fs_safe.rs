@@ -567,6 +567,14 @@ pub fn read_workspace_bytes_bounded(
     read_file_bytes_bounded(file, max_bytes, display_name, limit_desc)
 }
 
+/// Lightweight file metadata stamp used by in-memory caches (such as the workspace request index)
+/// to avoid re-reading unchanged files.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    pub modified: Option<std::time::SystemTime>,
+    pub len: u64,
+}
+
 /// Open and read up to `max_bytes` UTF-8 text from a workspace-relative regular file without
 /// following symlinks at any path component (using `openat` + `O_NOFOLLOW` on Linux).
 pub fn read_workspace_utf8_bounded(
@@ -578,6 +586,40 @@ pub fn read_workspace_utf8_bounded(
 ) -> Result<String> {
     let file = open_workspace_file_no_follow(root, relative, display_name)?;
     read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)
+}
+
+/// Open a workspace-relative regular file without following symlinks and read its UTF-8 text
+/// up to `max_bytes` only when its `(modified, len)` [`FileStamp`] differs from `cached_stamp`.
+///
+/// Returns `Ok(None)` when the file still matches `cached_stamp` (and has a known mtime),
+/// or `Ok(Some((stamp, text)))` when the file was read.
+pub fn read_workspace_utf8_if_changed(
+    root: &Path,
+    relative: &Path,
+    cached_stamp: Option<FileStamp>,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<Option<(FileStamp, String)>> {
+    let file = open_workspace_file_no_follow(root, relative, display_name)?;
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("Could not read {display_name}"))?;
+    if !metadata.is_file() {
+        bail!("{display_name} is not a regular file");
+    }
+    if metadata.len() > max_bytes {
+        bail!("{display_name} exceeds the {limit_desc}");
+    }
+    let stamp = FileStamp {
+        modified: metadata.modified().ok(),
+        len: metadata.len(),
+    };
+    if stamp.modified.is_some() && cached_stamp == Some(stamp) {
+        return Ok(None);
+    }
+    let text = read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)?;
+    Ok(Some((stamp, text)))
 }
 
 /// Open and read up to `max_bytes` UTF-8 text from an optional workspace-relative regular file
