@@ -211,7 +211,7 @@ pub fn modal_header(ui: &mut egui::Ui, title: &str, danger: bool, p: &Palette) {
 }
 
 /// Render a consistently framed and titled Posterman modal dialog, returning whether
-/// the user dismissed it via backdrop click / window close.
+/// the user dismissed it via backdrop click, window close, or an unconsumed Escape key.
 pub fn show_modal<R>(
     ctx: &egui::Context,
     id: impl std::hash::Hash + std::fmt::Debug,
@@ -230,7 +230,8 @@ pub fn show_modal<R>(
             modal_header(ui, title, danger, &p);
             content(ui, &p)
         });
-    let should_close = modal.should_close();
+    let should_close = modal.should_close()
+        || ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     (modal, should_close)
 }
 

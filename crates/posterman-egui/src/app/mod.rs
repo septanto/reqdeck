@@ -5,25 +5,24 @@ mod request_session;
 mod response_cache;
 
 use crate::{
-    cards::{CardViewState, EditorViewMode},
+    cards::{BlockMutation, CardViewState, EditorViewMode},
     editor::HighlightCache,
     explorer::{self as explorer_ui, ExplorerState},
     file_dialog::FileDialog,
     finder::FileFinder,
     pins::PinSidebarAction,
-    response::SplitDirection,
     theme::{self, Palette},
 };
 use anyhow::{Context, Result};
 use editor_caches::EditorCaches;
 use eframe::egui;
-use modals::{ActiveModal, PendingTrustRequest};
+use modals::{ActiveModal, CloseFailedModal, PendingTrustRequest, TrustScriptsModal};
 use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
     explorer, parser,
     response::{ResponseState, ResponseTab},
     script::{self, ScriptLocation, ScriptOutcome, discover},
-    state::{EditorModePreference, FontPreferences, SplitPreference, StateStore, UiPreferences},
+    state::{FontPreferences, StateStore, UiPreferences},
     workspace::Workspace,
 };
 use request_session::{InFlightRequest, RequestSession};
@@ -42,10 +41,10 @@ struct RawJump {
 pub struct PostermanApp {
     workspace: Workspace,
     state: StateStore,
+    prefs: UiPreferences,
     highlight: HighlightCache,
     cards: CardViewState,
     explorer_ui: ExplorerState,
-    sidebar_open: bool,
     scripts_enabled: bool,
     error: Option<String>,
     error_from_flush: bool,
@@ -57,13 +56,9 @@ pub struct PostermanApp {
     pending_raw_jump: Option<RawJump>,
     session: RequestSession,
     caches: EditorCaches,
-    dark: bool,
-    fonts: FontPreferences,
     pending_custom_fonts: bool,
     font_warning: Option<String>,
     styled: bool,
-    split: SplitDirection,
-    editor_word_wrap: bool,
 }
 
 fn format_origin_prefix(root: &Path, rel_path: &Path) -> String {
@@ -90,22 +85,13 @@ impl PostermanApp {
         let mut state = StateStore::with_storage_path(storage_path);
         let load_warning = state.take_load_warning();
         let prefs = state.ui_preferences().clone();
-        let mut cards = CardViewState::default();
-        cards.mode = match prefs.editor_mode {
-            EditorModePreference::Cards => EditorViewMode::Cards,
-            EditorModePreference::Raw => EditorViewMode::Raw,
-        };
-        let split = match prefs.split {
-            SplitPreference::Horizontal => SplitDirection::Horizontal,
-            SplitPreference::Vertical => SplitDirection::Vertical,
-        };
         let mut app = Self {
             workspace: Workspace::default(),
             state,
+            prefs,
             highlight: HighlightCache::default(),
-            cards,
+            cards: CardViewState::default(),
             explorer_ui: ExplorerState::default(),
-            sidebar_open: prefs.sidebar_open,
             scripts_enabled: true,
             error: None,
             error_from_flush: false,
@@ -117,13 +103,9 @@ impl PostermanApp {
             pending_raw_jump: None,
             session: RequestSession::default(),
             caches: EditorCaches::default(),
-            dark: prefs.dark,
-            fonts: prefs.fonts,
             pending_custom_fonts: false,
             font_warning: None,
             styled: false,
-            split,
-            editor_word_wrap: prefs.editor_word_wrap,
         };
         if let Some(path) = initial_workspace {
             let result = app.open_workspace(&path);
@@ -175,7 +157,7 @@ impl PostermanApp {
 
     #[cfg(test)]
     pub(crate) fn has_open_path_modal(&self) -> bool {
-        matches!(self.modal, Some(ActiveModal::OpenPath { .. }))
+        matches!(self.modal, Some(ActiveModal::OpenPath(_)))
     }
 
     /// Returns the paired `.http` path when the open buffer is a `.http.js` sidecar whose
@@ -213,7 +195,7 @@ impl PostermanApp {
         self.focus_editor = true;
         // Keep the paired `.http` response / Scripts report visible while fixing the error.
         self.session.response_identity = preserved_identity;
-        self.session.response.tab = ResponseTab::Scripts;
+        self.session.response.set_tab(ResponseTab::Scripts);
         self.status = format!("Jumped to {location}");
     }
 
@@ -243,25 +225,34 @@ impl PostermanApp {
     }
 
     pub fn init_context(&mut self, ctx: &egui::Context) {
-        if self.fonts.mono_family.is_none() {
-            let _ = crate::fonts::apply(ctx, &self.fonts, None);
+        let catalog = crate::fonts::poll_system_catalog(ctx);
+        self.apply_fonts(ctx, catalog);
+        self.apply_theme(ctx);
+        self.styled = true;
+    }
+
+    pub(super) fn apply_fonts(
+        &mut self,
+        ctx: &egui::Context,
+        catalog: Option<&crate::fonts::SystemFontCatalog>,
+    ) {
+        if self.prefs.fonts.mono_family.is_none() {
+            let _ = crate::fonts::apply(ctx, &self.prefs.fonts, None);
             self.pending_custom_fonts = false;
             self.record_font_warning(None);
-        } else if let Some(catalog) = crate::fonts::poll_system_catalog(ctx) {
-            let report = crate::fonts::apply(ctx, &self.fonts, Some(catalog));
+        } else if let Some(catalog) = catalog {
+            let report = crate::fonts::apply(ctx, &self.prefs.fonts, Some(catalog));
             self.pending_custom_fonts = false;
             self.record_font_warning(report.warning_message());
         } else {
             let interim = FontPreferences {
-                ui_font: self.fonts.ui_font,
+                ui_font: self.prefs.fonts.ui_font,
                 mono_family: None,
-                editor_font_size: self.fonts.editor_font_size,
+                editor_font_size: self.prefs.fonts.editor_font_size,
             };
             let _ = crate::fonts::apply(ctx, &interim, None);
             self.pending_custom_fonts = true;
         }
-        self.apply_theme(ctx);
-        self.styled = true;
     }
 
     pub(super) fn record_font_warning(&mut self, warning: Option<String>) {
@@ -277,27 +268,21 @@ impl PostermanApp {
     }
 
     pub(super) fn apply_theme(&self, ctx: &egui::Context) {
-        theme::apply(ctx, self.dark, self.fonts.editor_font_size);
+        theme::apply(ctx, self.prefs.dark, self.prefs.fonts.editor_font_size);
     }
 
-    fn persist_ui_preferences(&mut self) {
-        let prefs = UiPreferences {
-            dark: self.dark,
-            split: match self.split {
-                SplitDirection::Horizontal => SplitPreference::Horizontal,
-                SplitDirection::Vertical => SplitPreference::Vertical,
-            },
-            sidebar_open: self.sidebar_open,
-            editor_mode: match self.cards.mode {
-                EditorViewMode::Cards => EditorModePreference::Cards,
-                EditorViewMode::Raw => EditorModePreference::Raw,
-            },
-            editor_word_wrap: self.editor_word_wrap,
-            fonts: self.fonts.clone(),
-        };
-        if self.state.set_ui_preferences(prefs) {
+    pub(super) fn persist_ui_preferences(&mut self) -> bool {
+        let changed = self.state.set_ui_preferences(self.prefs.clone());
+        self.prefs = self.state.ui_preferences().clone();
+        if changed {
             self.flush_state();
         }
+        changed
+    }
+
+    pub(super) fn mutate_prefs(&mut self, mutate: impl FnOnce(&mut UiPreferences)) -> bool {
+        mutate(&mut self.prefs);
+        self.persist_ui_preferences()
     }
 
     fn cached_document(&mut self) -> Option<Arc<parser::Document>> {
@@ -309,25 +294,56 @@ impl PostermanApp {
             .ensure_reconciled_document(&self.workspace, &mut self.state)
     }
 
+    /// Synchronize pinned requests after structural block edits in the active `.http` buffer.
+    /// Returns `true` when any pin metadata changed.
+    pub(super) fn apply_block_mutations(&mut self, mutations: &[BlockMutation]) -> bool {
+        if mutations.is_empty() {
+            return false;
+        }
+        let Some(path) = self.workspace.buffer().map(|b| b.path().to_path_buf()) else {
+            return false;
+        };
+        let mut pins_changed = false;
+        let mut doc: Option<Arc<parser::Document>> = None;
+        for &mutation in mutations {
+            match mutation {
+                BlockMutation::Inserted { after_index, delta } => match after_index {
+                    Some(idx) => self.state.on_blocks_inserted(&path, idx, delta),
+                    None => self.state.on_blocks_prepended(&path, delta),
+                },
+                BlockMutation::Renamed { index } => {
+                    let parsed = doc.get_or_insert_with(|| {
+                        self.cached_document().unwrap_or_else(|| {
+                            Arc::new(parser::parse_document(
+                                self.workspace.buffer().map_or("", EditorBuffer::text),
+                            ))
+                        })
+                    });
+                    if let Some(block) = parsed.blocks.get(index)
+                        && self.state.on_block_renamed(&path, index, block)
+                    {
+                        pins_changed = true;
+                    }
+                }
+            }
+        }
+        pins_changed
+    }
+
     fn reconcile_active_buffer(&mut self) {
-        let renamed = if let Some(buffer) = self.workspace.buffer_mut()
+        let mut mutations = Vec::new();
+        if let Some(buffer) = self.workspace.buffer_mut()
             && buffer.syntax_kind() == SyntaxKind::Http
-        {
-            buffer.edit_text_if_changed(|path, text| {
+            && let Some(index) = buffer.edit_text_if_changed(|path, text| {
                 let idx = self.cards.commit_active_rename(path, text);
                 let changed = idx.is_some();
                 (idx, changed)
             })
-        } else {
-            None
-        };
-        if let Some(doc) = self.cached_document() {
-            if let Some(index) = renamed
-                && let Some(block) = doc.blocks.get(index)
-                && let Some(path) = self.workspace.buffer().map(|b| b.path().to_path_buf())
-            {
-                self.state.on_block_renamed(&path, index, block);
-            }
+        {
+            mutations.push(BlockMutation::Renamed { index });
+        }
+        self.apply_block_mutations(&mutations);
+        if self.cached_document().is_some() {
             self.caches.reconcile_cached_if_needed(&mut self.state);
         }
     }
@@ -359,17 +375,18 @@ impl PostermanApp {
         if !is_http || !self.state.pins().iter().any(|pin| pin.path == path) {
             return None;
         }
-        let block_index =
-            if self.cards.mode == EditorViewMode::Cards && !self.cards.is_raw_fallback(&path) {
-                self.cards.active_block(&path)?
-            } else {
-                let doc = self.cached_document()?;
-                let buffer = self.workspace.buffer()?;
-                let line = parser::cursor_line(buffer.text(), cursor);
-                doc.blocks
-                    .iter()
-                    .position(|block| block.lines.contains(&line))?
-            };
+        let block_index = if self.prefs.editor_mode == EditorViewMode::Cards
+            && !self.cards.is_raw_fallback(&path)
+        {
+            self.cards.active_block(&path)?
+        } else {
+            let doc = self.cached_document()?;
+            let buffer = self.workspace.buffer()?;
+            let line = parser::cursor_line(buffer.text(), cursor);
+            doc.blocks
+                .iter()
+                .position(|block| block.lines.contains(&line))?
+        };
         Some((path, block_index))
     }
 
@@ -454,7 +471,7 @@ impl PostermanApp {
             }
             return None;
         }
-        if self.cards.mode == EditorViewMode::Cards && !self.cards.is_raw_fallback(&path) {
+        if self.prefs.editor_mode == EditorViewMode::Cards && !self.cards.is_raw_fallback(&path) {
             let index = self.cards.active_block(&path)?;
             self.request_identity(Some(index))
         } else {
@@ -538,7 +555,7 @@ impl PostermanApp {
                 let block_name = block.name.clone();
 
                 self.workspace.set_cursor_index(char_index);
-                if is_http && self.cards.mode == EditorViewMode::Cards {
+                if is_http && self.prefs.editor_mode == EditorViewMode::Cards {
                     self.cards.jump_to_block(&path, block_index, block);
                     self.pending_raw_jump = None;
                     self.focus_editor = false;
@@ -749,7 +766,9 @@ impl PostermanApp {
                 .state
                 .is_workspace_trusted(&pending.prepared.workspace_root)
         {
-            self.modal = Some(ActiveModal::TrustScripts(Box::new(pending)));
+            self.modal = Some(ActiveModal::TrustScripts(Box::new(TrustScriptsModal::new(
+                pending,
+            ))));
             ctx.request_repaint();
             return;
         }
@@ -955,11 +974,12 @@ impl PostermanApp {
                 self.session.panel_cache.insert(identity, state);
             }
             _ => {
-                self.session.response.origin = final_origin;
-                self.session
-                    .response
-                    .finish_with_script(outcome.response, outcome.report);
-                self.session.response.cached_as = cached_as;
+                self.session.response.finish_request(
+                    final_origin,
+                    outcome.response,
+                    outcome.report,
+                    cached_as,
+                );
             }
         }
     }
@@ -981,7 +1001,7 @@ impl PostermanApp {
             if let Err(error) = self.workspace.save() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.error = Some(format!("{error:#}"));
-                self.modal = Some(ActiveModal::CloseFailed);
+                self.modal = Some(ActiveModal::CloseFailed(CloseFailedModal));
             }
         }
 
@@ -998,8 +1018,7 @@ impl PostermanApp {
         if !modal_open
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::B))
         {
-            self.sidebar_open = !self.sidebar_open;
-            self.persist_ui_preferences();
+            self.mutate_prefs(|prefs| prefs.sidebar_open = !prefs.sidebar_open);
         }
         send_requested
     }
@@ -1012,9 +1031,7 @@ impl PostermanApp {
         if self.pending_custom_fonts
             && let Some(catalog) = crate::fonts::poll_system_catalog(&ctx)
         {
-            self.pending_custom_fonts = false;
-            let report = crate::fonts::apply(&ctx, &self.fonts, Some(catalog));
-            self.record_font_warning(report.warning_message());
+            self.apply_fonts(&ctx, Some(catalog));
         }
         let p = Palette::of(&ctx);
         self.poll_folder_picker();
@@ -1053,7 +1070,7 @@ impl PostermanApp {
                 .buffer()
                 .filter(|buffer| {
                     buffer.syntax_kind() == SyntaxKind::Http
-                        && self.cards.mode == EditorViewMode::Cards
+                        && self.prefs.editor_mode == EditorViewMode::Cards
                         && !self.cards.is_raw_fallback(buffer.path())
                 })
                 .and_then(|buffer| self.cards.active_block(buffer.path()));

@@ -1,6 +1,9 @@
-use super::{PostermanApp, modals::ActiveModal};
+use super::{
+    PostermanApp,
+    modals::{ActiveModal, OpenPathModal},
+};
 use crate::{
-    cards::{CardAction, CardShowContext, CardViewState, EditorViewMode},
+    cards::{BlockMutation, CardAction, CardShowContext, CardViewState, EditorViewMode},
     editor,
     explorer::{ExplorerContext, ExplorerUiAction},
     import_dialog::ImportDialog,
@@ -14,7 +17,7 @@ use posterman_core::{
     editor::{EditorBuffer, SyntaxKind},
     env, parser,
     script::discover,
-    state::StateStore,
+    state::UiPreferences,
 };
 use std::{
     path::{Path, PathBuf},
@@ -56,8 +59,7 @@ impl PostermanApp {
                     .iter()
                     .map(|(name, value)| ScriptVarRow {
                         name: name.to_owned(),
-                        value: value.to_owned(),
-                        is_secret: env::is_secret_name(name),
+                        value: (!env::is_secret_name(name)).then(|| value.to_owned()),
                         shadowed_by_file_var: open_file_vars.contains(name),
                     })
                     .collect()
@@ -84,9 +86,9 @@ impl PostermanApp {
                     cached_entries: &cached_entries,
                     script_vars: &script_vars,
                     scripts_enabled: self.scripts_enabled,
-                    sidebar_open: self.sidebar_open,
-                    dark: self.dark,
-                    split: self.split,
+                    sidebar_open: self.prefs.sidebar_open,
+                    dark: self.prefs.dark,
+                    split: self.prefs.split,
                 };
                 toolbar_action = toolbar::show(ui, &toolbar_ctx);
             });
@@ -104,11 +106,7 @@ impl PostermanApp {
                     .root()
                     .map(|path| theme::format_workspace_path(path).display_path)
                     .unwrap_or_default();
-                self.modal = Some(ActiveModal::OpenPath {
-                    path: initial,
-                    needs_focus: true,
-                    error: None,
-                });
+                self.modal = Some(ActiveModal::OpenPath(OpenPathModal::new(initial)));
             }
             ToolbarAction::Save => self.save(),
             ToolbarAction::ToggleFinder => self.toggle_finder(),
@@ -117,14 +115,11 @@ impl PostermanApp {
                 self.modal = Some(ActiveModal::Import(Box::new(ImportDialog::new())));
             }
             ToolbarAction::ToggleSidebar => {
-                self.sidebar_open = !self.sidebar_open;
-                self.persist_ui_preferences();
+                self.mutate_prefs(|prefs| prefs.sidebar_open = !prefs.sidebar_open);
             }
             ToolbarAction::SetTheme(dark) => {
-                if self.dark != dark {
-                    self.dark = dark;
+                if self.mutate_prefs(|prefs| prefs.dark = dark) {
                     self.apply_theme(ctx);
-                    self.persist_ui_preferences();
                 }
             }
             ToolbarAction::OpenFonts => {
@@ -151,8 +146,7 @@ impl PostermanApp {
                 }
             }
             ToolbarAction::SetSplit(split) => {
-                self.split = split;
-                self.persist_ui_preferences();
+                self.mutate_prefs(|prefs| prefs.split = split);
                 ctx.request_repaint();
             }
             ToolbarAction::SelectEnvironment(selected_environment) => {
@@ -272,7 +266,7 @@ impl PostermanApp {
         let mut workspace_action = None;
         let mut pin_action = None;
         let mut explorer_ui_action = None;
-        if self.sidebar_open {
+        if self.prefs.sidebar_open {
             egui::Panel::left("explorer")
                 .default_size(248.0)
                 .min_size(170.0)
@@ -338,9 +332,9 @@ impl PostermanApp {
     }
 
     pub(super) fn show_response_panel(&mut self, ui: &mut egui::Ui, modal_open: bool, p: &Palette) {
-        let split_before = self.split;
+        let split_before = self.prefs.split;
         let mut response_action = None;
-        match self.split {
+        match self.prefs.split {
             SplitDirection::Horizontal => {
                 let max_height = (ui.available_height() - 120.0).max(100.0);
                 egui::Panel::bottom("response")
@@ -354,7 +348,7 @@ impl PostermanApp {
                             ui.disable();
                         }
                         ui.set_min_height(ui.available_height());
-                        response_action = self.session.response.show(ui, &mut self.split);
+                        response_action = self.session.response.show(ui, &mut self.prefs.split);
                     });
             }
             SplitDirection::Vertical => {
@@ -370,11 +364,11 @@ impl PostermanApp {
                             ui.disable();
                         }
                         ui.set_min_size(ui.available_size());
-                        response_action = self.session.response.show(ui, &mut self.split);
+                        response_action = self.session.response.show(ui, &mut self.prefs.split);
                     });
             }
         }
-        if self.split != split_before {
+        if self.prefs.split != split_before {
             self.persist_ui_preferences();
         }
         match response_action {
@@ -411,7 +405,7 @@ impl PostermanApp {
         let mut card_send_index: Option<usize> = None;
         let mut header_action: Option<EditorHeaderAction> = None;
         let mut pin_toggled: Option<bool> = None;
-        let mut pin_renamed = false;
+        let mut block_mutations: Vec<BlockMutation> = Vec::new();
         let mut prefs_dirty = false;
         let workspace_trusted = root
             .as_deref()
@@ -429,7 +423,7 @@ impl PostermanApp {
                         .into_owned()
                 })
         });
-        let cached_doc = if self.cards.mode == EditorViewMode::Cards {
+        let cached_doc = if self.prefs.editor_mode == EditorViewMode::Cards {
             self.ensure_reconciled_document()
         } else {
             None
@@ -463,26 +457,22 @@ impl PostermanApp {
                             paired_http: paired_http.as_deref(),
                             paired_rerun_label: paired_rerun_label.as_deref(),
                             any_sending,
-                            editor_word_wrap: self.editor_word_wrap,
                         },
                         buffer,
                         &mut self.cards,
-                        &mut self.state,
+                        &mut self.prefs,
                         p,
                     );
                     header_action = header_out.action;
-                    prefs_dirty = header_out.mode_changed || header_out.word_wrap_toggled;
-                    if header_out.word_wrap_toggled {
-                        self.editor_word_wrap = !self.editor_word_wrap;
-                    }
-                    pin_renamed = header_out.pin_renamed;
+                    prefs_dirty = header_out.prefs_changed;
+                    block_mutations.extend(header_out.mutations);
                     if let Some(error) = &env_names_error {
                         ui.colored_label(p.danger, error);
                     }
                     ui.add_space(2.0);
                     theme::hairline(ui, p);
                     ui.add_space(4.0);
-                    if is_http && self.cards.mode == EditorViewMode::Cards {
+                    if is_http && self.prefs.editor_mode == EditorViewMode::Cards {
                         let doc = cached_doc
                             .unwrap_or_else(|| Arc::new(parser::parse_document(buffer.text())));
                         let pinned_blocks = self.state.pinned_indices_for_file(buffer.path());
@@ -507,29 +497,10 @@ impl PostermanApp {
                                 any_sending,
                                 sending_block,
                                 pinned_blocks: &pinned_blocks,
-                                raw_word_wrap: self.editor_word_wrap,
+                                raw_word_wrap: self.prefs.editor_word_wrap,
                             },
                         );
-                        if let Some(inserted) = card_output.blocks_inserted {
-                            match inserted.after_index {
-                                Some(idx) => self.state.on_blocks_inserted(
-                                    buffer.path(),
-                                    idx,
-                                    inserted.delta,
-                                ),
-                                None => self
-                                    .state
-                                    .on_blocks_prepended(buffer.path(), inserted.delta),
-                            }
-                        }
-                        if let Some(index) = card_output.renamed_block {
-                            let updated_doc = parser::parse_document(buffer.text());
-                            if let Some(block) = updated_doc.blocks.get(index)
-                                && self.state.on_block_renamed(buffer.path(), index, block)
-                            {
-                                pin_renamed = true;
-                            }
-                        }
+                        block_mutations.extend(card_output.mutations);
                         match card_output.action {
                             Some(CardAction::Send(index)) => {
                                 card_send_index = Some(index);
@@ -543,7 +514,7 @@ impl PostermanApp {
                             None => {}
                         }
                     } else {
-                        let scroll = if self.editor_word_wrap {
+                        let scroll = if self.prefs.editor_word_wrap {
                             egui::ScrollArea::vertical()
                         } else {
                             egui::ScrollArea::both()
@@ -578,7 +549,7 @@ impl PostermanApp {
                                         known_rev: Some(known_rev),
                                         cached_responses: Some(&cached_keys),
                                         responses_rev: Some(responses_rev),
-                                        word_wrap: self.editor_word_wrap,
+                                        word_wrap: self.prefs.editor_word_wrap,
                                     },
                                     variable_inspector,
                                 );
@@ -615,6 +586,7 @@ impl PostermanApp {
             self.caches.finish_variables(key, lazy);
         }
         self.workspace.set_cursor_index(cursor_index);
+        let pin_renamed = self.apply_block_mutations(&block_mutations);
         if prefs_dirty {
             self.persist_ui_preferences();
         }
@@ -683,15 +655,13 @@ struct EditorHeaderCtx<'a> {
     paired_http: Option<&'a Path>,
     paired_rerun_label: Option<&'a str>,
     any_sending: bool,
-    editor_word_wrap: bool,
 }
 
 #[derive(Default)]
 struct EditorHeaderOutput {
     action: Option<EditorHeaderAction>,
-    mode_changed: bool,
-    word_wrap_toggled: bool,
-    pin_renamed: bool,
+    prefs_changed: bool,
+    mutations: Vec<BlockMutation>,
 }
 
 fn show_word_wrap_button(ui: &mut egui::Ui, active: bool, p: &Palette) -> bool {
@@ -717,7 +687,7 @@ fn show_editor_header(
     ctx: EditorHeaderCtx<'_>,
     buffer: &mut EditorBuffer,
     cards: &mut CardViewState,
-    state: &mut StateStore,
+    prefs: &mut UiPreferences,
     p: &Palette,
 ) -> EditorHeaderOutput {
     let EditorHeaderCtx {
@@ -732,25 +702,27 @@ fn show_editor_header(
         paired_http,
         paired_rerun_label,
         any_sending,
-        editor_word_wrap,
     } = ctx;
     let mut out = EditorHeaderOutput::default();
-    let mode_changed = &mut out.mode_changed;
-    let word_wrap_toggled = &mut out.word_wrap_toggled;
-    let pin_renamed = &mut out.pin_renamed;
+    let prefs_changed = &mut out.prefs_changed;
+    let mutations = &mut out.mutations;
     let mut header_action = None;
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if is_http {
-                let prev_mode = cards.mode;
+                let prev_mode = prefs.editor_mode;
                 let (cards_resp, raw_resp) = theme::segmented_toggle(
                     ui,
                     (
                         crate::icons::LAYOUT_LIST,
                         "Cards",
-                        cards.mode == EditorViewMode::Cards,
+                        prefs.editor_mode == EditorViewMode::Cards,
                     ),
-                    (crate::icons::CODE, "Raw", cards.mode == EditorViewMode::Raw),
+                    (
+                        crate::icons::CODE,
+                        "Raw",
+                        prefs.editor_mode == EditorViewMode::Raw,
+                    ),
                     p,
                 );
                 let cards_clicked = cards_resp
@@ -760,31 +732,26 @@ fn show_editor_header(
                     .on_hover_text("Edit full .http file as plain text")
                     .clicked();
                 if cards_clicked {
-                    cards.mode = EditorViewMode::Cards;
+                    prefs.editor_mode = EditorViewMode::Cards;
                     cards.exit_raw_fallback(buffer.path());
                 } else if raw_clicked {
-                    cards.mode = EditorViewMode::Raw;
+                    prefs.editor_mode = EditorViewMode::Raw;
                 }
-                if (raw_clicked || cards_clicked) && cards.mode != prev_mode {
-                    *mode_changed = true;
-                    if cards.mode == EditorViewMode::Raw
+                if (raw_clicked || cards_clicked) && prefs.editor_mode != prev_mode {
+                    *prefs_changed = true;
+                    if prefs.editor_mode == EditorViewMode::Raw
                         && let Some(index) = buffer.edit_text_if_changed(|path, text| {
                             let renamed = cards.commit_active_rename(path, text);
                             let changed = renamed.is_some();
                             (renamed, changed)
                         })
                     {
-                        let updated_doc = parser::parse_document(buffer.text());
-                        if let Some(block) = updated_doc.blocks.get(index)
-                            && state.on_block_renamed(buffer.path(), index, block)
-                        {
-                            *pin_renamed = true;
-                        }
+                        mutations.push(BlockMutation::Renamed { index });
                     }
                     ui.ctx().request_repaint();
                 }
-                let showing_raw =
-                    cards.mode == EditorViewMode::Raw || cards.is_raw_fallback(buffer.path());
+                let showing_raw = prefs.editor_mode == EditorViewMode::Raw
+                    || cards.is_raw_fallback(buffer.path());
                 if showing_raw {
                     ui.add_space(4.0);
                     if theme::accent_labeled_icon_button(
@@ -803,8 +770,9 @@ fn show_editor_header(
                         header_action = Some(EditorHeaderAction::SendCurrent);
                     }
                     ui.add_space(2.0);
-                    if show_word_wrap_button(ui, editor_word_wrap, p) {
-                        *word_wrap_toggled = true;
+                    if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
+                        prefs.editor_word_wrap = !prefs.editor_word_wrap;
+                        *prefs_changed = true;
                     }
                 }
                 ui.add_space(4.0);
@@ -841,8 +809,9 @@ fn show_editor_header(
                     }
                     ui.add_space(4.0);
                 }
-                if show_word_wrap_button(ui, editor_word_wrap, p) {
-                    *word_wrap_toggled = true;
+                if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
+                    prefs.editor_word_wrap = !prefs.editor_word_wrap;
+                    *prefs_changed = true;
                 }
                 ui.add_space(4.0);
                 ui.label(

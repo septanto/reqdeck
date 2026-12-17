@@ -1,71 +1,38 @@
 use super::{
-    FileCardState, PendingEdit,
+    CardFrameState, CardRenderEnv, PendingEdit,
     structured::{CardMultilineField, show_card_multiline_field, trim_trailing_block_newline},
 };
 use crate::{
-    editor::{HighlightCache, SliceSyntax},
+    editor::SliceSyntax,
     icons,
     theme::{self, Palette},
-    variable_tooltip::LazyVariables,
 };
 use eframe::egui;
-use posterman_core::{editor::SyntaxKind, highlight::ResponseHighlightContext, parser::Preamble};
-use std::{
-    collections::{BTreeSet, HashMap},
-    path::Path,
-};
+use posterman_core::{editor::SyntaxKind, parser::Preamble};
 
-pub(super) struct PreambleParams<'a> {
-    pub root: Option<&'a Path>,
-    pub buffer_path: &'a Path,
-    pub source: &'a str,
-    pub preamble: &'a Preamble,
-    pub known: Option<&'a BTreeSet<String>>,
-    pub known_rev: u64,
-    pub variables: Option<&'a LazyVariables>,
-    pub response_highlight: ResponseHighlightContext<'a>,
-    pub responses_rev: u64,
-    pub current_frame: u64,
-    pub file_state: &'a mut FileCardState,
-    pub caches: &'a mut HashMap<egui::Id, (u64, HighlightCache)>,
-    pub cursor_index: &'a mut usize,
-    pub pending_edits: &'a mut Vec<PendingEdit>,
-}
-
-pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: PreambleParams<'_>) {
-    let PreambleParams {
-        root,
-        buffer_path,
-        source,
-        preamble,
-        known,
-        known_rev,
-        variables,
-        response_highlight,
-        responses_rev,
-        current_frame,
-        file_state,
-        caches,
-        cursor_index,
-        pending_edits,
-    } = params;
-
+pub(super) fn show_preamble_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    env: CardRenderEnv<'_>,
+    state: &mut CardFrameState<'_>,
+    preamble: &Preamble,
+) {
     let preamble_bg_idx = ui.painter().add(egui::Shape::Noop);
     let preamble_scope = ui.scope_builder(
         egui::UiBuilder::new()
-            .id_salt(("preamble_card", root, buffer_path))
+            .id_salt(("preamble_card", env.root, env.buffer_path))
             .sense(egui::Sense::hover()),
         |ui| {
             theme::preamble_container_frame().show(ui, |ui| {
                 let header_bg_idx = ui.painter().add(egui::Shape::Noop);
                 let header_scope = ui.scope_builder(
                     egui::UiBuilder::new()
-                        .id_salt(("preamble_header", root, buffer_path))
+                        .id_salt(("preamble_header", env.root, env.buffer_path))
                         .sense(egui::Sense::click()),
                     |ui| {
                         ui.set_min_width(ui.available_width().max(1.0));
                         ui.horizontal(|ui| {
-                            let chevron = if file_state.preamble_expanded {
+                            let chevron = if state.file_state.preamble_expanded {
                                 icons::CHEVRON_DOWN
                             } else {
                                 icons::CHEVRON_RIGHT
@@ -154,35 +121,36 @@ pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: Preambl
                     p,
                 );
                 if header_resp.clicked() {
-                    file_state.preamble_expanded = !file_state.preamble_expanded;
+                    state.file_state.preamble_expanded = !state.file_state.preamble_expanded;
                 }
 
-                if file_state.preamble_expanded {
+                if state.file_state.preamble_expanded {
                     ui.add_space(3.0);
                     theme::hairline(ui, p);
                     ui.add_space(4.0);
                     let (initial_slice, trimmed_nl) =
-                        trim_trailing_block_newline(source, preamble.bytes.clone());
+                        trim_trailing_block_newline(env.source, preamble.bytes.clone());
                     let field_out = show_card_multiline_field(
                         ui,
                         p,
-                        caches,
+                        state.caches,
                         CardMultilineField {
-                            editor_id: egui::Id::unique(("preamble_editor", root, buffer_path)),
-                            hscroll_id: egui::Id::unique(("preamble_hscroll", root, buffer_path)),
+                            editor_id: egui::Id::unique((
+                                "preamble_editor",
+                                env.root,
+                                env.buffer_path,
+                            )),
+                            hscroll_id: egui::Id::unique((
+                                "preamble_hscroll",
+                                env.root,
+                                env.buffer_path,
+                            )),
                             syntax: SliceSyntax::File(SyntaxKind::Http),
                             initial: initial_slice,
                             first_line_number: 1,
                             min_rows: 2,
                             hint_text: None,
-                            buffer_path,
-                            file_source: source,
-                            known,
-                            known_rev,
-                            variables,
-                            response_highlight,
-                            responses_rev,
-                            current_frame,
+                            env,
                         },
                     );
                     let output = field_out.text_edit;
@@ -191,13 +159,13 @@ pub(super) fn show_preamble_card(ui: &mut egui::Ui, p: &Palette, params: Preambl
                         || output.response.clicked())
                         && let Some(range) = output.cursor_range
                     {
-                        *cursor_index = range.primary.index.0;
+                        *state.cursor_index = range.primary.index.0;
                     }
                     if let Some(mut edit_text) = field_out.changed {
                         if trimmed_nl {
                             edit_text.push('\n');
                         }
-                        pending_edits.push(PendingEdit::Preamble {
+                        state.pending_edits.push(PendingEdit::Preamble {
                             new_preamble: edit_text,
                         });
                     }

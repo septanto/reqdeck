@@ -4,11 +4,7 @@ use super::super::{
     ScriptError, ScriptErrorKind, ScriptExecutionContext, ScriptOutcome, ScriptPlan, ScriptVars,
     TestResult, js,
 };
-use crate::{
-    env::{self, VarLayer},
-    http,
-    response_ref::ResponseCache,
-};
+use crate::{env, http, response_ref::ResponseCache};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
 use std::{
@@ -45,10 +41,8 @@ impl HostState {
         ctx: ScriptExecutionContext,
     ) -> Self {
         let mut working_overlay = ScriptVars::default();
-        for (name, resolved) in ctx.variables.entries() {
-            if resolved.layer == VarLayer::Script {
-                let _ = working_overlay.set(name.clone(), resolved.value.clone());
-            }
+        for (name, value) in ctx.variables.script_overlay() {
+            let _ = working_overlay.set(name.clone(), value.clone());
         }
         let mut state = Self {
             script_filename,

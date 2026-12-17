@@ -36,6 +36,7 @@ pub mod json_tree;
 pub mod markup;
 pub mod openapi;
 pub mod parser;
+pub mod request;
 pub mod response;
 pub mod response_format;
 pub mod response_ref;

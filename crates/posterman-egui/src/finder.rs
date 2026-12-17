@@ -42,8 +42,6 @@ impl FileFinder {
 
     pub fn show(&mut self, ctx: &egui::Context) -> Option<FinderAction> {
         let initial = self.focus_query;
-        let escape =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let enter =
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
         let up =
@@ -142,7 +140,7 @@ impl FileFinder {
                 }
             },
         );
-        if escape || should_close {
+        if should_close {
             return Some(FinderAction::Cancel);
         }
         if enter {

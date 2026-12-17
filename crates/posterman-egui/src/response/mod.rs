@@ -26,7 +26,7 @@ use posterman_core::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    ops::{Deref, DerefMut, Range},
+    ops::{Deref, Range},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -42,12 +42,7 @@ fn next_response_view_id() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SplitDirection {
-    #[default]
-    Horizontal,
-    Vertical,
-}
+pub type SplitDirection = posterman_core::state::SplitPreference;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ResponseAction {
@@ -252,12 +247,6 @@ impl Deref for ResponseView {
     }
 }
 
-impl DerefMut for ResponseView {
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.state
-    }
-}
-
 impl ResponseView {
     pub(super) fn scoped_id(&self, salt: impl std::hash::Hash + std::fmt::Debug) -> egui::Id {
         self.instance_id.with(salt)
@@ -343,6 +332,18 @@ impl ResponseView {
         }
     }
 
+    pub(super) fn clear_body_filter(&mut self) {
+        self.body_filter_query.clear();
+        self.focus_filter = true;
+        self.mark_body_filter_dirty();
+    }
+
+    pub(super) fn clear_headers_filter(&mut self) {
+        self.headers_filter_query.clear();
+        self.focus_filter = true;
+        self.headers_rows_dirty = true;
+    }
+
     /// Rebuild the derived caches (raw line index and active body renderer state) from
     /// [`ResponseState`].
     fn derive_from_state(&mut self) {
@@ -422,6 +423,17 @@ impl ResponseView {
         self.body_view = BodyViewState::Empty;
     }
 
+    pub fn set_tab(&mut self, tab: ResponseTab) {
+        self.state.tab = tab;
+    }
+
+    pub fn cancel_pending(&mut self) {
+        if self.state.pending {
+            self.state.pending = false;
+            self.state.origin.clear();
+        }
+    }
+
     pub fn begin(&mut self, origin: String) {
         self.state.begin(origin);
         self.reset_derived_view();
@@ -431,12 +443,16 @@ impl ResponseView {
         self.state.set_pre_send_error(origin, error);
     }
 
-    pub fn finish_with_script(
+    pub fn finish_request(
         &mut self,
+        origin: String,
         result: anyhow::Result<HttpResponse>,
         report: Option<HookReport>,
+        cached_as: Option<String>,
     ) {
+        self.state.origin = origin;
         self.state.finish_with_script(result, report);
+        self.state.cached_as = cached_as;
         self.reset_derived_view();
         self.derive_from_state();
     }

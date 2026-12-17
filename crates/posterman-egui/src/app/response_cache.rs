@@ -1,12 +1,13 @@
 use crate::cards::BlockId;
 use posterman_core::{
+    fs_safe::PathMutation,
     parser::RequestBlock,
     response::ResponseState,
     response_ref::{MAX_CACHE_ENTRIES, MAX_CACHE_TOTAL_BYTES},
 };
 use std::{
     collections::{HashMap, VecDeque},
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 /// Identity of a single request block inside a file.
@@ -136,63 +137,28 @@ impl PanelResponseCache {
         self.entries.is_empty()
     }
 
-    pub fn rename_file(&mut self, old_path: &Path, new_path: &Path) {
-        self.rekey(
-            |path| path == old_path,
-            |path| {
-                let _ = path;
-                new_path.to_path_buf()
-            },
-        );
-    }
-
-    pub fn remove_file(&mut self, path: &Path) {
-        self.remove_paths(|candidate| candidate == path);
-    }
-
-    pub fn rename_dir(&mut self, old_dir: &Path, new_dir: &Path) {
-        self.rekey(
-            |path| path.starts_with(old_dir),
-            |path| match path.strip_prefix(old_dir) {
-                Ok(rest) => new_dir.join(rest),
-                Err(_) => path.to_path_buf(),
-            },
-        );
-    }
-
-    pub fn remove_dir(&mut self, dir: &Path) {
-        self.remove_paths(|candidate| candidate.starts_with(dir));
-    }
-
-    fn remove_paths(&mut self, matches: impl Fn(&Path) -> bool) {
-        let keys: Vec<ResponseKey> = self
-            .entries
-            .keys()
-            .filter(|key| matches(&key.path))
-            .cloned()
-            .collect();
-        for key in keys {
-            self.detach(&key);
+    pub fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
+        if mutation.is_noop() {
+            return;
         }
-    }
-
-    fn rekey(&mut self, matches: impl Fn(&Path) -> bool, new_path: impl Fn(&Path) -> PathBuf) {
         let keys: Vec<ResponseKey> = self
             .entries
             .keys()
-            .filter(|key| matches(&key.path))
+            .filter(|key| mutation.affects(&key.path))
             .cloned()
             .collect();
         for old in keys {
             let Some(entry) = self.detach(&old) else {
                 continue;
             };
-            let new = ResponseKey {
-                path: new_path(&old.path),
-                block: old.block.clone(),
-            };
-            self.detach(&new);
-            self.attach(new, entry);
+            if let Some(new_path) = mutation.rewrite(&old.path) {
+                let new = ResponseKey {
+                    path: new_path,
+                    block: old.block,
+                };
+                self.detach(&new);
+                self.attach(new, entry);
+            }
         }
     }
 }
@@ -273,11 +239,16 @@ mod tests {
 
     #[test]
     fn renames_and_removals_follow_file_and_dir_mutations() {
+        use std::path::Path;
+
         let mut cache = PanelResponseCache::default();
         cache.insert(identity("auth/login.http", "t", "GET /a"), state("a"));
         cache.insert(identity("users.http", "u", "GET /u"), state("u"));
 
-        cache.rename_file(Path::new("auth/login.http"), Path::new("auth/token.http"));
+        cache.apply_path_mutation(PathMutation::FileRenamed {
+            old: Path::new("auth/login.http"),
+            new: Path::new("auth/token.http"),
+        });
         assert!(
             cache
                 .take(&identity("auth/token.http", "t", "GET /a"))
@@ -285,7 +256,10 @@ mod tests {
         );
 
         cache.insert(identity("auth/token.http", "t", "GET /a"), state("a"));
-        cache.rename_dir(Path::new("auth"), Path::new("identity"));
+        cache.apply_path_mutation(PathMutation::DirRenamed {
+            old: Path::new("auth"),
+            new: Path::new("identity"),
+        });
         assert!(
             cache
                 .take(&identity("identity/token.http", "t", "GET /a"))
@@ -293,7 +267,7 @@ mod tests {
         );
 
         cache.insert(identity("identity/token.http", "t", "GET /a"), state("a"));
-        cache.remove_dir(Path::new("identity"));
+        cache.apply_path_mutation(PathMutation::DirDeleted(Path::new("identity")));
         assert!(
             cache
                 .take(&identity("identity/token.http", "t", "GET /a"))
@@ -302,7 +276,7 @@ mod tests {
         assert!(cache.take(&identity("users.http", "u", "GET /u")).is_some());
 
         cache.insert(identity("users.http", "u", "GET /u"), state("u"));
-        cache.remove_file(Path::new("users.http"));
+        cache.apply_path_mutation(PathMutation::FileDeleted(Path::new("users.http")));
         assert!(cache.is_empty());
     }
 }

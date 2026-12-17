@@ -1,4 +1,4 @@
-use crate::http::HttpResponse;
+use crate::{fs_safe::PathMutation, http::HttpResponse};
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
 use std::{
@@ -32,7 +32,8 @@ impl CachedResponse {
 /// Never persisted to disk.
 #[derive(Clone, Debug, Default)]
 pub struct ResponseCache {
-    entries: BTreeMap<(PathBuf, String), CachedResponse>,
+    entries: BTreeMap<PathBuf, BTreeMap<String, CachedResponse>>,
+    count: usize,
     order: VecDeque<(PathBuf, String)>,
     total_bytes: usize,
     revision: u64,
@@ -42,7 +43,13 @@ pub struct ResponseCache {
 impl ResponseCache {
     fn sync_snapshot(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        self.keys_snapshot = Arc::new(self.entries.keys().cloned().collect());
+        let mut keys = BTreeSet::new();
+        for (path, by_id) in &self.entries {
+            for id in by_id.keys() {
+                keys.insert((path.clone(), id.clone()));
+            }
+        }
+        self.keys_snapshot = Arc::new(keys);
     }
 
     pub fn revision(&self) -> u64 {
@@ -57,12 +64,23 @@ impl ResponseCache {
         &self.keys_snapshot
     }
 
+    fn remove_entry(&mut self, file: &Path, request_id: &str) -> Option<CachedResponse> {
+        let by_id = self.entries.get_mut(file)?;
+        let removed = by_id.remove(request_id)?;
+        if by_id.is_empty() {
+            self.entries.remove(file);
+        }
+        self.count = self.count.saturating_sub(1);
+        self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
+        Some(removed)
+    }
+
     pub fn insert(&mut self, file: PathBuf, request_id: String, response: CachedResponse) {
-        let key = (file, request_id);
         let body_len = response.body.len();
-        let removed_old = if let Some(old) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.body.len());
-            self.order.retain(|existing| existing != &key);
+        let removed_old = if self.remove_entry(&file, &request_id).is_some() {
+            self.order.retain(|(existing_file, existing_id)| {
+                !(existing_file == &file && existing_id == &request_id)
+            });
             true
         } else {
             false
@@ -73,25 +91,26 @@ impl ResponseCache {
             }
             return;
         }
-        while self.entries.len() >= MAX_CACHE_ENTRIES
+        while self.count >= MAX_CACHE_ENTRIES
             || self.total_bytes.saturating_add(body_len) > MAX_CACHE_TOTAL_BYTES
         {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((oldest_file, oldest_id)) = self.order.pop_front() else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&oldest) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
-            }
+            self.remove_entry(&oldest_file, &oldest_id);
         }
         self.total_bytes = self.total_bytes.saturating_add(body_len);
-        self.order.push_back(key.clone());
-        self.entries.insert(key, response);
+        self.count += 1;
+        self.order.push_back((file.clone(), request_id.clone()));
+        self.entries
+            .entry(file)
+            .or_default()
+            .insert(request_id, response);
         self.sync_snapshot();
     }
 
     pub fn get(&self, file: &Path, request_id: &str) -> Option<&CachedResponse> {
-        self.entries
-            .get(&(file.to_path_buf(), request_id.to_owned()))
+        self.entries.get(file)?.get(request_id)
     }
 
     pub fn contains(&self, file: &Path, request_id: &str) -> bool {
@@ -103,24 +122,26 @@ impl ResponseCache {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&Path, &str, &CachedResponse)> {
-        self.entries
-            .iter()
-            .map(|((path, id), response)| (path.as_path(), id.as_str(), response))
+        self.entries.iter().flat_map(|(path, by_id)| {
+            by_id
+                .iter()
+                .map(move |(id, response)| (path.as_path(), id.as_str(), response))
+        })
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.count
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.count == 0
     }
 
     pub fn remove(&mut self, file: &Path, request_id: &str) -> bool {
-        let key = (file.to_path_buf(), request_id.to_owned());
-        if let Some(removed) = self.entries.remove(&key) {
-            self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
-            self.order.retain(|existing| existing != &key);
+        if self.remove_entry(file, request_id).is_some() {
+            self.order.retain(|(existing_file, existing_id)| {
+                !(existing_file == file && existing_id == request_id)
+            });
             self.sync_snapshot();
             true
         } else {
@@ -129,107 +150,121 @@ impl ResponseCache {
     }
 
     pub fn clear(&mut self) {
-        if !self.entries.is_empty() {
+        if self.count > 0 {
             self.entries.clear();
+            self.count = 0;
             self.order.clear();
             self.total_bytes = 0;
             self.sync_snapshot();
         }
     }
 
-    fn rekey(&mut self, old_key: &(PathBuf, String), new_key: (PathBuf, String)) {
-        if let Some(value) = self.entries.remove(old_key) {
-            if let Some(displaced) = self.entries.insert(new_key.clone(), value) {
-                self.total_bytes = self.total_bytes.saturating_sub(displaced.body.len());
-                self.order.retain(|existing| existing != &new_key);
+    pub fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
+        if mutation.is_noop() {
+            return;
+        }
+        let matching_files: Vec<PathBuf> = self
+            .entries
+            .keys()
+            .filter(|path| mutation.affects(path))
+            .cloned()
+            .collect();
+        if matching_files.is_empty() {
+            return;
+        }
+        match mutation {
+            PathMutation::FileDeleted(_) | PathMutation::DirDeleted(_) => {
+                for file in matching_files {
+                    if let Some(by_id) = self.entries.remove(&file) {
+                        for (_, removed) in by_id {
+                            self.count = self.count.saturating_sub(1);
+                            self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
+                        }
+                    }
+                }
+                self.order
+                    .retain(|(path, _)| !mutation.matches_deleted(path));
             }
-            for item in &mut self.order {
-                if item == old_key {
-                    *item = new_key.clone();
+            PathMutation::FileRenamed { .. } | PathMutation::DirRenamed { .. } => {
+                let mut displaced_keys = BTreeSet::new();
+                for old_file in matching_files {
+                    let Some(new_file) = mutation.rewrite(&old_file) else {
+                        continue;
+                    };
+                    let Some(by_id) = self.entries.remove(&old_file) else {
+                        continue;
+                    };
+                    let target = self.entries.entry(new_file.clone()).or_default();
+                    for (id, value) in by_id {
+                        if let Some(displaced) = target.insert(id.clone(), value) {
+                            self.count = self.count.saturating_sub(1);
+                            self.total_bytes =
+                                self.total_bytes.saturating_sub(displaced.body.len());
+                            displaced_keys.insert((new_file.clone(), id));
+                        }
+                    }
+                }
+                if !displaced_keys.is_empty() {
+                    self.order.retain(|item| !displaced_keys.contains(item));
+                }
+                for (path, _) in &mut self.order {
+                    if let Some(next) = mutation.rewrite(path) {
+                        *path = next;
+                    }
                 }
             }
         }
+        self.sync_snapshot();
     }
 
     pub fn rename_file(&mut self, old_path: &Path, new_path: &Path) {
-        if old_path == new_path {
-            return;
-        }
-        let matching: Vec<(PathBuf, String)> = self
-            .entries
-            .keys()
-            .filter(|(path, _)| path == old_path)
-            .cloned()
-            .collect();
-        if matching.is_empty() {
-            return;
-        }
-        for key in matching {
-            let new_key = (new_path.to_path_buf(), key.1.clone());
-            self.rekey(&key, new_key);
-        }
-        self.sync_snapshot();
+        self.apply_path_mutation(PathMutation::FileRenamed {
+            old: old_path,
+            new: new_path,
+        });
     }
 
     pub fn remove_file(&mut self, path: &Path) {
-        let matching: Vec<(PathBuf, String)> = self
-            .entries
-            .keys()
-            .filter(|(entry_path, _)| entry_path == path)
-            .cloned()
-            .collect();
-        if matching.is_empty() {
-            return;
-        }
-        for key in matching {
-            if let Some(removed) = self.entries.remove(&key) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
-                self.order.retain(|existing| existing != &key);
-            }
-        }
-        self.sync_snapshot();
+        self.apply_path_mutation(PathMutation::FileDeleted(path));
     }
 
     pub fn rename_dir(&mut self, old_dir: &Path, new_dir: &Path) {
-        if old_dir == new_dir {
-            return;
-        }
-        let matching: Vec<(PathBuf, String)> = self
-            .entries
-            .keys()
-            .filter(|(path, _)| path.starts_with(old_dir))
-            .cloned()
-            .collect();
-        if matching.is_empty() {
-            return;
-        }
-        for key in matching {
-            if let Ok(rest) = key.0.strip_prefix(old_dir) {
-                let new_key = (new_dir.join(rest), key.1.clone());
-                self.rekey(&key, new_key);
-            }
-        }
-        self.sync_snapshot();
+        self.apply_path_mutation(PathMutation::DirRenamed {
+            old: old_dir,
+            new: new_dir,
+        });
     }
 
     pub fn remove_dir(&mut self, dir: &Path) {
-        let matching: Vec<(PathBuf, String)> = self
-            .entries
-            .keys()
-            .filter(|(path, _)| path.starts_with(dir))
-            .cloned()
-            .collect();
-        if matching.is_empty() {
-            return;
-        }
-        for key in matching {
-            if let Some(removed) = self.entries.remove(&key) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.body.len());
-                self.order.retain(|existing| existing != &key);
+        self.apply_path_mutation(PathMutation::DirDeleted(dir));
+    }
+}
+
+/// Returns `true` if `prefix` (the slice before `#`) is outside any JSON bracket selector
+/// or single/double-quoted key, meaning `#` separates `<file>#<request_id>.response...`.
+fn is_cross_file_hash_prefix(prefix: &str) -> bool {
+    let mut in_quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut bracket_depth: usize = 0;
+    for b in prefix.bytes() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                in_quote = None;
+            }
+        } else {
+            match b {
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b'"' | b'\'' if bracket_depth > 0 => in_quote = Some(b),
+                _ => {}
             }
         }
-        self.sync_snapshot();
     }
+    in_quote.is_none() && bracket_depth == 0
 }
 
 /// Request identifier used with `# @name <id>` and `{{<id>.response...}}`.
@@ -287,9 +322,7 @@ impl ResponseRef {
         // still parse while `#` inside JSON bracket keys (e.g. `req.response.body["a#b"]`) is
         // left untouched.
         if let Some((before_hash, after_hash)) = expr.split_once('#')
-            && !before_hash.contains('"')
-            && before_hash.bytes().filter(|&b| b == b'[').count()
-                == before_hash.bytes().filter(|&b| b == b']').count()
+            && is_cross_file_hash_prefix(before_hash)
             && (after_hash.contains(".response.") || after_hash.ends_with(".response"))
         {
             let Some((id_str, selector_str)) = after_hash.split_once(".response.") else {
@@ -896,6 +929,26 @@ mod tests {
         assert_eq!(
             hash_in_key.selector,
             ResponseSelector::BodyJson(vec![JsonSegment::Key("a#b.response.c".into())])
+        );
+
+        let single_quoted_bracket_hash =
+            ResponseRef::parse("getToken.response.body['a]b#c.response.d']")
+                .unwrap()
+                .unwrap();
+        assert_eq!(single_quoted_bracket_hash.file, None);
+        assert_eq!(
+            single_quoted_bracket_hash.selector,
+            ResponseSelector::BodyJson(vec![JsonSegment::Key("a]b#c.response.d".into())])
+        );
+
+        let double_quoted_bracket_hash =
+            ResponseRef::parse(r#"getToken.response.body["a]b#c.response.d"]"#)
+                .unwrap()
+                .unwrap();
+        assert_eq!(double_quoted_bracket_hash.file, None);
+        assert_eq!(
+            double_quoted_bracket_hash.selector,
+            ResponseSelector::BodyJson(vec![JsonSegment::Key("a]b#c.response.d".into())])
         );
 
         let root_ref = ResponseRef::parse("getToken.response.body.$")

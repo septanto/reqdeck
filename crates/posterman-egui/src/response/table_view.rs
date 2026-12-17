@@ -1,4 +1,7 @@
-use super::{ResponseView, virtual_list::VirtualizedList};
+use super::{
+    ResponseView,
+    virtual_list::{VirtualizedList, mono_char_width, show_filtered_empty_state},
+};
 use crate::theme::{self, Palette};
 use eframe::egui::{self, CornerRadius, Sense, Vec2};
 use posterman_core::{
@@ -117,9 +120,7 @@ impl ResponseView {
         let mut copy_text: Option<String> = None;
         let mut clear_filter_clicked = false;
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
-        let char_w = ui
-            .ctx()
-            .fonts_mut(|f| f.glyph_width(&mono_font, '0').max(7.0));
+        let char_w = mono_char_width(ui, &mono_font);
         let widths = column_widths_from_chars(&state.col_max_chars, char_w);
         let row_num_w = ROW_NUMBER_CHARS as f32 * char_w + CELL_PADDING;
         let item_gap = ui.spacing().item_spacing.x;
@@ -216,12 +217,10 @@ impl ResponseView {
                                                 .color(p.weak),
                                         );
                                     });
-                                } else if theme::empty_state(
+                                } else if show_filtered_empty_state(
                                     ui,
-                                    Some(crate::icons::SEARCH),
                                     "No matching rows",
                                     Some("Try a different row query."),
-                                    Some("Clear filter"),
                                     p,
                                 ) {
                                     clear_filter_clicked = true;
@@ -344,9 +343,7 @@ impl ResponseView {
             self.copy_to_clipboard(ui.ctx(), text, now);
         }
         if clear_filter_clicked {
-            self.body_filter_query.clear();
-            self.focus_filter = true;
-            self.mark_body_filter_dirty();
+            self.clear_body_filter();
         }
     }
 }

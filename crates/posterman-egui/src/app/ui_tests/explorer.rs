@@ -1,4 +1,5 @@
 use super::*;
+use crate::response::SplitDirection;
 
 #[test]
 fn opening_a_file_focuses_the_editor_and_autosaves_on_switch() {
@@ -98,7 +99,7 @@ fn split_direction_switches_between_horizontal_and_vertical_layout() {
     let dir = workspace(&[("a.http", "GET /a\n")]);
     let mut h = harness(dir.path());
     click(&mut h, "a.http");
-    assert_eq!(h.state().split, SplitDirection::Horizontal);
+    assert_eq!(h.state().prefs.split, SplitDirection::Horizontal);
 
     let editor_rect = h.get_by_label("HEADERS").rect();
     let response_rect = h.get_by_label("RESPONSE").rect();
@@ -108,7 +109,7 @@ fn split_direction_switches_between_horizontal_and_vertical_layout() {
     );
 
     click(&mut h, "Vertical");
-    assert_eq!(h.state().split, SplitDirection::Vertical);
+    assert_eq!(h.state().prefs.split, SplitDirection::Vertical);
 
     let editor_rect = h.get_by_label("HEADERS").rect();
     let response_rect = h.get_by_label("RESPONSE").rect();
@@ -122,7 +123,7 @@ fn split_direction_switches_between_horizontal_and_vertical_layout() {
     );
 
     click(&mut h, "Horizontal");
-    assert_eq!(h.state().split, SplitDirection::Horizontal);
+    assert_eq!(h.state().prefs.split, SplitDirection::Horizontal);
 
     let editor_rect = h.get_by_label("HEADERS").rect();
     let response_rect = h.get_by_label("RESPONSE").rect();
@@ -237,18 +238,18 @@ fn sidebar_toggles_via_ctrl_b_and_toolbar_button() {
     let dir = workspace(&[("users.http", "GET https://api.test/users\n")]);
     let mut h = harness(dir.path());
 
-    assert!(h.state().sidebar_open);
+    assert!(h.state().prefs.sidebar_open);
     assert!(h.query_by_label("users.http").is_some());
 
     // Ctrl+B collapses the sidebar.
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::B);
     h.run_steps(3);
-    assert!(!h.state().sidebar_open);
+    assert!(!h.state().prefs.sidebar_open);
     assert!(h.query_by_label("users.http").is_none());
 
     // Toolbar icon button reopens it.
     click(&mut h, "Toggle sidebar");
-    assert!(h.state().sidebar_open);
+    assert!(h.state().prefs.sidebar_open);
     assert!(h.query_by_label("users.http").is_some());
 }
 
@@ -314,23 +315,23 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
 
     // Clicking a menu item performs the action and closes the dropdown.
     click(&mut h, "Hide sidebar");
-    assert!(!h.state().sidebar_open);
+    assert!(!h.state().prefs.sidebar_open);
     assert!(h.query_by_label("Open folder…").is_none());
 
     click(&mut h, "Main menu");
     click(&mut h, "Show sidebar");
-    assert!(h.state().sidebar_open);
+    assert!(h.state().prefs.sidebar_open);
 
     click(&mut h, "Main menu");
     click(&mut h, "Vertical split");
-    assert_eq!(h.state().split, SplitDirection::Vertical);
+    assert_eq!(h.state().prefs.split, SplitDirection::Vertical);
 
     click(&mut h, "Main menu");
     click(&mut h, "Light theme");
-    assert!(!h.state().dark);
+    assert!(!h.state().prefs.dark);
     // Toolbar theme button updates to Dark and toggles back cleanly.
     click(&mut h, "Dark");
-    assert!(h.state().dark);
+    assert!(h.state().prefs.dark);
 
     // Open path… modal launches from the Main menu dropdown.
     click(&mut h, "Main menu");
@@ -394,18 +395,18 @@ fn persists_ui_preferences_across_restarts() {
         click(&mut h, "Vertical");
         click(&mut h, "Raw");
         click(&mut h, "Toggle sidebar");
-        assert!(!h.state().dark);
-        assert_eq!(h.state().split, SplitDirection::Vertical);
-        assert!(!h.state().sidebar_open);
-        assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+        assert!(!h.state().prefs.dark);
+        assert_eq!(h.state().prefs.split, SplitDirection::Vertical);
+        assert!(!h.state().prefs.sidebar_open);
+        assert_eq!(h.state().prefs.editor_mode, EditorViewMode::Raw);
     }
 
     // Restart with the same state.json: all 4 preferences are restored.
     let h = harness_with_state(Some(dir.path()), Some(&state_path));
-    assert!(!h.state().dark);
-    assert_eq!(h.state().split, SplitDirection::Vertical);
-    assert!(!h.state().sidebar_open);
-    assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+    assert!(!h.state().prefs.dark);
+    assert_eq!(h.state().prefs.split, SplitDirection::Vertical);
+    assert!(!h.state().prefs.sidebar_open);
+    assert_eq!(h.state().prefs.editor_mode, EditorViewMode::Raw);
 }
 
 #[test]

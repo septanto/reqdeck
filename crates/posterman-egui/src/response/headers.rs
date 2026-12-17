@@ -1,4 +1,4 @@
-use super::ResponseView;
+use super::{ResponseView, virtual_list::show_filtered_empty_state};
 use crate::{
     highlight, icons,
     theme::{self, Palette},
@@ -106,14 +106,7 @@ impl ResponseView {
                             }
 
                             if visible.is_empty() {
-                                if theme::empty_state(
-                                    ui,
-                                    Some(icons::SEARCH),
-                                    "No matching headers",
-                                    None,
-                                    Some("Clear filter"),
-                                    p,
-                                ) {
+                                if show_filtered_empty_state(ui, "No matching headers", None, p) {
                                     clear_filter_clicked = true;
                                 }
                                 return;
@@ -238,9 +231,7 @@ impl ResponseView {
         }
 
         if clear_filter_clicked {
-            self.headers_filter_query.clear();
-            self.headers_rows_dirty = true;
-            self.focus_filter = true;
+            self.clear_headers_filter();
         }
         if let Some(text) = copy_text {
             self.copy_to_clipboard(ui.ctx(), text, now);

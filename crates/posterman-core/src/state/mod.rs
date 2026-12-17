@@ -10,7 +10,10 @@ pub use prefs::{
 };
 
 use anyhow::Result;
-use disk::{DiskState, LoadOutcome, load_disk_state, save_disk_state, workspace_key};
+use disk::{
+    DiskState, LoadOutcome, canonicalize_workspace_root, load_disk_state, save_disk_state,
+    workspace_key,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -93,13 +96,21 @@ impl StateStore {
         }
     }
 
+    fn workspace_key_for(&self, root: &Path) -> String {
+        if self.workspace_root.as_deref() == Some(root) {
+            workspace_key(root)
+        } else {
+            workspace_key(&canonicalize_workspace_root(root))
+        }
+    }
+
     pub fn is_workspace_trusted(&self, root: &Path) -> bool {
-        let key = workspace_key(root);
+        let key = self.workspace_key_for(root);
         self.trusted_workspaces.contains(&key)
     }
 
     pub fn trust_workspace(&mut self, root: &Path) -> bool {
-        let key = workspace_key(root);
+        let key = self.workspace_key_for(root);
         if self.trusted_workspaces.insert(key.clone()) {
             self.pending_trust_changes.insert(key, true);
             true
@@ -109,7 +120,7 @@ impl StateStore {
     }
 
     pub fn revoke_workspace_trust(&mut self, root: &Path) -> bool {
-        let key = workspace_key(root);
+        let key = self.workspace_key_for(root);
         if self.trusted_workspaces.remove(&key) {
             self.pending_trust_changes.insert(key, false);
             true
@@ -119,59 +130,61 @@ impl StateStore {
     }
 
     /// Switch the active workspace, loading its saved pins and recording it as `last_workspace`.
+    /// Pending edits from the previous workspace are flushed first; on any flush or persistence
+    /// failure, in-memory state remains untouched.
     pub fn open_workspace(&mut self, root: &Path) -> Result<()> {
-        let _ = self.flush();
-        let canonical = root.to_path_buf();
+        self.flush()?;
+        let canonical = canonicalize_workspace_root(root);
         let key = workspace_key(&canonical);
-        let preloaded = if let Some(disk) = self.initial_disk.take() {
-            Some(disk)
+        let preloaded = if let Some(disk) = &self.initial_disk {
+            Some(disk.clone())
         } else if let Some(storage) = &self.storage_path {
-            match load_disk_state(storage) {
-                Ok(LoadOutcome::Loaded(disk)) => Some(disk),
-                Ok(LoadOutcome::Missing | LoadOutcome::Corrupt(_)) => Some(DiskState::default()),
-                Err(_) => None,
-            }
+            Some(match load_disk_state(storage)? {
+                LoadOutcome::Loaded(disk) => disk,
+                LoadOutcome::Missing | LoadOutcome::Corrupt(_) => DiskState::default(),
+            })
         } else {
             None
         };
-        let loaded_pins = preloaded
+        let next_pins = preloaded
             .as_ref()
             .and_then(|disk| disk.workspaces.get(&key))
             .cloned()
             .unwrap_or_default();
-        if let Some(disk) = &preloaded {
-            self.trusted_workspaces = disk.trusted_workspaces.clone();
-            for (k, &trusted) in &self.pending_trust_changes {
-                if trusted {
-                    self.trusted_workspaces.insert(k.clone());
-                } else {
-                    self.trusted_workspaces.remove(k);
-                }
-            }
+        let next_trusted = preloaded
+            .as_ref()
+            .map(|disk| disk.trusted_workspaces.clone());
+        let last_workspace_changed = self.last_workspace.as_deref() != Some(canonical.as_path());
+        if last_workspace_changed && let Some(storage) = &self.storage_path {
+            let mut disk = preloaded.unwrap_or_default();
+            disk.last_workspace = Some(canonical.clone());
+            save_disk_state(storage, &disk)?;
+        }
+        if let Some(trusted) = next_trusted {
+            self.trusted_workspaces = trusted;
         }
         self.workspace_root = Some(canonical.clone());
-        self.pins = loaded_pins;
+        self.pins = next_pins;
         self.pins_dirty = false;
-        if self.last_workspace.as_deref() != Some(canonical.as_path()) {
+        if last_workspace_changed {
             self.last_workspace = Some(canonical);
-            self.last_workspace_dirty = true;
         }
-        self.flush_with_disk(preloaded)
+        self.last_workspace_dirty = false;
+        self.initial_disk = None;
+        Ok(())
     }
 
-    pub fn clear_workspace(&mut self) {
-        let _ = self.flush();
+    /// Flush pending workspace state and clear the active workspace selection.
+    pub fn clear_workspace(&mut self) -> Result<()> {
+        self.flush()?;
         self.workspace_root = None;
         self.pins.clear();
         self.pins_dirty = false;
+        Ok(())
     }
 
     /// Persist pending changes atomically, preserving other workspaces in `state.json`.
     pub fn flush(&mut self) -> Result<()> {
-        self.flush_with_disk(None)
-    }
-
-    fn flush_with_disk(&mut self, preloaded: Option<DiskState>) -> Result<()> {
         if !self.last_workspace_dirty
             && !self.ui_dirty
             && !self.pins_dirty
@@ -186,12 +199,9 @@ impl StateStore {
             self.pending_trust_changes.clear();
             return Ok(());
         };
-        let mut disk = match preloaded {
-            Some(disk) => disk,
-            None => match load_disk_state(storage)? {
-                LoadOutcome::Loaded(disk) => disk,
-                LoadOutcome::Missing | LoadOutcome::Corrupt(_) => DiskState::default(),
-            },
+        let mut disk = match load_disk_state(storage)? {
+            LoadOutcome::Loaded(disk) => disk,
+            LoadOutcome::Missing | LoadOutcome::Corrupt(_) => DiskState::default(),
         };
         if self.last_workspace_dirty {
             disk.last_workspace = self.last_workspace.clone();
@@ -679,5 +689,172 @@ mod tests {
         assert!(store.on_block_renamed(path, 0, &renamed.blocks[0]));
         assert_eq!(store.pins()[0].name, "Alpha");
         assert_eq!(store.pins()[1].name, "Beta v2");
+    }
+
+    #[test]
+    fn partial_or_missing_ui_prefs_and_utf8_bom_preserve_pins_and_trust() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("state.json");
+        let ws = dir.path().join("ws");
+        fs::create_dir(&ws).unwrap();
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+
+        // Missing `ui` fields + partial `fonts` + UTF-8 BOM prefix.
+        let mut raw = vec![0xEF, 0xBB, 0xBF];
+        raw.extend_from_slice(
+            serde_json::to_string(&json!({
+                "ui": {
+                    "dark": false,
+                    "fonts": { "ui_font": "inter" }
+                },
+                "workspaces": {
+                    canonical_ws.to_string_lossy(): {
+                        "pins": [
+                            { "path": "api.http", "block_index": 0, "name": "Health", "method": "GET", "url": "https://api.test/health" }
+                        ]
+                    }
+                },
+                "trusted_workspaces": [canonical_ws.to_string_lossy()]
+            }))
+            .unwrap()
+            .as_bytes(),
+        );
+        fs::write(&storage, &raw).unwrap();
+
+        let mut store = StateStore::with_storage_path(Some(storage.clone()));
+        assert!(store.take_load_warning().is_none());
+        assert!(!store.ui_preferences().dark);
+        assert_eq!(store.ui_preferences().split, UiPreferences::default().split);
+        assert!(store.ui_preferences().sidebar_open);
+        assert_eq!(store.ui_preferences().fonts.ui_font, UiFontPreset::Inter);
+        assert_eq!(
+            store.ui_preferences().fonts.editor_font_size,
+            DEFAULT_EDITOR_FONT_SIZE
+        );
+        assert!(store.is_workspace_trusted(&ws));
+
+        // Opening via a non-canonical path (`ws/./../ws`) must still match canonical pins & trust.
+        let non_canonical = ws.join(".").join("..").join("ws");
+        store.open_workspace(&non_canonical).unwrap();
+        assert_eq!(store.last_workspace(), Some(canonical_ws.as_path()));
+        assert_eq!(store.pins().len(), 1);
+        assert_eq!(store.pins()[0].name, "Health");
+        assert!(store.is_workspace_trusted(&non_canonical));
+
+        // Completely missing `ui` key also falls back to defaults without losing pins/trust.
+        fs::write(
+            &storage,
+            serde_json::to_string(&json!({
+                "trusted_workspaces": [canonical_ws.to_string_lossy()]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let mut reloaded = StateStore::with_storage_path(Some(storage));
+        assert!(reloaded.take_load_warning().is_none());
+        assert_eq!(reloaded.ui_preferences(), &UiPreferences::default());
+        assert!(reloaded.is_workspace_trusted(&ws));
+    }
+
+    #[test]
+    fn open_and_clear_workspace_preserve_state_when_flush_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // Point storage_path at a directory so reading/writing state.json fails cleanly.
+        let bad_storage = dir.path().join("state_dir");
+        fs::create_dir(&bad_storage).unwrap();
+
+        let ws_a = dir.path().join("ws_a");
+        let ws_b = dir.path().join("ws_b");
+        fs::create_dir(&ws_a).unwrap();
+        fs::create_dir(&ws_b).unwrap();
+
+        let mut store = StateStore::with_storage_path(Some(bad_storage));
+        let doc = sample_doc("### Ping\nGET https://api.test/ping\n");
+        store.workspace_root = Some(fs::canonicalize(&ws_a).unwrap());
+        store.toggle(Path::new("api.http"), 0, &doc.blocks[0]);
+        assert!(store.pins_dirty);
+
+        // open_workspace must propagate flush error and keep existing workspace + dirty pins intact.
+        assert!(store.open_workspace(&ws_b).is_err());
+        assert_eq!(
+            store.workspace_root.as_deref(),
+            Some(fs::canonicalize(&ws_a).unwrap().as_path())
+        );
+        assert_eq!(store.pins().len(), 1);
+        assert!(store.pins_dirty);
+
+        // clear_workspace must also propagate flush error without dropping dirty pins.
+        assert!(store.clear_workspace().is_err());
+        assert_eq!(store.pins().len(), 1);
+        assert!(store.pins_dirty);
+    }
+
+    #[test]
+    fn duplicate_names_relocate_to_exact_match_on_shift_and_track_inplace_url_edits() {
+        let path = Path::new("dup.http");
+        let mut store = StateStore::with_storage_path(None);
+        let original =
+            sample_doc("### Ping\nGET https://api.test/a\n\n### Ping\nGET https://api.test/b\n");
+        store.toggle(path, 1, &original.blocks[1]);
+
+        // Inserting a block above shifts `(Ping, /a)` onto index 1 and `(Ping, /b)` onto index 2.
+        // Pass 1 must relocate the pin to index 2 instead of hijacking `(Ping, /a)` at index 1.
+        let shifted = sample_doc(
+            "### Zero\nGET https://api.test/0\n\n### Ping\nGET https://api.test/a\n\n### Ping\nGET https://api.test/b\n",
+        );
+        assert_eq!(store.resolve_for_jump(0, &shifted), Some(2));
+        assert_eq!(store.pins()[0].block_index, 2);
+        assert_eq!(store.pins()[0].url.as_deref(), Some("https://api.test/b"));
+
+        // Editing the pinned block's URL in place still tracks it at index 2 via name-only fallback.
+        let edited = sample_doc(
+            "### Zero\nGET https://api.test/0\n\n### Ping\nGET https://api.test/a\n\n### Ping\nGET https://api.test/b2\n",
+        );
+        assert_eq!(store.resolve_for_jump(0, &edited), Some(2));
+        assert_eq!(store.pins()[0].url.as_deref(), Some("https://api.test/b2"));
+    }
+
+    #[test]
+    fn pin_block_index_arithmetic_saturates_without_panicking_or_wrapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("state.json");
+        let ws = dir.path().join("ws");
+        fs::create_dir(&ws).unwrap();
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+
+        fs::write(
+            &storage,
+            serde_json::to_string(&json!({
+                "workspaces": {
+                    canonical_ws.to_string_lossy(): {
+                        "pins": [
+                            {
+                                "path": "api.http",
+                                "block_index": usize::MAX,
+                                "name": "Missing",
+                                "method": "GET",
+                                "url": "https://api.test/missing"
+                            }
+                        ]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let mut store = StateStore::with_storage_path(Some(storage));
+        store.open_workspace(&ws).unwrap();
+        assert_eq!(store.pins()[0].block_index, usize::MAX);
+
+        assert!(!store.move_down(usize::MAX));
+        store.on_blocks_inserted(Path::new("api.http"), 0, 5);
+        assert_eq!(store.pins()[0].block_index, usize::MAX);
+        store.on_blocks_prepended(Path::new("api.http"), 5);
+        assert_eq!(store.pins()[0].block_index, usize::MAX);
+
+        let doc = sample_doc("### Other\nGET https://api.test/other\n");
+        let _ = store.reconcile_file(Path::new("api.http"), &doc);
+        assert!(store.pins()[0].block_index >= doc.blocks.len());
     }
 }

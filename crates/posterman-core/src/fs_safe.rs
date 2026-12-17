@@ -9,6 +9,60 @@ use std::{
 /// Maximum size for editable text files, environment files, and OpenAPI specs (8 MiB).
 pub const MAX_TEXT_FILE_BYTES: u64 = 8 * 1024 * 1024;
 
+/// A workspace-relative file or directory rename/deletion used to synchronize
+/// caches, pins, UI state, and in-flight requests in one pass.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PathMutation<'a> {
+    FileRenamed { old: &'a Path, new: &'a Path },
+    DirRenamed { old: &'a Path, new: &'a Path },
+    FileDeleted(&'a Path),
+    DirDeleted(&'a Path),
+}
+
+impl<'a> PathMutation<'a> {
+    /// If `path` is affected by a rename, return its rewritten workspace-relative path.
+    /// Returns `None` for deletions or unaffected paths.
+    pub fn rewrite(&self, path: &Path) -> Option<PathBuf> {
+        match *self {
+            Self::FileRenamed { old, new } => (path == old).then(|| new.to_path_buf()),
+            Self::DirRenamed { old, new } => {
+                let rest = path.strip_prefix(old).ok()?;
+                Some(if rest.as_os_str().is_empty() {
+                    new.to_path_buf()
+                } else {
+                    new.join(rest)
+                })
+            }
+            Self::FileDeleted(_) | Self::DirDeleted(_) => None,
+        }
+    }
+
+    /// Whether `path` was removed by a file or directory deletion.
+    pub fn matches_deleted(&self, path: &Path) -> bool {
+        match *self {
+            Self::FileDeleted(target) => path == target,
+            Self::DirDeleted(dir) => path.starts_with(dir),
+            Self::FileRenamed { .. } | Self::DirRenamed { .. } => false,
+        }
+    }
+
+    /// Whether `path` is affected by this mutation (either renamed or deleted).
+    pub fn affects(&self, path: &Path) -> bool {
+        match *self {
+            Self::FileRenamed { old, .. } | Self::FileDeleted(old) => path == old,
+            Self::DirRenamed { old, .. } | Self::DirDeleted(old) => path.starts_with(old),
+        }
+    }
+
+    /// Whether this mutation is a no-op (e.g. renaming a path to itself).
+    pub fn is_noop(&self) -> bool {
+        match *self {
+            Self::FileRenamed { old, new } | Self::DirRenamed { old, new } => old == new,
+            Self::FileDeleted(_) | Self::DirDeleted(_) => false,
+        }
+    }
+}
+
 /// Returns `true` if `name` matches a Windows reserved device name (e.g. `CON`, `NUL`, `COM1`, `LPT9`),
 /// ignoring any extension after the first `.`.
 pub fn is_windows_device_name(name: &str) -> bool {
@@ -437,6 +491,33 @@ pub fn read_utf8_bounded(
     read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)
 }
 
+/// Read up to `max_bytes` raw bytes from an optional regular file (follows symlinks; intended for
+/// user-local files outside workspaces). Returns `Ok(None)` if the file does not exist.
+pub fn read_bytes_bounded_optional(
+    path: &Path,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<Option<Vec<u8>>> {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("Could not read {display_name}")),
+    };
+    if !metadata.is_file() {
+        bail!("{display_name} is not a regular file");
+    }
+    if metadata.len() > max_bytes {
+        bail!("{display_name} exceeds the {limit_desc}");
+    }
+    let file = match fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("Could not open {display_name}")),
+    };
+    read_file_bytes_bounded(file, max_bytes, display_name, limit_desc).map(Some)
+}
+
 /// Read up to `max_bytes` raw bytes from a regular file (follows symlinks; intended for
 /// user-local files outside workspaces).
 pub fn read_bytes_bounded(
@@ -445,15 +526,10 @@ pub fn read_bytes_bounded(
     display_name: &str,
     limit_desc: &str,
 ) -> Result<Vec<u8>> {
-    let metadata = fs::metadata(path).with_context(|| format!("Could not read {display_name}"))?;
-    if !metadata.is_file() {
-        bail!("{display_name} is not a regular file");
-    }
-    if metadata.len() > max_bytes {
-        bail!("{display_name} exceeds the {limit_desc}");
-    }
-    let file = fs::File::open(path).with_context(|| format!("Could not open {display_name}"))?;
-    read_file_bytes_bounded(file, max_bytes, display_name, limit_desc)
+    read_bytes_bounded_optional(path, max_bytes, display_name, limit_desc)?.ok_or_else(|| {
+        anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
+            .context(format!("Could not read {display_name}"))
+    })
 }
 
 /// Read up to `max_bytes` from a regular file as UTF-8 text without following a symlink at `path`.
@@ -1011,5 +1087,54 @@ mod tests {
             );
             assert!(write_atomic(&link, b"new", true).is_err());
         }
+    }
+
+    #[test]
+    fn path_mutation_rewrites_and_matches_files_and_directories() {
+        let file_rename = PathMutation::FileRenamed {
+            old: Path::new("auth/login.http"),
+            new: Path::new("auth/token.http"),
+        };
+        assert_eq!(
+            file_rename.rewrite(Path::new("auth/login.http")),
+            Some(PathBuf::from("auth/token.http"))
+        );
+        assert_eq!(file_rename.rewrite(Path::new("auth/other.http")), None);
+        assert!(file_rename.affects(Path::new("auth/login.http")));
+        assert!(!file_rename.matches_deleted(Path::new("auth/login.http")));
+        assert!(!file_rename.is_noop());
+
+        let dir_rename = PathMutation::DirRenamed {
+            old: Path::new("auth"),
+            new: Path::new("security"),
+        };
+        assert_eq!(
+            dir_rename.rewrite(Path::new("auth")),
+            Some(PathBuf::from("security"))
+        );
+        assert_eq!(
+            dir_rename.rewrite(Path::new("auth/v2/login.http")),
+            Some(PathBuf::from("security/v2/login.http"))
+        );
+        assert_eq!(dir_rename.rewrite(Path::new("auth2/login.http")), None);
+        assert!(dir_rename.affects(Path::new("auth/v2/login.http")));
+
+        let file_del = PathMutation::FileDeleted(Path::new("users.http"));
+        assert!(file_del.matches_deleted(Path::new("users.http")));
+        assert!(!file_del.matches_deleted(Path::new("users/list.http")));
+        assert_eq!(file_del.rewrite(Path::new("users.http")), None);
+
+        let dir_del = PathMutation::DirDeleted(Path::new("auth"));
+        assert!(dir_del.matches_deleted(Path::new("auth")));
+        assert!(dir_del.matches_deleted(Path::new("auth/login.http")));
+        assert!(!dir_del.matches_deleted(Path::new("auth2/login.http")));
+
+        assert!(
+            PathMutation::FileRenamed {
+                old: Path::new("a.http"),
+                new: Path::new("a.http"),
+            }
+            .is_noop()
+        );
     }
 }

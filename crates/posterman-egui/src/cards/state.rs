@@ -14,12 +14,7 @@ impl BlockId {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum EditorViewMode {
-    #[default]
-    Cards,
-    Raw,
-}
+pub type EditorViewMode = posterman_core::state::EditorModePreference;
 
 #[derive(Default)]
 pub struct FileCardState {

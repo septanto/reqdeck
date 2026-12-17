@@ -53,7 +53,7 @@ impl PreparedBody {
             }
             PreparedBody::Yaml { pretty, tree } => {
                 pretty.as_ref().map_or(0, String::len)
-                    + tree.as_ref().map_or(0, |tree| tree.total_lines() * 64)
+                    + tree.as_ref().map_or(0, |tree| tree.approx_bytes())
             }
             PreparedBody::Table(table) => table
                 .rows
@@ -721,5 +721,20 @@ mod tests {
         assert!(state.can_copy());
         state.tab = ResponseTab::Scripts;
         assert!(!state.can_copy());
+    }
+
+    #[test]
+    fn prepared_yaml_approx_bytes_uses_tree_approx_bytes() {
+        let long_val = "x".repeat(4096);
+        let body = format!("payload: \"{long_val}\"\n");
+        let prepared = prepare_body(ResponseFormat::Yaml, body.as_bytes(), None)
+            .expect("YAML body should prepare");
+        let PreparedBody::Yaml { pretty, tree } = &prepared else {
+            panic!("expected PreparedBody::Yaml");
+        };
+        let tree = tree.as_ref().expect("YAML tree");
+        let expected = pretty.as_ref().map_or(0, String::len) + tree.approx_bytes();
+        assert_eq!(prepared.approx_bytes(), expected);
+        assert!(prepared.approx_bytes() > long_val.len() * 2);
     }
 }

@@ -215,7 +215,7 @@ fn card_filter_append_request_and_cards_raw_view_switching() {
 
     // Switch to Raw mode: full buffer is shown unchanged in one MultilineTextInput.
     click(&mut h, "Raw");
-    assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+    assert_eq!(h.state().prefs.editor_mode, EditorViewMode::Raw);
     assert_eq!(h.get_all_by_role(Role::MultilineTextInput).count(), 1);
     assert_eq!(
         h.state().workspace.buffer().unwrap().text(),
@@ -224,7 +224,7 @@ fn card_filter_append_request_and_cards_raw_view_switching() {
 
     // Switch back to Cards mode: buffer is untouched and 3 cards are shown.
     click(&mut h, "Cards");
-    assert_eq!(h.state().cards.mode, EditorViewMode::Cards);
+    assert_eq!(h.state().prefs.editor_mode, EditorViewMode::Cards);
     assert!(h.query_by_label("3 requests").is_some());
     assert_eq!(
         h.state().workspace.buffer().unwrap().text(),
@@ -1058,11 +1058,11 @@ fn raw_mode_word_wrap_toggle_wraps_lines_and_persists() {
         assert!(h.query_by_label("Editor word wrap").is_none());
 
         click(&mut h, "Raw");
-        assert!(!h.state().editor_word_wrap);
+        assert!(!h.state().prefs.editor_word_wrap);
         assert_eq!(h.query_all_by_label("Editor word wrap").count(), 1);
 
         click(&mut h, "Editor word wrap");
-        assert!(h.state().editor_word_wrap);
+        assert!(h.state().prefs.editor_word_wrap);
 
         // Non-.http files also render exactly one word wrap button.
         click(&mut h, "notes.txt");
@@ -1072,8 +1072,8 @@ fn raw_mode_word_wrap_toggle_wraps_lines_and_persists() {
     }
 
     let h = harness_with_state(Some(dir.path()), Some(&state_path));
-    assert!(h.state().editor_word_wrap);
-    assert_eq!(h.state().cards.mode, EditorViewMode::Raw);
+    assert!(h.state().prefs.editor_word_wrap);
+    assert_eq!(h.state().prefs.editor_mode, EditorViewMode::Raw);
 }
 
 #[test]
@@ -1137,7 +1137,7 @@ fn cards_raw_fallback_shows_variable_tooltip_on_hover() {
     )]);
     let mut h = harness(dir.path());
     click(&mut h, "draft.http");
-    assert_eq!(h.state().cards.mode, EditorViewMode::Cards);
+    assert_eq!(h.state().prefs.editor_mode, EditorViewMode::Cards);
     assert!(
         h.state()
             .cards

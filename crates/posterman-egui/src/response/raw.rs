@@ -1,6 +1,8 @@
 use super::{
     ResponseView,
-    virtual_list::{HeightMeasure, VirtualizedList, WrappedHeightCache},
+    virtual_list::{
+        HeightMeasure, VirtualizedList, WrappedHeightCache, mono_char_width, show_response_viewport,
+    },
 };
 use crate::theme::{self, Palette};
 use eframe::egui::{
@@ -23,9 +25,7 @@ impl ResponseView {
     pub(super) fn show_raw_body_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
         let line_h = ui.ctx().fonts_mut(|f| f.row_height(&mono_font)).max(16.0);
-        let char_w = ui
-            .ctx()
-            .fonts_mut(|f| f.glyph_width(&mono_font, '0').max(7.0));
+        let char_w = mono_char_width(ui, &mono_font);
         let empty_scroll_id = self.scoped_id("response_content_raw_empty");
         let wrapped_scroll_id = self.scoped_id("response_content_raw_wrapped");
         let raw_scroll_id = self.scoped_id("response_content_raw");
@@ -78,96 +78,86 @@ impl ResponseView {
                 } else {
                     let font_bits = mono_font.size.to_bits();
                     let raw_wrapped_heights = &mut self.raw_view.wrapped_heights;
-                    egui::ScrollArea::vertical()
-                        .id_salt(wrapped_scroll_id)
-                        .auto_shrink([false, false])
-                        .show_viewport(ui, |ui, viewport| {
-                            let scroll_origin_y = ui.cursor().top();
-                            theme::response_content_frame().show(ui, |ui| {
-                                if binary {
-                                    paint_binary_banner(ui, p);
-                                }
-                                ui.spacing_mut().item_spacing.y = 0.0;
-                                let row_width = ui.available_width().max(80.0);
-                                let width_px = row_width.round() as u32;
-                                let measure_ctx = RawMeasureCtx {
-                                    text: body_text,
-                                    lines: raw_lines,
-                                    mono_font: &mono_font,
-                                    color: p.text,
-                                    row_width,
-                                    char_w,
-                                    line_h,
-                                };
-                                let prefix_y = WrappedHeightCache::ensure(
-                                    raw_wrapped_heights,
-                                    ui,
-                                    total_lines,
-                                    width_px,
-                                    font_bits,
-                                    |mode| match mode {
-                                        HeightMeasure::FastEstimate => {
-                                            estimate_raw_wrapped_prefix_y(&measure_ctx)
-                                        }
-                                        HeightMeasure::Exact => {
-                                            compute_raw_wrapped_prefix_y(ui, &measure_ctx)
-                                        }
-                                    },
-                                );
-                                VirtualizedList::new(viewport, scroll_origin_y, row_width)
-                                    .show_variable(ui, prefix_y, |ui, row_idx, _, _| {
-                                        if let Some(range) = raw_lines.get(row_idx) {
-                                            let line = &body_text[range.clone()];
-                                            ui.add(
-                                                egui::Label::new(
-                                                    egui::RichText::new(line).monospace(),
-                                                )
-                                                .selectable(true)
-                                                .wrap(),
-                                            );
-                                        }
-                                    });
-                            });
-                        });
-                }
-            } else {
-                let content_min_w = (self.raw_view.max_line_chars as f32) * char_w + 16.0;
-                egui::ScrollArea::both()
-                    .id_salt(raw_scroll_id)
-                    .auto_shrink([false, false])
-                    .show_viewport(ui, |ui, viewport| {
-                        let scroll_origin_y = ui.cursor().top();
-                        theme::response_content_frame().show(ui, |ui| {
+                    show_response_viewport(
+                        ui,
+                        wrapped_scroll_id,
+                        false,
+                        |ui, viewport, origin_y| {
                             if binary {
                                 paint_binary_banner(ui, p);
                             }
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            let row_width = ui.available_width().max(content_min_w);
-                            VirtualizedList::new(viewport, scroll_origin_y, row_width).show_fixed(
+                            let row_width = ui.available_width().max(80.0);
+                            let width_px = row_width.round() as u32;
+                            let measure_ctx = RawMeasureCtx {
+                                text: body_text,
+                                lines: raw_lines,
+                                mono_font: &mono_font,
+                                color: p.text,
+                                row_width,
+                                char_w,
+                                line_h,
+                            };
+                            let prefix_y = WrappedHeightCache::ensure(
+                                raw_wrapped_heights,
                                 ui,
                                 total_lines,
-                                line_h,
-                                |ui, row_idx, _| {
+                                width_px,
+                                font_bits,
+                                |mode| match mode {
+                                    HeightMeasure::FastEstimate => {
+                                        estimate_raw_wrapped_prefix_y(&measure_ctx)
+                                    }
+                                    HeightMeasure::Exact => {
+                                        compute_raw_wrapped_prefix_y(ui, &measure_ctx)
+                                    }
+                                },
+                            );
+                            VirtualizedList::new(viewport, origin_y, row_width).show_variable(
+                                ui,
+                                prefix_y,
+                                |ui, row_idx, _, _| {
                                     if let Some(range) = raw_lines.get(row_idx) {
                                         let line = &body_text[range.clone()];
-                                        ui.allocate_ui_with_layout(
-                                            Vec2::new(row_width, line_h),
-                                            egui::Layout::left_to_right(egui::Align::Center),
-                                            |ui| {
-                                                ui.add(
-                                                    egui::Label::new(
-                                                        egui::RichText::new(line).monospace(),
-                                                    )
-                                                    .selectable(true)
-                                                    .extend(),
-                                                );
-                                            },
+                                        ui.add(
+                                            egui::Label::new(egui::RichText::new(line).monospace())
+                                                .selectable(true)
+                                                .wrap(),
                                         );
                                     }
                                 },
                             );
-                        });
-                    });
+                        },
+                    );
+                }
+            } else {
+                let content_min_w = (self.raw_view.max_line_chars as f32) * char_w + 16.0;
+                show_response_viewport(ui, raw_scroll_id, true, |ui, viewport, origin_y| {
+                    if binary {
+                        paint_binary_banner(ui, p);
+                    }
+                    let row_width = ui.available_width().max(content_min_w);
+                    VirtualizedList::new(viewport, origin_y, row_width).show_fixed(
+                        ui,
+                        total_lines,
+                        line_h,
+                        |ui, row_idx, _| {
+                            if let Some(range) = raw_lines.get(row_idx) {
+                                let line = &body_text[range.clone()];
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(row_width, line_h),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(egui::RichText::new(line).monospace())
+                                                .selectable(true)
+                                                .extend(),
+                                        );
+                                    },
+                                );
+                            }
+                        },
+                    );
+                });
             }
         });
     }

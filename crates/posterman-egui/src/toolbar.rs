@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 
 pub struct ScriptVarRow {
     pub name: String,
-    pub value: String,
-    pub is_secret: bool,
+    /// `None` when the variable is secret-named so secret values are never cloned into UI DTOs.
+    pub value: Option<String>,
     pub shadowed_by_file_var: bool,
 }
 
@@ -572,7 +572,7 @@ fn show_script_var_row(
     action: &mut Option<ToolbarAction>,
 ) {
     let reveal_id = script_var_reveal_id(ui, ctx, &row.name);
-    let revealed = !row.is_secret
+    let revealed = row.value.is_some()
         && ui
             .ctx()
             .data(|d| d.get_temp::<bool>(reveal_id).unwrap_or(false));
@@ -593,7 +593,7 @@ fn show_script_var_row(
                             ui.close();
                         }
                     }
-                    if !row.is_secret
+                    if row.value.is_some()
                         && ui
                             .small_button(if revealed { "Hide" } else { "Show" })
                             .on_hover_text("Reveal or mask value")
@@ -612,7 +612,7 @@ fn show_script_var_row(
                                 .color(p.text),
                         );
                         let shown_val = if revealed {
-                            row.value.as_str()
+                            row.value.as_deref().unwrap_or("••••••")
                         } else {
                             "••••••"
                         };

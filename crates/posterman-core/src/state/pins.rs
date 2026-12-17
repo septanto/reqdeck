@@ -1,5 +1,8 @@
 use super::StateStore;
-use crate::parser::{Document, RequestBlock, UNNAMED_REQUEST};
+use crate::{
+    fs_safe::PathMutation,
+    parser::{Document, RequestBlock, UNNAMED_REQUEST},
+};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -26,19 +29,20 @@ impl PinnedRequest {
         }
     }
 
-    /// Whether `block` is still this pinned request without relocation. Method/URL alone is
-    /// not enough: several requests may share them (e.g. GraphQL), so a shifted index would
-    /// otherwise silently adopt a neighbour. Unique method/URL matches are handled by
-    /// `find_matching_block` instead.
-    fn matches_block(&self, block: &RequestBlock) -> bool {
+    /// Whether `block` matches this pinned request on `(name, method, url)`.
+    fn matches_block_exact(&self, block: &RequestBlock) -> bool {
         if block.name != self.name {
             return false;
         }
-        if self.name != UNNAMED_REQUEST {
-            return true;
-        }
         let (method, url) = block_signature(block);
         method == self.method && url == self.url
+    }
+
+    /// Whether `block` matches this pinned request by a non-generic `###` name alone
+    /// (used only after exact matches have been claimed, so editing a named request's URL
+    /// in place keeps tracking it without hijacking shifted duplicate-named blocks).
+    fn matches_named_in_place(&self, block: &RequestBlock) -> bool {
+        self.name != UNNAMED_REQUEST && block.name == self.name
     }
 
     fn update_from_block(&mut self, block_index: usize, block: &RequestBlock) -> bool {
@@ -119,8 +123,10 @@ impl StateStore {
     }
 
     pub fn move_down(&mut self, pin_index: usize) -> bool {
-        if pin_index + 1 < self.pins.len() {
-            self.pins.swap(pin_index, pin_index + 1);
+        if let Some(next) = pin_index.checked_add(1)
+            && next < self.pins.len()
+        {
+            self.pins.swap(pin_index, next);
             self.pins_dirty = true;
             true
         } else {
@@ -137,16 +143,50 @@ impl StateStore {
 
         let mut changed = false;
         let mut claimed = BTreeSet::new();
-        let mut unmatched_positions = Vec::new();
+        let mut pending = Vec::new();
 
-        // Pass 1: keep pins whose existing index still matches the block.
+        // Pass 1a: keep pins whose existing index is still an exact `(name, method, url)` match.
         for (pos, pin) in self.pins.iter_mut().enumerate() {
             if pin.path != path {
                 continue;
             }
             if let Some(block) = doc.blocks.get(pin.block_index)
                 && !claimed.contains(&pin.block_index)
-                && pin.matches_block(block)
+                && pin.matches_block_exact(block)
+            {
+                claimed.insert(pin.block_index);
+                if pin.update_from_block(pin.block_index, block) {
+                    changed = true;
+                }
+            } else {
+                pending.push(pos);
+            }
+        }
+
+        // Pass 1b: relocate shifted pins that have an exact `(name, method, url)` match
+        // before falling back to name-only matching (prevents duplicate `###` names from
+        // hijacking a neighbour when blocks shift).
+        let mut after_exact = Vec::new();
+        for pos in pending {
+            let pin = &self.pins[pos];
+            if let Some(new_idx) = find_exact_block(pin, &doc.blocks, &claimed) {
+                claimed.insert(new_idx);
+                if self.pins[pos].update_from_block(new_idx, &doc.blocks[new_idx]) {
+                    changed = true;
+                }
+            } else {
+                after_exact.push(pos);
+            }
+        }
+
+        // Pass 1c: keep named pins whose existing index still shares the same `###` heading
+        // (e.g., user edited the request's method or URL in place).
+        let mut unmatched_positions = Vec::new();
+        for pos in after_exact {
+            let pin = &mut self.pins[pos];
+            if let Some(block) = doc.blocks.get(pin.block_index)
+                && !claimed.contains(&pin.block_index)
+                && pin.matches_named_in_place(block)
             {
                 claimed.insert(pin.block_index);
                 if pin.update_from_block(pin.block_index, block) {
@@ -157,11 +197,11 @@ impl StateStore {
             }
         }
 
-        // Pass 2: relocate shifted pins against unclaimed blocks.
+        // Pass 2: relocate remaining pins via unique name or unique `(method, url)`.
         let mut still_unmatched = Vec::new();
         for pos in unmatched_positions {
             let pin = &self.pins[pos];
-            let found = find_matching_block(pin, &doc.blocks, &claimed);
+            let found = find_fallback_block(pin, &doc.blocks, &claimed);
             if let Some(new_idx) = found {
                 claimed.insert(new_idx);
                 if self.pins[pos].update_from_block(new_idx, &doc.blocks[new_idx]) {
@@ -181,10 +221,14 @@ impl StateStore {
                 let idx = self.pins[pos].block_index;
                 if idx < doc.blocks.len() || !used.insert(idx) {
                     while !used.insert(next_free) {
-                        next_free += 1;
+                        let bumped = next_free.saturating_add(1);
+                        if bumped == next_free {
+                            break;
+                        }
+                        next_free = bumped;
                     }
                     self.pins[pos].block_index = next_free;
-                    next_free += 1;
+                    next_free = next_free.saturating_add(1);
                     changed = true;
                 }
             }
@@ -203,7 +247,7 @@ impl StateStore {
         self.reconcile_file(&path, doc);
         let pin = self.pins.get(pin_index)?;
         let block = doc.blocks.get(pin.block_index)?;
-        if pin.matches_block(block) {
+        if pin.matches_block_exact(block) {
             Some(pin.block_index)
         } else {
             None
@@ -240,8 +284,11 @@ impl StateStore {
         let mut changed = false;
         for pin in &mut self.pins {
             if pin.path == path && pin.block_index > after_index {
-                pin.block_index += delta;
-                changed = true;
+                let next = pin.block_index.saturating_add(delta);
+                if next != pin.block_index {
+                    pin.block_index = next;
+                    changed = true;
+                }
             }
         }
         if changed {
@@ -257,8 +304,36 @@ impl StateStore {
         let mut changed = false;
         for pin in &mut self.pins {
             if pin.path == path {
-                pin.block_index += delta;
-                changed = true;
+                let next = pin.block_index.saturating_add(delta);
+                if next != pin.block_index {
+                    pin.block_index = next;
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.pins_dirty = true;
+        }
+    }
+
+    pub fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
+        if mutation.is_noop() {
+            return;
+        }
+        let mut changed = false;
+        match mutation {
+            PathMutation::FileDeleted(_) | PathMutation::DirDeleted(_) => {
+                let before = self.pins.len();
+                self.pins.retain(|pin| !mutation.matches_deleted(&pin.path));
+                changed = self.pins.len() != before;
+            }
+            PathMutation::FileRenamed { .. } | PathMutation::DirRenamed { .. } => {
+                for pin in &mut self.pins {
+                    if let Some(next) = mutation.rewrite(&pin.path) {
+                        pin.path = next;
+                        changed = true;
+                    }
+                }
             }
         }
         if changed {
@@ -267,71 +342,38 @@ impl StateStore {
     }
 
     pub fn on_file_renamed(&mut self, old: &Path, new: &Path) {
-        if old == new {
-            return;
-        }
-        let mut changed = false;
-        for pin in &mut self.pins {
-            if pin.path == old {
-                pin.path = new.to_path_buf();
-                changed = true;
-            }
-        }
-        if changed {
-            self.pins_dirty = true;
-        }
+        self.apply_path_mutation(PathMutation::FileRenamed { old, new });
     }
 
     pub fn on_dir_renamed(&mut self, old: &Path, new: &Path) {
-        if old == new {
-            return;
-        }
-        let mut changed = false;
-        for pin in &mut self.pins {
-            if let Ok(rest) = pin.path.strip_prefix(old) {
-                pin.path = new.join(rest);
-                changed = true;
-            }
-        }
-        if changed {
-            self.pins_dirty = true;
-        }
+        self.apply_path_mutation(PathMutation::DirRenamed { old, new });
     }
 
     pub fn on_file_deleted(&mut self, path: &Path) {
-        let before = self.pins.len();
-        self.pins.retain(|pin| pin.path != path);
-        if self.pins.len() != before {
-            self.pins_dirty = true;
-        }
+        self.apply_path_mutation(PathMutation::FileDeleted(path));
     }
 
     pub fn on_dir_deleted(&mut self, path: &Path) {
-        let before = self.pins.len();
-        self.pins.retain(|pin| !pin.path.starts_with(path));
-        if self.pins.len() != before {
-            self.pins_dirty = true;
-        }
+        self.apply_path_mutation(PathMutation::DirDeleted(path));
     }
 }
 
-fn find_matching_block(
+fn find_exact_block(
     pin: &PinnedRequest,
     blocks: &[RequestBlock],
     claimed: &BTreeSet<usize>,
 ) -> Option<usize> {
-    // 1. Exact (name, method, url) match.
-    if let Some(idx) = blocks.iter().enumerate().find_map(|(i, block)| {
-        if claimed.contains(&i) {
-            return None;
-        }
-        let (method, url) = block_signature(block);
-        (block.name == pin.name && method == pin.method && url == pin.url).then_some(i)
-    }) {
-        return Some(idx);
-    }
+    blocks.iter().enumerate().find_map(|(i, block)| {
+        (!claimed.contains(&i) && pin.matches_block_exact(block)).then_some(i)
+    })
+}
 
-    // 2. Unique unclaimed name match (skip generic "Unnamed request" so unnamed blocks don't cross-match).
+fn find_fallback_block(
+    pin: &PinnedRequest,
+    blocks: &[RequestBlock],
+    claimed: &BTreeSet<usize>,
+) -> Option<usize> {
+    // 1. Unique unclaimed name match (skip generic "Unnamed request" so unnamed blocks don't cross-match).
     if pin.name != UNNAMED_REQUEST {
         let mut name_matches = blocks.iter().enumerate().filter_map(|(i, block)| {
             (!claimed.contains(&i) && block.name == pin.name).then_some(i)
@@ -343,7 +385,7 @@ fn find_matching_block(
         }
     }
 
-    // 3. Unique unclaimed (method, url) match.
+    // 2. Unique unclaimed (method, url) match.
     if pin.method.is_some() {
         let mut sig_matches = blocks.iter().enumerate().filter_map(|(i, block)| {
             if claimed.contains(&i) {

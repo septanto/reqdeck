@@ -1,9 +1,9 @@
 use super::response_cache::{PanelResponseCache, RequestIdentity};
 use crate::response::ResponseView;
-use posterman_core::{response::ResponseState, script::ScriptOutcome};
+use posterman_core::{fs_safe::PathMutation, response::ResponseState, script::ScriptOutcome};
 use std::{
     collections::HashMap,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -53,10 +53,7 @@ impl RequestSession {
         };
         worker.cancel.store(true, Ordering::Relaxed);
         self.sending_block = None;
-        if self.response.pending {
-            self.response.pending = false;
-            self.response.origin.clear();
-        }
+        self.response.cancel_pending();
         true
     }
 
@@ -147,114 +144,76 @@ impl RequestSession {
         self.response.set_pre_send_error(origin_prefix, message);
     }
 
-    pub(super) fn on_file_renamed(&mut self, old: &Path, new: &Path) {
-        self.panel_cache.rename_file(old, new);
-        for identity in self.response_identity.iter_mut().chain(
-            self.http_worker
-                .iter_mut()
-                .filter_map(|worker| worker.identity.as_mut()),
-        ) {
-            if identity.key.path == old {
-                identity.key.path = new.to_path_buf();
+    pub(super) fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
+        if mutation.is_noop() {
+            return;
+        }
+        self.panel_cache.apply_path_mutation(mutation);
+        match mutation {
+            PathMutation::FileRenamed { .. } | PathMutation::DirRenamed { .. } => {
+                for identity in self.response_identity.iter_mut().chain(
+                    self.http_worker
+                        .iter_mut()
+                        .filter_map(|worker| worker.identity.as_mut()),
+                ) {
+                    if let Some(next) = mutation.rewrite(&identity.key.path) {
+                        identity.key.path = next;
+                    }
+                }
+                if let Some((sending_path, _)) = &mut self.sending_block
+                    && let Some(next) = mutation.rewrite(sending_path)
+                {
+                    *sending_path = next;
+                }
+                if let Some(worker) = &mut self.http_worker
+                    && let Some(next) = mutation.rewrite(&worker.file_path)
+                {
+                    worker.file_path = next;
+                }
+                let mut migrated = Vec::new();
+                self.last_http_block.retain(|path, entry| {
+                    if let Some(next) = mutation.rewrite(path) {
+                        migrated.push((next, std::mem::take(entry)));
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for (path, entry) in migrated {
+                    self.last_http_block.insert(path, entry);
+                }
             }
-        }
-        if let Some((sending_path, _)) = &mut self.sending_block
-            && *sending_path == old
-        {
-            *sending_path = new.to_path_buf();
-        }
-        if let Some(worker) = &mut self.http_worker
-            && worker.file_path == old
-        {
-            worker.file_path = new.to_path_buf();
-        }
-        if let Some(entry) = self.last_http_block.remove(old) {
-            self.last_http_block.insert(new.to_path_buf(), entry);
-        }
-    }
-
-    pub(super) fn on_dir_renamed(&mut self, old: &Path, new: &Path) {
-        self.panel_cache.rename_dir(old, new);
-        for identity in self.response_identity.iter_mut().chain(
-            self.http_worker
-                .iter_mut()
-                .filter_map(|worker| worker.identity.as_mut()),
-        ) {
-            if let Ok(rest) = identity.key.path.strip_prefix(old) {
-                identity.key.path = new.join(rest);
-            }
-        }
-        if let Some((sending_path, _)) = &mut self.sending_block
-            && let Ok(rest) = sending_path.strip_prefix(old)
-        {
-            *sending_path = new.join(rest);
-        }
-        if let Some(worker) = &mut self.http_worker
-            && let Ok(rest) = worker.file_path.strip_prefix(old)
-        {
-            worker.file_path = new.join(rest);
-        }
-        let old_keys: Vec<PathBuf> = self
-            .last_http_block
-            .keys()
-            .filter(|p| p.starts_with(old))
-            .cloned()
-            .collect();
-        for old_path in old_keys {
-            if let Some(entry) = self.last_http_block.remove(&old_path)
-                && let Ok(rest) = old_path.strip_prefix(old)
-            {
-                self.last_http_block.insert(new.join(rest), entry);
-            }
-        }
-    }
-
-    pub(super) fn on_file_deleted(&mut self, path: &Path) {
-        self.panel_cache.remove_file(path);
-        self.last_http_block.remove(path);
-        self.forget_path(path, false);
-    }
-
-    pub(super) fn on_dir_deleted(&mut self, path: &Path) {
-        self.panel_cache.remove_dir(path);
-        self.last_http_block.retain(|p, _| !p.starts_with(path));
-        self.forget_path(path, true);
-    }
-
-    fn forget_path(&mut self, path: &Path, is_dir: bool) {
-        let matches = |candidate: &Path| {
-            if is_dir {
-                candidate.starts_with(path)
-            } else {
-                candidate == path
-            }
-        };
-        if self
-            .response_identity
-            .as_ref()
-            .is_some_and(|identity| matches(&identity.key.path))
-        {
-            self.response_identity = None;
-            self.response.load_state(ResponseState::default());
-        }
-        let cancel_worker = self.http_worker.as_ref().is_some_and(|worker| {
-            matches(&worker.file_path)
-                || worker
-                    .identity
+            PathMutation::FileDeleted(_) | PathMutation::DirDeleted(_) => {
+                self.last_http_block
+                    .retain(|p, _| !mutation.matches_deleted(p));
+                if self
+                    .response_identity
                     .as_ref()
-                    .is_some_and(|identity| matches(&identity.key.path))
-        });
-        if cancel_worker {
-            if let Some(worker) = self.http_worker.take() {
-                worker.cancel.store(true, Ordering::Relaxed);
+                    .is_some_and(|identity| mutation.matches_deleted(&identity.key.path))
+                {
+                    self.response_identity = None;
+                    self.response.load_state(ResponseState::default());
+                }
+                let cancel_worker = self.http_worker.as_ref().is_some_and(|worker| {
+                    mutation.matches_deleted(&worker.file_path)
+                        || worker
+                            .identity
+                            .as_ref()
+                            .is_some_and(|identity| mutation.matches_deleted(&identity.key.path))
+                });
+                if cancel_worker {
+                    if let Some(worker) = self.http_worker.take() {
+                        worker.cancel.store(true, Ordering::Relaxed);
+                    }
+                    self.sending_block = None;
+                } else if self
+                    .sending_block
+                    .as_ref()
+                    .is_some_and(|(sending_path, _)| mutation.matches_deleted(sending_path))
+                {
+                    self.sending_block = None;
+                }
             }
-            self.sending_block = None;
-        } else if self
-            .sending_block
-            .as_ref()
-            .is_some_and(|(sending_path, _)| matches(sending_path))
-        {
-            self.sending_block = None;
         }
     }
 }

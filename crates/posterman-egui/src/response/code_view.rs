@@ -1,9 +1,12 @@
 use super::{
     ResponseView,
-    virtual_list::{GutterMetrics, GutterRow, HeightMeasure, VirtualizedList, WrappedHeightCache},
+    virtual_list::{
+        GutterMetrics, GutterRow, HeightMeasure, VirtualizedList, WrappedHeightCache,
+        mono_char_width, show_filtered_empty_state, show_response_viewport,
+    },
 };
 use crate::{
-    highlight, icons,
+    highlight,
     theme::{self, Palette, SyntaxPalette},
 };
 use eframe::egui::{
@@ -156,9 +159,7 @@ impl ResponseView {
 
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
         let palette = SyntaxPalette::new(p.dark);
-        let char_w = ui
-            .ctx()
-            .fonts_mut(|f| f.glyph_width(&mono_font, '0').max(7.0));
+        let char_w = mono_char_width(ui, &mono_font);
         let gutter = GutterMetrics::new(code.lines.len(), &mono_font, char_w);
         let content_min_w = gutter.gutter_w + (code.max_line_chars as f32) * char_w + 24.0;
         let total_rows = code.rows.len();
@@ -177,12 +178,10 @@ impl ResponseView {
                     .show(ui, |ui| {
                         theme::response_content_frame().show(ui, |ui| {
                             if filtering {
-                                if theme::empty_state(
+                                if show_filtered_empty_state(
                                     ui,
-                                    Some(icons::SEARCH),
                                     "No matching lines",
                                     Some("Try a different line query."),
-                                    Some("Clear filter"),
                                     p,
                                 ) {
                                     clear_filter_clicked = true;
@@ -213,78 +212,64 @@ impl ResponseView {
             };
 
             if word_wrap {
-                egui::ScrollArea::vertical()
-                    .id_salt(wrapped_scroll_id)
-                    .auto_shrink([false, false])
-                    .show_viewport(ui, |ui, viewport| {
-                        let scroll_origin_y = ui.cursor().top();
-                        theme::response_content_frame().show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            let item_gap = ui.spacing().item_spacing.x;
-                            let row_width = ui.available_width().max(80.0);
-                            ctx.row_width = row_width;
-                            ctx.text_width =
-                                (row_width - ctx.gutter.gutter_w - item_gap - 6.0).max(40.0);
-                            let font_bits = mono_font.size.to_bits();
-                            let width_px = row_width.round() as u32;
-                            let prefix_y = WrappedHeightCache::ensure(
-                                wrapped_heights,
-                                ui,
-                                total_rows,
-                                width_px,
-                                font_bits,
-                                |mode| match mode {
-                                    HeightMeasure::FastEstimate => {
-                                        estimate_wrapped_prefix_y(&ctx, rows, lines)
-                                    }
-                                    HeightMeasure::Exact => {
-                                        compute_wrapped_prefix_y(ui, &ctx, rows, lines)
-                                    }
-                                },
-                            );
-                            VirtualizedList::new(viewport, scroll_origin_y, row_width)
-                                .show_variable(ui, prefix_y, |ui, index, row_h, _| {
-                                    if let Some(row) = rows.get(index)
-                                        && let Some(row_action) = show_code_row(
-                                            ui,
-                                            row,
-                                            &ctx,
-                                            lines,
-                                            row_h.max(CODE_ROW_HEIGHT),
-                                            p,
-                                        )
-                                    {
-                                        action = Some(row_action);
-                                    }
-                                });
-                        });
-                    });
+                show_response_viewport(ui, wrapped_scroll_id, false, |ui, viewport, origin_y| {
+                    let item_gap = ui.spacing().item_spacing.x;
+                    let row_width = ui.available_width().max(80.0);
+                    ctx.row_width = row_width;
+                    ctx.text_width = (row_width - ctx.gutter.gutter_w - item_gap - 6.0).max(40.0);
+                    let font_bits = mono_font.size.to_bits();
+                    let width_px = row_width.round() as u32;
+                    let prefix_y = WrappedHeightCache::ensure(
+                        wrapped_heights,
+                        ui,
+                        total_rows,
+                        width_px,
+                        font_bits,
+                        |mode| match mode {
+                            HeightMeasure::FastEstimate => {
+                                estimate_wrapped_prefix_y(&ctx, rows, lines)
+                            }
+                            HeightMeasure::Exact => compute_wrapped_prefix_y(ui, &ctx, rows, lines),
+                        },
+                    );
+                    VirtualizedList::new(viewport, origin_y, row_width).show_variable(
+                        ui,
+                        prefix_y,
+                        |ui, index, row_h, _| {
+                            if let Some(row) = rows.get(index)
+                                && let Some(row_action) = show_code_row(
+                                    ui,
+                                    row,
+                                    &ctx,
+                                    lines,
+                                    row_h.max(CODE_ROW_HEIGHT),
+                                    p,
+                                )
+                            {
+                                action = Some(row_action);
+                            }
+                        },
+                    );
+                });
             } else {
-                egui::ScrollArea::both()
-                    .id_salt(scroll_id)
-                    .auto_shrink([false, false])
-                    .show_viewport(ui, |ui, viewport| {
-                        let scroll_origin_y = ui.cursor().top();
-                        theme::response_content_frame().show(ui, |ui| {
-                            ui.spacing_mut().item_spacing.y = 0.0;
-                            let row_width = ui.available_width().max(content_min_w);
-                            ctx.row_width = row_width;
-                            ctx.text_width = f32::INFINITY;
-                            VirtualizedList::new(viewport, scroll_origin_y, row_width).show_fixed(
-                                ui,
-                                total_rows,
-                                CODE_ROW_HEIGHT,
-                                |ui, index, _| {
-                                    if let Some(row) = rows.get(index)
-                                        && let Some(row_action) =
-                                            show_code_row(ui, row, &ctx, lines, CODE_ROW_HEIGHT, p)
-                                    {
-                                        action = Some(row_action);
-                                    }
-                                },
-                            );
-                        });
-                    });
+                show_response_viewport(ui, scroll_id, true, |ui, viewport, origin_y| {
+                    let row_width = ui.available_width().max(content_min_w);
+                    ctx.row_width = row_width;
+                    ctx.text_width = f32::INFINITY;
+                    VirtualizedList::new(viewport, origin_y, row_width).show_fixed(
+                        ui,
+                        total_rows,
+                        CODE_ROW_HEIGHT,
+                        |ui, index, _| {
+                            if let Some(row) = rows.get(index)
+                                && let Some(row_action) =
+                                    show_code_row(ui, row, &ctx, lines, CODE_ROW_HEIGHT, p)
+                            {
+                                action = Some(row_action);
+                            }
+                        },
+                    );
+                });
             }
         });
 
@@ -297,9 +282,7 @@ impl ResponseView {
             code.rows_dirty = true;
         }
         if clear_filter_clicked {
-            self.body_filter_query.clear();
-            self.focus_filter = true;
-            self.mark_body_filter_dirty();
+            self.clear_body_filter();
         }
     }
 }

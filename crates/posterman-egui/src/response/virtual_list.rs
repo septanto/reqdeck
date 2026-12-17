@@ -1,6 +1,58 @@
-use crate::{icons, theme::Palette};
+use crate::{
+    icons,
+    theme::{self, Palette},
+};
 use eframe::egui::{self, CornerRadius, FontId, Sense, Vec2};
 use std::ops::Range;
+
+/// Monospace character advance width for layout and column-width calculations.
+pub(super) fn mono_char_width(ui: &egui::Ui, mono_font: &FontId) -> f32 {
+    ui.ctx()
+        .fonts_mut(|f| f.glyph_width(mono_font, '0').max(7.0))
+}
+
+/// Shared empty-state card shown when an active response filter matches zero rows.
+/// Returns `true` if the user clicked "Clear filter".
+pub(super) fn show_filtered_empty_state(
+    ui: &mut egui::Ui,
+    heading: &str,
+    subtitle: Option<&str>,
+    p: &Palette,
+) -> bool {
+    theme::empty_state(
+        ui,
+        Some(icons::SEARCH),
+        heading,
+        subtitle,
+        Some("Clear filter"),
+        p,
+    )
+}
+
+/// Shared response scroll-viewport container with standard content padding and zero vertical row
+/// spacing, invoking `content(ui, viewport, scroll_origin_y)` inside `response_content_frame`.
+pub(super) fn show_response_viewport(
+    ui: &mut egui::Ui,
+    scroll_id: egui::Id,
+    horizontal_scroll: bool,
+    content: impl FnOnce(&mut egui::Ui, egui::Rect, f32),
+) {
+    let scroll = if horizontal_scroll {
+        egui::ScrollArea::both()
+    } else {
+        egui::ScrollArea::vertical()
+    };
+    scroll
+        .id_salt(scroll_id)
+        .auto_shrink([false, false])
+        .show_viewport(ui, |ui, viewport| {
+            let scroll_origin_y = ui.cursor().top();
+            theme::response_content_frame().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                content(ui, viewport, scroll_origin_y);
+            });
+        });
+}
 
 /// Row count above which pointer-drag resizes fall back to a fast heuristic height estimate
 /// until the pointer is released.
