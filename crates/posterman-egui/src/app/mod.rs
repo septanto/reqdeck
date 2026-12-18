@@ -37,6 +37,7 @@ use std::{
 struct RawJump {
     path: PathBuf,
     char_index: usize,
+    select_end: Option<usize>,
     line: usize,
 }
 
@@ -49,6 +50,7 @@ pub struct PostermanApp {
     explorer_ui: ExplorerState,
     request_index: RequestIndex,
     scripts_enabled: bool,
+    js_api_ref_filter: String,
     error: Option<String>,
     error_from_flush: bool,
     status: String,
@@ -97,6 +99,7 @@ impl PostermanApp {
             explorer_ui: ExplorerState::default(),
             request_index: RequestIndex::default(),
             scripts_enabled: true,
+            js_api_ref_filter: String::new(),
             error: None,
             error_from_flush: false,
             status: "Open a workspace to get started".into(),
@@ -194,6 +197,7 @@ impl PostermanApp {
         self.pending_raw_jump = Some(RawJump {
             path: target_path,
             char_index,
+            select_end: None,
             line: target_line,
         });
         self.focus_editor = true;
@@ -356,6 +360,7 @@ impl PostermanApp {
     fn open_file(&mut self, path: &Path) -> Result<()> {
         self.reconcile_active_buffer();
         self.workspace.select(path)?;
+        self.caches.invalidate_paired_http_meta();
         self.cards.on_file_opened(path);
         self.pending_raw_jump = None;
         self.reconcile_active_buffer();
@@ -397,6 +402,9 @@ impl PostermanApp {
     fn save(&mut self) {
         self.reconcile_active_buffer();
         let result = self.workspace.save();
+        if result.is_ok() {
+            self.caches.invalidate_paired_http_meta();
+        }
         self.report(result, "Saved");
         self.flush_state();
     }
@@ -590,6 +598,7 @@ impl PostermanApp {
             self.pending_raw_jump = Some(RawJump {
                 path,
                 char_index,
+                select_end: None,
                 line: target_line,
             });
             self.focus_editor = true;
@@ -876,7 +885,7 @@ impl PostermanApp {
         if block_index.is_none()
             && let Some(http_path) = self.paired_http_for_open_sidecar()
         {
-            self.start_paired_http_request(ctx, http_path);
+            self.start_paired_http_request(ctx, http_path, None);
             return;
         }
 
@@ -918,18 +927,27 @@ impl PostermanApp {
         }
     }
 
-    fn start_paired_http_request(&mut self, ctx: &egui::Context, http_path: PathBuf) {
+    pub(super) fn start_paired_http_request(
+        &mut self,
+        ctx: &egui::Context,
+        http_path: PathBuf,
+        explicit_index: Option<usize>,
+    ) {
+        if self.session.is_sending() {
+            return;
+        }
         let Some(root) = self.workspace.root().map(Path::to_path_buf) else {
             return;
         };
         let origin_prefix = format_origin_prefix(&root, &http_path);
         let env_label = self.workspace.environment_label();
-        let target_index = self
-            .session
-            .last_http_block
-            .get(&http_path)
-            .map(|(idx, _)| *idx)
-            .unwrap_or(0);
+        let target_index = explicit_index.unwrap_or_else(|| {
+            self.session
+                .last_http_block
+                .get(&http_path)
+                .map(|(idx, _)| *idx)
+                .unwrap_or(0)
+        });
 
         let mut chosen_identity = None;
         let cards = &mut self.cards;
@@ -1501,6 +1519,7 @@ mod tests {
         app.pending_raw_jump = Some(RawJump {
             path: PathBuf::from("a.http"),
             char_index: 5,
+            select_end: None,
             line: 1,
         });
 

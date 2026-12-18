@@ -208,6 +208,11 @@ impl HighlightCache {
         }
     }
 
+    /// Retained token spans matching the cached galley.
+    pub fn spans(&self) -> &[Span] {
+        &self.spans
+    }
+
     /// Binary-search the retained highlight span covering `byte_offset`, if any.
     pub fn span_at_byte(&self, byte_offset: usize) -> Option<&Span> {
         let idx = self
@@ -522,8 +527,11 @@ pub fn show_with_tooltip(
     variables: Option<&crate::variable_tooltip::LazyVariables>,
 ) -> egui::text_edit::TextEditOutput {
     let cached_responses = highlight.cached_responses;
+    let is_js = buffer.syntax_kind() == SyntaxKind::Js;
     let output = show(ui, buffer, cache, id, highlight);
-    if let (Some(variables), Some(cached_responses)) = (variables, cached_responses) {
+    if is_js {
+        crate::js_tooltip::show(ui, &output, cache, buffer.text());
+    } else if let (Some(variables), Some(cached_responses)) = (variables, cached_responses) {
         crate::variable_tooltip::show(
             ui,
             &output,

@@ -11,6 +11,8 @@ mod fonts_dialog;
 mod highlight;
 mod icons;
 mod import_dialog;
+mod js_snippets;
+mod js_tooltip;
 mod pins;
 mod response;
 mod theme;

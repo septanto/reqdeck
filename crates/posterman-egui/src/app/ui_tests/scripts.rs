@@ -360,3 +360,131 @@ fn plus_script_button_scaffolds_and_opens_sidecar_with_request_ids() {
     assert!(ws.path().join("orders.http.js").is_file());
     assert!(h.query_by_label("← orders.http").is_some());
 }
+
+#[test]
+fn js_snippets_menu_shows_unhooked_request_stubs_and_inserts_into_buffer() {
+    let ws = workspace(&[
+        (
+            "api.http",
+            "### Login\n# @name login\nPOST https://example.test/login\n\n### Create user\n# @name create_user\nPOST https://example.test/users\n",
+        ),
+        ("api.http.js", "request(\"login\", {});\n"),
+    ]);
+    let mut h = harness(ws.path());
+
+    click(&mut h, "api.http.js");
+    click(&mut h, "Snippets");
+    assert!(
+        h.query_by_label("request(\"create_user\")").is_some(),
+        "unhooked # @name should appear in Snippets menu"
+    );
+    assert!(
+        h.query_by_label("request(\"login\")").is_none(),
+        "already-hooked # @name should not appear in unhooked stubs"
+    );
+
+    click(&mut h, "request(\"create_user\")");
+    let buffer = h.state().workspace.buffer().unwrap();
+    assert!(buffer.is_dirty());
+    assert!(buffer.text().contains("request(\"create_user\", {"));
+    assert!(h.state().status.contains("Inserted"));
+}
+
+#[test]
+fn js_api_reference_popover_inserts_selected_entry() {
+    let ws = workspace(&[
+        ("api.http", "### Ping\nGET https://example.test/ping\n"),
+        ("api.http.js", "beforeEach((req) => {\n  \n});\n"),
+    ]);
+    let mut h = harness(ws.path());
+
+    click(&mut h, "api.http.js");
+    click(&mut h, "API");
+    h.state_mut().js_api_ref_filter = "setHeader".into();
+    h.run_steps(2);
+    assert!(
+        h.query_by_label("Insert req.setHeader(name, value)")
+            .is_some()
+    );
+    assert!(
+        h.query_by_label("Insert beforeEach((req, ctx) => { ... })")
+            .is_none(),
+        "non-matching entries should be filtered out"
+    );
+
+    click(&mut h, "Insert req.setHeader(name, value)");
+    let buffer = h.state().workspace.buffer().unwrap();
+    assert!(buffer.is_dirty());
+    assert!(buffer.text().contains("req.setHeader("));
+}
+
+#[test]
+fn rerun_request_picker_runs_selected_block_from_paired_http() {
+    let server = TestServer::start(200, "application/json", r#"{"ok":true}"#).unwrap();
+    let ws = workspace(&[
+        (
+            "multi.http",
+            &format!(
+                "### First\nGET {}/one\n\n### Second\n# @name second_req\nPOST {}/two\n",
+                server.url, server.url
+            ),
+        ),
+        (
+            "multi.http.js",
+            "beforeEach((req) => { req.setHeader('X-Picked', 'yes'); });\n",
+        ),
+    ]);
+    let mut h = harness(ws.path());
+    h.state_mut().state.trust_workspace(ws.path());
+
+    click(&mut h, "multi.http.js");
+    assert!(h.query_by_label("Re-run First").is_some());
+    assert!(h.query_by_label("Choose request to re-run").is_some());
+
+    click(&mut h, "Choose request to re-run");
+    click(&mut h, "POST Second (#second_req)");
+    wait_for_response(&mut h);
+
+    let received = server.received();
+    assert_eq!(received.path, "/two");
+    assert_eq!(received.header("x-picked"), Some("yes"));
+    assert!(h.query_by_label("Re-run Second").is_some());
+}
+
+#[test]
+fn json_tree_context_menu_offers_copy_as_expect_and_vars_set() {
+    let server = TestServer::start(200, "application/json", r#"{"access_token":"abc"}"#).unwrap();
+    let ws = workspace(&[("tok.http", &format!("### Token\nGET {}/tok\n", server.url))]);
+    let mut h = harness(ws.path());
+
+    click(&mut h, "tok.http");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    let _ = server.received();
+
+    // Open context menu on the JSON leaf row and verify both JS copy actions exist.
+    let node = h.get_by_label_contains("\"access_token\": \"abc\"").rect();
+    h.input_mut()
+        .events
+        .push(egui::Event::PointerMoved(node.center()));
+    h.run_steps(2);
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: node.center(),
+        button: egui::PointerButton::Secondary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(1);
+    h.input_mut().events.push(egui::Event::PointerButton {
+        pos: node.center(),
+        button: egui::PointerButton::Secondary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+
+    assert!(h.query_by_label("Copy as expect(...)").is_some());
+    assert!(h.query_by_label("Copy as vars.set(...)").is_some());
+    click(&mut h, "Copy as expect(...)");
+}

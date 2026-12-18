@@ -1,5 +1,6 @@
 use super::{
-    PostermanApp,
+    PostermanApp, RawJump,
+    editor_caches::PairedRequestSummary,
     modals::{ActiveModal, OpenPathModal},
 };
 use crate::{
@@ -7,6 +8,7 @@ use crate::{
     editor,
     explorer::{ExplorerContext, ExplorerUiAction},
     import_dialog::ImportDialog,
+    js_snippets::{self, SnippetInsertion},
     pins,
     response::{ResponseAction, SplitDirection},
     theme::{self, Palette},
@@ -396,6 +398,7 @@ impl PostermanApp {
         let (known_vars, known_rev) = self.caches.cached_known_variables(&self.workspace);
         let mut prepared_variables = self.caches.prepare_variables(&self.workspace);
         let (has_sidecar, paired_http) = self.caches.sidecar_status(&self.workspace);
+        let paired_meta = self.caches.paired_http_meta(&self.workspace);
         let cached_keys = self.workspace.cached_responses().keys_arc();
         let responses_rev = self.workspace.cached_responses().revision();
         let env_names_error = self.workspace.env_names_error().map(str::to_owned);
@@ -410,19 +413,30 @@ impl PostermanApp {
         let workspace_trusted = root
             .as_deref()
             .is_some_and(|r| self.state.is_workspace_trusted(r));
-        let paired_rerun_label = paired_http.as_ref().map(|http_path| {
+        let paired_rerun_target = paired_http.as_ref().map(|http_path| {
             self.session
                 .last_http_block
                 .get(http_path)
-                .map(|(_, name)| name.clone())
+                .map(|(idx, name)| (*idx, name.clone()))
+                .or_else(|| {
+                    paired_meta
+                        .as_deref()
+                        .and_then(|meta| meta.blocks.first())
+                        .map(|block| (block.index, block.name.clone()))
+                })
                 .unwrap_or_else(|| {
-                    http_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
+                    (
+                        0,
+                        http_path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
                 })
         });
+        let paired_rerun_index = paired_rerun_target.as_ref().map(|(idx, _)| *idx);
+        let paired_rerun_label = paired_rerun_target.map(|(_, name)| name);
         let cached_doc = if self.prefs.editor_mode == EditorViewMode::Cards {
             self.ensure_reconciled_document()
         } else {
@@ -442,11 +456,21 @@ impl PostermanApp {
                 }
                 if let Some(buffer) = self.workspace.buffer_mut() {
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
+                    let is_js = buffer.syntax_kind() == SyntaxKind::Js;
                     let is_active_env = selected_env.as_deref() == Some(buffer.path());
+                    let paired_blocks = paired_meta
+                        .as_deref()
+                        .map(|m| m.blocks.as_slice())
+                        .unwrap_or(&[]);
+                    let paired_request_ids = paired_meta
+                        .as_deref()
+                        .map(|m| m.request_ids.as_slice())
+                        .unwrap_or(&[]);
                     let header_out = show_editor_header(
                         ui,
                         EditorHeaderCtx {
                             is_http,
+                            is_js,
                             is_active_env,
                             buffer_dirty,
                             cursor_index,
@@ -456,11 +480,15 @@ impl PostermanApp {
                             has_sidecar,
                             paired_http: paired_http.as_deref(),
                             paired_rerun_label: paired_rerun_label.as_deref(),
+                            paired_rerun_index,
+                            paired_blocks,
+                            paired_request_ids,
                             any_sending,
                         },
                         buffer,
                         &mut self.cards,
                         &mut self.prefs,
+                        &mut self.js_api_ref_filter,
                         p,
                     );
                     header_action = header_out.action;
@@ -528,15 +556,22 @@ impl PostermanApp {
                                     .pending_raw_jump
                                     .as_ref()
                                     .filter(|jump| jump.path.as_path() == buffer.path())
-                                    .map(|jump| (jump.char_index, jump.line));
-                                if let Some((jump_char, _)) = raw_jump {
+                                    .map(|jump| (jump.char_index, jump.select_end, jump.line));
+                                if let Some((jump_char, select_end, _)) = raw_jump {
                                     let mut state =
                                         egui::text_edit::TextEditState::load(ui.ctx(), id)
                                             .unwrap_or_default();
-                                    let ccursor = egui::text::CCursor::new(jump_char);
-                                    state.cursor.set_char_range(Some(
-                                        egui::text::CCursorRange::one(ccursor),
-                                    ));
+                                    let start = egui::text::CCursor::new(jump_char);
+                                    let range = match select_end {
+                                        Some(end) if end > jump_char => {
+                                            egui::text::CCursorRange::two(
+                                                start,
+                                                egui::text::CCursor::new(end),
+                                            )
+                                        }
+                                        _ => egui::text::CCursorRange::one(start),
+                                    };
+                                    state.cursor.set_char_range(Some(range));
                                     state.store(ui.ctx(), id);
                                 }
                                 let output = editor::show_with_tooltip(
@@ -553,7 +588,7 @@ impl PostermanApp {
                                     },
                                     variable_inspector,
                                 );
-                                if let Some((jump_char, jump_line)) = raw_jump {
+                                if let Some((jump_char, _, jump_line)) = raw_jump {
                                     output.response.request_focus();
                                     cursor_index = jump_char;
                                     if let Some(row_idx) =
@@ -630,6 +665,28 @@ impl PostermanApp {
             Some(EditorHeaderAction::SendCurrent) => {
                 self.start_request(ctx, None);
             }
+            Some(EditorHeaderAction::SendPairedBlock(http_path, block_index)) => {
+                self.reconcile_active_buffer();
+                self.start_paired_http_request(ctx, http_path, Some(block_index));
+            }
+            Some(EditorHeaderAction::InsertSnippet(insertion)) => {
+                if let Some(buffer) = self.workspace.buffer_mut() {
+                    let (start_char, select_end) =
+                        js_snippets::apply_snippet_insertion(buffer, cursor_index, &insertion);
+                    let line = parser::cursor_line(buffer.text(), start_char);
+                    let path = buffer.path().to_path_buf();
+                    self.workspace.set_cursor_index(start_char);
+                    self.pending_raw_jump = Some(RawJump {
+                        path,
+                        char_index: start_char,
+                        select_end,
+                        line,
+                    });
+                    self.focus_editor = true;
+                    self.status = format!("Inserted {}", insertion.label);
+                    ctx.request_repaint();
+                }
+            }
             None => {}
         }
 
@@ -641,10 +698,13 @@ enum EditorHeaderAction {
     OpenFile(PathBuf),
     CreateSidecar(PathBuf),
     SendCurrent,
+    SendPairedBlock(PathBuf, usize),
+    InsertSnippet(SnippetInsertion),
 }
 
 struct EditorHeaderCtx<'a> {
     is_http: bool,
+    is_js: bool,
     is_active_env: bool,
     buffer_dirty: bool,
     cursor_index: usize,
@@ -654,6 +714,9 @@ struct EditorHeaderCtx<'a> {
     has_sidecar: bool,
     paired_http: Option<&'a Path>,
     paired_rerun_label: Option<&'a str>,
+    paired_rerun_index: Option<usize>,
+    paired_blocks: &'a [PairedRequestSummary],
+    paired_request_ids: &'a [String],
     any_sending: bool,
 }
 
@@ -688,10 +751,12 @@ fn show_editor_header(
     buffer: &mut EditorBuffer,
     cards: &mut CardViewState,
     prefs: &mut UiPreferences,
+    js_api_ref_filter: &mut String,
     p: &Palette,
 ) -> EditorHeaderOutput {
     let EditorHeaderCtx {
         is_http,
+        is_js,
         is_active_env,
         buffer_dirty,
         cursor_index,
@@ -701,6 +766,9 @@ fn show_editor_header(
         has_sidecar,
         paired_http,
         paired_rerun_label,
+        paired_rerun_index,
+        paired_blocks,
+        paired_request_ids,
         any_sending,
     } = ctx;
     let mut out = EditorHeaderOutput::default();
@@ -790,7 +858,66 @@ fn show_editor_header(
                     );
                 }
             } else {
-                if let Some(rerun_name) = paired_rerun_label {
+                if let (Some(http_path), Some(rerun_name)) = (paired_http, paired_rerun_label) {
+                    if paired_blocks.len() > 1 {
+                        let picker_id = egui::Id::unique("posterman_rerun_request_picker");
+                        let picker_open = egui::Popup::is_id_open(ui.ctx(), picker_id);
+                        let picker_btn = theme::icon_button(
+                            ui,
+                            crate::icons::CHEVRON_DOWN,
+                            "Choose request to re-run",
+                            picker_open,
+                            !any_sending,
+                            p,
+                        )
+                        .on_hover_text("Choose which request in the paired .http file to run");
+                        egui::Popup::menu(&picker_btn)
+                            .id(picker_id)
+                            .align(egui::RectAlign::BOTTOM_END)
+                            .gap(6.0)
+                            .width(260.0)
+                            .frame(theme::dropdown_frame(p))
+                            .show(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                                theme::dropdown_section(ui, "Run request from paired .http", p);
+                                egui::ScrollArea::vertical()
+                                    .max_height(300.0)
+                                    .auto_shrink([false, true])
+                                    .show(ui, |ui| {
+                                        for block in paired_blocks {
+                                            let selected = paired_rerun_index == Some(block.index);
+                                            let label = match (&block.method, &block.request_id) {
+                                                (Some(m), Some(id)) => {
+                                                    format!("{m} {} (#{id})", block.name)
+                                                }
+                                                (Some(m), None) => format!("{m} {}", block.name),
+                                                (None, Some(id)) => {
+                                                    format!("{} (#{id})", block.name)
+                                                }
+                                                (None, None) => block.name.clone(),
+                                            };
+                                            if theme::dropdown_check_item(
+                                                ui,
+                                                Some(crate::icons::SEND),
+                                                None,
+                                                &label,
+                                                selected,
+                                                p,
+                                            )
+                                            .clicked()
+                                            {
+                                                header_action =
+                                                    Some(EditorHeaderAction::SendPairedBlock(
+                                                        http_path.to_path_buf(),
+                                                        block.index,
+                                                    ));
+                                                ui.close();
+                                            }
+                                        }
+                                    });
+                            });
+                        ui.add_space(2.0);
+                    }
                     let label = format!("Re-run {rerun_name}");
                     if theme::accent_labeled_icon_button(
                         ui,
@@ -806,6 +933,20 @@ fn show_editor_header(
                     .clicked()
                     {
                         header_action = Some(EditorHeaderAction::SendCurrent);
+                    }
+                    ui.add_space(4.0);
+                }
+                if is_js {
+                    if let Some(insertion) =
+                        js_snippets::show_api_reference_button(ui, js_api_ref_filter, p)
+                    {
+                        header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
+                    }
+                    ui.add_space(2.0);
+                    if let Some(insertion) =
+                        js_snippets::show_snippets_button(ui, buffer.text(), paired_request_ids, p)
+                    {
+                        header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
                     }
                     ui.add_space(4.0);
                 }

@@ -9,6 +9,8 @@ pub use http::{
     body_spans_with_multipart, body_spans_with_responses, env_spans, headers_json_content_type,
     http_spans, http_spans_with_responses, is_json_content_type, variable_spans_with_responses,
 };
+#[cfg(test)]
+pub(crate) use js::is_js_posterman_global;
 pub use js::js_spans;
 pub use json::json_spans;
 pub use markup::markup_spans;

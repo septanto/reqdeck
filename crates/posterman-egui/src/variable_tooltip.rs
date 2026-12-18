@@ -137,7 +137,7 @@ fn byte_offset_for_char(text: &str, char_index: usize) -> Option<usize> {
 }
 
 /// Return the byte offset under `pointer`, but only when it is over an actual glyph.
-fn byte_offset_at_pointer(
+pub(crate) fn byte_offset_at_pointer(
     galley: &egui::Galley,
     galley_pos: egui::Pos2,
     pointer: egui::Pos2,
