@@ -1,5 +1,5 @@
 use super::{
-    PostermanApp, RawJump,
+    PostermanApp,
     editor_caches::PairedRequestSummary,
     modals::{ActiveModal, OpenPathModal},
 };
@@ -665,18 +665,25 @@ impl PostermanApp {
             }
             Some(EditorHeaderAction::InsertSnippet(insertion)) => {
                 if let Some(buffer) = self.workspace.buffer_mut() {
-                    let (start_char, select_end) =
-                        js_snippets::apply_snippet_insertion(buffer, cursor_index, &insertion);
-                    let line = parser::cursor_line(buffer.text(), start_char);
+                    let plan = js_snippets::plan_snippet_insertion(
+                        buffer.text(),
+                        cursor_index,
+                        &insertion,
+                    );
                     let path = buffer.path().to_path_buf();
-                    self.workspace.set_cursor_index(start_char);
-                    self.pending_raw_jump = Some(RawJump {
-                        path,
-                        char_index: start_char,
-                        select_end,
-                        line,
-                    });
-                    self.focus_editor = true;
+                    let now_ms = (ctx.input(|i| i.time).max(0.0) * 1000.0) as u64;
+                    let editor_state = self.code_editors.entry(path).or_default();
+                    editor_state.insert_snippet(
+                        buffer,
+                        plan.range,
+                        &plan.replacement,
+                        plan.selection,
+                        now_ms,
+                    );
+                    editor_state.request_focus = true;
+                    self.workspace.set_cursor_index(plan.start_char);
+                    self.pending_raw_jump = None;
+                    self.focus_editor = false;
                     self.status = format!("Inserted {}", insertion.label);
                     ctx.request_repaint();
                 }

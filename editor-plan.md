@@ -181,14 +181,14 @@ Swap the Raw editor cleanly while keeping all existing UX working.
 
 ### Phase 5: Hardening, Performance Verification & Follow-Ups
 
-- [ ] Add dedicated headless `egui_kittest` suite (`crates/posterman-egui/src/app/ui_tests/code_editor.rs`):
+- [x] Add dedicated headless `egui_kittest` suite (`crates/posterman-egui/src/app/ui_tests/code_editor.rs`):
   - Typing, selection, word/line navigation, copy/cut/paste, undo/redo coalescing.
   - Word-wrap toggle + viewport resize stability.
   - Snippet insertion + cursor placement + undo of snippet.
   - Hover tooltips (`{{var}}` and JS API docs) in both unwrapped and wrapped modes.
   - Large-file test (e.g. 20,000 lines): verify only visible lines are shaped per frame and typing on line 10,000 doesn't shape off-screen lines.
   - IME preedit + commit flow.
-- [ ] Run full CI verification sequence (`AGENTS.md`):
+- [x] Run full CI verification sequence (`AGENTS.md`):
   - `cargo fmt --check`
   - `cargo check -p posterman-core --locked`
   - `cargo clippy --workspace --all-targets --locked -- -D warnings`

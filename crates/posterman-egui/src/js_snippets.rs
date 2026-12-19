@@ -6,8 +6,9 @@ use crate::{
     theme::{self, Palette},
 };
 use eframe::egui;
+#[cfg(test)]
+use posterman_core::editor::EditorBuffer;
 use posterman_core::{
-    editor::EditorBuffer,
     json_tree::contains_ascii_case_insensitive,
     script::catalog::{self, ApiReceiver, SnippetCategory},
 };
@@ -320,66 +321,101 @@ fn api_ref_row(
     response.on_hover_text("Click to insert at cursor")
 }
 
+/// Pure edit plan for inserting a JS snippet into an [`EditorBuffer`].
+pub struct SnippetEditPlan {
+    pub range: std::ops::Range<usize>,
+    pub replacement: String,
+    pub selection: posterman_core::code_editor::Selection,
+    pub start_char: usize,
+    #[allow(dead_code)]
+    pub select_end: Option<usize>,
+}
+
+/// Compute the byte range, replacement text, and resulting UTF-8 selection for `insertion`.
+pub fn plan_snippet_insertion(
+    text: &str,
+    cursor_char: usize,
+    insertion: &SnippetInsertion,
+) -> SnippetEditPlan {
+    // `EditorBuffer` normalizes line endings to `\n` internally and restores the file's
+    // original LF/CRLF endings losslessly on save.
+    let line_ending = "\n";
+    let byte_pos = char_to_byte_clamped(text, cursor_char);
+    let line_start = text[..byte_pos].rfind('\n').map_or(0, |idx| idx + 1);
+    let indent = if insertion.top_level {
+        ""
+    } else {
+        let leading: &str = &text[line_start..byte_pos];
+        let indent_bytes = leading
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        &leading[..indent_bytes]
+    };
+
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    if insertion.top_level {
+        let before = &text[..byte_pos];
+        if !before.is_empty() && !before.ends_with("\n\n") && !before.ends_with("\r\n\r\n") {
+            if before.ends_with('\n') {
+                prefix.push_str(line_ending);
+            } else {
+                prefix.push_str(line_ending);
+                prefix.push_str(line_ending);
+            }
+        }
+        let after = &text[byte_pos..];
+        if after.is_empty() || (!after.starts_with('\n') && !after.starts_with("\r\n")) {
+            suffix.push_str(line_ending);
+        }
+    }
+
+    let expanded = catalog::expand_snippet(&insertion.template, indent, line_ending);
+    let prefix_chars = prefix.chars().count();
+    let insert_start_char = text[..byte_pos].chars().count();
+    let replacement = format!("{prefix}{}{suffix}", expanded.text);
+
+    let rel_start_byte = posterman_core::code_editor::char_index_to_byte(
+        &replacement,
+        prefix_chars + expanded.cursor_char_offset,
+    );
+    let sel_start_byte = byte_pos + rel_start_byte;
+    let selection = if expanded.select_char_len > 0 {
+        let rel_end_byte = posterman_core::code_editor::char_index_to_byte(
+            &replacement,
+            prefix_chars + expanded.cursor_char_offset + expanded.select_char_len,
+        );
+        posterman_core::code_editor::Selection::new(sel_start_byte, byte_pos + rel_end_byte)
+    } else {
+        posterman_core::code_editor::Selection::collapsed(sel_start_byte)
+    };
+
+    let start_char = insert_start_char + prefix_chars + expanded.cursor_char_offset;
+    let select_end =
+        (expanded.select_char_len > 0).then_some(start_char + expanded.select_char_len);
+
+    SnippetEditPlan {
+        range: byte_pos..byte_pos,
+        replacement,
+        selection,
+        start_char,
+        select_end,
+    }
+}
+
 /// Insert `insertion` into `buffer` at `cursor_char`, preserving line endings and indentation.
 ///
 /// Returns `(cursor_start_char, optional_selection_end_char)`.
+#[cfg(test)]
 pub fn apply_snippet_insertion(
     buffer: &mut EditorBuffer,
     cursor_char: usize,
     insertion: &SnippetInsertion,
 ) -> (usize, Option<usize>) {
-    // `EditorBuffer` normalizes line endings to `\n` internally and restores the file's
-    // original LF/CRLF endings losslessly on save.
-    let line_ending = "\n";
-    let (byte_pos, indent, prefix, suffix) = {
-        let text = buffer.text();
-        let byte_pos = char_to_byte_clamped(text, cursor_char);
-        let line_start = text[..byte_pos].rfind('\n').map_or(0, |idx| idx + 1);
-        let line_indent = if insertion.top_level {
-            ""
-        } else {
-            let leading: &str = &text[line_start..byte_pos];
-            let indent_bytes = leading
-                .bytes()
-                .take_while(|&b| b == b' ' || b == b'\t')
-                .count();
-            &leading[..indent_bytes]
-        };
-
-        let mut prefix = String::new();
-        let mut suffix = String::new();
-        if insertion.top_level {
-            let before = &text[..byte_pos];
-            if !before.is_empty() && !before.ends_with("\n\n") && !before.ends_with("\r\n\r\n") {
-                if before.ends_with('\n') {
-                    prefix.push_str(line_ending);
-                } else {
-                    prefix.push_str(line_ending);
-                    prefix.push_str(line_ending);
-                }
-            }
-            let after = &text[byte_pos..];
-            if after.is_empty() || (!after.starts_with('\n') && !after.starts_with("\r\n")) {
-                suffix.push_str(line_ending);
-            }
-        }
-        (byte_pos, line_indent.to_owned(), prefix, suffix)
-    };
-
-    let expanded = catalog::expand_snippet(&insertion.template, &indent, line_ending);
-    let prefix_chars = prefix.chars().count();
-    let insert_start_char = buffer.text()[..byte_pos].chars().count();
-    let full_insert = format!("{prefix}{}{suffix}", expanded.text);
-
-    buffer.edit_text_if_changed(|_, text| {
-        text.insert_str(byte_pos, &full_insert);
-        ((), true)
-    });
-
-    let start_char = insert_start_char + prefix_chars + expanded.cursor_char_offset;
-    let select_end =
-        (expanded.select_char_len > 0).then_some(start_char + expanded.select_char_len);
-    (start_char, select_end)
+    let plan = plan_snippet_insertion(buffer.text(), cursor_char, insertion);
+    buffer.replace_byte_range(plan.range, &plan.replacement);
+    (plan.start_char, plan.select_end)
 }
 
 fn char_to_byte_clamped(text: &str, char_index: usize) -> usize {
