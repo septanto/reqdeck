@@ -7,6 +7,7 @@
 
 #[cfg(feature = "scripting")]
 pub mod api;
+pub mod catalog;
 pub mod discover;
 #[cfg(feature = "scripting")]
 pub mod js;

@@ -240,7 +240,7 @@ fn is_js_keyword(word: &str) -> bool {
     )
 }
 
-fn is_js_posterman_global(word: &str) -> bool {
+pub(crate) fn is_js_posterman_global(word: &str) -> bool {
     matches!(
         word,
         "posterman"

@@ -831,6 +831,18 @@ fn show_json_row_context_menu(
         action = Some(JsonRowAction::CopyText(expr));
         ui.close();
     }
+    if ui.button("Copy as expect(...)").clicked() {
+        action = Some(JsonRowAction::CopyText(
+            ctx.tree.format_js_expect(row.node_id),
+        ));
+        ui.close();
+    }
+    if ui.button("Copy as vars.set(...)").clicked() {
+        action = Some(JsonRowAction::CopyText(
+            ctx.tree.format_js_vars_set(row.node_id),
+        ));
+        ui.close();
+    }
 
     if let JsonRowKind::ContainerOpen { collapsed } = row.kind {
         ui.separator();

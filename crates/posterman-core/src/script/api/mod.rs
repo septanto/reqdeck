@@ -1567,4 +1567,86 @@ request("override_body", {
         );
         assert_eq!(rec_override.body, r#"{"replaced":true}"#);
     }
+
+    #[test]
+    fn catalog_matches_runtime_prelude_api_surface() {
+        use crate::script::catalog::{ApiReceiver, all_api_docs};
+        use std::collections::BTreeSet;
+
+        let server = TestServer::start(200, "application/json", r#"{"ok":true}"#).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("api.http"),
+            format!("### Check\nGET {}/check\n", server.url),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("api.http.js"),
+            r#"
+afterEach((res, req, ctx) => {
+  const keys = (o) => Object.getOwnPropertyNames(o).sort();
+  vars.set("surface", JSON.stringify({
+    req: keys(req),
+    res: keys(res),
+    ctx: keys(ctx),
+    vars: keys(vars),
+    crypto: keys(crypto),
+    base64: keys(base64),
+    url: keys(url),
+    console: keys(console),
+    posterman: keys(posterman),
+    expect: keys(expect(1)),
+  }));
+});
+"#,
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("api.http")).unwrap();
+        let outcome = run_outcome(
+            ws.prepare_request_by_index(0).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(outcome.response.is_ok());
+        let surface_json = outcome
+            .overlay
+            .iter()
+            .find_map(|op| match op {
+                OverlayOp::Set { name, value } if name == "surface" => Some(value.as_str()),
+                _ => None,
+            })
+            .expect("surface variable must be set");
+        let runtime: serde_json::Value = serde_json::from_str(surface_json).unwrap();
+
+        for (key, receiver) in [
+            ("req", ApiReceiver::Req),
+            ("res", ApiReceiver::Res),
+            ("ctx", ApiReceiver::Ctx),
+            ("vars", ApiReceiver::Vars),
+            ("crypto", ApiReceiver::Crypto),
+            ("base64", ApiReceiver::Base64),
+            ("url", ApiReceiver::Url),
+            ("console", ApiReceiver::Console),
+            ("posterman", ApiReceiver::Posterman),
+            ("expect", ApiReceiver::Expect),
+        ] {
+            let runtime_names: BTreeSet<&str> = runtime[key]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_str().unwrap())
+                .collect();
+            let catalog_names: BTreeSet<&str> = all_api_docs()
+                .iter()
+                .filter(|doc| doc.receiver == receiver)
+                .map(|doc| doc.name)
+                .collect();
+            assert_eq!(
+                catalog_names, runtime_names,
+                "catalog drift detected for `{key}`"
+            );
+        }
+    }
 }

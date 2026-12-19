@@ -476,6 +476,105 @@ impl JsonTree {
         path
     }
 
+    /// Format a JavaScript property access expression rooted at `base` (e.g. `"res.json()"`),
+    /// producing `res.json().users[0].access_token` or `res.json()["content-type"]`.
+    pub fn js_property_access(&self, base: &str, node_id: usize) -> String {
+        let mut chain = Vec::new();
+        let mut cursor = Some(node_id);
+        while let Some(id) = cursor {
+            let Some(node) = self.nodes.get(id) else {
+                break;
+            };
+            chain.push(node);
+            cursor = node.parent;
+        }
+        chain.reverse();
+
+        let mut expr = String::from(base);
+        for node in chain.into_iter().skip(1) {
+            if let Some(key) = &node.key {
+                if is_js_dot_identifier(key) {
+                    expr.push('.');
+                    expr.push_str(key);
+                } else {
+                    let quoted =
+                        serde_json::to_string(key).unwrap_or_else(|_| format!("\"{key}\""));
+                    let _ = write!(expr, "[{quoted}]");
+                }
+            } else if let Some(index) = node.index_in_parent {
+                let _ = write!(expr, "[{index}]");
+            }
+        }
+        expr
+    }
+
+    /// Format a Posterman JS `expect(...)` assertion for `node_id`.
+    pub fn format_js_expect(&self, node_id: usize) -> String {
+        let Some(node) = self.nodes.get(node_id) else {
+            return String::new();
+        };
+        let access = self.js_property_access("res.json()", node_id);
+        match &node.kind {
+            JsonNodeKind::String(s) => {
+                let lit = serde_json::to_string(s).unwrap_or_else(|_| format!("\"{s}\""));
+                format!("expect({access}).toBe({lit});")
+            }
+            JsonNodeKind::Number(n) => format!("expect({access}).toBe({n});"),
+            JsonNodeKind::Bool(b) => {
+                let lit = if *b { "true" } else { "false" };
+                format!("expect({access}).toBe({lit});")
+            }
+            JsonNodeKind::Null => format!("expect({access}).toBe(null);"),
+            JsonNodeKind::Array { children } => {
+                format!("expect({access}).toHaveLength({});", children.len())
+            }
+            JsonNodeKind::Object { .. } => format!("expect({access}).toBeType(\"object\");"),
+        }
+    }
+
+    /// Format a Posterman JS `vars.set(...)` statement capturing `node_id`.
+    pub fn format_js_vars_set(&self, node_id: usize) -> String {
+        let Some(node) = self.nodes.get(node_id) else {
+            return String::new();
+        };
+        let access = self.js_property_access("res.json()", node_id);
+        let var_name = self
+            .suggested_var_name(node)
+            .unwrap_or_else(|| "value".to_owned());
+        let name_lit =
+            serde_json::to_string(&var_name).unwrap_or_else(|_| format!("\"{var_name}\""));
+        format!("vars.set({name_lit}, {access});")
+    }
+
+    fn suggested_var_name(&self, node: &JsonNode) -> Option<String> {
+        if let Some(key) = node.key.as_deref() {
+            let clean = sanitize_var_name(key);
+            if !clean.is_empty() {
+                return Some(clean);
+            }
+        }
+        // For array items without a direct object key (e.g. `$.tokens[0]`), walk up to the
+        // nearest keyed ancestor and append the intervening index(es) -> `tokens_0`.
+        let mut indices = Vec::new();
+        let mut cursor = Some(node);
+        while let Some(cur) = cursor {
+            if let Some(key) = cur.key.as_deref() {
+                let base = sanitize_var_name(key);
+                if !base.is_empty() {
+                    let mut name = base;
+                    for idx in indices.into_iter().rev() {
+                        let _ = write!(name, "_{idx}");
+                    }
+                    return Some(name);
+                }
+            } else if let Some(index) = cur.index_in_parent {
+                indices.push(index);
+            }
+            cursor = cur.parent.and_then(|pid| self.nodes.get(pid));
+        }
+        None
+    }
+
     /// Copy-friendly value for `node_id`: unquoted string for JSON strings,
     /// literal for numbers/booleans/null, and pretty-printed JSON for containers.
     pub fn copy_value(&self, node_id: usize) -> String {
@@ -929,6 +1028,35 @@ fn is_bare_json_path_key(key: &str) -> bool {
         })
 }
 
+fn is_js_dot_identifier(key: &str) -> bool {
+    let mut chars = key.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || matches!(first, '_' | '$'))
+        && chars.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '$'))
+}
+
+fn sanitize_var_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            out.push(ch);
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if trimmed.as_bytes()[0].is_ascii_digit() {
+        format!("_{trimmed}")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1121,5 +1249,80 @@ mod tests {
                     .is_some()
             );
         }
+    }
+
+    #[test]
+    fn formats_js_property_access_expect_and_vars_set() {
+        let json = r#"{
+            "data": {
+                "users": [
+                    { "access-token": "tok\"1", "count": 3, "active": true, "extra": null }
+                ]
+            }
+        }"#;
+        let tree = JsonTree::parse(json).unwrap();
+        let rows = tree.visible_rows(&HashSet::new(), "");
+        let find_id = |needle: &str| {
+            rows.iter()
+                .find(|r| tree.row_display_text(r).contains(needle))
+                .unwrap()
+                .node_id
+        };
+
+        let token_id = find_id("access-token");
+        assert_eq!(
+            tree.js_property_access("res.json()", token_id),
+            r#"res.json().data.users[0]["access-token"]"#
+        );
+        assert_eq!(
+            tree.format_js_expect(token_id),
+            r#"expect(res.json().data.users[0]["access-token"]).toBe("tok\"1");"#
+        );
+        assert_eq!(
+            tree.format_js_vars_set(token_id),
+            r#"vars.set("access_token", res.json().data.users[0]["access-token"]);"#
+        );
+
+        let count_id = find_id("\"count\"");
+        assert_eq!(
+            tree.format_js_expect(count_id),
+            "expect(res.json().data.users[0].count).toBe(3);"
+        );
+
+        let active_id = find_id("\"active\"");
+        assert_eq!(
+            tree.format_js_expect(active_id),
+            "expect(res.json().data.users[0].active).toBe(true);"
+        );
+
+        let extra_id = find_id("\"extra\"");
+        assert_eq!(
+            tree.format_js_expect(extra_id),
+            "expect(res.json().data.users[0].extra).toBe(null);"
+        );
+
+        let users_id = find_id("\"users\"");
+        assert_eq!(
+            tree.format_js_expect(users_id),
+            "expect(res.json().data.users).toHaveLength(1);"
+        );
+
+        let data_id = find_id("\"data\"");
+        assert_eq!(
+            tree.format_js_expect(data_id),
+            r#"expect(res.json().data).toBeType("object");"#
+        );
+
+        let arr_tree = JsonTree::parse(r#"{"tokens":["t0","t1"]}"#).unwrap();
+        let arr_rows = arr_tree.visible_rows(&HashSet::new(), "");
+        let t1_id = arr_rows
+            .iter()
+            .find(|r| arr_tree.row_display_text(r).contains("\"t1\""))
+            .unwrap()
+            .node_id;
+        assert_eq!(
+            arr_tree.format_js_vars_set(t1_id),
+            r#"vars.set("tokens_1", res.json().tokens[1]);"#
+        );
     }
 }

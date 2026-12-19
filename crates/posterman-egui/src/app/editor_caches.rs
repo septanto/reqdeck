@@ -38,6 +38,31 @@ struct CachedSidecarStatus {
     paired_http: Option<PathBuf>,
 }
 
+/// Lightweight summary of a single request block in the paired `.http` file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PairedRequestSummary {
+    pub(crate) index: usize,
+    pub(crate) name: String,
+    pub(crate) request_id: Option<String>,
+    pub(crate) method: Option<String>,
+}
+
+/// Cached metadata extracted from the paired `.http` file of an open `.http.js` sidecar.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct PairedHttpMeta {
+    pub(crate) blocks: Vec<PairedRequestSummary>,
+    pub(crate) request_ids: Vec<String>,
+    #[allow(dead_code)] // Used by Phase 3 static @var shadowing diagnostics.
+    pub(crate) file_var_names: BTreeSet<String>,
+}
+
+struct CachedPairedHttpMeta {
+    tree_revision: u64,
+    sidecar_path: PathBuf,
+    http_path: PathBuf,
+    meta: Arc<PairedHttpMeta>,
+}
+
 /// Key identifying a cached [`env::Variables`] snapshot for the active buffer.
 pub(super) struct VariablesCacheKey {
     path: PathBuf,
@@ -55,6 +80,7 @@ pub(super) struct EditorCaches {
     known_vars_seq: u64,
     variables: Option<CachedVariables>,
     sidecar: Option<CachedSidecarStatus>,
+    paired_http_meta: Option<CachedPairedHttpMeta>,
 }
 
 impl EditorCaches {
@@ -63,6 +89,13 @@ impl EditorCaches {
         self.known_vars = None;
         self.variables = None;
         self.sidecar = None;
+        self.paired_http_meta = None;
+    }
+
+    /// Drop cached paired `.http` metadata (e.g. after saving or switching files) so newly
+    /// added `# @name` blocks or `@var` declarations are picked up immediately.
+    pub(super) fn invalidate_paired_http_meta(&mut self) {
+        self.paired_http_meta = None;
     }
 
     pub(super) fn cached_document(
@@ -226,5 +259,68 @@ impl EditorCaches {
         workspace: &Workspace,
     ) -> Option<PathBuf> {
         self.sidecar_status(workspace).1
+    }
+
+    /// Cached parsed metadata (blocks, `# @name` IDs, `@var` names) for the paired `.http`
+    /// file when the active buffer is a `.http.js` sidecar.
+    pub(super) fn paired_http_meta(
+        &mut self,
+        workspace: &Workspace,
+    ) -> Option<Arc<PairedHttpMeta>> {
+        let root = workspace.root()?;
+        let buffer = workspace.buffer()?;
+        let (_, Some(http_path)) = self.sidecar_status(workspace) else {
+            return None;
+        };
+        let tree_rev = workspace.tree_revision();
+        let sidecar_path = buffer.path();
+        if let Some(cached) = &self.paired_http_meta
+            && cached.tree_revision == tree_rev
+            && cached.sidecar_path.as_path() == sidecar_path
+            && cached.http_path == http_path
+        {
+            return Some(Arc::clone(&cached.meta));
+        }
+
+        let display = fs_safe::format_posix_path(&http_path);
+        let source = fs_safe::read_workspace_utf8_optional(
+            root,
+            &http_path,
+            fs_safe::MAX_TEXT_FILE_BYTES,
+            &display,
+            "8 MiB text file limit",
+        )
+        .ok()
+        .flatten()?;
+        let doc = parser::parse_document(&source);
+        let mut seen_ids = BTreeSet::new();
+        let mut request_ids = Vec::new();
+        let mut blocks = Vec::with_capacity(doc.blocks.len());
+        for (index, block) in doc.blocks.iter().enumerate() {
+            if let Some(id) = &block.request_id
+                && seen_ids.insert(id.as_str())
+            {
+                request_ids.push(id.clone());
+            }
+            blocks.push(PairedRequestSummary {
+                index,
+                name: block.name.clone(),
+                request_id: block.request_id.clone(),
+                method: block.request.as_ref().ok().map(|req| req.method.clone()),
+            });
+        }
+        let file_var_names = env::file_variable_names_lossy(&source);
+        let meta = Arc::new(PairedHttpMeta {
+            blocks,
+            request_ids,
+            file_var_names,
+        });
+        self.paired_http_meta = Some(CachedPairedHttpMeta {
+            tree_revision: tree_rev,
+            sidecar_path: sidecar_path.to_path_buf(),
+            http_path,
+            meta: Arc::clone(&meta),
+        });
+        Some(meta)
     }
 }
