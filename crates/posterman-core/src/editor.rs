@@ -173,6 +173,43 @@ impl EditorBuffer {
         result
     }
 
+    /// Replace `range` (UTF-8 byte offsets on char boundaries) with `replacement`.
+    /// Returns `true` and advances `revision` when the buffer text actually changed.
+    pub fn replace_byte_range(&mut self, range: std::ops::Range<usize>, replacement: &str) -> bool {
+        assert!(
+            range.start <= range.end && range.end <= self.text.len(),
+            "byte range {range:?} out of bounds for len {}",
+            self.text.len()
+        );
+        assert!(
+            self.text.is_char_boundary(range.start) && self.text.is_char_boundary(range.end),
+            "byte range {range:?} not on UTF-8 char boundaries"
+        );
+        if &self.text[range.clone()] == replacement {
+            return false;
+        }
+        self.text.replace_range(range, replacement);
+        self.mark_modified();
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_str_for_test(path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let original_bytes = text.as_bytes().to_vec();
+        Self {
+            path: path.into(),
+            saved_text: text.clone(),
+            text,
+            original_bytes,
+            endings: Vec::new(),
+            preferred_ending: "\n",
+            bom: false,
+            revision: next_buffer_revision(),
+            dirty_cached: false,
+        }
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
