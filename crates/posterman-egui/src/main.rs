@@ -3,6 +3,7 @@
 mod app;
 mod cards;
 mod code_editor;
+mod completion_popup;
 mod editor;
 mod explorer;
 mod file_dialog;

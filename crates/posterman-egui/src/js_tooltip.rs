@@ -25,15 +25,15 @@ pub fn show_for_byte(
     text: &str,
     spans: &[Span],
     byte_offset: Option<usize>,
-) {
+) -> bool {
     if !response.hovered() {
-        return;
+        return false;
     }
     let Some(byte_offset) = byte_offset else {
-        return;
+        return false;
     };
     let Some(doc) = resolve_hover_doc(text, spans, byte_offset) else {
-        return;
+        return false;
     };
     let _ = response.clone().on_hover_ui_at_pointer(|ui| {
         ui.set_max_width(360.0);
@@ -42,6 +42,7 @@ pub fn show_for_byte(
             JsHoverDoc::Directive(dir) => render_directive_tooltip(ui, dir),
         }
     });
+    true
 }
 
 fn render_api_tooltip(ui: &mut egui::Ui, doc: &ApiDoc) {

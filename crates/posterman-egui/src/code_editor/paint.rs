@@ -30,6 +30,22 @@ pub struct PaintOverlayContext<'a> {
 /// Callback signature for custom painter overlays (search matches, brackets, diagnostics).
 pub type PaintOverlayFn<'a> = &'a mut dyn FnMut(&egui::Painter, &PaintOverlayContext<'_>);
 
+/// Severity of a diagnostic or runtime line marker in the code editor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum MarkerSeverity {
+    Error,
+    Warning,
+}
+
+/// Line-level diagnostic or runtime-error marker painted in the gutter and line background.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorLineMarker {
+    /// 0-based logical line index.
+    pub line: usize,
+    pub severity: MarkerSeverity,
+    pub message: String,
+}
+
 /// Optional IME preedit state to paint inline at the caret.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImePreedit<'a> {
@@ -51,6 +67,7 @@ pub struct PaintArgs<'a> {
     pub focused: bool,
     pub show_caret: bool,
     pub ime_preedit: Option<ImePreedit<'a>>,
+    pub line_markers: &'a [EditorLineMarker],
 }
 
 /// Result of a single paint pass.
@@ -122,6 +139,46 @@ pub fn paint_editor(
         );
         let active_bg = palette.adaptive_tint(palette.text, 10, 12);
         painter.rect_filled(active_rect, 0.0, active_bg);
+    }
+
+    // 3.5. Virtualized diagnostic / runtime-error line markers
+    if !args.line_markers.is_empty() {
+        for line in args.visible_lines.clone() {
+            let mut worst: Option<MarkerSeverity> = None;
+            for marker in args.line_markers {
+                if marker.line == line {
+                    worst = Some(match worst {
+                        Some(prev) => prev.min(marker.severity),
+                        None => marker.severity,
+                    });
+                }
+            }
+            let Some(severity) = worst else {
+                continue;
+            };
+            let base_color = match severity {
+                MarkerSeverity::Error => palette.danger,
+                MarkerSeverity::Warning => palette.warning,
+            };
+            let line_top = args.metrics.line_top(line, height_table.as_deref_mut());
+            let line_h = args.metrics.line_height(line, height_table.as_deref());
+            let y_top = args.content_origin.y + line_top;
+            let y_bot = y_top + line_h;
+
+            let wash_rect = egui::Rect::from_min_max(
+                egui::pos2(gutter_right, y_top),
+                egui::pos2(args.viewport_rect.right(), y_bot),
+            );
+            painter.rect_filled(wash_rect, 0.0, palette.adaptive_tint(base_color, 26, 22));
+
+            if args.show_line_numbers && args.metrics.gutter_width > 0.0 {
+                let bar_rect = egui::Rect::from_min_max(
+                    egui::pos2(args.viewport_rect.left(), y_top + 1.0),
+                    egui::pos2(args.viewport_rect.left() + 3.0, y_bot - 1.0),
+                );
+                painter.rect_filled(bar_rect, 1.0, base_color);
+            }
+        }
     }
 
     // 4. Selection highlight rectangles (visible lines only)

@@ -248,6 +248,10 @@ impl Deref for ResponseView {
 }
 
 impl ResponseView {
+    pub fn script_report(&self) -> Option<&posterman_core::script::HookReport> {
+        self.state.script_report.as_ref()
+    }
+
     pub(super) fn scoped_id(&self, salt: impl std::hash::Hash + std::fmt::Debug) -> egui::Id {
         self.instance_id.with(salt)
     }

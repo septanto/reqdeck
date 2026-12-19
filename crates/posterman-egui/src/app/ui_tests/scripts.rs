@@ -488,3 +488,163 @@ fn json_tree_context_menu_offers_copy_as_expect_and_vars_set() {
     assert!(h.query_by_label("Copy as vars.set(...)").is_some());
     click(&mut h, "Copy as expect(...)");
 }
+
+#[test]
+fn js_completion_popup_opens_navigates_accepts_and_dismisses() {
+    let ws = workspace(&[("api.http.js", "beforeEach((req) => {\n  req\n});\n")]);
+    let mut h = harness(ws.path());
+    click(&mut h, "api.http.js");
+
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+
+    // Move caret immediately after `req` on line 2.
+    let req_end = h
+        .state()
+        .workspace
+        .buffer()
+        .unwrap()
+        .text()
+        .find("  req")
+        .unwrap()
+        + "  req".len();
+    {
+        let app = h.state_mut();
+        let buf = app.workspace.buffer().unwrap();
+        let editor_state = app.code_editors.get_mut(Path::new("api.http.js")).unwrap();
+        editor_state.jump_to(
+            buf,
+            req_end,
+            None,
+            crate::code_editor::state::ScrollRequest::Minimal,
+        );
+        editor_state.request_focus = true;
+    }
+    h.run_steps(2);
+
+    // Typing '.' opens the completion popup with `req.*` members.
+    h.event(egui::Event::Text(".".into()));
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .completion_popup
+            .is_active_for(Path::new("api.http.js"))
+    );
+    assert!(h.state().completion_popup.items().len() > 3);
+    assert_eq!(h.state().completion_popup.selected_index(), 0);
+
+    // Down arrow advances selection; Escape dismisses.
+    h.event(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+    assert_eq!(h.state().completion_popup.selected_index(), 1);
+
+    h.event(egui::Event::Key {
+        key: egui::Key::Escape,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+    assert!(
+        !h.state()
+            .completion_popup
+            .is_active_for(Path::new("api.http.js"))
+    );
+
+    // Typing `setH` reopens filtered to `setHeader`; Enter accepts it as a single undoable edit.
+    h.event(egui::Event::Text("setH".into()));
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .completion_popup
+            .is_active_for(Path::new("api.http.js"))
+    );
+    assert_eq!(h.state().completion_popup.items()[0].label, "setHeader");
+
+    h.event(egui::Event::Key {
+        key: egui::Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+    assert!(
+        !h.state()
+            .completion_popup
+            .is_active_for(Path::new("api.http.js"))
+    );
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text()
+            .contains("req.setHeader()")
+    );
+
+    // Ctrl+Z undoes the accepted completion cleanly.
+    h.event(egui::Event::Key {
+        key: egui::Key::Z,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        },
+    });
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text()
+            .contains("req.setH\n")
+    );
+}
+
+#[test]
+fn js_live_diagnostics_pill_shows_errors_and_warnings_and_jumps_on_click() {
+    let ws = workspace(&[
+        (
+            "api.http",
+            "### Login\n# @name login\nGET https://api.test/login\n",
+        ),
+        (
+            "api.http.js",
+            "// header\nrequest(\"typo\", {});\nconst ok = 1;\nconst = 1;\n",
+        ),
+    ]);
+    let mut h = harness(ws.path());
+    click(&mut h, "api.http.js");
+
+    // Header pill displays 1 syntax error + 1 unmatched request ID warning.
+    assert!(h.query_by_label("1 error · 1 warning").is_some());
+
+    // First click jumps to line 2 (`request("typo", {})`), second click jumps to line 4 (`const = 1;`).
+    click(&mut h, "1 error · 1 warning");
+    let line_after_first = {
+        let app = h.state();
+        let st = app.code_editors.get(Path::new("api.http.js")).unwrap();
+        st.line_index.byte_to_line(st.selection.head) + 1
+    };
+    assert_eq!(line_after_first, 2);
+
+    click(&mut h, "1 error · 1 warning");
+    let line_after_second = {
+        let app = h.state();
+        let st = app.code_editors.get(Path::new("api.http.js")).unwrap();
+        st.line_index.byte_to_line(st.selection.head) + 1
+    };
+    assert_eq!(line_after_second, 4);
+}

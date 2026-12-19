@@ -33,6 +33,7 @@ pub fn handle_input(
     metrics: &EditorMetrics,
     content_origin: egui::Pos2,
     viewport_rect: egui::Rect,
+    suppress_completion_keys: bool,
 ) -> InputResult {
     let mut changed = false;
     let now = ui.input(|i| i.time);
@@ -184,6 +185,13 @@ pub fn handle_input(
                 if text.is_empty() || text.chars().all(|c| c.is_control()) {
                     continue;
                 }
+                // Don't insert a literal space when Ctrl+Space triggers manual JS completion.
+                if syntax == SyntaxKind::Js
+                    && text == " "
+                    && ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt)
+                {
+                    continue;
+                }
                 state.ime_preedit = None;
                 if syntax == SyntaxKind::Js && text.chars().count() == 1 {
                     let ch = text.chars().next().unwrap();
@@ -286,6 +294,16 @@ pub fn handle_input(
                 modifiers,
                 ..
             } => {
+                if suppress_completion_keys
+                    && matches!(
+                        key,
+                        Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Tab | Key::Escape
+                    )
+                    && !modifiers.command
+                    && !modifiers.alt
+                {
+                    continue;
+                }
                 let cmd = modifiers.command;
                 let shift = modifiers.shift;
                 let alt = modifiers.alt;

@@ -160,7 +160,7 @@ fn parse_directives(source: &str, display: &str) -> Result<ScriptLimits> {
     Ok(limits)
 }
 
-fn strip_directive_name<'a>(comment: &'a str, directive: &str) -> Option<&'a str> {
+pub(super) fn strip_directive_name<'a>(comment: &'a str, directive: &str) -> Option<&'a str> {
     let rest = comment.strip_prefix(directive)?;
     if rest.is_empty() || rest.starts_with(char::is_whitespace) {
         Some(rest.trim_start())
