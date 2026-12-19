@@ -48,12 +48,25 @@ impl LineHeightTable {
         let wrap_bits = wrap_q.to_bits();
         let char_bits = char_width.to_bits();
 
+        let style_matches = self.row_height_bits == row_bits
+            && self.wrap_width_bits == wrap_bits
+            && self.char_width_bits == char_bits;
+
         if self.buffer_rev == Some(buffer_rev)
             && self.heights.len() == line_index.line_count()
-            && self.row_height_bits == row_bits
-            && self.wrap_width_bits == wrap_bits
-            && self.char_width_bits == char_bits
+            && style_matches
         {
+            self.ensure_prefix();
+            return;
+        }
+
+        // Preserve already-measured line heights when typing/editing without changing line count;
+        // visible edited lines will immediately refine their own height via `update_measured`.
+        if self.buffer_rev.is_some()
+            && self.heights.len() == line_index.line_count()
+            && style_matches
+        {
+            self.buffer_rev = Some(buffer_rev);
             self.ensure_prefix();
             return;
         }

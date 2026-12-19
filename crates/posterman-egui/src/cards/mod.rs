@@ -641,7 +641,7 @@ fn show_raw_fallback(
                 ctx.raw_editor.request_focus = true;
                 *ctx.focus_editor = false;
             }
-            let output = crate::code_editor::show_with_tooltip(
+            let _output = crate::code_editor::show_with_tooltip(
                 ui,
                 ctx.buffer,
                 ctx.raw_editor,
@@ -655,10 +655,7 @@ fn show_raw_fallback(
                 },
                 ctx.variables,
             );
-            *ctx.cursor_index = posterman_core::code_editor::byte_to_char_index(
-                ctx.buffer.text(),
-                output.selection.head,
-            );
+            *ctx.cursor_index = ctx.raw_editor.head_char_index(ctx.buffer);
         });
     if append_clicked {
         let new_idx = ctx

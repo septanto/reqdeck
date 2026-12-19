@@ -500,10 +500,19 @@ impl PostermanApp {
                     ui.add_space(2.0);
                     theme::hairline(ui, p);
                     ui.add_space(4.0);
-                    let editor_state = self
-                        .code_editors
-                        .entry(buffer.path().to_path_buf())
-                        .or_default();
+                    let active_path = buffer.path().to_path_buf();
+                    // Release render caches on inactive files and cap retained per-file editor states.
+                    if self.code_editors.len() > 1 {
+                        for (path, state) in &mut self.code_editors {
+                            if path != &active_path {
+                                state.clear_render_caches();
+                            }
+                        }
+                        if self.code_editors.len() > 32 {
+                            self.code_editors.retain(|path, _| path == &active_path);
+                        }
+                    }
+                    let editor_state = self.code_editors.entry(active_path).or_default();
                     if is_http && self.prefs.editor_mode == EditorViewMode::Cards {
                         let doc = cached_doc
                             .unwrap_or_else(|| Arc::new(parser::parse_document(buffer.text())));
@@ -586,7 +595,7 @@ impl PostermanApp {
                                     editor_state.request_focus = true;
                                     self.focus_editor = false;
                                 }
-                                let output = crate::code_editor::show_with_tooltip(
+                                let _output = crate::code_editor::show_with_tooltip(
                                     ui,
                                     buffer,
                                     editor_state,
@@ -600,10 +609,7 @@ impl PostermanApp {
                                     },
                                     variable_inspector,
                                 );
-                                cursor_index = posterman_core::code_editor::byte_to_char_index(
-                                    buffer.text(),
-                                    output.selection.head,
-                                );
+                                cursor_index = editor_state.head_char_index(buffer);
                             });
                     }
                 } else {

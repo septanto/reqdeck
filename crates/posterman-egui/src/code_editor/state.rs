@@ -48,6 +48,7 @@ pub struct CodeEditorState {
     pub last_activity_time: f64,
     last_buffer_rev: Option<u64>,
     last_text_hash: Option<u64>,
+    cached_head_char: Option<(u64, usize, usize)>,
     pub(crate) drag_mode: DragMode,
 }
 
@@ -61,6 +62,30 @@ impl CodeEditorState {
     #[allow(dead_code)]
     pub fn clear(&mut self) {
         *self = Self::default();
+    }
+
+    /// Release GPU/layout caches (`LineGalleyCache`, `LineHeightTable`) when a file is
+    /// no longer active, while preserving lightweight `Selection` and `EditHistory`.
+    pub fn clear_render_caches(&mut self) {
+        self.cache.clear();
+        self.height_table.clear();
+        self.max_unwrapped_width = 0.0;
+    }
+
+    /// Return the 0-based UTF-8 scalar (`char`) index of `selection.head`, cached by
+    /// `(buffer.revision(), selection.head)` so idle frames do `O(1)` work instead of scanning.
+    pub fn head_char_index(&mut self, buffer: &EditorBuffer) -> usize {
+        let rev = buffer.revision();
+        let head = self.selection.head;
+        if let Some((cached_rev, cached_head, cached_char)) = self.cached_head_char
+            && cached_rev == rev
+            && cached_head == head
+        {
+            return cached_char;
+        }
+        let char_idx = posterman_core::code_editor::byte_to_char_index(buffer.text(), head);
+        self.cached_head_char = Some((rev, head, char_idx));
+        char_idx
     }
 
     /// Ensure `line_index`, `selection`, and `history` are synchronized with `buffer`.
