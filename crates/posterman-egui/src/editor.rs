@@ -1,6 +1,8 @@
 use eframe::egui::{self, FontId};
+#[cfg(test)]
+use posterman_core::editor::EditorBuffer;
 use posterman_core::{
-    editor::{EditorBuffer, SyntaxKind},
+    editor::SyntaxKind,
     highlight::{ResponseHighlightContext, Span, TokenKind},
 };
 use std::{collections::BTreeSet, ops::Range, path::PathBuf, sync::Arc};
@@ -163,17 +165,6 @@ fn compute_row_byte_starts(galley: &egui::Galley) -> Vec<usize> {
 }
 
 impl HighlightCache {
-    /// Drop cached galley, token spans, and variable snapshots (e.g. on workspace switch).
-    pub fn clear(&mut self) {
-        *self = Self::default();
-    }
-
-    /// The exact text string that the cached galley and token spans were computed from.
-    #[cfg(test)]
-    pub fn cached_text(&self) -> Option<&str> {
-        self.galley.as_deref().map(|g| g.job.text.as_str())
-    }
-
     /// Whether `galley` is the exact cached [`egui::Galley`] instance (`O(1)` pointer check).
     pub fn matches_galley(&self, galley: &Arc<egui::Galley>) -> bool {
         self.galley
@@ -202,6 +193,7 @@ impl HighlightCache {
     }
 
     /// Record the post-edit buffer revision when `galley` is the cached galley.
+    #[cfg(test)]
     fn sync_content_rev(&mut self, galley: &Arc<egui::Galley>, rev: u64) {
         if self.matches_galley(galley) {
             self.content_rev = Some(rev);
@@ -412,6 +404,7 @@ pub struct SliceConfig<'a> {
 
 /// Map a 0-based logical line number to the visual row index in `galley` where that
 /// logical line begins (handles both wrapped and unwrapped galleys).
+#[cfg(test)]
 pub fn logical_line_row(galley: &egui::Galley, logical_line: usize) -> Option<usize> {
     if logical_line == 0 {
         return (!galley.rows.is_empty()).then_some(0);
@@ -469,6 +462,7 @@ pub struct EditorHighlightContext<'a> {
 ///
 /// `highlight.known` is the pre-merged disk, process, and file variable snapshot (`None` means
 /// the environment snapshot failed to load, so unknown names are not painted red).
+#[cfg(test)]
 pub fn show(
     ui: &mut egui::Ui,
     buffer: &mut EditorBuffer,
@@ -518,6 +512,8 @@ pub fn show(
 
 /// Full-file code editor with syntax highlighting and hover tooltips for `{{variable}}`
 /// placeholders (shared by Raw view and the Cards raw-fallback editor).
+#[allow(dead_code)]
+#[cfg(test)]
 pub fn show_with_tooltip(
     ui: &mut egui::Ui,
     buffer: &mut EditorBuffer,

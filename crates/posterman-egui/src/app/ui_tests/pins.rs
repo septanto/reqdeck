@@ -327,12 +327,15 @@ fn pin_jump_miss_cleans_up_pending_jump_and_workspace_switch_clears_highlight_ca
     let dir2 = workspace(&[("c.http", "### C\nGET https://api.test/c\n")]);
     let mut h = harness(dir1.path());
 
-    // Open a.http in Raw mode so `self.highlight` caches a galley for dir1.
+    // Open a.http in Raw mode so `self.code_editors` caches galleys for dir1.
     click(&mut h, "a.http");
     click(&mut h, "Raw");
     assert!(
-        h.state().highlight.cached_text().is_some(),
-        "Raw view should populate HighlightCache"
+        h.state()
+            .code_editors
+            .values()
+            .any(|state| state.cache.cached_line_count() > 0),
+        "Raw view should populate per-line galley cache"
     );
 
     // Switch back to Cards, pin B, then externally remove B's request block from b.http.
@@ -362,10 +365,10 @@ fn pin_jump_miss_cleans_up_pending_jump_and_workspace_switch_clears_highlight_ca
         "Pin jump miss must clear stale pending_raw_jump"
     );
 
-    // Switching workspaces must clear HighlightCache so dir1's galley is not retained.
+    // Switching workspaces must clear CodeEditorState caches so dir1's galleys are not retained.
     h.state_mut().open_workspace(dir2.path()).unwrap();
     assert!(
-        h.state().highlight.cached_text().is_none(),
-        "Switching workspaces must clear HighlightCache"
+        h.state().code_editors.is_empty(),
+        "Switching workspaces must clear retained code editor caches"
     );
 }

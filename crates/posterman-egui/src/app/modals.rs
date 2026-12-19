@@ -261,6 +261,15 @@ impl PostermanApp {
         self.state.apply_path_mutation(mutation);
         self.explorer_ui.apply_path_mutation(mutation);
         self.session.apply_path_mutation(mutation);
+        let mut updated_editors = std::collections::HashMap::with_capacity(self.code_editors.len());
+        for (path, state) in self.code_editors.drain() {
+            if mutation.matches_deleted(&path) {
+                continue;
+            }
+            let next_path = mutation.rewrite(&path).unwrap_or(path);
+            updated_editors.insert(next_path, state);
+        }
+        self.code_editors = updated_editors;
         if let Some(jump) = &mut self.pending_raw_jump {
             if mutation.matches_deleted(&jump.path) {
                 self.pending_raw_jump = None;
@@ -332,21 +341,6 @@ impl PostermanApp {
     fn handle_file_dialog_modal(&mut self, ctx: &egui::Context, mut dialog: FileDialog) {
         match dialog.show(ctx) {
             Some(DialogAction::Apply(path)) => {
-                let old_id = self
-                    .workspace
-                    .buffer()
-                    .map(|buffer| egui::Id::unique((self.workspace.root(), buffer.path())));
-                let renaming_active = match &dialog.operation {
-                    FileOperation::Rename(ticket) => self
-                        .workspace
-                        .buffer()
-                        .is_some_and(|buffer| buffer.path() == ticket.path),
-                    FileOperation::RenameDir(ticket) => self
-                        .workspace
-                        .buffer()
-                        .is_some_and(|buffer| buffer.path().starts_with(&ticket.path)),
-                    _ => false,
-                };
                 let session_gen_before = self.workspace.session_generation();
                 let (result, message) = match &dialog.operation {
                     FileOperation::Create => (self.workspace.create_file(&path), "File created"),
@@ -373,16 +367,6 @@ impl PostermanApp {
                             self.session.reset_for_session_change(false);
                         }
                         self.flush_state();
-                        if renaming_active
-                            && let Some(old_id) = old_id
-                            && let Some(state) = egui::text_edit::TextEditState::load(ctx, old_id)
-                            && let Some(buffer) = self.workspace.buffer()
-                        {
-                            state.store(
-                                ctx,
-                                egui::Id::unique((self.workspace.root(), buffer.path())),
-                            );
-                        }
                         self.status = message.into();
                         self.error = warning;
                         self.focus_editor = true;

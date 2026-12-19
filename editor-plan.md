@@ -170,14 +170,14 @@ Wire complete interactive editing so the widget reaches full feature parity with
 
 Swap the Raw editor cleanly while keeping all existing UX working.
 
-- [ ] Wire `CodeEditor` into `editor::show` and `editor::show_with_tooltip` (used by `app/panels.rs` Raw view and `cards/mod.rs` raw fallback).
-- [ ] Update `variable_tooltip.rs` and `js_tooltip.rs` to consume `output.hovered_byte` directly (eliminating full-galley `row_byte_starts` scans in Raw mode).
-- [ ] Update `app/panels.rs`:
+- [x] Wire `CodeEditor` into `editor::show` and `editor::show_with_tooltip` (used by `app/panels.rs` Raw view and `cards/mod.rs` raw fallback).
+- [x] Update `variable_tooltip.rs` and `js_tooltip.rs` to consume `output.hovered_byte` directly (eliminating full-galley `row_byte_starts` scans in Raw mode).
+- [x] Update `app/panels.rs`:
   - Hold `CodeEditorState` per file (or active buffer) instead of loading/storing `egui::text_edit::TextEditState`.
   - Migrate `pending_raw_jump` and JS snippet insertion to `CodeEditorState` (with clean undo group + exact cursor/placeholder selection).
   - Keep `cursor_index` / active request block tracking in sync with `output.caret_line` / `output.selection`.
-- [ ] Update `app/modals.rs` file rename path to preserve `CodeEditorState` across renames.
-- [ ] Verify all existing `egui_kittest` tests pass without regression (`cards`, `explorer`, `modals`, `pins`, `response`, `scripts`).
+- [x] Update `app/modals.rs` file rename path to preserve `CodeEditorState` across renames.
+- [x] Verify all existing `egui_kittest` tests pass without regression (`cards`, `explorer`, `modals`, `pins`, `response`, `scripts`).
 
 ### Phase 5: Hardening, Performance Verification & Follow-Ups
 

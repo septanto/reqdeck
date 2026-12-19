@@ -19,6 +19,7 @@ pub(crate) enum JsHoverDoc {
 }
 
 /// Show a Posterman JS API or directive tooltip when the pointer hovers a known symbol.
+#[allow(dead_code)]
 pub fn show(
     ui: &mut egui::Ui,
     output: &egui::text_edit::TextEditOutput,
@@ -34,26 +35,39 @@ pub fn show(
     let Some(pointer) = ui.ctx().pointer_hover_pos() else {
         return;
     };
-    let Some(byte_offset) =
-        byte_offset_at_pointer(&output.galley, output.galley_pos, pointer, cache)
-    else {
+    let byte_offset = byte_offset_at_pointer(&output.galley, output.galley_pos, pointer, cache);
+    show_for_byte(
+        &output.response,
+        output.galley.job.text.as_str(),
+        cache.spans(),
+        byte_offset,
+    );
+}
+
+/// Show a Posterman JS API or directive tooltip for a precomputed hovered byte offset
+/// (used by the retained `code_editor` widget).
+pub fn show_for_byte(
+    response: &egui::Response,
+    text: &str,
+    spans: &[Span],
+    byte_offset: Option<usize>,
+) {
+    if !response.hovered() {
+        return;
+    }
+    let Some(byte_offset) = byte_offset else {
         return;
     };
-    let Some(doc) = resolve_hover_doc(output.galley.job.text.as_str(), cache.spans(), byte_offset)
-    else {
+    let Some(doc) = resolve_hover_doc(text, spans, byte_offset) else {
         return;
     };
-    let _ = output
-        .response
-        .response
-        .clone()
-        .on_hover_ui_at_pointer(|ui| {
-            ui.set_max_width(360.0);
-            match doc {
-                JsHoverDoc::Api(api) => render_api_tooltip(ui, api),
-                JsHoverDoc::Directive(dir) => render_directive_tooltip(ui, dir),
-            }
-        });
+    let _ = response.clone().on_hover_ui_at_pointer(|ui| {
+        ui.set_max_width(360.0);
+        match doc {
+            JsHoverDoc::Api(api) => render_api_tooltip(ui, api),
+            JsHoverDoc::Directive(dir) => render_directive_tooltip(ui, dir),
+        }
+    });
 }
 
 fn render_api_tooltip(ui: &mut egui::Ui, doc: &ApiDoc) {

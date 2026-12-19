@@ -127,7 +127,7 @@ pub struct CardShowContext<'a> {
     pub root: Option<&'a Path>,
     pub buffer: &'a mut EditorBuffer,
     pub doc: &'a Document,
-    pub raw_cache: &'a mut HighlightCache,
+    pub raw_editor: &'a mut crate::code_editor::state::CodeEditorState,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: u64,
     pub variables: Option<&'a LazyVariables>,
@@ -309,7 +309,7 @@ impl CardViewState {
             root,
             buffer,
             doc,
-            raw_cache,
+            raw_editor,
             known,
             known_rev,
             variables,
@@ -346,7 +346,7 @@ impl CardViewState {
                     raw_id,
                     buffer,
                     doc,
-                    raw_cache,
+                    raw_editor,
                     known,
                     known_rev,
                     variables,
@@ -591,7 +591,7 @@ struct RawFallbackCtx<'a> {
     raw_id: egui::Id,
     buffer: &'a mut EditorBuffer,
     doc: &'a Document,
-    raw_cache: &'a mut HighlightCache,
+    raw_editor: &'a mut crate::code_editor::state::CodeEditorState,
     known: Option<&'a BTreeSet<String>>,
     known_rev: u64,
     variables: Option<&'a LazyVariables>,
@@ -637,10 +637,14 @@ fn show_raw_fallback(
         .id_salt((ctx.root, ctx.buffer.path()))
         .auto_shrink([false, false])
         .show(ui, |ui| {
-            let output = editor::show_with_tooltip(
+            if *ctx.focus_editor {
+                ctx.raw_editor.request_focus = true;
+                *ctx.focus_editor = false;
+            }
+            let output = crate::code_editor::show_with_tooltip(
                 ui,
                 ctx.buffer,
-                ctx.raw_cache,
+                ctx.raw_editor,
                 ctx.raw_id,
                 editor::EditorHighlightContext {
                     known: ctx.known,
@@ -651,13 +655,10 @@ fn show_raw_fallback(
                 },
                 ctx.variables,
             );
-            if let Some(range) = output.cursor_range {
-                *ctx.cursor_index = range.primary.index.0;
-            }
-            if *ctx.focus_editor {
-                output.response.request_focus();
-                *ctx.focus_editor = false;
-            }
+            *ctx.cursor_index = posterman_core::code_editor::byte_to_char_index(
+                ctx.buffer.text(),
+                output.selection.head,
+            );
         });
     if append_clicked {
         let new_idx = ctx

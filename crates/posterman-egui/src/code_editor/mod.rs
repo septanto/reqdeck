@@ -121,7 +121,11 @@ pub fn show(
         metrics.total_height.max(available.y),
     );
     let (rect, _) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
-    let mut response = ui.interact(rect, config.id, egui::Sense::click_and_drag());
+    let text_rect = egui::Rect::from_min_max(
+        egui::pos2(rect.min.x + metrics.gutter_width, rect.min.y),
+        rect.max,
+    );
+    let mut response = ui.interact(text_rect, config.id, egui::Sense::click_and_drag());
     let just_requested_focus = std::mem::take(&mut state.request_focus);
     if just_requested_focus {
         response.request_focus();
@@ -280,6 +284,12 @@ pub fn show(
     });
 
     let caret_line = state.line_index.byte_to_line(state.selection.head);
+    response.widget_info(|| {
+        egui::WidgetInfo::text_edit(ui.is_enabled(), buffer.text(), buffer.text(), "")
+    });
+    ui.ctx().accesskit_node_builder(response.id, |builder| {
+        builder.set_role(egui::accesskit::Role::MultilineTextInput);
+    });
     CodeEditorOutput {
         response,
         changed: input_result.changed,
@@ -289,6 +299,66 @@ pub fn show(
         hovered_byte,
         visible_lines,
     }
+}
+
+/// Render the retained code editor with JS API / `{{variable}}` hover tooltips
+/// (shared by Raw view in `app/panels.rs` and Cards raw-fallback in `cards/mod.rs`).
+pub fn show_with_tooltip(
+    ui: &mut egui::Ui,
+    buffer: &mut EditorBuffer,
+    state: &mut CodeEditorState,
+    id: egui::Id,
+    highlight: crate::editor::EditorHighlightContext<'_>,
+    variables: Option<&crate::variable_tooltip::LazyVariables>,
+) -> CodeEditorOutput {
+    let syntax = buffer.syntax_kind();
+    let current_file = buffer.path().to_path_buf();
+    let responses = highlight
+        .cached_responses
+        .map(|cached_responses| ResponseHighlightContext {
+            current_file: &current_file,
+            cached_responses,
+        });
+    let config = CodeEditorConfig {
+        id,
+        syntax,
+        buffer_rev: buffer.revision(),
+        known: highlight.known,
+        known_rev: highlight.known_rev,
+        responses,
+        responses_rev: highlight.responses_rev,
+        first_line_number: 1,
+        min_gutter_digits: 1,
+        show_line_numbers: true,
+        word_wrap: highlight.word_wrap,
+    };
+    let output = show(ui, buffer, state, &config, None);
+    if syntax == SyntaxKind::Js {
+        crate::js_tooltip::show_for_byte(
+            &output.response,
+            buffer.text(),
+            state.cache.spans(),
+            output.hovered_byte,
+        );
+    } else if let (Some(variables), Some(cached_responses)) =
+        (variables, highlight.cached_responses)
+    {
+        let span = output
+            .hovered_byte
+            .and_then(|byte| state.cache.span_at_byte(byte));
+        crate::variable_tooltip::show_for_span(
+            &output.response,
+            buffer.text(),
+            span,
+            crate::variable_tooltip::VariableTooltip {
+                variables,
+                file_source: buffer.text(),
+                current_file: buffer.path(),
+                cached_responses,
+            },
+        );
+    }
+    output
 }
 
 /// Output from rendering a frame of the read-only retained code editor.

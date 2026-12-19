@@ -184,32 +184,47 @@ pub fn show(
     else {
         return;
     };
-    let Some(span) = cache.span_at_byte(byte_offset) else {
+    show_for_span(
+        &output.response,
+        output.galley.job.text.as_str(),
+        cache.span_at_byte(byte_offset),
+        ctx,
+    );
+}
+
+/// Show the variable provenance tooltip for a precomputed hovered highlight span
+/// (used by the retained `code_editor` widget).
+pub fn show_for_span(
+    response: &egui::Response,
+    text: &str,
+    span: Option<&posterman_core::highlight::Span>,
+    ctx: VariableTooltip<'_>,
+) {
+    if !response.hovered() {
+        return;
+    }
+    let Some(span) = span else {
         return;
     };
     if !matches!(span.kind, TokenKind::Variable | TokenKind::MissingVariable) {
         return;
     }
-    let Some(raw) = output.galley.job.text.get(span.range.clone()) else {
+    let Some(raw) = text.get(span.range.clone()) else {
         return;
     };
     let Some(inner) = raw.strip_prefix("{{") else {
         return;
     };
     let Some((name, _)) = inner.split_once("}}") else {
-        // Anchor tooltips to the pointer (not the TextEdit rect, which can be huge).
-        let _ = output
-            .response
-            .response
-            .clone()
-            .on_hover_ui_at_pointer(|ui| {
-                tooltip_frame(ui, "{{", "", "}}");
-                ui.label(
-                    egui::RichText::new("Unclosed variable placeholder")
-                        .small()
-                        .color(Palette::of(ui.ctx()).danger),
-                );
-            });
+        // Anchor tooltips to the pointer (not the editor rect, which can be huge).
+        let _ = response.clone().on_hover_ui_at_pointer(|ui| {
+            tooltip_frame(ui, "{{", "", "}}");
+            ui.label(
+                egui::RichText::new("Unclosed variable placeholder")
+                    .small()
+                    .color(Palette::of(ui.ctx()).danger),
+            );
+        });
         return;
     };
     let name = name.trim();
@@ -219,39 +234,27 @@ pub fn show(
 
     match ResponseRef::parse(name) {
         Ok(Some(reference)) => {
-            let _ = output
-                .response
-                .response
-                .clone()
-                .on_hover_ui_at_pointer(|ui| {
-                    show_response_reference(ui, name, &reference, &ctx);
-                });
+            let _ = response.clone().on_hover_ui_at_pointer(|ui| {
+                show_response_reference(ui, name, &reference, &ctx);
+            });
         }
         Err(error) => {
-            let _ = output
-                .response
-                .response
-                .clone()
-                .on_hover_ui_at_pointer(|ui| {
-                    tooltip_frame(ui, "{{", name, "}}");
-                    ui.label(
-                        egui::RichText::new(format!("Invalid response reference: {error}"))
-                            .small()
-                            .color(Palette::of(ui.ctx()).danger),
-                    );
-                });
+            let _ = response.clone().on_hover_ui_at_pointer(|ui| {
+                tooltip_frame(ui, "{{", name, "}}");
+                ui.label(
+                    egui::RichText::new(format!("Invalid response reference: {error}"))
+                        .small()
+                        .color(Palette::of(ui.ctx()).danger),
+                );
+            });
         }
         Ok(None) => {
             let Some(variables) = ctx.variables.get(ctx.file_source) else {
                 return;
             };
-            let _ = output
-                .response
-                .response
-                .clone()
-                .on_hover_ui_at_pointer(|ui| {
-                    show_variable(ui, name, variables);
-                });
+            let _ = response.clone().on_hover_ui_at_pointer(|ui| {
+                show_variable(ui, name, variables);
+            });
         }
     }
 }

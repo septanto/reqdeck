@@ -6,7 +6,7 @@ mod response_cache;
 
 use crate::{
     cards::{BlockMutation, CardViewState, EditorViewMode},
-    editor::HighlightCache,
+    code_editor::state::CodeEditorState,
     explorer::{self as explorer_ui, ExplorerState},
     file_dialog::FileDialog,
     finder::QuickFinder,
@@ -30,6 +30,7 @@ use posterman_core::{
 use request_session::{InFlightRequest, RequestSession};
 use response_cache::{BlockKey, RequestIdentity, ResponseKey};
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool, mpsc},
 };
@@ -38,6 +39,7 @@ struct RawJump {
     path: PathBuf,
     char_index: usize,
     select_end: Option<usize>,
+    #[allow(dead_code)]
     line: usize,
 }
 
@@ -45,7 +47,7 @@ pub struct PostermanApp {
     workspace: Workspace,
     state: StateStore,
     prefs: UiPreferences,
-    highlight: HighlightCache,
+    code_editors: HashMap<PathBuf, CodeEditorState>,
     cards: CardViewState,
     explorer_ui: ExplorerState,
     request_index: RequestIndex,
@@ -94,7 +96,7 @@ impl PostermanApp {
             workspace: Workspace::default(),
             state,
             prefs,
-            highlight: HighlightCache::default(),
+            code_editors: HashMap::new(),
             cards: CardViewState::default(),
             explorer_ui: ExplorerState::default(),
             request_index: RequestIndex::default(),
@@ -505,7 +507,7 @@ impl PostermanApp {
         self.explorer_ui.reset();
         self.request_index.clear();
         self.caches.clear();
-        self.highlight.clear();
+        self.code_editors.clear();
         self.pending_raw_jump = None;
         self.session.reset_for_session_change(true);
         self.modal = None;
