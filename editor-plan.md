@@ -152,18 +152,18 @@ Get rendering, scrolling, gutter, and hover hit-testing rock-solid before wiring
 
 Wire complete interactive editing so the widget reaches full feature parity with (and surpasses) `egui::TextEdit`.
 
-- [ ] **Focus & keyboard routing:**
+- [x] **Focus & keyboard routing:**
   - `Event::Text`, `Key::Enter`, `Key::Backspace`, `Key::Delete`, `Key::Tab` (insert spaces / indent), arrows + `Shift` (extend selection) + `Ctrl`/`Alt`/`Cmd` (word/line/doc jumps), `Home`/`End`, `PageUp`/`PageDown`, `Ctrl+A`, `Ctrl+Z`, `Ctrl+Y` / `Ctrl+Shift+Z`, `Ctrl+C`, `Ctrl+X`, `Event::Paste`.
   - Respect macOS vs Linux/Windows modifier conventions (`egui::Modifiers::command` vs `mac_cmd` / `alt`).
-- [ ] **Pointer interactions:**
+- [x] **Pointer interactions:**
   - Single-click places caret (`Shift+Click` extends selection), click-and-drag selects text (with auto-scroll when dragging near top/bottom viewport edges), double-click selects word, triple-click selects logical line.
-- [ ] **IME support:**
-  - Emit `egui::OutputCommand::IMEAllowed(true)` and `egui::OutputCommand::IMECursorArea(caret_rect)` while focused.
+- [x] **IME support:**
+  - Emit `egui::OutputCommand::IMEAllowed(true)` and `egui::OutputCommand::IMECursorArea(caret_rect)` while focused (via `egui 0.38`'s `output.ime = Some(IMEOutput { .. })`).
   - Handle `Event::Ime(Enabled | Preedit | Commit | Disabled)` with visible underlined preedit rendering at the caret.
-- [ ] **Scroll-to-caret & programmatic jumps:**
+- [x] **Scroll-to-caret & programmatic jumps:**
   - Keep caret in view on typing/navigation without fighting manual scrollbar/wheel scrolling.
   - Expose `state.jump_to(byte_offset, select_end, align)` for `Ctrl+P` request jumps, snippet insertion, and future `Ctrl+F`.
-- [ ] **Caret blink:**
+- [x] **Caret blink:**
   - Smooth cursor blink while focused and idle (`request_repaint_after` at blink interval—no continuous 60 FPS spin!).
 
 ### Phase 4: Integration & Cutover in `posterman-egui`

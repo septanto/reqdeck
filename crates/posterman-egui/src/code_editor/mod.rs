@@ -2,8 +2,10 @@
 //! and a per-line `Arc<egui::Galley>` cache.
 
 pub mod galley_cache;
+pub mod input;
 pub mod layout;
 pub mod paint;
+pub mod state;
 
 use eframe::egui::{self, FontId};
 use galley_cache::{LexRequest, LineGalleyCache};
@@ -11,14 +13,14 @@ use layout::{EditorMetrics, LayoutQuery, LineHeightTable, hovered_byte_at_pos};
 use paint::{ImePreedit, PaintArgs, PaintOverlayFn, paint_editor};
 use posterman_core::{
     code_editor::{LineIndex, Selection},
-    editor::SyntaxKind,
+    editor::{EditorBuffer, SyntaxKind},
     highlight::ResponseHighlightContext,
 };
-use std::{collections::BTreeSet, ops::Range};
+use state::{CodeEditorState, ScrollRequest};
+use std::{collections::BTreeSet, ops::Range, time::Duration};
 
 /// Configuration for rendering the retained code editor viewport.
 pub struct CodeEditorConfig<'a> {
-    #[allow(dead_code)]
     pub id: egui::Id,
     pub syntax: SyntaxKind,
     pub buffer_rev: u64,
@@ -32,7 +34,264 @@ pub struct CodeEditorConfig<'a> {
     pub word_wrap: bool,
 }
 
-/// Output from rendering a frame of the retained code editor.
+/// Output from rendering a frame of the interactive retained code editor.
+#[allow(dead_code)]
+pub struct CodeEditorOutput {
+    pub response: egui::Response,
+    pub changed: bool,
+    pub selection: Selection,
+    pub caret_line: usize,
+    pub caret_rect: egui::Rect,
+    pub hovered_byte: Option<usize>,
+    pub visible_lines: Range<usize>,
+}
+
+/// Render the interactive retained code editor over `buffer` and `state`.
+#[allow(dead_code)]
+pub fn show(
+    ui: &mut egui::Ui,
+    buffer: &mut EditorBuffer,
+    state: &mut CodeEditorState,
+    config: &CodeEditorConfig<'_>,
+    overlay: Option<PaintOverlayFn<'_>>,
+) -> CodeEditorOutput {
+    state.sync_buffer(buffer);
+
+    let font: FontId = egui::TextStyle::Monospace.resolve(ui.style());
+    let dark = ui.visuals().dark_mode;
+    let available = ui.available_size();
+
+    state.cache.begin_frame();
+    state.cache.sync_lex(LexRequest {
+        text: buffer.text(),
+        buffer_rev: buffer.revision(),
+        syntax: config.syntax,
+        known: config.known,
+        known_rev: config.known_rev,
+        responses: config.responses,
+        responses_rev: config.responses_rev,
+    });
+
+    let prelim_metrics = EditorMetrics::compute(
+        ui,
+        &font,
+        state.line_index.line_count(),
+        config.first_line_number,
+        config.min_gutter_digits,
+        config.show_line_numbers,
+        config.word_wrap,
+        available.x,
+        state.max_unwrapped_width,
+        None,
+    );
+    state.cache.sync_style(
+        ui.ctx(),
+        &font,
+        dark,
+        prelim_metrics.wrap_width,
+        config.syntax,
+    );
+
+    if let Some(wrap_w) = prelim_metrics.wrap_width {
+        state.height_table.sync(
+            buffer.text(),
+            &state.line_index,
+            buffer.revision(),
+            wrap_w,
+            prelim_metrics.row_height,
+            prelim_metrics.char_width,
+        );
+    }
+
+    let mut metrics = EditorMetrics::compute(
+        ui,
+        &font,
+        state.line_index.line_count(),
+        config.first_line_number,
+        config.min_gutter_digits,
+        config.show_line_numbers,
+        config.word_wrap,
+        available.x,
+        state.max_unwrapped_width,
+        config.word_wrap.then_some(&mut state.height_table),
+    );
+
+    let desired_size = egui::vec2(
+        metrics.content_width.max(available.x),
+        metrics.total_height.max(available.y),
+    );
+    let (rect, _) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
+    let mut response = ui.interact(rect, config.id, egui::Sense::click_and_drag());
+    let just_requested_focus = std::mem::take(&mut state.request_focus);
+    if just_requested_focus {
+        response.request_focus();
+    }
+    let viewport_rect = rect.intersect(ui.clip_rect());
+
+    // Process pointer, keyboard, clipboard, and IME events.
+    let input_result = input::handle_input(
+        ui,
+        &response,
+        buffer,
+        state,
+        &font,
+        dark,
+        config.syntax,
+        &metrics,
+        rect.min,
+        viewport_rect,
+    );
+
+    if just_requested_focus || ui.memory(|m| m.has_focus(response.id)) {
+        ui.memory_mut(|mem| {
+            mem.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: false,
+                },
+            );
+        });
+    }
+
+    // If the buffer changed this frame, re-sync lex/height-table immediately so painting has zero lag.
+    if input_result.changed {
+        response.mark_changed();
+        state.cache.sync_lex(LexRequest {
+            text: buffer.text(),
+            buffer_rev: buffer.revision(),
+            syntax: config.syntax,
+            known: config.known,
+            known_rev: config.known_rev,
+            responses: config.responses,
+            responses_rev: config.responses_rev,
+        });
+        if let Some(wrap_w) = metrics.wrap_width {
+            state.height_table.sync(
+                buffer.text(),
+                &state.line_index,
+                buffer.revision(),
+                wrap_w,
+                metrics.row_height,
+                metrics.char_width,
+            );
+        }
+        metrics = EditorMetrics::compute(
+            ui,
+            &font,
+            state.line_index.line_count(),
+            config.first_line_number,
+            config.min_gutter_digits,
+            config.show_line_numbers,
+            config.word_wrap,
+            available.x,
+            state.max_unwrapped_width,
+            config.word_wrap.then_some(&mut state.height_table),
+        );
+    }
+
+    let local_y_min = (viewport_rect.top() - rect.top()).max(0.0);
+    let local_y_max = (viewport_rect.bottom() - rect.top()).max(0.0);
+    let visible_lines = metrics.visible_lines(
+        local_y_min,
+        local_y_max,
+        config.word_wrap.then_some(&mut state.height_table),
+    );
+
+    let focused = response.has_focus();
+    let now = ui.input(|i| i.time);
+    let elapsed = (now - state.last_activity_time).max(0.0);
+    let show_caret = focused && (elapsed < 0.5 || ((elapsed * 2.0) as u64).is_multiple_of(2));
+    if focused {
+        ui.ctx().request_repaint_after(Duration::from_millis(500));
+    }
+
+    let preedit_owned = state.ime_preedit.clone();
+    let paint_result = paint_editor(
+        ui,
+        &PaintArgs {
+            text: buffer.text(),
+            line_index: &state.line_index,
+            font: &font,
+            syntax: config.syntax,
+            metrics: &metrics,
+            viewport_rect,
+            content_origin: rect.min,
+            visible_lines: visible_lines.clone(),
+            selection: state.selection.clamp(buffer.text()),
+            show_line_numbers: config.show_line_numbers,
+            focused,
+            show_caret,
+            ime_preedit: preedit_owned.as_deref().map(|text| ImePreedit { text }),
+        },
+        &mut state.cache,
+        config.word_wrap.then_some(&mut state.height_table),
+        overlay,
+    );
+
+    if !config.word_wrap {
+        state.max_unwrapped_width = state
+            .max_unwrapped_width
+            .max(paint_result.max_visible_line_width);
+    }
+
+    if focused {
+        let should_interrupt = std::mem::take(&mut state.ime_interrupt);
+        ui.ctx().output_mut(|out| {
+            out.ime = Some(egui::output::IMEOutput {
+                purpose: egui::IMEPurpose::Normal,
+                rect: viewport_rect,
+                cursor_rect: paint_result.caret_rect,
+                should_interrupt_composition: should_interrupt,
+            });
+        });
+    }
+
+    if let Some(scroll_req) = state.scroll_request.take() {
+        let target_rect = paint_result
+            .caret_rect
+            .expand2(egui::vec2(12.0, metrics.row_height * 0.5));
+        let align = match scroll_req {
+            ScrollRequest::Minimal => None,
+            ScrollRequest::Center => Some(egui::Align::Center),
+        };
+        ui.scroll_to_rect(target_rect, align);
+    }
+
+    let hovered_byte = response.hover_pos().and_then(|pos| {
+        let query = LayoutQuery {
+            text: buffer.text(),
+            line_index: &state.line_index,
+            font: &font,
+            dark,
+            syntax: config.syntax,
+            metrics: &metrics,
+            origin: rect.min,
+        };
+        hovered_byte_at_pos(
+            ui,
+            &query,
+            &mut state.cache,
+            config.word_wrap.then_some(&mut state.height_table),
+            pos,
+        )
+    });
+
+    let caret_line = state.line_index.byte_to_line(state.selection.head);
+    CodeEditorOutput {
+        response,
+        changed: input_result.changed,
+        selection: state.selection,
+        caret_line,
+        caret_rect: paint_result.caret_rect,
+        hovered_byte,
+        visible_lines,
+    }
+}
+
+/// Output from rendering a frame of the read-only retained code editor.
 #[allow(dead_code)]
 pub struct CodeEditorViewOutput {
     pub response: egui::Response,
@@ -485,5 +744,272 @@ mod tests {
             3,
             "expected 3 selection rects (line 0, empty line 1, line 2)"
         );
+    }
+
+    fn make_temp_buffer(name: &str, content: &str) -> (tempfile::TempDir, EditorBuffer) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(name), content).unwrap();
+        let buffer = EditorBuffer::load(dir.path(), std::path::Path::new(name)).unwrap();
+        (dir, buffer)
+    }
+
+    fn run_editor_frame(
+        ctx: &egui::Context,
+        buffer: &mut EditorBuffer,
+        state: &mut CodeEditorState,
+        id: egui::Id,
+        events: Vec<egui::Event>,
+        time: f64,
+        request_focus: bool,
+    ) -> (egui::FullOutput, bool, egui::Rect) {
+        let mut input = make_input(480.0, 320.0);
+        input.events = events;
+        input.time = Some(time);
+        let mut changed = false;
+        let mut caret_rect = egui::Rect::NOTHING;
+        let mut full = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                if request_focus {
+                    state.request_focus = true;
+                }
+                let config = CodeEditorConfig {
+                    id,
+                    syntax: buffer.syntax_kind(),
+                    buffer_rev: buffer.revision(),
+                    known: None,
+                    known_rev: Some(1),
+                    responses: None,
+                    responses_rev: Some(1),
+                    first_line_number: 1,
+                    min_gutter_digits: 2,
+                    show_line_numbers: true,
+                    word_wrap: false,
+                };
+                let out = show(ui, buffer, state, &config, None);
+                changed = out.changed;
+                caret_rect = out.caret_rect;
+            });
+        });
+        full.textures_delta.clear();
+        (full, changed, caret_rect)
+    }
+
+    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn interactive_typing_tab_enter_backspace_and_undo_redo() {
+        let (_dir, mut buffer) = make_temp_buffer("edit.http", "");
+        let mut state = CodeEditorState::new();
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("edit_test");
+
+        // Frame 1: request focus; Frame 2: settle focus so egui registers the focus lock filter.
+        run_editor_frame(&ctx, &mut buffer, &mut state, id, vec![], 1.0, true);
+        run_editor_frame(&ctx, &mut buffer, &mut state, id, vec![], 1.05, false);
+
+        // Frame 3: type "GET", Enter, Tab, "X".
+        let (_, changed, _) = run_editor_frame(
+            &ctx,
+            &mut buffer,
+            &mut state,
+            id,
+            vec![
+                egui::Event::Text("GET".into()),
+                key_event(egui::Key::Enter, egui::Modifiers::NONE),
+                key_event(egui::Key::Tab, egui::Modifiers::NONE),
+                egui::Event::Text("X".into()),
+            ],
+            1.1,
+            false,
+        );
+        assert!(changed);
+        assert_eq!(buffer.text(), "GET\n  X");
+        assert!(buffer.is_dirty());
+
+        // Frame 3: Backspace removes "X", then Ctrl+Z undoes backspace, then Ctrl+Shift+Z redoes it.
+        run_editor_frame(
+            &ctx,
+            &mut buffer,
+            &mut state,
+            id,
+            vec![key_event(egui::Key::Backspace, egui::Modifiers::NONE)],
+            2.0,
+            false,
+        );
+        assert_eq!(buffer.text(), "GET\n  ");
+
+        let cmd = egui::Modifiers {
+            command: true,
+            ctrl: true,
+            ..Default::default()
+        };
+        run_editor_frame(
+            &ctx,
+            &mut buffer,
+            &mut state,
+            id,
+            vec![key_event(egui::Key::Z, cmd)],
+            2.5,
+            false,
+        );
+        assert_eq!(buffer.text(), "GET\n  X");
+
+        let cmd_shift = egui::Modifiers { shift: true, ..cmd };
+        run_editor_frame(
+            &ctx,
+            &mut buffer,
+            &mut state,
+            id,
+            vec![key_event(egui::Key::Z, cmd_shift)],
+            3.0,
+            false,
+        );
+        assert_eq!(buffer.text(), "GET\n  ");
+    }
+
+    #[test]
+    fn vertical_navigation_preserves_preferred_x_across_short_line() {
+        let (_dir, mut buffer) = make_temp_buffer("nav.txt", "0123456789\nab\n0123456789");
+        let mut state = CodeEditorState::new();
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("nav_test");
+
+        state.jump_to(&buffer, 8, None, ScrollRequest::Minimal);
+        run_editor_frame(&ctx, &mut buffer, &mut state, id, vec![], 1.0, true);
+
+        // Down onto short line "ab" -> lands at end of line 1 (byte 13).
+        run_editor_frame(
+            &ctx,
+            &mut buffer,
+            &mut state,
+            id,
+            vec![key_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            1.1,
+            false,
+        );
+        assert_eq!(
+            state
+                .line_index
+                .byte_to_line_col(buffer.text(), state.selection.head),
+            (1, 2)
+        );
+
+        // Down again onto line 2 -> restores column ~8 via preferred_x.
+        run_editor_frame(
+            &ctx,
+            &mut buffer,
+            &mut state,
+            id,
+            vec![key_event(egui::Key::ArrowDown, egui::Modifiers::NONE)],
+            1.2,
+            false,
+        );
+        let (line, col) = state
+            .line_index
+            .byte_to_line_col(buffer.text(), state.selection.head);
+        assert_eq!(line, 2);
+        assert!(
+            (7..=9).contains(&col),
+            "expected column near 8 via preferred_x, got {col}"
+        );
+    }
+
+    #[test]
+    fn clipboard_copy_cut_paste_and_ime_flow() {
+        let (_dir, mut buffer) = make_temp_buffer("clip.txt", "hello world");
+        let mut state = CodeEditorState::new();
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("clip_test");
+
+        state.jump_to(&buffer, 0, Some(5), ScrollRequest::Minimal);
+        run_editor_frame(&ctx, &mut buffer, &mut state, id, vec![], 1.0, true);
+
+        // Copy "hello"
+        let (full, changed, _) = run_editor_frame(
+            &ctx,
+            &mut buffer,
+            &mut state,
+            id,
+            vec![egui::Event::Copy],
+            1.1,
+            false,
+        );
+        assert!(!changed);
+        assert!(full.platform_output.commands.iter().any(|cmd| matches!(
+            cmd,
+            egui::OutputCommand::CopyText(s) if s == "hello"
+        )));
+
+        // Cut "hello" + Paste "hi\r\nthere"
+        let (full, changed, _) = run_editor_frame(
+            &ctx,
+            &mut buffer,
+            &mut state,
+            id,
+            vec![egui::Event::Cut, egui::Event::Paste("hi\r\nthere".into())],
+            1.2,
+            false,
+        );
+        assert!(changed);
+        assert_eq!(buffer.text(), "hi\nthere world");
+        assert!(full.platform_output.commands.iter().any(|cmd| matches!(
+            cmd,
+            egui::OutputCommand::CopyText(s) if s == "hello"
+        )));
+
+        // IME preedit -> emits IMEOutput & sets preedit; IME commit -> inserts text and clears preedit.
+        let (full, changed, _) = run_editor_frame(
+            &ctx,
+            &mut buffer,
+            &mut state,
+            id,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "せかい".into(),
+                active_range_chars: None,
+            })],
+            1.3,
+            false,
+        );
+        assert!(!changed);
+        assert_eq!(state.ime_preedit.as_deref(), Some("せかい"));
+        assert!(full.platform_output.ime.is_some());
+
+        let (_, changed, _) = run_editor_frame(
+            &ctx,
+            &mut buffer,
+            &mut state,
+            id,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("世界".into()))],
+            1.4,
+            false,
+        );
+        assert!(changed);
+        assert_eq!(state.ime_preedit, None);
+        assert_eq!(buffer.text(), "hi\nthere世界 world");
+    }
+
+    #[test]
+    fn external_buffer_mutation_resyncs_line_index_and_clamps_selection() {
+        let (_dir, mut buffer) = make_temp_buffer("ext.http", "line one\nline two\nline three");
+        let mut state = CodeEditorState::new();
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("ext_test");
+
+        state.jump_to(&buffer, buffer.text().len(), None, ScrollRequest::Minimal);
+        run_editor_frame(&ctx, &mut buffer, &mut state, id, vec![], 1.0, true);
+
+        // External mutation shrinks the buffer dramatically.
+        buffer.set_text("short");
+        run_editor_frame(&ctx, &mut buffer, &mut state, id, vec![], 1.1, false);
+        assert_eq!(state.line_index.line_count(), 1);
+        assert_eq!(state.selection, Selection::collapsed(5));
     }
 }
