@@ -33,6 +33,7 @@ pub fn handle_input(
     metrics: &EditorMetrics,
     content_origin: egui::Pos2,
     viewport_rect: egui::Rect,
+    suppress_completion_keys: bool,
 ) -> InputResult {
     let mut changed = false;
     let now = ui.input(|i| i.time);
@@ -184,7 +185,37 @@ pub fn handle_input(
                 if text.is_empty() || text.chars().all(|c| c.is_control()) {
                     continue;
                 }
+                // Don't insert a literal space when Ctrl+Space triggers manual JS completion.
+                if syntax == SyntaxKind::Js
+                    && text == " "
+                    && ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt)
+                {
+                    continue;
+                }
                 state.ime_preedit = None;
+                if syntax == SyntaxKind::Js && text.chars().count() == 1 {
+                    let ch = text.chars().next().unwrap();
+                    match ops::insert_pair_or_overtype(
+                        buffer,
+                        &mut state.line_index,
+                        &mut state.selection,
+                        &mut state.history,
+                        ch,
+                        now_ms,
+                    ) {
+                        ops::PairAction::Mutated => {
+                            state.record_internal_rev(buffer);
+                            mark_edit_activity(state, now);
+                            changed = true;
+                            continue;
+                        }
+                        ops::PairAction::SkippedOver => {
+                            mark_nav_activity(state, now, true);
+                            continue;
+                        }
+                        ops::PairAction::NotHandled => {}
+                    }
+                }
                 if ops::insert_text(
                     buffer,
                     &mut state.line_index,
@@ -263,6 +294,16 @@ pub fn handle_input(
                 modifiers,
                 ..
             } => {
+                if suppress_completion_keys
+                    && matches!(
+                        key,
+                        Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Tab | Key::Escape
+                    )
+                    && !modifiers.command
+                    && !modifiers.alt
+                {
+                    continue;
+                }
                 let cmd = modifiers.command;
                 let shift = modifiers.shift;
                 let alt = modifiers.alt;
@@ -309,8 +350,22 @@ pub fn handle_input(
                             changed = true;
                         }
                     }
+                    Key::Slash if cmd && !shift && !alt => {
+                        if ops::toggle_line_comment(
+                            buffer,
+                            &mut state.line_index,
+                            &mut state.selection,
+                            &mut state.history,
+                            syntax,
+                            now_ms,
+                        ) {
+                            state.record_internal_rev(buffer);
+                            mark_edit_activity(state, now);
+                            changed = true;
+                        }
+                    }
                     Key::Enter if !cmd && !alt => {
-                        if ops::insert_newline(
+                        if ops::insert_newline_auto_indent(
                             buffer,
                             &mut state.line_index,
                             &mut state.selection,
@@ -322,15 +377,25 @@ pub fn handle_input(
                             changed = true;
                         }
                     }
-                    Key::Tab if !cmd && !alt && !shift => {
-                        if ops::insert_text(
-                            buffer,
-                            &mut state.line_index,
-                            &mut state.selection,
-                            &mut state.history,
-                            "  ",
-                            now_ms,
-                        ) {
+                    Key::Tab if !cmd && !alt => {
+                        let edited = if shift {
+                            ops::outdent_selection(
+                                buffer,
+                                &mut state.line_index,
+                                &mut state.selection,
+                                &mut state.history,
+                                now_ms,
+                            )
+                        } else {
+                            ops::indent_selection(
+                                buffer,
+                                &mut state.line_index,
+                                &mut state.selection,
+                                &mut state.history,
+                                now_ms,
+                            )
+                        };
+                        if edited {
                             state.record_internal_rev(buffer);
                             mark_edit_activity(state, now);
                             changed = true;
@@ -345,6 +410,16 @@ pub fn handle_input(
                                 &mut state.history,
                                 now_ms,
                             )
+                        } else if syntax == SyntaxKind::Js
+                            && ops::backspace_pair(
+                                buffer,
+                                &mut state.line_index,
+                                &mut state.selection,
+                                &mut state.history,
+                                now_ms,
+                            )
+                        {
+                            true
                         } else {
                             ops::backspace(
                                 buffer,

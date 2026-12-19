@@ -14,6 +14,7 @@ use galley_cache::LineGalleyCache;
 #[cfg(test)]
 use layout::LineHeightTable;
 use layout::{EditorMetrics, LayoutQuery, hovered_byte_at_pos};
+pub use paint::{EditorLineMarker, MarkerSeverity};
 use paint::{ImePreedit, PaintArgs, PaintOverlayFn, paint_editor};
 #[cfg(test)]
 use posterman_core::code_editor::{LineIndex, Selection};
@@ -40,16 +41,17 @@ pub struct CodeEditorConfig<'a> {
     pub min_gutter_digits: usize,
     pub show_line_numbers: bool,
     pub word_wrap: bool,
+    pub line_markers: &'a [EditorLineMarker],
+    pub suppress_completion_keys: bool,
 }
 
 /// Output from rendering a frame of the interactive retained code editor.
 pub struct CodeEditorOutput {
     pub response: egui::Response,
-    #[cfg(test)]
     pub changed: bool,
-    #[cfg(test)]
     pub caret_rect: egui::Rect,
     pub hovered_byte: Option<usize>,
+    hovered_marker_line: Option<(usize, bool)>,
 }
 
 /// Render the interactive retained code editor over `buffer` and `state`.
@@ -149,6 +151,7 @@ pub fn show(
         &metrics,
         rect.min,
         viewport_rect,
+        config.suppress_completion_keys,
     );
 
     if just_requested_focus || ui.memory(|m| m.has_focus(response.id)) {
@@ -159,7 +162,7 @@ pub fn show(
                     tab: true,
                     horizontal_arrows: true,
                     vertical_arrows: true,
-                    escape: false,
+                    escape: config.suppress_completion_keys,
                 },
             );
         });
@@ -234,6 +237,7 @@ pub fn show(
             focused,
             show_caret,
             ime_preedit: preedit_owned.as_deref().map(|text| ImePreedit { text }),
+            line_markers: config.line_markers,
         },
         &mut state.cache,
         config.word_wrap.then_some(&mut state.height_table),
@@ -288,6 +292,23 @@ pub fn show(
         )
     });
 
+    let hovered_marker_line = if !config.line_markers.is_empty()
+        && let Some(pointer_pos) = ui.input(|i| i.pointer.hover_pos())
+        && viewport_rect.contains(pointer_pos)
+    {
+        let local_y = pointer_pos.y - rect.top();
+        if local_y >= 0.0 && local_y < metrics.total_height {
+            let hovered_line =
+                metrics.line_at_y(local_y, config.word_wrap.then_some(&mut state.height_table));
+            let in_gutter = pointer_pos.x < rect.min.x + metrics.gutter_width;
+            (in_gutter || hovered_byte.is_some()).then_some((hovered_line, in_gutter))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     response.widget_info(|| {
         egui::WidgetInfo::text_edit(ui.is_enabled(), buffer.text(), buffer.text(), "")
     });
@@ -296,11 +317,10 @@ pub fn show(
     });
     CodeEditorOutput {
         response,
-        #[cfg(test)]
         changed: input_result.changed,
-        #[cfg(test)]
         caret_rect: paint_result.caret_rect,
         hovered_byte,
+        hovered_marker_line,
     }
 }
 
@@ -313,6 +333,22 @@ pub fn show_with_tooltip(
     id: egui::Id,
     highlight: crate::editor::EditorHighlightContext<'_>,
     variables: Option<&crate::variable_tooltip::LazyVariables>,
+) -> CodeEditorOutput {
+    show_with_options(ui, buffer, state, id, highlight, variables, &[], false)
+}
+
+/// Render the retained code editor with hover tooltips, optional diagnostic/runtime line
+/// markers, and optional key suppression while a floating completion popup is open.
+#[allow(clippy::too_many_arguments)]
+pub fn show_with_options(
+    ui: &mut egui::Ui,
+    buffer: &mut EditorBuffer,
+    state: &mut CodeEditorState,
+    id: egui::Id,
+    highlight: crate::editor::EditorHighlightContext<'_>,
+    variables: Option<&crate::variable_tooltip::LazyVariables>,
+    line_markers: &[EditorLineMarker],
+    suppress_completion_keys: bool,
 ) -> CodeEditorOutput {
     let syntax = buffer.syntax_kind();
     let current_file = buffer.path().to_path_buf();
@@ -335,10 +371,13 @@ pub fn show_with_tooltip(
         min_gutter_digits: 1,
         show_line_numbers: true,
         word_wrap: highlight.word_wrap,
+        line_markers,
+        suppress_completion_keys,
     };
     let output = show(ui, buffer, state, &config, None);
+    let mut api_tooltip_shown = false;
     if syntax == SyntaxKind::Js {
-        crate::js_tooltip::show_for_byte(
+        api_tooltip_shown = crate::js_tooltip::show_for_byte(
             &output.response,
             buffer.text(),
             state.cache.spans(),
@@ -361,6 +400,40 @@ pub fn show_with_tooltip(
                 cached_responses,
             },
         );
+    }
+
+    if let Some((hovered_line, in_gutter)) = output.hovered_marker_line
+        && (in_gutter || !api_tooltip_shown)
+    {
+        let matching: Vec<&EditorLineMarker> = line_markers
+            .iter()
+            .filter(|m| m.line == hovered_line)
+            .collect();
+        if !matching.is_empty() {
+            let palette = crate::theme::Palette::of(ui.ctx());
+            egui::Tooltip::always_open(
+                ui.ctx().clone(),
+                ui.layer_id(),
+                id.with("line_marker_tooltip"),
+                egui::PopupAnchor::Pointer,
+            )
+            .show(|ui| {
+                ui.set_max_width(420.0);
+                for (idx, marker) in matching.iter().enumerate() {
+                    if idx > 0 {
+                        ui.separator();
+                    }
+                    let (badge, color) = match marker.severity {
+                        MarkerSeverity::Error => ("ERROR", palette.danger),
+                        MarkerSeverity::Warning => ("WARN", palette.warning),
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(egui::RichText::new(badge).small().strong().color(color));
+                        ui.label(&marker.message);
+                    });
+                }
+            });
+        }
     }
     output
 }
@@ -473,6 +546,7 @@ pub fn show_readonly(
             focused: response.has_focus(),
             show_caret: response.has_focus(),
             ime_preedit: None::<ImePreedit<'_>>,
+            line_markers: config.line_markers,
         },
         cache,
         height_table,
@@ -519,6 +593,8 @@ mod tests {
             min_gutter_digits: 4,
             show_line_numbers: true,
             word_wrap: false,
+            line_markers: &[],
+            suppress_completion_keys: false,
         };
 
         // Frame 1: top of 10,000-line file in a 400x300 viewport.
@@ -642,6 +718,8 @@ mod tests {
             min_gutter_digits: 1,
             show_line_numbers: true,
             word_wrap: true,
+            line_markers: &[],
+            suppress_completion_keys: false,
         };
 
         ctx.run_ui(make_input(400.0, 300.0), |ui| {
@@ -834,6 +912,8 @@ mod tests {
                     min_gutter_digits: 2,
                     show_line_numbers: true,
                     word_wrap: false,
+                    line_markers: &[],
+                    suppress_completion_keys: false,
                 };
                 let out = show(ui, buffer, state, &config, None);
                 changed = out.changed;

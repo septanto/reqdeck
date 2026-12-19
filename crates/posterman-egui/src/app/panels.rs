@@ -446,6 +446,26 @@ impl PostermanApp {
             .workspace
             .buffer()
             .is_some_and(EditorBuffer::is_dirty_cached);
+        let script_diagnostics = self.caches.script_diagnostics(
+            ctx,
+            &self.workspace,
+            paired_http.as_deref(),
+            paired_meta.as_deref(),
+        );
+        let line_markers = self
+            .workspace
+            .buffer()
+            .filter(|b| b.syntax_kind() == SyntaxKind::Js)
+            .map(|b| {
+                collect_js_line_markers(
+                    b.path(),
+                    buffer_dirty,
+                    &script_diagnostics,
+                    self.session.response.script_report(),
+                )
+            })
+            .unwrap_or_default();
+        let diagnostic_counts = count_marker_severities(&line_markers);
         let variable_inspector = prepared_variables.as_ref().map(|(_, lazy)| lazy);
 
         egui::CentralPanel::default()
@@ -483,6 +503,7 @@ impl PostermanApp {
                             paired_rerun_index,
                             paired_blocks,
                             paired_request_ids,
+                            diagnostic_counts,
                             any_sending,
                         },
                         buffer,
@@ -595,7 +616,28 @@ impl PostermanApp {
                                     editor_state.request_focus = true;
                                     self.focus_editor = false;
                                 }
-                                let _output = crate::code_editor::show_with_tooltip(
+                                let comp_ctx =
+                                    posterman_core::script::complete::CompletionContext {
+                                        paired_request_ids,
+                                        known_vars: known_vars.as_deref(),
+                                    };
+                                let was_popup_active = is_js
+                                    && !modal_open
+                                    && self.completion_popup.is_active_for(buffer.path());
+                                if is_js && !modal_open {
+                                    self.completion_popup.handle_keys_before_editor(
+                                        ui.ctx(),
+                                        id,
+                                        buffer,
+                                        editor_state,
+                                        comp_ctx,
+                                    );
+                                }
+                                let suppress_completion_keys = was_popup_active
+                                    || (is_js
+                                        && !modal_open
+                                        && self.completion_popup.is_active_for(buffer.path()));
+                                let output = crate::code_editor::show_with_options(
                                     ui,
                                     buffer,
                                     editor_state,
@@ -608,7 +650,25 @@ impl PostermanApp {
                                         word_wrap: self.prefs.editor_word_wrap,
                                     },
                                     variable_inspector,
+                                    &line_markers,
+                                    suppress_completion_keys,
                                 );
+                                if is_js && !modal_open {
+                                    self.completion_popup.update_after_editor(
+                                        buffer,
+                                        editor_state,
+                                        &output,
+                                        comp_ctx,
+                                    );
+                                    self.completion_popup.show_popup(
+                                        ui.ctx(),
+                                        output.caret_rect,
+                                        buffer,
+                                        editor_state,
+                                    );
+                                } else {
+                                    self.completion_popup.close();
+                                }
                                 cursor_index = editor_state.head_char_index(buffer);
                             });
                     }
@@ -694,11 +754,109 @@ impl PostermanApp {
                     ctx.request_repaint();
                 }
             }
+            Some(EditorHeaderAction::JumpNextDiagnostic) => {
+                if !line_markers.is_empty()
+                    && let Some(buffer) = self.workspace.buffer()
+                {
+                    let mut lines: Vec<usize> = line_markers.iter().map(|m| m.line).collect();
+                    lines.dedup();
+                    let idx = self.diagnostic_jump_index % lines.len();
+                    let target_line = lines[idx];
+                    self.diagnostic_jump_index = (idx + 1) % lines.len();
+                    let char_index =
+                        posterman_core::editor::line_start_char_index(buffer.text(), target_line);
+                    self.pending_raw_jump = Some(super::RawJump {
+                        path: buffer.path().to_path_buf(),
+                        line: target_line,
+                        char_index,
+                        select_end: None,
+                    });
+                    self.focus_editor = true;
+                    ctx.request_repaint();
+                }
+            }
             None => {}
         }
 
         card_send_index
     }
+}
+
+fn collect_js_line_markers(
+    buffer_path: &Path,
+    buffer_dirty: bool,
+    diags: &[posterman_core::script::diagnostics::ScriptDiagnostic],
+    report: Option<&posterman_core::script::HookReport>,
+) -> Vec<crate::code_editor::EditorLineMarker> {
+    use crate::code_editor::{EditorLineMarker, MarkerSeverity};
+    use posterman_core::script::diagnostics::DiagnosticSeverity;
+
+    let mut markers: Vec<EditorLineMarker> = diags
+        .iter()
+        .map(|d| EditorLineMarker {
+            line: d.line.saturating_sub(1),
+            severity: match d.severity {
+                DiagnosticSeverity::Error => MarkerSeverity::Error,
+                DiagnosticSeverity::Warning => MarkerSeverity::Warning,
+            },
+            message: d.message.clone(),
+        })
+        .collect();
+
+    if let Some(report) = report
+        && report.script_path.as_deref() == Some(buffer_path)
+    {
+        let prefix = if buffer_dirty { "Last run: " } else { "" };
+        for hook in &report.hooks {
+            if let Some(err) = &hook.error
+                && let Some(loc) = &err.location
+            {
+                markers.push(EditorLineMarker {
+                    line: loc.line.saturating_sub(1),
+                    severity: MarkerSeverity::Error,
+                    message: format!("{prefix}{}", err.message),
+                });
+            }
+        }
+        for test in &report.tests {
+            if !test.passed
+                && let Some(loc) = &test.location
+            {
+                let msg = test
+                    .error
+                    .as_deref()
+                    .map(|e| format!("{prefix}Test `{}` failed: {e}", test.name))
+                    .unwrap_or_else(|| format!("{prefix}Test `{}` failed", test.name));
+                markers.push(EditorLineMarker {
+                    line: loc.line.saturating_sub(1),
+                    severity: MarkerSeverity::Error,
+                    message: msg,
+                });
+            }
+        }
+    }
+
+    markers.sort_by(|a, b| {
+        a.line
+            .cmp(&b.line)
+            .then_with(|| a.severity.cmp(&b.severity))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    markers.dedup();
+    markers
+}
+
+fn count_marker_severities(markers: &[crate::code_editor::EditorLineMarker]) -> (usize, usize) {
+    use crate::code_editor::MarkerSeverity;
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    for marker in markers {
+        match marker.severity {
+            MarkerSeverity::Error => errors += 1,
+            MarkerSeverity::Warning => warnings += 1,
+        }
+    }
+    (errors, warnings)
 }
 
 enum EditorHeaderAction {
@@ -707,6 +865,7 @@ enum EditorHeaderAction {
     SendCurrent,
     SendPairedBlock(PathBuf, usize),
     InsertSnippet(SnippetInsertion),
+    JumpNextDiagnostic,
 }
 
 struct EditorHeaderCtx<'a> {
@@ -724,6 +883,7 @@ struct EditorHeaderCtx<'a> {
     paired_rerun_index: Option<usize>,
     paired_blocks: &'a [PairedRequestSummary],
     paired_request_ids: &'a [String],
+    diagnostic_counts: (usize, usize),
     any_sending: bool,
 }
 
@@ -776,6 +936,7 @@ fn show_editor_header(
         paired_rerun_index,
         paired_blocks,
         paired_request_ids,
+        diagnostic_counts,
         any_sending,
     } = ctx;
     let mut out = EditorHeaderOutput::default();
@@ -954,6 +1115,38 @@ fn show_editor_header(
                         js_snippets::show_snippets_button(ui, buffer.text(), paired_request_ids, p)
                     {
                         header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
+                    }
+                    let (err_count, warn_count) = diagnostic_counts;
+                    if err_count > 0 || warn_count > 0 {
+                        ui.add_space(4.0);
+                        let label = match (err_count, warn_count) {
+                            (e, 0) => format!("{e} {}", if e == 1 { "error" } else { "errors" }),
+                            (0, w) => {
+                                format!("{w} {}", if w == 1 { "warning" } else { "warnings" })
+                            }
+                            (e, w) => format!(
+                                "{e} {} · {w} {}",
+                                if e == 1 { "error" } else { "errors" },
+                                if w == 1 { "warning" } else { "warnings" }
+                            ),
+                        };
+                        let pill_color = if err_count > 0 { p.danger } else { p.warning };
+                        let pill = egui::Button::new(
+                            egui::RichText::new(label)
+                                .small()
+                                .strong()
+                                .color(pill_color),
+                        )
+                        .fill(p.adaptive_tint(pill_color, 32, 26))
+                        .stroke(egui::Stroke::new(1.0, p.adaptive_tint(pill_color, 95, 80)))
+                        .corner_radius(10.0);
+                        if ui
+                            .add(pill)
+                            .on_hover_text("Click to jump to next script diagnostic")
+                            .clicked()
+                        {
+                            header_action = Some(EditorHeaderAction::JumpNextDiagnostic);
+                        }
                     }
                     ui.add_space(4.0);
                 }

@@ -328,7 +328,7 @@ fn next_non_trivia(
     None
 }
 
-fn decode_simple_js_string(literal: &str) -> Option<String> {
+pub(super) fn decode_simple_js_string(literal: &str) -> Option<String> {
     let bytes = literal.as_bytes();
     if bytes.len() < 2 {
         return None;
