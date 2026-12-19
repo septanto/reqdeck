@@ -327,7 +327,7 @@ pub struct SnippetEditPlan {
     pub replacement: String,
     pub selection: posterman_core::code_editor::Selection,
     pub start_char: usize,
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub select_end: Option<usize>,
 }
 
@@ -392,6 +392,7 @@ pub fn plan_snippet_insertion(
     };
 
     let start_char = insert_start_char + prefix_chars + expanded.cursor_char_offset;
+    #[cfg(test)]
     let select_end =
         (expanded.select_char_len > 0).then_some(start_char + expanded.select_char_len);
 
@@ -400,6 +401,7 @@ pub fn plan_snippet_insertion(
         replacement,
         selection,
         start_char,
+        #[cfg(test)]
         select_end,
     }
 }

@@ -322,7 +322,7 @@ pub fn handle_input(
                             changed = true;
                         }
                     }
-                    Key::Tab if !cmd && !alt => {
+                    Key::Tab if !cmd && !alt && !shift => {
                         if ops::insert_text(
                             buffer,
                             &mut state.line_index,

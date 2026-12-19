@@ -8,7 +8,7 @@ use std::{
     collections::{BTreeSet, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
 };
 
@@ -23,8 +23,6 @@ pub struct CachedLineGalley {
     pub galley: Arc<egui::Galley>,
     pub height: f32,
     pub width: f32,
-    #[allow(dead_code)]
-    pub visual_rows: usize,
     last_used_frame: u64,
 }
 
@@ -90,7 +88,6 @@ pub fn quantize_wrap_width(width: f32) -> f32 {
 
 impl LineGalleyCache {
     /// Drop all cached spans and line galleys (e.g. on workspace or file switch).
-    #[allow(dead_code)]
     pub fn clear(&mut self) {
         *self = Self::default();
     }
@@ -101,13 +98,11 @@ impl LineGalleyCache {
     }
 
     /// Retained token spans matching the last [`Self::sync_lex`] call.
-    #[allow(dead_code)]
     pub fn spans(&self) -> &[Span] {
         &self.spans
     }
 
     /// Binary-search the retained highlight span covering `byte_offset`, if any.
-    #[allow(dead_code)]
     pub fn span_at_byte(&self, byte_offset: usize) -> Option<&Span> {
         let idx = self
             .spans
@@ -272,7 +267,6 @@ impl LineGalleyCache {
         let entry = CachedLineGalley {
             height: size.y.max(row_height),
             width: size.x,
-            visual_rows: galley.rows.len().max(1),
             galley,
             last_used_frame: frame,
         };
@@ -293,18 +287,6 @@ impl LineGalleyCache {
     #[cfg(test)]
     pub(crate) fn cached_line_count(&self) -> usize {
         self.lines.len()
-    }
-
-    /// Convenience helper for callers that only have `&Path` and `&BTreeSet<(PathBuf, String)>`.
-    #[allow(dead_code)]
-    pub fn make_response_context<'a>(
-        current_file: &'a Path,
-        cached_responses: &'a BTreeSet<(PathBuf, String)>,
-    ) -> ResponseHighlightContext<'a> {
-        ResponseHighlightContext {
-            current_file,
-            cached_responses,
-        }
     }
 
     fn evict_oldest(&mut self) {

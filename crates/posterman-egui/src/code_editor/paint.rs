@@ -151,7 +151,7 @@ pub fn paint_editor(
         let cached = cache.get_or_shape(
             ui,
             args.text,
-            content,
+            content.clone(),
             args.font,
             dark,
             args.metrics.wrap_width,
@@ -188,11 +188,63 @@ pub fn paint_editor(
             );
         }
 
-        painter.galley(
-            egui::pos2(text_x, line_y),
-            cached.galley,
-            Color32::TRANSPARENT,
-        );
+        // When IME composition is active on this line, splice the underlined preedit text
+        // inline so trailing characters shift right cleanly instead of being drawn over.
+        if args.focused
+            && line == caret_line
+            && let Some(preedit) = &args.ime_preedit
+            && !preedit.text.is_empty()
+        {
+            let caret_in_line = args.selection.head.clamp(content.start, content.end);
+            let italic_comments = matches!(args.syntax, SyntaxKind::Http | SyntaxKind::Js);
+            let mut job = egui::text::LayoutJob::default();
+            job.wrap.max_width = args.metrics.wrap_width.unwrap_or(f32::INFINITY);
+            if caret_in_line > content.start {
+                crate::highlight::append_spans(
+                    &mut job,
+                    args.text,
+                    cache.spans(),
+                    content.start..caret_in_line,
+                    args.font,
+                    &palette.syntax,
+                    italic_comments,
+                );
+            }
+            job.append(
+                preedit.text,
+                0.0,
+                egui::TextFormat {
+                    font_id: args.font.clone(),
+                    color: palette.text,
+                    background: palette.widget,
+                    underline: Stroke::new(1.5, palette.accent),
+                    ..Default::default()
+                },
+            );
+            if content.end > caret_in_line {
+                crate::highlight::append_spans(
+                    &mut job,
+                    args.text,
+                    cache.spans(),
+                    caret_in_line..content.end,
+                    args.font,
+                    &palette.syntax,
+                    italic_comments,
+                );
+            }
+            let composed_galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+            painter.galley(
+                egui::pos2(text_x, line_y),
+                composed_galley,
+                Color32::TRANSPARENT,
+            );
+        } else {
+            painter.galley(
+                egui::pos2(text_x, line_y),
+                cached.galley,
+                Color32::TRANSPARENT,
+            );
+        }
     }
 
     // 6. Optional overlay hook (search matches, bracket highlights, diagnostics)
@@ -208,28 +260,12 @@ pub fn paint_editor(
         draw_overlay(&painter, &ctx);
     }
 
-    // 7. Caret & IME preedit
+    // 7. Caret
     let caret_rect = byte_to_rect(ui, &query, cache, height_table, args.selection.head);
 
     if args.focused && args.show_caret {
         let caret_color = palette.accent;
         painter.rect_filled(caret_rect, 0.0, caret_color);
-    }
-
-    if args.focused
-        && let Some(preedit) = &args.ime_preedit
-        && !preedit.text.is_empty()
-    {
-        let preedit_galley = ui.fonts_mut(|fonts| {
-            fonts.layout_no_wrap(preedit.text.to_owned(), args.font.clone(), palette.text)
-        });
-        let bg_rect = egui::Rect::from_min_size(caret_rect.left_top(), preedit_galley.size());
-        painter.rect_filled(bg_rect, 2.0, palette.widget);
-        painter.galley(bg_rect.min, preedit_galley, Color32::TRANSPARENT);
-        painter.line_segment(
-            [bg_rect.left_bottom(), bg_rect.right_bottom()],
-            Stroke::new(1.5, palette.accent),
-        );
     }
 
     PaintResult {

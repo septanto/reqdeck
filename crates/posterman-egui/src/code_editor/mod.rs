@@ -8,21 +8,29 @@ pub mod paint;
 pub mod state;
 
 use eframe::egui::{self, FontId};
-use galley_cache::{LexRequest, LineGalleyCache};
-use layout::{EditorMetrics, LayoutQuery, LineHeightTable, hovered_byte_at_pos};
+use galley_cache::LexRequest;
+#[cfg(test)]
+use galley_cache::LineGalleyCache;
+#[cfg(test)]
+use layout::LineHeightTable;
+use layout::{EditorMetrics, LayoutQuery, hovered_byte_at_pos};
 use paint::{ImePreedit, PaintArgs, PaintOverlayFn, paint_editor};
+#[cfg(test)]
+use posterman_core::code_editor::{LineIndex, Selection};
 use posterman_core::{
-    code_editor::{LineIndex, Selection},
     editor::{EditorBuffer, SyntaxKind},
     highlight::ResponseHighlightContext,
 };
 use state::{CodeEditorState, ScrollRequest};
-use std::{collections::BTreeSet, ops::Range, time::Duration};
+#[cfg(test)]
+use std::ops::Range;
+use std::{collections::BTreeSet, time::Duration};
 
 /// Configuration for rendering the retained code editor viewport.
 pub struct CodeEditorConfig<'a> {
     pub id: egui::Id,
     pub syntax: SyntaxKind,
+    #[cfg(test)]
     pub buffer_rev: u64,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: Option<u64>,
@@ -35,19 +43,16 @@ pub struct CodeEditorConfig<'a> {
 }
 
 /// Output from rendering a frame of the interactive retained code editor.
-#[allow(dead_code)]
 pub struct CodeEditorOutput {
     pub response: egui::Response,
+    #[cfg(test)]
     pub changed: bool,
-    pub selection: Selection,
-    pub caret_line: usize,
+    #[cfg(test)]
     pub caret_rect: egui::Rect,
     pub hovered_byte: Option<usize>,
-    pub visible_lines: Range<usize>,
 }
 
 /// Render the interactive retained code editor over `buffer` and `state`.
-#[allow(dead_code)]
 pub fn show(
     ui: &mut egui::Ui,
     buffer: &mut EditorBuffer,
@@ -283,7 +288,6 @@ pub fn show(
         )
     });
 
-    let caret_line = state.line_index.byte_to_line(state.selection.head);
     response.widget_info(|| {
         egui::WidgetInfo::text_edit(ui.is_enabled(), buffer.text(), buffer.text(), "")
     });
@@ -292,12 +296,11 @@ pub fn show(
     });
     CodeEditorOutput {
         response,
+        #[cfg(test)]
         changed: input_result.changed,
-        selection: state.selection,
-        caret_line,
+        #[cfg(test)]
         caret_rect: paint_result.caret_rect,
         hovered_byte,
-        visible_lines,
     }
 }
 
@@ -322,6 +325,7 @@ pub fn show_with_tooltip(
     let config = CodeEditorConfig {
         id,
         syntax,
+        #[cfg(test)]
         buffer_rev: buffer.revision(),
         known: highlight.known,
         known_rev: highlight.known_rev,
@@ -362,19 +366,14 @@ pub fn show_with_tooltip(
 }
 
 /// Output from rendering a frame of the read-only retained code editor.
-#[allow(dead_code)]
+#[cfg(test)]
 pub struct CodeEditorViewOutput {
-    pub response: egui::Response,
-    pub hovered_byte: Option<usize>,
-    pub caret_rect: egui::Rect,
     pub visible_lines: Range<usize>,
-    pub max_visible_line_width: f32,
 }
 
 /// Render a read-only virtualized viewport of `text` using `egui::Painter` + per-line `Galley` cache.
-///
-/// Phase 3 will layer full keyboard, pointer, clipboard, and IME input handling on top of this.
-#[allow(clippy::too_many_arguments, dead_code)]
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
 pub fn show_readonly(
     ui: &mut egui::Ui,
     text: &str,
@@ -458,7 +457,7 @@ pub fn show_readonly(
     let visible_lines =
         metrics.visible_lines(local_y_min, local_y_max, height_table.as_deref_mut());
 
-    let paint_result = paint_editor(
+    let _ = paint_editor(
         ui,
         &PaintArgs {
             text,
@@ -476,30 +475,11 @@ pub fn show_readonly(
             ime_preedit: None::<ImePreedit<'_>>,
         },
         cache,
-        height_table.as_deref_mut(),
+        height_table,
         overlay,
     );
 
-    let hovered_byte = response.hover_pos().and_then(|pos| {
-        let query = LayoutQuery {
-            text,
-            line_index,
-            font: &font,
-            dark,
-            syntax: config.syntax,
-            metrics: &metrics,
-            origin: rect.min,
-        };
-        hovered_byte_at_pos(ui, &query, cache, height_table, pos)
-    });
-
-    CodeEditorViewOutput {
-        response,
-        hovered_byte,
-        caret_rect: paint_result.caret_rect,
-        visible_lines,
-        max_visible_line_width: paint_result.max_visible_line_width,
-    }
+    CodeEditorViewOutput { visible_lines }
 }
 
 #[cfg(test)]

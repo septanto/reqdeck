@@ -200,11 +200,6 @@ impl HighlightCache {
         }
     }
 
-    /// Retained token spans matching the cached galley.
-    pub fn spans(&self) -> &[Span] {
-        &self.spans
-    }
-
     /// Binary-search the retained highlight span covering `byte_offset`, if any.
     pub fn span_at_byte(&self, byte_offset: usize) -> Option<&Span> {
         let idx = self
@@ -506,40 +501,6 @@ pub fn show(
     });
     if output.response.changed() {
         cache.sync_content_rev(&output.galley, buffer.revision());
-    }
-    output
-}
-
-/// Full-file code editor with syntax highlighting and hover tooltips for `{{variable}}`
-/// placeholders (shared by Raw view and the Cards raw-fallback editor).
-#[allow(dead_code)]
-#[cfg(test)]
-pub fn show_with_tooltip(
-    ui: &mut egui::Ui,
-    buffer: &mut EditorBuffer,
-    cache: &mut HighlightCache,
-    id: egui::Id,
-    highlight: EditorHighlightContext<'_>,
-    variables: Option<&crate::variable_tooltip::LazyVariables>,
-) -> egui::text_edit::TextEditOutput {
-    let cached_responses = highlight.cached_responses;
-    let is_js = buffer.syntax_kind() == SyntaxKind::Js;
-    let output = show(ui, buffer, cache, id, highlight);
-    if is_js {
-        crate::js_tooltip::show(ui, &output, cache, buffer.text());
-    } else if let (Some(variables), Some(cached_responses)) = (variables, cached_responses) {
-        crate::variable_tooltip::show(
-            ui,
-            &output,
-            cache,
-            buffer.text(),
-            crate::variable_tooltip::VariableTooltip {
-                variables,
-                file_source: buffer.text(),
-                current_file: buffer.path(),
-                cached_responses,
-            },
-        );
     }
     output
 }

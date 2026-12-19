@@ -53,15 +53,9 @@ pub struct CodeEditorState {
 }
 
 impl CodeEditorState {
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// Reset all retained state (e.g. on workspace or file switch).
-    #[allow(dead_code)]
-    pub fn clear(&mut self) {
-        *self = Self::default();
     }
 
     /// Release GPU/layout caches (`LineGalleyCache`, `LineHeightTable`) when a file is
@@ -128,7 +122,6 @@ impl CodeEditorState {
     }
 
     /// Jump caret (and optional selection end) to `byte_offset`, scrolling it to the center.
-    #[allow(dead_code)]
     pub fn jump_to(
         &mut self,
         buffer: &EditorBuffer,
@@ -158,7 +151,6 @@ impl CodeEditorState {
 
     /// Replace `range` with `replacement` and set `new_selection` as a single undo group
     /// (used for JS snippet insertion and future autocomplete commits).
-    #[allow(dead_code)]
     pub fn insert_snippet(
         &mut self,
         buffer: &mut EditorBuffer,

@@ -5,7 +5,7 @@
 //! `res.json`, `expect(...).toBeOneOf`), or leading directives (`// @timeout`, `// @memory`)
 //! incurs zero per-frame re-lexing or disk I/O.
 
-use crate::{editor::HighlightCache, theme::Palette, variable_tooltip::byte_offset_at_pointer};
+use crate::theme::Palette;
 use eframe::egui;
 use posterman_core::{
     highlight::{Span, TokenKind},
@@ -16,32 +16,6 @@ use posterman_core::{
 pub(crate) enum JsHoverDoc {
     Api(&'static ApiDoc),
     Directive(&'static DirectiveDoc),
-}
-
-/// Show a Posterman JS API or directive tooltip when the pointer hovers a known symbol.
-#[allow(dead_code)]
-pub fn show(
-    ui: &mut egui::Ui,
-    output: &egui::text_edit::TextEditOutput,
-    cache: &HighlightCache,
-    text: &str,
-) {
-    if !output.response.hovered() {
-        return;
-    }
-    if !cache.matches_galley(&output.galley) || output.galley.job.text.len() != text.len() {
-        return;
-    }
-    let Some(pointer) = ui.ctx().pointer_hover_pos() else {
-        return;
-    };
-    let byte_offset = byte_offset_at_pointer(&output.galley, output.galley_pos, pointer, cache);
-    show_for_byte(
-        &output.response,
-        output.galley.job.text.as_str(),
-        cache.spans(),
-        byte_offset,
-    );
 }
 
 /// Show a Posterman JS API or directive tooltip for a precomputed hovered byte offset

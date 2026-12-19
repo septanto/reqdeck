@@ -28,7 +28,6 @@ pub struct LineHeightTable {
 }
 
 impl LineHeightTable {
-    #[allow(dead_code)]
     pub fn clear(&mut self) {
         *self = Self::default();
     }
@@ -301,7 +300,6 @@ pub struct LayoutQuery<'a> {
 
 /// Map a screen-space pointer position to the nearest valid UTF-8 byte offset in `text`.
 /// Only shapes/queries the single logical line under `pos.y`.
-#[allow(dead_code)]
 pub fn pos_to_byte(
     ui: &egui::Ui,
     query: &LayoutQuery<'_>,
