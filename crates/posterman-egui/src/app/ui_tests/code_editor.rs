@@ -342,3 +342,39 @@ fn raw_editor_large_file_virtualization_and_ime_commit() {
         "editing line 1 in a 20k-line file must not shape off-screen lines: before={shapes_before}, after={shapes_after}"
     );
 }
+
+#[test]
+fn external_cards_edit_clears_stale_raw_undo_history_without_corruption_or_panic() {
+    let dir = workspace(&[("api.http", "### Req\nGET https://api.test/a\nX: 1\n")]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Raw");
+
+    // Type "Y" at the end of the file in Raw mode.
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::End, cmd_mod());
+    h.event(egui::Event::Text("Y".into()));
+    h.run_steps(2);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "### Req\nGET https://api.test/a\nX: 1\nY"
+    );
+
+    // Simulate an external buffer edit (e.g., Cards view shortening or shifting text).
+    h.state_mut()
+        .workspace
+        .buffer_mut()
+        .unwrap()
+        .set_text("### Req\nGET /x\nX: 1\n");
+    h.run_steps(2);
+
+    // Pressing Ctrl+Z back in Raw must NOT panic or delete unrelated bytes from `X: 1`.
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::Z, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "### Req\nGET /x\nX: 1\n"
+    );
+}

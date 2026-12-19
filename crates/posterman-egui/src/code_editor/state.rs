@@ -3,7 +3,16 @@ use posterman_core::{
     code_editor::{EditHistory, LineIndex, Selection, clamp_to_char_boundary, ops},
     editor::EditorBuffer,
 };
-use std::ops::Range;
+use std::{
+    hash::{DefaultHasher, Hash, Hasher},
+    ops::Range,
+};
+
+fn hash_text(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
 
 /// How the viewport should scroll to keep the primary caret visible.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,6 +47,7 @@ pub struct CodeEditorState {
     pub request_focus: bool,
     pub last_activity_time: f64,
     last_buffer_rev: Option<u64>,
+    last_text_hash: Option<u64>,
     pub(crate) drag_mode: DragMode,
 }
 
@@ -55,28 +65,41 @@ impl CodeEditorState {
 
     /// Ensure `line_index`, `selection`, and `history` are synchronized with `buffer`.
     ///
-    /// Detects external mutations (Cards edits, file reload, external `set_text`) via
-    /// `buffer.revision()`, rebuilding `line_index`, clamping `selection` to UTF-8 char
-    /// boundaries, breaking undo coalescing, and clearing any stale IME preedit.
+    /// Detects external mutations (Cards edits, disk reloads with changed content, external `set_text`)
+    /// via `(buffer.revision(), text_hash)`:
+    /// - Reopening the same file with identical text keeps `history` intact.
+    /// - Genuine external text changes rebuild `line_index`, clamp `selection`, and clear stale `history`.
     pub fn sync_buffer(&mut self, buffer: &EditorBuffer) {
         let rev = buffer.revision();
-        if self.last_buffer_rev == Some(rev) && self.line_index.text_len() == buffer.text().len() {
-            self.selection = self.selection.clamp(buffer.text());
+        let text = buffer.text();
+        if self.last_buffer_rev == Some(rev) && self.line_index.text_len() == text.len() {
+            self.selection = self.selection.clamp(text);
             return;
         }
-        self.line_index = LineIndex::from_text(buffer.text());
-        self.selection = self.selection.clamp(buffer.text());
-        self.history.break_group();
+        let text_hash = hash_text(text);
+        let content_unchanged =
+            self.last_text_hash == Some(text_hash) && self.line_index.text_len() == text.len();
+        if content_unchanged {
+            self.selection = self.selection.clamp(text);
+            self.last_buffer_rev = Some(rev);
+            return;
+        }
+
+        self.line_index = LineIndex::from_text(text);
+        self.selection = self.selection.clamp(text);
+        self.history.clear();
         self.ime_preedit = None;
         self.preferred_x = None;
         self.max_unwrapped_width = 0.0;
         self.last_buffer_rev = Some(rev);
+        self.last_text_hash = Some(text_hash);
     }
 
     /// Record that `self` just mutated `buffer` in place so `sync_buffer` won't treat
     /// our own edit as an external mutation on the next frame.
     pub(crate) fn record_internal_rev(&mut self, buffer: &EditorBuffer) {
         self.last_buffer_rev = Some(buffer.revision());
+        self.last_text_hash = Some(hash_text(buffer.text()));
     }
 
     /// Jump caret (and optional selection end) to `byte_offset`, scrolling it to the center.

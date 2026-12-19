@@ -123,6 +123,9 @@ impl EditHistory {
     }
 
     /// Undo the latest edit, updating `buffer` and `line_index`, and returning the restored selection.
+    ///
+    /// Defensively verifies that the recorded post-edit range and text still match `buffer`
+    /// so stale history from an external mutation can never panic or corrupt text.
     pub fn undo(
         &mut self,
         buffer: &mut EditorBuffer,
@@ -131,7 +134,18 @@ impl EditHistory {
         let entry = self.undo_stack.pop_back()?;
         self.coalesce_open = false;
 
-        let post_range = entry.range.start..entry.range.start + entry.inserted.len();
+        let post_end = entry.range.start.checked_add(entry.inserted.len());
+        let valid = post_end.is_some_and(|end| {
+            buffer
+                .text()
+                .get(entry.range.start..end)
+                .is_some_and(|slice| slice == entry.inserted)
+        });
+        if !valid {
+            self.clear();
+            return None;
+        }
+        let post_range = entry.range.start..post_end.unwrap();
         buffer.replace_byte_range(post_range.clone(), &entry.removed);
         line_index.apply_edit(post_range, &entry.removed);
 
@@ -141,6 +155,9 @@ impl EditHistory {
     }
 
     /// Redo the most recently undone edit, updating `buffer` and `line_index`, and returning the restored selection.
+    ///
+    /// Defensively verifies that the recorded pre-edit range and text still match `buffer`
+    /// so stale history from an external mutation can never panic or corrupt text.
     pub fn redo(
         &mut self,
         buffer: &mut EditorBuffer,
@@ -149,6 +166,14 @@ impl EditHistory {
         let entry = self.redo_stack.pop()?;
         self.coalesce_open = false;
 
+        let valid = buffer
+            .text()
+            .get(entry.range.clone())
+            .is_some_and(|slice| slice == entry.removed);
+        if !valid {
+            self.clear();
+            return None;
+        }
         buffer.replace_byte_range(entry.range.clone(), &entry.inserted);
         line_index.apply_edit(entry.range.clone(), &entry.inserted);
 
@@ -313,5 +338,34 @@ mod tests {
             ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "x", i * 1000);
         }
         assert_eq!(hist.undo_len(), 3);
+    }
+
+    #[test]
+    fn stale_history_after_external_mutation_never_panics_or_corrupts() {
+        // Case 1: buffer shrinks below recorded byte offset (previously panicked).
+        let mut buf = EditorBuffer::from_str_for_test("a.http", "GET https://api.test/long\n");
+        let mut idx = LineIndex::from_text(buf.text());
+        let mut sel = Selection::collapsed(buf.text().len());
+        let mut hist = EditHistory::new();
+        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "Y", 100);
+
+        buf.set_text("GET /x");
+        idx = LineIndex::from_text(buf.text());
+        assert_eq!(hist.undo(&mut buf, &mut idx), None);
+        assert_eq!(buf.text(), "GET /x");
+        assert!(!hist.can_undo());
+
+        // Case 2: buffer shifts so old byte offset points at unrelated text (previously corrupted).
+        let mut buf = EditorBuffer::from_str_for_test("a.http", "GET /a\nX: 1\n");
+        let mut idx = LineIndex::from_text(buf.text());
+        let mut sel = Selection::collapsed(buf.text().len());
+        let mut hist = EditHistory::new();
+        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "Y", 100);
+
+        buf.set_text("GET /longer\nX: 1\n");
+        idx = LineIndex::from_text(buf.text());
+        assert_eq!(hist.undo(&mut buf, &mut idx), None);
+        assert_eq!(buf.text(), "GET /longer\nX: 1\n");
+        assert!(!hist.can_undo());
     }
 }
