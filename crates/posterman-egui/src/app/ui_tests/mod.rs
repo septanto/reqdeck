@@ -2,6 +2,7 @@
 //! only; folder flows use the same context menus as a mouse user.
 
 mod cards;
+mod code_editor;
 mod explorer;
 mod modals;
 mod pins;

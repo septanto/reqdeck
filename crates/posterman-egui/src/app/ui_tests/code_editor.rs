@@ -1,0 +1,380 @@
+use super::*;
+
+fn key_press(h: &mut Harness<'_, PostermanApp>, key: egui::Key, modifiers: egui::Modifiers) {
+    h.event(egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    });
+    h.run_steps(2);
+}
+
+fn cmd_mod() -> egui::Modifiers {
+    egui::Modifiers {
+        command: true,
+        ctrl: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn raw_editor_typing_selection_clipboard_and_undo_redo() {
+    let dir = workspace(&[("api.http", "GET https://api.test\n")]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Raw");
+
+    // Focus the retained editor and let focus lock settle.
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+
+    // Move to end of document and type a header line with Enter + Tab + text.
+    key_press(&mut h, egui::Key::End, cmd_mod());
+    h.event(egui::Event::Text("X-A: 1".into()));
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    key_press(&mut h, egui::Key::Tab, egui::Modifiers::NONE);
+    h.event(egui::Event::Text("ok".into()));
+    h.run_steps(2);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "GET https://api.test\nX-A: 1\n  ok"
+    );
+
+    // Undo removes the coalesced "  ok" typing group, then redo restores it.
+    key_press(&mut h, egui::Key::Z, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "GET https://api.test\nX-A: 1\n"
+    );
+    let cmd_shift = egui::Modifiers {
+        shift: true,
+        ..cmd_mod()
+    };
+    key_press(&mut h, egui::Key::Z, cmd_shift);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "GET https://api.test\nX-A: 1\n  ok"
+    );
+
+    // Select all and paste CRLF text -> normalized in memory, saved via Ctrl+S.
+    key_press(&mut h, egui::Key::A, cmd_mod());
+    h.event(egui::Event::Paste(
+        "POST https://api.test/new\r\nX-Test: yes\r\n".into(),
+    ));
+    h.run_steps(2);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "POST https://api.test/new\nX-Test: yes\n"
+    );
+
+    key_press(&mut h, egui::Key::S, cmd_mod());
+    assert!(!h.state().workspace.buffer().unwrap().is_dirty());
+    assert_eq!(
+        fs::read_to_string(dir.path().join("api.http")).unwrap(),
+        "POST https://api.test/new\nX-Test: yes\n"
+    );
+}
+
+#[test]
+fn raw_editor_preserves_per_file_undo_history_across_file_switches_and_rename() {
+    let dir = workspace(&[
+        ("a.http", "GET https://api.test/a\n"),
+        ("b.http", "GET https://api.test/b\n"),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "a.http");
+    click(&mut h, "Raw");
+
+    // Edit a.http
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::End, cmd_mod());
+    h.event(egui::Event::Text("# edited-a".into()));
+    h.run_steps(2);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "GET https://api.test/a\n# edited-a"
+    );
+
+    // Switch to b.http and edit it too (auto-saves a.http on switch).
+    click(&mut h, "b.http");
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::End, cmd_mod());
+    h.event(egui::Event::Text("# edited-b".into()));
+    h.run_steps(2);
+
+    // Switch back to a.http and undo -> a.http's own undo history is still intact.
+    click(&mut h, "a.http");
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::Z, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "GET https://api.test/a\n"
+    );
+
+    // Save a.http, rename it to a_renamed.http via Explorer context menu, and redo!
+    key_press(&mut h, egui::Key::S, cmd_mod());
+    h.get_by_role_and_label(Role::Button, "a.http")
+        .click_secondary();
+    h.run_steps(3);
+    popup_item(&mut h, "Rename…");
+    key_press(&mut h, egui::Key::A, cmd_mod());
+    h.event(egui::Event::Text("a_renamed.http".into()));
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.run_steps(4);
+
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().path(),
+        Path::new("a_renamed.http")
+    );
+    assert!(
+        h.state()
+            .code_editors
+            .contains_key(Path::new("a_renamed.http"))
+    );
+    assert!(!h.state().code_editors.contains_key(Path::new("a.http")));
+
+    // Redo restores "# edited-a" on the renamed file!
+    let cmd_shift = egui::Modifiers {
+        shift: true,
+        ..cmd_mod()
+    };
+    key_press(&mut h, egui::Key::Z, cmd_shift);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "GET https://api.test/a\n# edited-a"
+    );
+}
+
+#[test]
+fn raw_editor_word_wrap_toggle_and_hover_tooltips() {
+    let dir = workspace(&[
+        (
+            "vars.http",
+            "@base = https://api.test\nGET {{base}}/items\n",
+        ),
+        (
+            "vars.http.js",
+            "beforeEach((req) => {\n  req.setHeader(\"X-A\", \"1\");\n});\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "vars.http");
+    click(&mut h, "Raw");
+
+    // Hover `{{base}}` on line 2 in unwrapped mode.
+    let input_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    h.hover_at(egui::pos2(input_rect.min.x + 55.0, input_rect.min.y + 24.0));
+    h.run_steps(4);
+    assert!(
+        h.query_by_label("File variable · @var in this .http file")
+            .is_some(),
+        "Raw editor should show variable hover tooltip when unwrapped"
+    );
+
+    // Toggle word wrap on and verify variable tooltip still works.
+    click(&mut h, "Editor word wrap");
+    assert!(h.state().prefs.editor_word_wrap);
+    let input_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    h.hover_at(egui::pos2(input_rect.min.x + 55.0, input_rect.min.y + 24.0));
+    h.run_steps(4);
+    assert!(
+        h.query_by_label("File variable · @var in this .http file")
+            .is_some(),
+        "Raw editor should show variable hover tooltip when word-wrapped"
+    );
+
+    // Switch to JS sidecar and hover `beforeEach` on line 1.
+    h.get_all_by_label("vars.http.js")
+        .next()
+        .expect("vars.http.js button")
+        .click();
+    h.run_steps(3);
+    let js_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    h.hover_at(egui::pos2(js_rect.min.x + 30.0, js_rect.min.y + 8.0));
+    h.run_steps(4);
+    assert!(
+        h.query_by_label("beforeEach((req, ctx) => { ... })")
+            .is_some(),
+        "Raw editor should show JS API hover tooltip on beforeEach"
+    );
+}
+
+#[test]
+fn raw_editor_js_snippet_insertion_selects_placeholder_and_undoes_cleanly() {
+    let dir = workspace(&[
+        (
+            "api.http",
+            "### Users\n# @name users\nGET https://api.test/users\n",
+        ),
+        ("api.http.js", "beforeEach((req) => {\n  \n});\n"),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http.js");
+
+    // Place cursor after the two spaces on line 2.
+    let target_byte = "beforeEach((req) => {\n  ".len();
+    {
+        let buffer = h.state().workspace.buffer().unwrap();
+        let path = buffer.path().to_path_buf();
+        let jump_char = posterman_core::code_editor::byte_to_char_index(buffer.text(), target_byte);
+        let state = h.state_mut();
+        state.workspace.set_cursor_index(jump_char);
+        if let Some(ed) = state.code_editors.get_mut(&path) {
+            ed.selection = posterman_core::code_editor::Selection::collapsed(target_byte);
+        }
+    }
+    h.run_steps(2);
+
+    // Open API reference popover and insert `req.setHeader(...)` (selects placeholder token).
+    click(&mut h, "API");
+    h.state_mut().js_api_ref_filter = "setHeader".into();
+    h.run_steps(2);
+    click(&mut h, "Insert req.setHeader(name, value)");
+
+    let text = h.state().workspace.buffer().unwrap().text().to_owned();
+    assert!(
+        text.contains("req.setHeader("),
+        "expected req.setHeader snippet inserted, got:\n{text}"
+    );
+    let sel = h
+        .state()
+        .code_editors
+        .get(Path::new("api.http.js"))
+        .unwrap()
+        .selection;
+    assert!(
+        !sel.is_empty(),
+        "inserted snippet should select its placeholder token"
+    );
+
+    // Single Ctrl+Z undoes the entire inserted snippet cleanly.
+    key_press(&mut h, egui::Key::Z, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "beforeEach((req) => {\n  \n});\n"
+    );
+}
+
+#[test]
+fn raw_editor_large_file_virtualization_and_ime_commit() {
+    let mut large = String::with_capacity(420_000);
+    for i in 0..20_000 {
+        large.push_str(&format!("GET https://api.test/item/{i}\n"));
+    }
+    let dir = workspace(&[("huge.http", &large)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "huge.http");
+    click(&mut h, "Raw");
+
+    let (cached_before, shapes_before) = {
+        let ed = h.state().code_editors.get(Path::new("huge.http")).unwrap();
+        (ed.cache.cached_line_count(), ed.cache.shape_count)
+    };
+    assert!(
+        cached_before > 0 && cached_before < 120,
+        "20k-line file should only cache visible lines, got {cached_before}"
+    );
+    assert!(
+        shapes_before > 0 && shapes_before < 120,
+        "20k-line file should only shape visible lines, got {shapes_before}"
+    );
+
+    // Focus editor at line 1 inside visible viewport and perform IME preedit + commit.
+    let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    let click_pos = egui::pos2(editor_rect.min.x + 20.0, editor_rect.min.y + 10.0);
+    h.event(egui::Event::PointerMoved(click_pos));
+    h.event(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(1);
+    h.event(egui::Event::PointerButton {
+        pos: click_pos,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    });
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::Home, cmd_mod());
+    h.event(egui::Event::Ime(egui::ImeEvent::Preedit {
+        text: "café".into(),
+        active_range_chars: None,
+    }));
+    h.run_steps(2);
+    assert_eq!(
+        h.state()
+            .code_editors
+            .get(Path::new("huge.http"))
+            .unwrap()
+            .ime_preedit
+            .as_deref(),
+        Some("café")
+    );
+    h.event(egui::Event::Ime(egui::ImeEvent::Commit("# café\n".into())));
+    h.run_steps(2);
+
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text()
+            .starts_with("# café\nGET https://api.test/item/0\n")
+    );
+    let shapes_after = h
+        .state()
+        .code_editors
+        .get(Path::new("huge.http"))
+        .unwrap()
+        .cache
+        .shape_count;
+    assert!(
+        shapes_after < shapes_before + 60,
+        "editing line 1 in a 20k-line file must not shape off-screen lines: before={shapes_before}, after={shapes_after}"
+    );
+}
+
+#[test]
+fn external_cards_edit_clears_stale_raw_undo_history_without_corruption_or_panic() {
+    let dir = workspace(&[("api.http", "### Req\nGET https://api.test/a\nX: 1\n")]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Raw");
+
+    // Type "Y" at the end of the file in Raw mode.
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::End, cmd_mod());
+    h.event(egui::Event::Text("Y".into()));
+    h.run_steps(2);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "### Req\nGET https://api.test/a\nX: 1\nY"
+    );
+
+    // Simulate an external buffer edit (e.g., Cards view shortening or shifting text).
+    h.state_mut()
+        .workspace
+        .buffer_mut()
+        .unwrap()
+        .set_text("### Req\nGET /x\nX: 1\n");
+    h.run_steps(2);
+
+    // Pressing Ctrl+Z back in Raw must NOT panic or delete unrelated bytes from `X: 1`.
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::Z, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "### Req\nGET /x\nX: 1\n"
+    );
+}

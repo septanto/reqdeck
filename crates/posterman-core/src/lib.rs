@@ -23,6 +23,7 @@ pub fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
 }
 
 pub mod body;
+pub mod code_editor;
 pub mod csv_table;
 pub mod editor;
 pub mod env;

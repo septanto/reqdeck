@@ -2,6 +2,7 @@
 
 mod app;
 mod cards;
+mod code_editor;
 mod editor;
 mod explorer;
 mod file_dialog;

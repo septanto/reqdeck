@@ -1,0 +1,371 @@
+use crate::{
+    code_editor::{line_index::LineIndex, selection::Selection},
+    editor::EditorBuffer,
+};
+use std::{collections::VecDeque, ops::Range};
+
+/// Maximum time gap (in milliseconds) within which contiguous single-line typing
+/// or single-line backspaces/deletes coalesce into one undo entry.
+pub const COALESCE_WINDOW_MS: u64 = 500;
+
+/// Default maximum number of undo entries retained in memory.
+pub const DEFAULT_MAX_HISTORY_ENTRIES: usize = 500;
+
+/// Default maximum total payload bytes retained across undo + redo stacks (4 MiB).
+pub const DEFAULT_MAX_HISTORY_BYTES: usize = 4 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EditKind {
+    Insert,
+    DeleteBackward,
+    DeleteForward,
+    Replace,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct EditEntry {
+    /// Byte range in the pre-edit buffer that was replaced.
+    pub range: Range<usize>,
+    /// Exact text removed from `range`.
+    pub removed: String,
+    /// Exact text inserted at `range.start`.
+    pub inserted: String,
+    /// Selection immediately before the edit.
+    pub before_sel: Selection,
+    /// Selection immediately after the edit.
+    pub after_sel: Selection,
+    pub kind: EditKind,
+    pub timestamp_ms: u64,
+}
+
+impl EditEntry {
+    fn byte_weight(&self) -> usize {
+        self.removed.len() + self.inserted.len()
+    }
+}
+
+/// Bounded, coalescing undo/redo history for a single editor buffer.
+#[derive(Clone, Debug)]
+pub struct EditHistory {
+    undo_stack: VecDeque<EditEntry>,
+    redo_stack: Vec<EditEntry>,
+    coalesce_open: bool,
+    max_entries: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+}
+
+impl Default for EditHistory {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EditHistory {
+    pub fn new() -> Self {
+        Self::with_limits(DEFAULT_MAX_HISTORY_ENTRIES, DEFAULT_MAX_HISTORY_BYTES)
+    }
+
+    pub fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+        Self {
+            undo_stack: VecDeque::new(),
+            redo_stack: Vec::new(),
+            coalesce_open: false,
+            max_entries: max_entries.max(1),
+            max_bytes: max_bytes.max(1),
+            total_bytes: 0,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.coalesce_open = false;
+        self.total_bytes = 0;
+    }
+
+    /// Prevent the next recorded edit from coalescing into the previous undo entry.
+    pub fn break_group(&mut self) {
+        self.coalesce_open = false;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    pub fn undo_len(&self) -> usize {
+        self.undo_stack.len()
+    }
+
+    pub fn redo_len(&self) -> usize {
+        self.redo_stack.len()
+    }
+
+    /// Record a new edit, clearing any redo history and coalescing when appropriate.
+    pub fn record(&mut self, entry: EditEntry) {
+        for dropped in self.redo_stack.drain(..) {
+            self.total_bytes = self.total_bytes.saturating_sub(dropped.byte_weight());
+        }
+
+        if self.coalesce_open && self.try_coalesce(&entry) {
+            self.enforce_limits();
+            return;
+        }
+
+        self.total_bytes += entry.byte_weight();
+        self.coalesce_open = is_coalesceable(&entry);
+        self.undo_stack.push_back(entry);
+        self.enforce_limits();
+    }
+
+    /// Undo the latest edit, updating `buffer` and `line_index`, and returning the restored selection.
+    ///
+    /// Defensively verifies that the recorded post-edit range and text still match `buffer`
+    /// so stale history from an external mutation can never panic or corrupt text.
+    pub fn undo(
+        &mut self,
+        buffer: &mut EditorBuffer,
+        line_index: &mut LineIndex,
+    ) -> Option<Selection> {
+        let entry = self.undo_stack.pop_back()?;
+        self.coalesce_open = false;
+
+        let post_end = entry.range.start.checked_add(entry.inserted.len());
+        let valid = post_end.is_some_and(|end| {
+            buffer
+                .text()
+                .get(entry.range.start..end)
+                .is_some_and(|slice| slice == entry.inserted)
+        });
+        if !valid {
+            self.clear();
+            return None;
+        }
+        let post_range = entry.range.start..post_end.unwrap();
+        buffer.replace_byte_range(post_range.clone(), &entry.removed);
+        line_index.apply_edit(post_range, &entry.removed);
+
+        let restored = entry.before_sel.clamp(buffer.text());
+        self.redo_stack.push(entry);
+        Some(restored)
+    }
+
+    /// Redo the most recently undone edit, updating `buffer` and `line_index`, and returning the restored selection.
+    ///
+    /// Defensively verifies that the recorded pre-edit range and text still match `buffer`
+    /// so stale history from an external mutation can never panic or corrupt text.
+    pub fn redo(
+        &mut self,
+        buffer: &mut EditorBuffer,
+        line_index: &mut LineIndex,
+    ) -> Option<Selection> {
+        let entry = self.redo_stack.pop()?;
+        self.coalesce_open = false;
+
+        let valid = buffer
+            .text()
+            .get(entry.range.clone())
+            .is_some_and(|slice| slice == entry.removed);
+        if !valid {
+            self.clear();
+            return None;
+        }
+        buffer.replace_byte_range(entry.range.clone(), &entry.inserted);
+        line_index.apply_edit(entry.range.clone(), &entry.inserted);
+
+        let restored = entry.after_sel.clamp(buffer.text());
+        self.undo_stack.push_back(entry);
+        Some(restored)
+    }
+
+    fn try_coalesce(&mut self, next: &EditEntry) -> bool {
+        if !is_coalesceable(next) {
+            return false;
+        }
+        let Some(prev) = self.undo_stack.back_mut() else {
+            return false;
+        };
+        if prev.kind != next.kind {
+            return false;
+        }
+        if next.timestamp_ms.saturating_sub(prev.timestamp_ms) > COALESCE_WINDOW_MS {
+            return false;
+        }
+
+        match next.kind {
+            EditKind::Insert => {
+                if prev.removed.is_empty()
+                    && next.removed.is_empty()
+                    && next.range.start == prev.range.start + prev.inserted.len()
+                {
+                    self.total_bytes += next.inserted.len();
+                    prev.inserted.push_str(&next.inserted);
+                    prev.after_sel = next.after_sel;
+                    prev.timestamp_ms = next.timestamp_ms;
+                    return true;
+                }
+            }
+            EditKind::DeleteBackward => {
+                if prev.inserted.is_empty()
+                    && next.inserted.is_empty()
+                    && next.range.end == prev.range.start
+                {
+                    self.total_bytes += next.removed.len();
+                    prev.removed.insert_str(0, &next.removed);
+                    prev.range.start = next.range.start;
+                    prev.after_sel = next.after_sel;
+                    prev.timestamp_ms = next.timestamp_ms;
+                    return true;
+                }
+            }
+            EditKind::DeleteForward => {
+                if prev.inserted.is_empty()
+                    && next.inserted.is_empty()
+                    && next.range.start == prev.range.start
+                {
+                    self.total_bytes += next.removed.len();
+                    prev.removed.push_str(&next.removed);
+                    prev.range.end += next.removed.len();
+                    prev.after_sel = next.after_sel;
+                    prev.timestamp_ms = next.timestamp_ms;
+                    return true;
+                }
+            }
+            EditKind::Replace => {}
+        }
+
+        false
+    }
+
+    fn enforce_limits(&mut self) {
+        while self.undo_stack.len() > self.max_entries
+            || (self.total_bytes > self.max_bytes && self.undo_stack.len() > 1)
+        {
+            if let Some(evicted) = self.undo_stack.pop_front() {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.byte_weight());
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn is_coalesceable(entry: &EditEntry) -> bool {
+    match entry.kind {
+        EditKind::Insert => {
+            entry.removed.is_empty() && !entry.inserted.is_empty() && !entry.inserted.contains('\n')
+        }
+        EditKind::DeleteBackward | EditKind::DeleteForward => {
+            entry.inserted.is_empty() && !entry.removed.is_empty() && !entry.removed.contains('\n')
+        }
+        EditKind::Replace => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::code_editor::ops;
+
+    #[test]
+    fn coalesces_contiguous_typing_and_deletes_within_window() {
+        let mut buf = EditorBuffer::from_str_for_test("a.http", "");
+        let mut idx = LineIndex::from_text(buf.text());
+        let mut sel = Selection::collapsed(0);
+        let mut hist = EditHistory::new();
+
+        // Typing "abc" within 500ms coalesces into 1 entry.
+        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "a", 100);
+        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "b", 200);
+        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "c", 300);
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(hist.undo_len(), 1);
+
+        // Typing after >500ms starts a new entry.
+        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "d", 1000);
+        assert_eq!(buf.text(), "abcd");
+        assert_eq!(hist.undo_len(), 2);
+
+        // Undo removes "d", second undo removes "abc".
+        sel = hist.undo(&mut buf, &mut idx).unwrap();
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(sel, Selection::collapsed(3));
+        sel = hist.undo(&mut buf, &mut idx).unwrap();
+        assert_eq!(buf.text(), "");
+        assert_eq!(sel, Selection::collapsed(0));
+
+        // Redo restores both groups cleanly.
+        sel = hist.redo(&mut buf, &mut idx).unwrap();
+        assert_eq!(buf.text(), "abc");
+        assert_eq!(sel, Selection::collapsed(3));
+        sel = hist.redo(&mut buf, &mut idx).unwrap();
+        assert_eq!(buf.text(), "abcd");
+        assert_eq!(sel, Selection::collapsed(4));
+
+        // Contiguous backspaces coalesce.
+        ops::backspace(&mut buf, &mut idx, &mut sel, &mut hist, 2000);
+        ops::backspace(&mut buf, &mut idx, &mut sel, &mut hist, 2100);
+        assert_eq!(buf.text(), "ab");
+        assert_eq!(hist.undo_len(), 3);
+        sel = hist.undo(&mut buf, &mut idx).unwrap();
+        assert_eq!(buf.text(), "abcd");
+        assert_eq!(sel, Selection::collapsed(4));
+
+        // Contiguous forward deletes coalesce.
+        sel = Selection::collapsed(1);
+        hist.break_group();
+        ops::delete_forward(&mut buf, &mut idx, &mut sel, &mut hist, 3000);
+        ops::delete_forward(&mut buf, &mut idx, &mut sel, &mut hist, 3100);
+        assert_eq!(buf.text(), "ad");
+        sel = hist.undo(&mut buf, &mut idx).unwrap();
+        assert_eq!(buf.text(), "abcd");
+        assert_eq!(sel, Selection::collapsed(1));
+    }
+
+    #[test]
+    fn enforces_max_entries_limit() {
+        let mut buf = EditorBuffer::from_str_for_test("a.http", "");
+        let mut idx = LineIndex::from_text(buf.text());
+        let mut sel = Selection::collapsed(0);
+        let mut hist = EditHistory::with_limits(3, 1024);
+
+        for i in 0..5 {
+            hist.break_group();
+            ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "x", i * 1000);
+        }
+        assert_eq!(hist.undo_len(), 3);
+    }
+
+    #[test]
+    fn stale_history_after_external_mutation_never_panics_or_corrupts() {
+        // Case 1: buffer shrinks below recorded byte offset (previously panicked).
+        let mut buf = EditorBuffer::from_str_for_test("a.http", "GET https://api.test/long\n");
+        let mut idx = LineIndex::from_text(buf.text());
+        let mut sel = Selection::collapsed(buf.text().len());
+        let mut hist = EditHistory::new();
+        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "Y", 100);
+
+        buf.set_text("GET /x");
+        idx = LineIndex::from_text(buf.text());
+        assert_eq!(hist.undo(&mut buf, &mut idx), None);
+        assert_eq!(buf.text(), "GET /x");
+        assert!(!hist.can_undo());
+
+        // Case 2: buffer shifts so old byte offset points at unrelated text (previously corrupted).
+        let mut buf = EditorBuffer::from_str_for_test("a.http", "GET /a\nX: 1\n");
+        let mut idx = LineIndex::from_text(buf.text());
+        let mut sel = Selection::collapsed(buf.text().len());
+        let mut hist = EditHistory::new();
+        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "Y", 100);
+
+        buf.set_text("GET /longer\nX: 1\n");
+        idx = LineIndex::from_text(buf.text());
+        assert_eq!(hist.undo(&mut buf, &mut idx), None);
+        assert_eq!(buf.text(), "GET /longer\nX: 1\n");
+        assert!(!hist.can_undo());
+    }
+}

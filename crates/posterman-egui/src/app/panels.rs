@@ -1,5 +1,5 @@
 use super::{
-    PostermanApp, RawJump,
+    PostermanApp,
     editor_caches::PairedRequestSummary,
     modals::{ActiveModal, OpenPathModal},
 };
@@ -500,6 +500,19 @@ impl PostermanApp {
                     ui.add_space(2.0);
                     theme::hairline(ui, p);
                     ui.add_space(4.0);
+                    let active_path = buffer.path().to_path_buf();
+                    // Release render caches on inactive files and cap retained per-file editor states.
+                    if self.code_editors.len() > 1 {
+                        for (path, state) in &mut self.code_editors {
+                            if path != &active_path {
+                                state.clear_render_caches();
+                            }
+                        }
+                        if self.code_editors.len() > 32 {
+                            self.code_editors.retain(|path, _| path == &active_path);
+                        }
+                    }
+                    let editor_state = self.code_editors.entry(active_path).or_default();
                     if is_http && self.prefs.editor_mode == EditorViewMode::Cards {
                         let doc = cached_doc
                             .unwrap_or_else(|| Arc::new(parser::parse_document(buffer.text())));
@@ -514,7 +527,7 @@ impl PostermanApp {
                                 root: root.as_deref(),
                                 buffer,
                                 doc: &doc,
-                                raw_cache: &mut self.highlight,
+                                raw_editor: editor_state,
                                 known: known_vars.as_deref(),
                                 known_rev,
                                 variables: variable_inspector,
@@ -556,28 +569,36 @@ impl PostermanApp {
                                     .pending_raw_jump
                                     .as_ref()
                                     .filter(|jump| jump.path.as_path() == buffer.path())
-                                    .map(|jump| (jump.char_index, jump.select_end, jump.line));
-                                if let Some((jump_char, select_end, _)) = raw_jump {
-                                    let mut state =
-                                        egui::text_edit::TextEditState::load(ui.ctx(), id)
-                                            .unwrap_or_default();
-                                    let start = egui::text::CCursor::new(jump_char);
-                                    let range = match select_end {
-                                        Some(end) if end > jump_char => {
-                                            egui::text::CCursorRange::two(
-                                                start,
-                                                egui::text::CCursor::new(end),
-                                            )
-                                        }
-                                        _ => egui::text::CCursorRange::one(start),
-                                    };
-                                    state.cursor.set_char_range(Some(range));
-                                    state.store(ui.ctx(), id);
+                                    .map(|jump| (jump.char_index, jump.select_end));
+                                if let Some((jump_char, select_end)) = raw_jump {
+                                    let start_byte =
+                                        posterman_core::code_editor::char_index_to_byte(
+                                            buffer.text(),
+                                            jump_char,
+                                        );
+                                    let end_byte = select_end.map(|end| {
+                                        posterman_core::code_editor::char_index_to_byte(
+                                            buffer.text(),
+                                            end,
+                                        )
+                                    });
+                                    editor_state.jump_to(
+                                        buffer,
+                                        start_byte,
+                                        end_byte,
+                                        crate::code_editor::state::ScrollRequest::Center,
+                                    );
+                                    editor_state.request_focus = true;
+                                    self.pending_raw_jump = None;
+                                    self.focus_editor = false;
+                                } else if self.focus_editor {
+                                    editor_state.request_focus = true;
+                                    self.focus_editor = false;
                                 }
-                                let output = editor::show_with_tooltip(
+                                let _output = crate::code_editor::show_with_tooltip(
                                     ui,
                                     buffer,
-                                    &mut self.highlight,
+                                    editor_state,
                                     id,
                                     editor::EditorHighlightContext {
                                         known: known_vars.as_deref(),
@@ -588,28 +609,7 @@ impl PostermanApp {
                                     },
                                     variable_inspector,
                                 );
-                                if let Some((jump_char, _, jump_line)) = raw_jump {
-                                    output.response.request_focus();
-                                    cursor_index = jump_char;
-                                    if let Some(row_idx) =
-                                        editor::logical_line_row(&output.galley, jump_line)
-                                        && let Some(row) = output.galley.rows.get(row_idx)
-                                    {
-                                        let row_rect =
-                                            row.rect().translate(output.galley_pos.to_vec2());
-                                        ui.scroll_to_rect(row_rect, Some(egui::Align::Center));
-                                    }
-                                    self.pending_raw_jump = None;
-                                    self.focus_editor = false;
-                                } else {
-                                    if let Some(range) = output.cursor_range {
-                                        cursor_index = range.primary.index.0;
-                                    }
-                                    if self.focus_editor {
-                                        output.response.request_focus();
-                                        self.focus_editor = false;
-                                    }
-                                }
+                                cursor_index = editor_state.head_char_index(buffer);
                             });
                     }
                 } else {
@@ -671,18 +671,25 @@ impl PostermanApp {
             }
             Some(EditorHeaderAction::InsertSnippet(insertion)) => {
                 if let Some(buffer) = self.workspace.buffer_mut() {
-                    let (start_char, select_end) =
-                        js_snippets::apply_snippet_insertion(buffer, cursor_index, &insertion);
-                    let line = parser::cursor_line(buffer.text(), start_char);
+                    let plan = js_snippets::plan_snippet_insertion(
+                        buffer.text(),
+                        cursor_index,
+                        &insertion,
+                    );
                     let path = buffer.path().to_path_buf();
-                    self.workspace.set_cursor_index(start_char);
-                    self.pending_raw_jump = Some(RawJump {
-                        path,
-                        char_index: start_char,
-                        select_end,
-                        line,
-                    });
-                    self.focus_editor = true;
+                    let now_ms = (ctx.input(|i| i.time).max(0.0) * 1000.0) as u64;
+                    let editor_state = self.code_editors.entry(path).or_default();
+                    editor_state.insert_snippet(
+                        buffer,
+                        plan.range,
+                        &plan.replacement,
+                        plan.selection,
+                        now_ms,
+                    );
+                    editor_state.request_focus = true;
+                    self.workspace.set_cursor_index(plan.start_char);
+                    self.pending_raw_jump = None;
+                    self.focus_editor = false;
                     self.status = format!("Inserted {}", insertion.label);
                     ctx.request_repaint();
                 }
