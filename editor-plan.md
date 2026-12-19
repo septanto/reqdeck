@@ -137,16 +137,16 @@ Build and thoroughly unit-test all UI-agnostic editing logic before touching `po
 
 Get rendering, scrolling, gutter, and hover hit-testing rock-solid before wiring text mutations.
 
-- [ ] `galley_cache.rs`:
+- [x] `galley_cache.rs`:
   - Per-line `Arc<egui::Galley>` cache keyed by line content hash + style/font/wrap/highlight revisions, with bounded eviction.
   - Line-level `LayoutJob` builder slicing spans from `HighlightCache`'s `Vec<Span>` via binary search.
-- [ ] `layout.rs`:
+- [x] `layout.rs`:
   - Unwrapped ($O(1)$) and wrapped (chunked prefix-sum height table) line-to-Y and Y-to-line mapping.
   - Gutter width calculation (`digits * glyph_width + padding`).
   - `pos_to_byte(pos)` and `byte_to_rect(byte)` using only the target line's cached `Galley`.
-- [ ] `paint.rs`:
+- [x] `paint.rs`:
   - Active-line highlight, selection rectangles (single-line and multi-line), gutter background + line numbers (only logical line starts when wrapped), visible line galleys, focus border, caret, and optional overlay hook (ready for future search highlights, bracket highlights, and diagnostic squiggles).
-- [ ] **Unit tests:** Unwrapped vs wrapped row heights, cache hit/miss counts, resizing wrap width without re-lexing, 10,000-line virtual rendering only shapes visible lines, accurate `pos_to_byte` on multi-byte UTF-8.
+- [x] **Unit tests:** Unwrapped vs wrapped row heights, cache hit/miss counts, resizing wrap width without re-lexing, 10,000-line virtual rendering only shapes visible lines, accurate `pos_to_byte` on multi-byte UTF-8.
 
 ### Phase 3: Full Input, Selection, Clipboard, IME & Scrolling (`input.rs` + `state.rs`)
 
