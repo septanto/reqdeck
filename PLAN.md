@@ -2,6 +2,13 @@
 
 Improve the JavaScript authoring experience for `<file>.http.js` sidecars (and general Raw-mode editing) in Posterman through API hints, code snippets, editor ergonomics, context-aware autocomplete, and live diagnostics—while keeping Posterman's lightweight, plain-text, zero-LSP architecture intact.
 
+## Status
+
+- **Phase 1 (Discovery, Hints & Workflow Helpers):** Completed in PR #43 (`aa3182c`) and adapted to the retained code editor in PR #44 (`f2d05bf`).
+- **Prerequisite Rework (Retained `CodeEditor`):** Completed in PR #44 (`f2d05bf`). Raw mode no longer uses `egui::TextEdit`; it now runs on Posterman's custom retained, virtualized `CodeEditor` (`posterman-core::code_editor` + `posterman-egui::code_editor`) with UTF-8 byte-offset `Selection`, `LineIndex`, coalescing `EditHistory`, per-line `LineGalleyCache`, `PaintOverlayFn`, and active-line/gutter highlighting already in place.
+- **Phase 2 (Raw Editor Ergonomics):** Next up — updated below to build directly on `code_editor`.
+- **Phase 3 (Caret-Anchored Autocomplete & Live Diagnostics):** Planned — updated below to integrate with `CodeEditorState`, `CodeEditorOutput`, and `paint_editor`.
+
 ---
 
 ## Guiding Constraints & Invariants
@@ -12,9 +19,9 @@ All changes must preserve Posterman's core invariants (see `AGENTS.md` and `docs
 2. **Feature-gate safety:** `posterman-core` must continue compiling and passing tests **without** `--features scripting`. Engine-neutral catalog, snippets, completions, and static lints compile unconditionally; only the QuickJS compile-only syntax check is gated behind `#[cfg(feature = "scripting")]`.
 3. **Zero automatic execution:** Live diagnostics must **never** execute sidecar JavaScript on file open, keystroke, save, or environment switch. QuickJS syntax validation must use compile-only mode (`JS_EVAL_FLAG_COMPILE_ONLY`) on a bounded runtime.
 4. **Secret safety:** Completions and tooltips for `vars.*` may suggest variable **names** from `known_vars`, but must **never** display or leak values from `.env.local` or secret-named process/script variables.
-5. **Plain-text & lossless I/O:** No hidden `.posterman` metadata or generated `.d.ts` files are written into workspaces. Text transforms (snippets, auto-indent, comments) preserve the buffer's line ending style (`\n` vs `\r\n`) and never break `EditorBuffer` dirty/revision tracking.
-6. **Frame-loop performance:** Zero per-frame disk I/O or full-file re-parsing when idle. Reuse `EditorCaches`, `HighlightCache`, and revision-keyed/debounced state.
-7. **Pragmatic `egui::TextEdit` scope (no multi-tabstop snippet sessions):** Multi-tabstop snippet placeholders (`$1` → `Tab` → `$2`) are fragile on top of `egui::TextEdit` and tend to fight its built-in undo stack and key handling. Snippets intentionally use **single cursor placement** (or selecting a single placeholder token such as `"token"`) via `TextEditState`—capturing ~90% of the benefit with much simpler, more reliable behavior.
+5. **Plain-text & lossless I/O:** No hidden `.posterman` metadata or generated `.d.ts` files are written into workspaces. In-memory `EditorBuffer` text is `\n`-normalized while `EditorBuffer::save` preserves UTF-8 BOMs and original LF/CRLF/mixed line endings; all editor mutations must route through `code_editor::ops::apply_replace` so `LineIndex`, `EditHistory`, and `EditorBuffer::revision()` stay in sync.
+6. **Frame-loop performance:** Zero per-frame disk I/O or full-file re-parsing when idle. Reuse `EditorCaches`, `LineGalleyCache`, `LineHeightTable`, and revision-keyed/debounced state; paint overlays only for `visible_lines`.
+7. **Pragmatic snippet scope (single cursor/selection):** Snippets use single cursor placement or single placeholder selection (`Selection::new(start, end)`) via `CodeEditorState::insert_snippet` as a single non-coalescing undo group in `EditHistory`—avoiding a multi-tabstop (`$1` → `Tab` → `$2`) session state machine unless needed later.
 
 ---
 
@@ -23,159 +30,89 @@ All changes must preserve Posterman's core invariants (see `AGENTS.md` and `docs
 ```text
 crates/posterman-core/src/
   script/
-    catalog.rs          # Phase 1: Canonical API docs, signatures, matchers, directives & snippet templates
-    complete.rs         # Phase 3: Cursor-context classifier & ranked completion engine
-    diagnostics.rs      # Phase 3: Directive checks, static lints & #[cfg(feature = "scripting")] compile-only syntax check
-    mod.rs              # Re-export new submodules
-  editor_ops.rs         # Phase 2: Pure UTF-8/char-index text transforms (auto-indent, Tab/Shift+Tab, toggle comment, bracket matching)
-  json_tree.rs          # Phase 1: Format JSON node path/value as JS `expect(...)` and `vars.set(...)` expressions
+    catalog.rs              # [Done - Phase 1] Canonical API docs, signatures, matchers, directives & snippet templates
+    complete.rs             # [Phase 3] Cursor-context classifier & ranked completion engine (UTF-8 byte offsets)
+    diagnostics.rs          # [Phase 3] Directive checks, static lints & #[cfg(feature = "scripting")] compile-only syntax check
+    mod.rs                  # Re-export new submodules
+  code_editor/
+    ops.rs                  # [Phase 2] Extend existing byte-offset ops (auto-indent, Tab/Shift+Tab, toggle comment, auto-pairs)
+    brackets.rs             # [Phase 2] Matching bracket lookup skipping TokenKind::String & TokenKind::Comment spans
+    mod.rs                  # Re-export bracket matching helper
+  json_tree.rs              # [Done - Phase 1] Format JSON node path/value as JS `expect(...)` and `vars.set(...)`
 
 crates/posterman-egui/src/
-  js_tooltip.rs         # Phase 1: Hover API docs & directive hints (reuses HighlightCache + byte_offset_at_pointer)
-  js_snippets.rs        # Phase 1: Header Snippets menu, dynamic `# @name` hook stubs, and Quick API Reference (`?`) popover
-  completion_popup.rs   # Phase 3: Caret-anchored floating autocomplete UI + keyboard routing
-  editor.rs             # Phases 1–3: Integrate raw ergonomics, bracket/active-line/diagnostic painting, cursor helpers
+  js_tooltip.rs             # [Done - Phase 1] Hover API docs & directive hints (uses CodeEditorOutput::hovered_byte + LineGalleyCache::spans)
+  js_snippets.rs            # [Done - Phase 1] Header Snippets menu, dynamic `# @name` hook stubs, `?` API Reference popover
+  completion_popup.rs       # [Phase 3] Caret-anchored floating autocomplete UI + keyboard routing
+  code_editor/
+    mod.rs                  # [Phases 2–3] Expose caret_rect/changed, key-interception hooks, and line-marker config
+    input.rs                # [Phases 2–3] Route Enter/Tab/Shift+Tab/Ctrl+/auto-pairs & completion popup key interception
+    paint.rs                # [Phases 2–3] Matching bracket highlights & virtualized gutter/line diagnostic markers
+    state.rs                # [Done - PR #44] Retained LineIndex, Selection, EditHistory, insert_snippet, jump_to
   app/
-    editor_caches.rs    # Phases 1 & 3: Cached paired `.http` metadata (`# @name` IDs, block list, `@var` names) + debounced diagnostics cache
-    panels.rs           # Phases 1 & 3: Wire JS header controls (Snippets, `?` Ref, Re-run request picker) & editor overlays
-    mod.rs              # Phase 1: Extend `start_paired_http_request` to accept an explicit target block index
+    editor_caches.rs        # [Phase 1 Done, Phase 3] Cached paired `.http` metadata + debounced diagnostics cache
+    panels.rs               # [Phase 1 Done, Phase 3] Wire JS header controls, diagnostic pill, overlays & completion popup
+    mod.rs                  # [Phase 1 Done, Phase 3] Own CompletionPopupState & paired `.http` re-run target
   response/
-    json_view.rs        # Phase 1: Add "Copy as expect(...)" and "Copy as vars.set(...)" to JSON row context menu
+    json_view.rs            # [Done - Phase 1] "Copy as expect(...)" and "Copy as vars.set(...)" in JSON row context menu
 ```
 
 ---
 
-## Phase 1: Discovery, Hints & Workflow Helpers
+## Phase 1: Discovery, Hints & Workflow Helpers — Completed ✅
 
-Low-risk, high-value improvements that require minimal changes to `egui::TextEdit` internals.
+Delivered in PR #43 (`aa3182c`) and migrated onto the retained `CodeEditor` in PR #44 (`f2d05bf`):
 
-### 1.1 Scripting API & Snippet Catalog (`posterman-core/src/script/catalog.rs`)
-
-Create a single, compile-time source of truth describing Posterman's scripting surface (kept in sync with `crates/posterman-core/src/script/prelude.js` and `docs/scripting.md`):
-
-- **Data types:**
-  - `ApiDoc`: `{ name, qualified_name, signature, summary, return_type, category, read_only_in_after: bool, example }`
-  - `ApiReceiver`: `Global | Req | Res | Ctx | Vars | Crypto | Base64 | Url | Console | Posterman | Expect`
-  - `SnippetCategory`: `Hooks | Assertions | Variables | HeadersAndQuery | AuthAndCrypto | Directives`
-  - `SnippetTemplate`: `{ id, label, trigger, category, description, body, cursor_marker }`
-    - `body` uses a single cursor marker (`$0`) or single selected placeholder token (e.g., `${0:token}`)—intentionally **no multi-tabstop (`$1` → `Tab` → `$2`) state machine** to stay compatible with `egui::TextEdit`'s undo stack—resolved by a pure helper `expand_snippet(template, indent, line_ending) -> ExpandedSnippet { text, cursor_char_offset, select_len }`.
-- **Coverage:**
-  - Globals: `beforeEach`, `afterEach`, `onError`, `request`, `vars`, `test`, `expect`, `fail`, `log`, `console`, `crypto`, `base64`, `url`, `now`, `posterman`.
-  - All `req.*`, `res.*`, `ctx.*`, `vars.*`, `crypto.*`, `base64.*`, `url.*`, `console.*`, `posterman.*` members.
-  - All `expect(...)` matchers (`toBe`, `toEqual`, `toContain`, `toMatch`, `toBeTruthy`, `toHaveKey`, `toHaveLength`, `toBeOneOf`, `toBeType`, `toBeGreaterThan`, `toBeLessThan`, plus `.not`).
-  - Directives: `// @timeout <ms>` (`50`–`2000` ms), `// @memory <MiB>` (`8`–`64` MiB).
-  - Starter recipes:
-    - `beforeEach` / `afterEach` / `onError` / `request(id, { before, after })`
-    - Status 200 + JSON field `test()` / `expect()`
-    - Extract JSON field into `vars.set(...)`
-    - Set `Authorization: Bearer ${vars.require("token")}`
-    - HMAC-SHA256 request signing (`now()`, `crypto.hmacSha256`)
-    - Guard dangerous request on `ctx.env === "prod"` with `req.abort(...)`
-    - Leading `// @timeout 1500` directive
-- **Dynamic stub helper:**
-  - `request_hook_stub(id: &str) -> ExpandedSnippet` using the same safe JSON quoting as `discover::scaffold_sidecar`.
-- **Unit tests:**
-  - Verify every global listed in `highlight::js::is_js_posterman_global` has a matching `ApiDoc` entry (prevents drift).
-  - Verify `expand_snippet` preserves `\r\n` vs `\n`, indents multi-line bodies cleanly, and computes accurate UTF-8 `cursor_char_offset`.
-
-### 1.2 Paired `.http` Metadata Cache (`posterman-egui/src/app/editor_caches.rs`)
-
-When editing `<file>.http.js` with an existing paired `<file>.http`, cache parsed metadata from the paired `.http` file without reading disk every frame:
-
-- Add `CachedPairedHttpMeta` keyed by `(tree_revision, sidecar_path)` (and refreshed on file open / save / explorer refresh):
-  - `blocks: Vec<PairedRequestSummary>` (`{ index, name, request_id: Option<String>, method }`)
-  - `request_ids: Vec<String>` (deduplicated `# @name` values in file order)
-  - `file_var_names: BTreeSet<String>` (`env::file_variable_names_lossy` on the paired `.http`)
-- Read the paired `.http` file strictly via `fs_safe::read_workspace_utf8_optional` (respecting workspace containment, symlink rejection, and the 8 MiB text cap).
-
-### 1.3 JS Hover API Tooltips (`posterman-egui/src/js_tooltip.rs`)
-
-Mirror `variable_tooltip.rs` for `SyntaxKind::Js`:
-
-- Reuse `variable_tooltip::byte_offset_at_pointer` (promote to `pub(crate)` or move to `editor.rs`) and `HighlightCache::span_at_byte`.
-- Resolve what's under the pointer:
-  1. **Comment directive:** If inside a `TokenKind::Comment` starting with `// @timeout` or `// @memory`, show directive docs & allowed range.
-  2. **Member expression (`receiver.member`):** Walk backward over `.` to inspect the receiver token (`req`, `res`, `ctx`, `vars`, `crypto`, `base64`, `url`, `console`, `posterman`, or `expect(...)` / `.not`) and look up `(receiver, member)` in `catalog`.
-  3. **Global identifier:** Look up bare identifier in `catalog` globals.
-  4. **Variable name inside `vars.get("...")` / `vars.require("...")`:** Optionally reuse `variable_tooltip` layer inspection (with identical secret masking!) to show which layer provides that variable right inside the script.
-- Render using the same compact `on_hover_ui_at_pointer` styling as `variable_tooltip.rs`: monospace signature header, 1–2 line description, return type / mutability note (e.g., *"Read-only in after/onError hooks"*).
-- Hook into `editor::show_with_tooltip` when `buffer.syntax_kind() == SyntaxKind::Js`.
-
-### 1.4 Header `Snippets` Menu & Quick API Reference Popover (`posterman-egui/src/js_snippets.rs`)
-
-Add two lightweight controls to the editor header in `panels.rs` when `buffer.syntax_kind() == SyntaxKind::Js`:
-
-1. **`+ Snippet` dropdown button:**
-   - **Dynamic section (top, when paired `.http` has unhooked `# @name` IDs):** *"Add hook for `# @name`"* listing request IDs present in the paired `.http` file that do not yet appear in `request("<id>", ...)` in the current `.http.js` buffer.
-   - **Categorized recipes:** Hooks, Assertions, Variables, Headers & Query, Auth & Crypto, Directives. Hovering an item previews its snippet code in a tooltip.
-   - Clicking an item inserts the expanded snippet at the current caret (or appends cleanly with a blank line for top-level hooks when the caret is at EOF), marks `EditorBuffer` dirty, and repositions the caret/selection via `TextEditState` (matching `pending_raw_jump` in `panels.rs`).
-2. **`?` (API Reference) popover button:**
-   - Compact filterable popup (search input + grouped list of `req`, `res`, `ctx`, `vars`, `expect`, helpers, directives).
-   - Clicking any entry inserts its call template at the cursor (or copies to clipboard on right-click / secondary icon).
-
-### 1.5 Paired `.http` Request Picker on `Re-run` (`posterman-egui/src/app/panels.rs`, `app/mod.rs`)
-
-Currently, editing `users.http.js` shows a single `Re-run <last_request>` button that always runs `last_http_block` (or block `0`).
-
-- Convert the button into a compact split action when the paired `.http` has `> 1` request blocks:
-  - Primary click: re-runs the currently selected target request (defaulting to `last_http_block`, same as today).
-  - Adjacent chevron dropdown: lists all requests in the paired `.http` file (`METHOD title` + `# @name` badge if present). Selecting one updates `last_http_block` and immediately triggers `start_paired_http_request(ctx, http_path, Some(index))`.
-- Extend `PostermanApp::start_paired_http_request` to accept `explicit_index: Option<usize>`.
-
-### 1.6 Response JSON Tree → Script Bridge (`posterman-core/src/json_tree.rs`, `posterman-egui/src/response/json_view.rs`)
-
-In `json_tree.rs`:
-- Add `js_property_access(base: &str, json_path: &str) -> String`: converts a `JsonTree::json_path` (e.g. `$.data.users[0].access-token`) into valid JS (`res.json().data.users[0]["access-token"]`).
-- Add `format_js_expect(node_id) -> String`:
-  - Primitives (string/number/bool/null): `expect(res.json().path).toBe(<js_literal>);`
-  - Arrays: `expect(res.json().path).toHaveLength(<len>);`
-  - Objects: `expect(res.json().path).toBeType("object");`
-- Add `format_js_vars_set(node_id) -> String`:
-  - Suggests a sanitized variable name from the leaf key (or `"value"`), e.g., `vars.set("access_token", res.json().access_token);`.
-
-In `response/json_view.rs`:
-- Add **`Copy as expect(...)`** and **`Copy as vars.set(...)`** items to `show_json_row_context_menu` right below `Copy response ref`.
+- **1.1 Scripting API & Snippet Catalog (`posterman-core/src/script/catalog.rs`):** Canonical `ApiDoc` / `ApiReceiver` / `SnippetTemplate` catalog covering all globals, `req`/`res`/`ctx`/`vars`/`crypto`/`base64`/`url`/`console`/`posterman` members, `expect(...)` matchers, directives (`// @timeout`, `// @memory`), starter recipes, dynamic `request_hook_stub(id)`, and drift-prevention tests against `highlight::js::is_js_posterman_global`.
+- **1.2 Paired `.http` Metadata Cache (`posterman-egui/src/app/editor_caches.rs`):** `CachedPairedHttpMeta` keyed by `(tree_revision, sidecar_path)` caching `blocks`, deduplicated `request_ids`, and `file_var_names` (ready for Phase 3 `@var` shadowing diagnostics) via `fs_safe`.
+- **1.3 JS Hover API Tooltips (`posterman-egui/src/js_tooltip.rs`):** Hover docs for directives, member expressions, globals, and `vars.get`/`vars.require` variable provenance (with secret masking), wired to `CodeEditorOutput::hovered_byte` and `LineGalleyCache::spans()`.
+- **1.4 Header `Snippets` Menu & Quick API Reference Popover (`posterman-egui/src/js_snippets.rs`):** `+ Snippet` dropdown (with dynamic unhooked `# @name` stubs and categorized recipes) and filterable `?` API Reference popover, inserting as a single undoable edit via `CodeEditorState::insert_snippet`.
+- **1.5 Paired `.http` Request Picker on `Re-run` (`posterman-egui/src/app/panels.rs`, `app/mod.rs`):** Split `Re-run` button + request picker dropdown when the paired `.http` has multiple blocks, backed by `start_paired_http_request(..., explicit_index)`.
+- **1.6 Response JSON Tree → Script Bridge (`posterman-core/src/json_tree.rs`, `posterman-egui/src/response/json_view.rs`):** `js_property_access`, `format_js_expect`, `format_js_vars_set`, and `"Copy as expect(...)"` / `"Copy as vars.set(...)"` context-menu actions.
 
 ---
 
 ## Phase 2: Raw Editor Ergonomics
 
-Pure, well-tested editing behaviors that make typing JS (and `.http`/`.env`) in Raw mode feel like a real code editor instead of a plain textarea.
+Build code-editor ergonomics directly into the retained `CodeEditor` (`posterman-core::code_editor` + `posterman-egui::code_editor`). Because `CodeEditor` owns its own `Selection` (UTF-8 byte offsets), `LineIndex`, `EditHistory`, and `handle_input`, every edit is natively undoable without fighting `egui::TextEdit`.
 
-### 2.1 Pure Text Transforms (`posterman-core/src/editor_ops.rs`)
+### 2.1 Core Text Transforms (`posterman-core/src/code_editor/ops.rs`, `brackets.rs`)
 
-Implement all editing transformations as pure functions operating on `(&str, CharSelection)` returning `TextTransform { text, new_selection }` (all UTF-8 safe using char indices matching `egui::text::CCursor`):
+Extend `code_editor::ops` with byte-offset transforms operating directly on `(&mut EditorBuffer, &mut LineIndex, &mut Selection, &mut EditHistory, timestamp_ms)` via `apply_replace` (in-memory text is already `\n`-normalized, and `EditorBuffer::save` preserves CRLF/BOM):
 
-- **Line-ending detection:** Detect dominant line ending (`\r\n` vs `\n`) from the buffer so inserted newlines always match the file.
-- **Auto-indent on `Enter`:**
-  - Preserve leading indentation of the current line.
-  - Increase indent by 2 spaces if the trimmed prefix before the cursor ends with `{`, `(`, or `[`.
-  - **Smart brace split:** When cursor is strictly between `{` and `}` (or `(` and `)`, `[` and `]`), expand into 3 lines with the cursor indented on the middle line and the closing delimiter aligned with the opening line.
-- **`Tab` / `Shift+Tab` indentation (2 spaces):**
-  - Collapsed cursor + `Tab`: insert 2 spaces (or spaces to next 2-space tab stop).
-  - Multi-line selection + `Tab`: prepend 2 spaces to every non-empty selected line and adjust selection bounds.
-  - `Shift+Tab` (single or multi-line): remove up to 2 leading spaces (or 1 leading `\t`) from each touched line.
-- **`Ctrl+/` (`Cmd+/` on macOS) toggle line comments:**
-  - Comment prefix by `SyntaxKind`: `// ` for `Js`, `# ` for `Http` and `Env`, disabled for `Plain`.
-  - If all non-empty selected lines start with the comment prefix (after indentation), uncomment them; otherwise comment them aligned to the minimum indentation of the selection.
-- **Auto-close & overtype pairs (JS mode, opt-in/conservative):**
-  - Typing `(`, `{`, `[`, `"`, `'`, `` ` `` when followed by whitespace, newline, or closing delimiter inserts the matching closer and places cursor inside.
-  - Typing a closing delimiter when the character immediately after cursor already matches it skips over instead of duplicating.
-  - `Backspace` immediately between an empty pair (`()`, `{}`, `[]`, `""`, `''`, `` `` ``) deletes both characters.
-  - Typing an opening delimiter with an active non-empty selection wraps the selection.
-- **Matching bracket lookup:**
-  - `find_matching_bracket(text: &str, cursor_char: usize, spans: &[Span]) -> Option<(usize, usize)>`: scans `()`, `{}`, `[]` while skipping tokens inside `TokenKind::String` and `TokenKind::Comment` (reusing `HighlightCache` spans!).
+- **Auto-indent on `Enter` (`ops::insert_newline_auto_indent`):**
+  - Preserve leading whitespace of the current line.
+  - Increase indent by 2 spaces when the trimmed prefix before the caret ends with `{`, `(`, or `[`.
+  - **Smart brace split:** When the collapsed caret is strictly between `{` and `}` (or `(` and `)`, `[` and `]`), expand into 3 lines with the caret indented on the middle line and the closing delimiter aligned with the opening line.
+  - Break undo coalescing (`history.break_group()`) just like `insert_newline`.
+- **`Tab` / `Shift+Tab` indentation (2 spaces) (`ops::indent_selection`, `ops::outdent_selection`):**
+  - Collapsed caret + `Tab`: insert spaces to the next 2-space tab stop (or 2 spaces, upgrading the current literal `"  "` insertion in `input.rs`).
+  - Non-empty selection + `Tab`: prepend 2 spaces to every non-empty touched line and adjust `Selection` anchor/head bounds to keep the selection intact.
+  - `Shift+Tab` (collapsed or multi-line): remove up to 2 leading spaces (or 1 leading `\t`) from each touched line and adjust `Selection` bounds.
+- **`Ctrl+/` (`Cmd+/` on macOS) toggle line comments (`ops::toggle_line_comment`):**
+  - Comment prefix by `SyntaxKind`: `// ` for `Js`, `# ` for `Http` and `Env`, no-op for `Plain`.
+  - If all non-empty touched lines start with the comment prefix (after leading whitespace, tolerating bare `//` or `#` without trailing space), uncomment them; otherwise insert the prefix aligned to the minimum indentation of the touched non-empty lines.
+  - Preserve selection/caret relative position cleanly and record as a single non-coalescing undo group.
+- **Auto-close & overtype pairs (`ops::insert_pair_or_overtype`, `ops::backspace_pair`, JS mode only):**
+  - Typing `(`, `{`, `[`, `"`, `'`, `` ` `` when followed by whitespace, newline, EOF, or a closing delimiter inserts the matching closer and places the caret inside.
+  - Typing a closing delimiter (`)`, `}`, `]`, `"`, `'`, `` ` ``) when the byte immediately after the collapsed caret already matches it skips over instead of duplicating.
+  - `Backspace` immediately between an empty pair (`()`, `{}`, `[]`, `""`, `''`, `` `` ``) deletes both characters in one edit.
+  - Typing an opening delimiter with an active non-empty selection wraps the selection and keeps the inner text selected.
+- **Matching bracket lookup (`posterman-core/src/code_editor/brackets.rs`):**
+  - `find_matching_bracket(text: &str, cursor_byte: usize, spans: &[Span]) -> Option<(usize, usize)>`: inspects the byte immediately before or at `cursor_byte` for `()`, `{}`, `[]`, scanning for its match while skipping bytes inside `TokenKind::String` and `TokenKind::Comment` (reusing `LineGalleyCache::spans()`).
 
-### 2.2 Integration in `posterman-egui/src/editor.rs`
+### 2.2 Integration in Retained `CodeEditor` (`posterman-egui/src/code_editor/input.rs`, `paint.rs`)
 
-- **Pre-`TextEdit` key interception:**
-  - Only when the editor widget currently has focus (`ui.ctx().memory(|m| m.has_focus(id))`) AND no modal or completion popup is consuming the key:
-  - Read `TextEditState::load(ui.ctx(), id)` to inspect current `CCursorRange`.
-  - Consume matching key events (`Enter`, `Tab`, `Shift+Tab`, `Ctrl+/`, pair-backspace, pair-char) via `ui.ctx().input_mut(|i| ...)` before `TextEdit::show`, apply the `editor_ops` transform to `EditorBuffer`, write back the updated `CCursorRange` into `TextEditState`, and mark `changed = true`.
-  - **Undo note:** Verify interaction with `egui::TextEdit`'s built-in undoer (`TextEditState::undoer`). Feed transformed snapshots cleanly into `TextEditState`'s undoer (or ensure edits push a valid undo point) and add an automated test verifying `Ctrl+Z` reverts an auto-indent / snippet / comment toggle cleanly.
-- **Visual polish painted over/behind the galley (clipped to viewport):**
-  - **Active line highlight:** Paint a subtle translucent rect across the current logical line (respecting word wrap so all wrapped rows of the active logical line are tinted) + accent-colored active line number in the gutter.
-  - **Matching bracket highlight:** When cursor is adjacent to `()[]{}` in JS/JSON/HTTP, paint subtle bordered rects around both matching glyphs using `galley.pos_from_cursor(...)`.
+- **Direct key routing in `code_editor/input.rs`:**
+  - `Key::Enter` (without `cmd`/`alt`) → `ops::insert_newline_auto_indent`.
+  - `Key::Tab` (without `cmd`/`alt`) → `ops::outdent_selection` when `shift`, else `ops::indent_selection`.
+  - `Key::Slash` with `cmd && !alt` → `ops::toggle_line_comment(..., syntax)`.
+  - `Event::Text(ch)` for single-char pair delimiters when `syntax == SyntaxKind::Js` → `ops::insert_pair_or_overtype` (falling back to `ops::insert_text`).
+  - `Key::Backspace` (without `word_mod`) when `syntax == SyntaxKind::Js` → try `ops::backspace_pair` before `ops::backspace`.
+  - All mutations go through `apply_replace` + `state.record_internal_rev(buffer)`, so `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo works natively via `EditHistory`.
+- **Visual polish in `code_editor/paint.rs`:**
+  - *Already done in PR #44:* Active-line subtle background highlight (including wrapped rows) and active gutter line-number emphasis.
+  - *Add in Phase 2:* **Matching bracket highlight** — when `focused` and `selection.is_empty()` in `Js`/`Http`, call `find_matching_bracket(args.text, args.selection.head, cache.spans())`. For each matched bracket whose line is inside `args.visible_lines`, compute its glyph rect via `layout::byte_to_rect` (extended by glyph width / `metrics.char_width`) and paint a subtle tinted fill + 1 px border.
 
 ---
 
@@ -183,7 +120,7 @@ Implement all editing transformations as pure functions operating on `(&str, Cha
 
 ### 3.1 Context-Aware Completion Engine (`posterman-core/src/script/complete.rs`)
 
-Pure, fast (<1 ms) completion resolver driven by `(source: &str, cursor_byte: usize, spans: &[Span], context: CompletionContext)`:
+Pure, fast (<1 ms) completion resolver driven by `(source: &str, cursor_byte: usize, spans: &[Span], context: CompletionContext)` — matching `CodeEditorState::selection.head` and `LineGalleyCache::spans()` directly with zero char↔byte conversion:
 
 - `CompletionContext`:
   - `paired_request_ids: &[String]` (`# @name` IDs from paired `.http`)
@@ -201,24 +138,26 @@ Pure, fast (<1 ms) completion resolver driven by `(source: &str, cursor_byte: us
      - Hook-parameter aliasing awareness: also recognize the actual parameter names declared on the enclosing `beforeEach((r, c) => ...)` / `after(resp, rq, cx)` so users who rename `req` → `r` or `res` → `resp` still get completions.
   4. **Identifier / statement position (`<prefix>`):**
      - Rank matching Posterman globals, snippet triggers, and JS keywords using `fuzzy-matcher` (already a dependency in `posterman-core`).
-- **Output:** `CompletionList { replace_range: Range<usize>, items: Vec<CompletionItem> }` where each `CompletionItem` carries `label`, `kind` (Function / Property / Snippet / RequestId / Variable / Header / Matcher / Directive), `detail` (short signature), `doc`, `insert_text`, and `cursor_offset`.
+- **Output:** `CompletionList { replace_range: Range<usize>, items: Vec<CompletionItem> }` (byte offsets) where each `CompletionItem` carries `label`, `kind` (Function / Property / Snippet / RequestId / Variable / Header / Matcher / Directive), `detail` (short signature), `doc`, `insert_text`, and `cursor_byte_offset`.
 
-### 3.2 Floating Caret-Anchored Completion Popup (`posterman-egui/src/completion_popup.rs`)
+### 3.2 Floating Caret-Anchored Completion Popup (`posterman-egui/src/completion_popup.rs`, `code_editor/mod.rs`, `input.rs`)
 
+- **Retained `CodeEditor` plumbing:**
+  - Expose `CodeEditorOutput::caret_rect` and `CodeEditorOutput::changed` unconditionally (currently `#[cfg(test)]` in `code_editor/mod.rs`).
+  - Add a lightweight key-interception hook (or `KeyIntercept` mask on `CodeEditorConfig` / pre-input check before `handle_input`) so an active completion popup cleanly consumes `Up`, `Down`, `Tab`, `Enter`, `Escape`, and `Ctrl+Space` without the editor also inserting a newline/tab or moving the caret.
 - **State (`CompletionPopupState` owned by `PostermanApp`):**
-  - `active: bool`, `buffer_path`, `trigger_revision: u64`, `selected_index: usize`, `items: Vec<CompletionItem>`, `replace_range`, `dismissed_at_cursor: Option<usize>`.
+  - `active: bool`, `buffer_path`, `trigger_revision: u64`, `selected_index: usize`, `items: Vec<CompletionItem>`, `replace_range: Range<usize>`, `dismissed_at_byte: Option<usize>`.
 - **Triggering:**
-  - Auto-open on typing `.`, typing inside `request("` / `vars.get("` / `req.setHeader("`, typing `// @`, or after typing ≥ 2 identifier characters in JS mode.
+  - Auto-open after an edit (`output.changed`) when typing `.`, typing inside `request("` / `vars.get("` / `req.setHeader("`, typing `// @`, or after typing ≥ 2 identifier characters in JS mode.
   - Manual open anytime via `Ctrl+Space`.
-  - Auto-dismiss on `Escape`, focus loss, clicking outside, moving cursor out of `replace_range`, or when `items` becomes empty.
-- **Keyboard routing (intercepted before `TextEdit::show` when active):**
+  - Auto-dismiss on `Escape`, focus loss, clicking outside, moving caret out of `replace_range`, or when `items` becomes empty.
+- **Keyboard routing & acceptance:**
   - `Down` / `Up`: cycle selection (wrapping).
-  - `Tab` or `Enter`: accept selected item, splice `insert_text` over `replace_range`, reposition caret via `TextEditState`, close popup.
-  - `Escape`: close popup and record `dismissed_at_cursor` so it doesn't immediately reopen until the user types again.
+  - `Tab` or `Enter`: accept selected item via `editor_state.insert_snippet(buffer, replace_range, &item.insert_text, Selection::collapsed(new_caret), now_ms)` (single undo group!), then close popup.
+  - `Escape`: close popup and record `dismissed_at_byte` so it doesn't immediately reopen until the user types again.
 - **Positioning & rendering:**
-  - Compute caret rect in screen coordinates from `output.galley.pos_from_cursor(ccursor) + output.galley_pos.to_vec2()`.
-  - Anchor an `egui::Area` (`egui::Order::Foreground`, `interactable(true)`) directly below the caret, flipping above if near the bottom of the viewport and clamping horizontally within the window rect.
-  - Render compact list (max ~8 visible rows in a scrollable frame) with kind badge, monospace label, muted signature detail, and a small side/footer description strip for the highlighted item.
+  - Anchor an `egui::Area` (`egui::Order::Foreground`, `interactable(true)`) directly below `output.caret_rect` (already in screen coordinates!), flipping above if near the bottom of the viewport and clamping horizontally within the window rect.
+  - Render compact list (max ~8 visible rows in a scrollable frame) with kind badge, monospace label, muted signature detail, and a small footer description strip for the highlighted item.
 
 ### 3.3 Live Diagnostics Engine (`posterman-core/src/script/diagnostics.rs`)
 
@@ -241,15 +180,15 @@ Pure diagnostic analyzer returning `Vec<ScriptDiagnostic>`:
 - **Debouncing in `EditorCaches`:**
   - Track `(path, buffer_revision, paired_http_rev)` and run diagnostics only after ~250 ms of typing inactivity (or immediately on file open / save), requesting a repaint via `ctx.request_repaint_after(...)` while a debounce timer is pending.
 
-### 3.4 Inline Diagnostic Markers & Runtime Error Highlight (`posterman-egui/src/editor.rs`, `panels.rs`)
+### 3.4 Inline Diagnostic Markers & Runtime Error Highlight (`posterman-egui/src/code_editor/paint.rs`, `code_editor/mod.rs`, `app/panels.rs`)
 
-- **Gutter & row rendering:**
-  - Pass `&[EditorLineMarker]` (`{ line: usize, severity, message }`) into `editor::show_slice` / `editor::show_with_tooltip`.
-  - Merge live `ScriptDiagnostic` items with the latest runtime error/failed-test locations from `self.session.response.script_report` (when `report.script_path == buffer.path()` and buffer hasn't diverged, or clearly marked as *"Last run"*).
-  - Paint a subtle red/amber background wash on flagged lines and a small colored dot/bar in the line-number gutter.
-  - Hovering the gutter marker or the flagged line shows the diagnostic message(s) in a tooltip.
+- **Virtualized gutter & row rendering:**
+  - Add `line_markers: &'a [EditorLineMarker]` (`{ line: usize (0-based), severity, message }`) to `CodeEditorConfig` / `PaintArgs` (or render via `PaintOverlayFn` + gutter marker pass in `paint_editor`).
+  - Merge live `ScriptDiagnostic` items with the latest runtime error/failed-test locations from `self.session.response.script_report` (when `report.script_path == buffer.path()` and buffer hasn't diverged, or clearly labeled as *"Last run"*).
+  - For markers inside `args.visible_lines`, paint a subtle red/amber background wash across `metrics.line_top(line)`..`+ line_height(line)` and a small colored indicator dot/bar in the gutter.
+  - Hovering the gutter indicator or a flagged line shows the diagnostic message(s) in a tooltip (reusing `output.hovered_byte` / `line_index.byte_to_line` + pointer gutter check).
 - **Editor header summary pill:**
-  - Show a compact clickable `N errors` / `N warnings` pill in the `.http.js` header when diagnostics are non-empty; clicking cycles/jumps to the next diagnostic line using `pending_raw_jump`.
+  - Show a compact clickable `N errors` / `N warnings` pill in the `.http.js` header when diagnostics are non-empty; clicking cycles/jumps to the next diagnostic line via `pending_raw_jump` → `CodeEditorState::jump_to(..., ScrollRequest::Center)`.
 
 ---
 
@@ -258,22 +197,17 @@ Pure diagnostic analyzer returning `Vec<ScriptDiagnostic>`:
 All tests live in inline `#[cfg(test)]` modules (no `tests/` directories) and run headlessly.
 
 ### Unit tests (`posterman-core`)
-- `script::catalog::tests`: catalog completeness vs `highlight::js::is_js_posterman_global`, snippet expansion with LF/CRLF and indentation, safe ID quoting.
-- `json_tree::tests`: JS property path escaping (valid identifiers vs hyphenated/space keys vs array indices), `format_js_expect` for all JSON types, `format_js_vars_set` variable name sanitization.
-- `editor_ops::tests`: auto-indent on `{`/`(`/`, smart brace split, `Tab` / `Shift+Tab` single & multi-line, `Ctrl+/` comment/uncomment for JS/HTTP/Env, auto-close & overtype pairs, bracket matching skipping strings and comments, UTF-8 / emoji / CRLF preservation.
-- `script::complete::tests`: global & member completions, `expect(...).not.` chain, parameter aliasing (`beforeEach((r, c) => r.)`), string-context completions (`request("`, `vars.get("`, `req.setHeader("`, `toBeType("`), comment directive completions, secret-value non-leakage.
-- `script::diagnostics::tests`: directive errors & range warnings, `async` hook detection, duplicate hook / request ID detection, unmatched `# @name` warning, `@var` shadowing warning, and (`#[cfg(feature = "scripting")]`) compile-only syntax error reporting + proof that top-level side effects (e.g., infinite loop or `throw` inside top-level code) are **never executed**.
+- `script::catalog::tests` *(Done — Phase 1)*: catalog completeness vs `highlight::js::is_js_posterman_global`, snippet expansion with LF/CRLF and indentation, safe ID quoting.
+- `json_tree::tests` *(Done — Phase 1)*: JS property path escaping, `format_js_expect`, `format_js_vars_set`.
+- `code_editor::ops::tests` & `code_editor::brackets::tests` *(Phase 2)*: auto-indent on `{`/`(`/`, smart brace split, `Tab` / `Shift+Tab` single & multi-line, `Ctrl+/` comment/uncomment for JS/HTTP/Env/Plain, auto-close / overtype / pair-backspace / selection-wrap, bracket matching skipping strings and comments, UTF-8 / emoji / `LineIndex` sync / `EditHistory` undo-redo / BOM+CRLF save preservation.
+- `script::complete::tests` *(Phase 3)*: global & member completions, `expect(...).not.` chain, parameter aliasing (`beforeEach((r, c) => r.)`), string-context completions (`request("`, `vars.get("`, `req.setHeader("`, `toBeType("`), comment directive completions, secret-value non-leakage.
+- `script::diagnostics::tests` *(Phase 3)*: directive errors & range warnings, `async` hook detection, duplicate hook / request ID detection, unmatched `# @name` warning, `@var` shadowing warning, and (`#[cfg(feature = "scripting")]`) compile-only syntax error reporting + proof that top-level side effects (e.g., infinite loop or `throw` inside top-level code) are **never executed**.
 
 ### Headless UI tests (`posterman-egui`, `egui_kittest::Harness`)
-Extend `crates/posterman-egui/src/app/ui_tests/scripts.rs` (and `response.rs` for JSON copy actions):
-- Hovering `req.setHeader` / `// @timeout` in `.http.js` renders API tooltip without mutating buffer.
-- Opening `Snippets` menu shows unhooked `# @name` stubs from paired `.http`, inserts snippet cleanly at cursor, marks buffer dirty.
-- Quick API Reference (`?`) popover filters and inserts into buffer.
-- `Re-run` request picker lists all blocks from paired `.http` and sends the chosen request against `TestServer`.
-- JSON tree right-click `"Copy as expect(...)"` and `"Copy as vars.set(...)"` produce expected clipboard text.
-- Raw editor `Enter` auto-indent, `Tab`/`Shift+Tab`, and `Ctrl+/` toggle comment + `Ctrl+Z` undo.
-- Typing `req.` opens completion popup, `Down` + `Enter` inserts member, `Escape` dismisses.
-- Typing a JS syntax error or unmatched `request("typo", ...)` displays header diagnostic pill and jumps on click.
+Extend `crates/posterman-egui/src/app/ui_tests/code_editor.rs` and `scripts.rs`:
+- *(Done — Phase 1)* JS hover tooltips, `Snippets` menu & unhooked `# @name` stubs, `?` API Reference popover, `Re-run` request picker, JSON tree copy-as-script actions, undoable snippet insertion.
+- *(Phase 2)* Retained `CodeEditor` `Enter` auto-indent & brace split, `Tab`/`Shift+Tab` single & multi-line, `Ctrl+/` toggle comment, auto-pair/overtype/backspace, and `Ctrl+Z` / `Ctrl+Shift+Z` undo/redo.
+- *(Phase 3)* Typing `req.` opens caret-anchored completion popup, `Down` + `Enter` inserts member as a single undoable edit, `Escape` dismisses; typing a JS syntax error or unmatched `request("typo", ...)` displays header diagnostic pill and jumps on click.
 
 ### CI verification commands (run after every phase)
 ```sh
@@ -290,6 +224,7 @@ cargo build --locked --release
 
 ## Delivery Order & Review Checkpoints
 
-1. **PR / Checkpoint 1 (Phase 1):** `catalog.rs` + JS hover tooltips + `Snippets` & `?` popovers + paired `.http` `Re-run` picker + JSON tree copy-as-script helpers.
-2. **PR / Checkpoint 2 (Phase 2):** `editor_ops.rs` + raw editor auto-indent, `Tab`/`Shift+Tab`, `Ctrl+/`, auto-pairs, active-line & bracket highlights.
-3. **PR / Checkpoint 3 (Phase 3):** `complete.rs` + floating caret-anchored completion popup + `diagnostics.rs` + inline diagnostic markers & header pill.
+1. **PR / Checkpoint 1 (Phase 1) — Done ✅ (`aa3182c`, `#43`):** `catalog.rs` + JS hover tooltips + `Snippets` & `?` popovers + paired `.http` `Re-run` picker + JSON tree copy-as-script helpers.
+2. **Prerequisite Rework — Done ✅ (`f2d05bf`, `#44`):** Retained virtualized `CodeEditor` replacing Raw-mode `egui::TextEdit` (with `LineIndex`, `Selection`, `EditHistory`, `LineGalleyCache`, `PaintOverlayFn`, and active-line/gutter highlight).
+3. **PR / Checkpoint 2 (Phase 2 — Next):** Extend `code_editor::ops` + `code_editor::brackets` + `code_editor/input.rs` & `paint.rs` for auto-indent, `Tab`/`Shift+Tab`, `Ctrl+/`, auto-pairs, and matching bracket highlights.
+4. **PR / Checkpoint 3 (Phase 3):** `complete.rs` + floating caret-anchored completion popup + `diagnostics.rs` + virtualized inline diagnostic markers & header pill.

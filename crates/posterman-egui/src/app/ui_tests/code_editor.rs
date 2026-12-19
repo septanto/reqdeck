@@ -378,3 +378,117 @@ fn external_cards_edit_clears_stale_raw_undo_history_without_corruption_or_panic
         "### Req\nGET /x\nX: 1\n"
     );
 }
+
+#[test]
+fn raw_editor_js_ergonomics_auto_indent_pairs_comments_and_undo() {
+    let dir = workspace(&[("api.http.js", "beforeEach((req) => ")]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http.js");
+
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::End, cmd_mod());
+
+    // Typing '{' auto-closes to '{}' with caret inside.
+    h.event(egui::Event::Text("{".into()));
+    h.run_steps(2);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "beforeEach((req) => {}"
+    );
+
+    // Enter performs smart brace split with 2-space inner indent.
+    key_press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "beforeEach((req) => {\n  \n}"
+    );
+
+    // Auto-close '(' + overtype ')' skips over instead of duplicating.
+    h.event(egui::Event::Text("log".into()));
+    h.run_steps(2);
+    h.event(egui::Event::Text("(".into()));
+    h.run_steps(2);
+    h.event(egui::Event::Text("1".into()));
+    h.run_steps(2);
+    h.event(egui::Event::Text(")".into()));
+    h.run_steps(2);
+    h.event(egui::Event::Text(";".into()));
+    h.run_steps(2);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "beforeEach((req) => {\n  log(1);\n}"
+    );
+
+    // Ctrl+/ toggles JS line comment, and Ctrl+Z undoes cleanly.
+    key_press(&mut h, egui::Key::Slash, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "beforeEach((req) => {\n  // log(1);\n}"
+    );
+    key_press(&mut h, egui::Key::Slash, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "beforeEach((req) => {\n  log(1);\n}"
+    );
+    key_press(&mut h, egui::Key::Z, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "beforeEach((req) => {\n  // log(1);\n}"
+    );
+    key_press(&mut h, egui::Key::Z, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "beforeEach((req) => {\n  log(1);\n}"
+    );
+
+    // Backspace between an empty auto-closed pair deletes both characters.
+    key_press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.event(egui::Event::Text("[".into()));
+    h.run_steps(2);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "beforeEach((req) => {\n  log(1);\n  []\n}"
+    );
+    key_press(&mut h, egui::Key::Backspace, egui::Modifiers::NONE);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "beforeEach((req) => {\n  log(1);\n  \n}"
+    );
+}
+
+#[test]
+fn raw_editor_multiline_tab_shift_tab_and_http_comment_toggle() {
+    let dir = workspace(&[("api.http", "GET https://api.test\nX-A: 1\nX-B: 2")]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Raw");
+
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+
+    // Select all -> Tab indents all lines, Shift+Tab outdents them.
+    key_press(&mut h, egui::Key::A, cmd_mod());
+    key_press(&mut h, egui::Key::Tab, egui::Modifiers::NONE);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "  GET https://api.test\n  X-A: 1\n  X-B: 2"
+    );
+    key_press(&mut h, egui::Key::Tab, egui::Modifiers::SHIFT);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "GET https://api.test\nX-A: 1\nX-B: 2"
+    );
+
+    // Ctrl+/ comments all HTTP lines with `# `, and Ctrl+Z reverts in one step.
+    key_press(&mut h, egui::Key::Slash, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "# GET https://api.test\n# X-A: 1\n# X-B: 2"
+    );
+    key_press(&mut h, egui::Key::Z, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "GET https://api.test\nX-A: 1\nX-B: 2"
+    );
+}

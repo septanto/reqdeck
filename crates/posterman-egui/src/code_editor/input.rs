@@ -185,6 +185,29 @@ pub fn handle_input(
                     continue;
                 }
                 state.ime_preedit = None;
+                if syntax == SyntaxKind::Js && text.chars().count() == 1 {
+                    let ch = text.chars().next().unwrap();
+                    match ops::insert_pair_or_overtype(
+                        buffer,
+                        &mut state.line_index,
+                        &mut state.selection,
+                        &mut state.history,
+                        ch,
+                        now_ms,
+                    ) {
+                        ops::PairAction::Mutated => {
+                            state.record_internal_rev(buffer);
+                            mark_edit_activity(state, now);
+                            changed = true;
+                            continue;
+                        }
+                        ops::PairAction::SkippedOver => {
+                            mark_nav_activity(state, now, true);
+                            continue;
+                        }
+                        ops::PairAction::NotHandled => {}
+                    }
+                }
                 if ops::insert_text(
                     buffer,
                     &mut state.line_index,
@@ -309,8 +332,22 @@ pub fn handle_input(
                             changed = true;
                         }
                     }
+                    Key::Slash if cmd && !shift && !alt => {
+                        if ops::toggle_line_comment(
+                            buffer,
+                            &mut state.line_index,
+                            &mut state.selection,
+                            &mut state.history,
+                            syntax,
+                            now_ms,
+                        ) {
+                            state.record_internal_rev(buffer);
+                            mark_edit_activity(state, now);
+                            changed = true;
+                        }
+                    }
                     Key::Enter if !cmd && !alt => {
-                        if ops::insert_newline(
+                        if ops::insert_newline_auto_indent(
                             buffer,
                             &mut state.line_index,
                             &mut state.selection,
@@ -322,15 +359,25 @@ pub fn handle_input(
                             changed = true;
                         }
                     }
-                    Key::Tab if !cmd && !alt && !shift => {
-                        if ops::insert_text(
-                            buffer,
-                            &mut state.line_index,
-                            &mut state.selection,
-                            &mut state.history,
-                            "  ",
-                            now_ms,
-                        ) {
+                    Key::Tab if !cmd && !alt => {
+                        let edited = if shift {
+                            ops::outdent_selection(
+                                buffer,
+                                &mut state.line_index,
+                                &mut state.selection,
+                                &mut state.history,
+                                now_ms,
+                            )
+                        } else {
+                            ops::indent_selection(
+                                buffer,
+                                &mut state.line_index,
+                                &mut state.selection,
+                                &mut state.history,
+                                now_ms,
+                            )
+                        };
+                        if edited {
                             state.record_internal_rev(buffer);
                             mark_edit_activity(state, now);
                             changed = true;
@@ -345,6 +392,16 @@ pub fn handle_input(
                                 &mut state.history,
                                 now_ms,
                             )
+                        } else if syntax == SyntaxKind::Js
+                            && ops::backspace_pair(
+                                buffer,
+                                &mut state.line_index,
+                                &mut state.selection,
+                                &mut state.history,
+                                now_ms,
+                            )
+                        {
+                            true
                         } else {
                             ops::backspace(
                                 buffer,

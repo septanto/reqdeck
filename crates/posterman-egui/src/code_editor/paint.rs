@@ -10,7 +10,7 @@ use crate::{
 };
 use eframe::egui::{self, Color32, FontId, Stroke};
 use posterman_core::{
-    code_editor::{LineIndex, Selection},
+    code_editor::{LineIndex, Selection, find_matching_bracket},
     editor::SyntaxKind,
 };
 use std::ops::Range;
@@ -137,6 +137,45 @@ pub fn paint_editor(
         );
         for rect in rects {
             painter.rect_filled(rect, 2.0, sel_bg);
+        }
+    }
+
+    // 4.5. Matching bracket highlight (JS / HTTP, collapsed caret, visible lines only)
+    if args.focused
+        && args.selection.is_empty()
+        && matches!(args.syntax, SyntaxKind::Js | SyntaxKind::Http)
+        && let Some((open_byte, close_byte)) =
+            find_matching_bracket(args.text, args.selection.head, cache.spans())
+    {
+        let bracket_bg = palette.adaptive_tint(palette.accent, 55, 45);
+        let bracket_stroke = Stroke::new(1.0, palette.adaptive_tint(palette.accent, 140, 120));
+        for byte in [open_byte, close_byte] {
+            let line = args.line_index.byte_to_line(byte);
+            if !args.visible_lines.contains(&line) {
+                continue;
+            }
+            let start_rect = byte_to_rect(ui, &query, cache, height_table.as_deref_mut(), byte);
+            let end_rect = byte_to_rect(ui, &query, cache, height_table.as_deref_mut(), byte + 1);
+            let glyph_rect = if (end_rect.top() - start_rect.top()).abs() < 1.0
+                && end_rect.left() > start_rect.left()
+            {
+                egui::Rect::from_min_max(
+                    start_rect.min,
+                    egui::pos2(end_rect.left(), start_rect.bottom()),
+                )
+            } else {
+                egui::Rect::from_min_size(
+                    start_rect.min,
+                    egui::vec2(args.metrics.char_width, start_rect.height()),
+                )
+            };
+            painter.rect(
+                glyph_rect,
+                2.0,
+                bracket_bg,
+                bracket_stroke,
+                egui::StrokeKind::Inside,
+            );
         }
     }
 
