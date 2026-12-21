@@ -8,6 +8,7 @@ pub fn js_spans(text: &str) -> Vec<Span> {
     let len = bytes.len();
     let mut i = 0;
     let mut expect_expr = true;
+    let mut regex_cache = RegexScanCache::default();
 
     while i < len {
         let b = bytes[i];
@@ -39,7 +40,7 @@ pub fn js_spans(text: &str) -> Vec<Span> {
         // Regex literal `/pattern/flags` when in expression position
         if b == b'/'
             && expect_expr
-            && let Some(regex_end) = scan_js_regex(content, i)
+            && let Some(regex_end) = scan_js_regex(content, i, &mut regex_cache)
         {
             push_span(
                 &mut spans,
@@ -154,16 +155,29 @@ pub fn js_spans(text: &str) -> Vec<Span> {
     spans
 }
 
+/// Tracks a proven `[from, eol)` range on the current line that contains no unescaped `]`,
+/// preventing repeated O(N) scans to EOL when a line has many `/[` sequences.
+#[derive(Default)]
+struct RegexScanCache {
+    no_rbracket_from: usize,
+    no_rbracket_eol: usize,
+}
+
 /// Scan a JavaScript regex literal `/pattern/flags` starting at `start` (where `bytes[start] == b'/'`).
 /// Returns `Some(end)` if a closing `/` is found on the same line, else `None`.
-fn scan_js_regex(content: &str, start: usize) -> Option<usize> {
+fn scan_js_regex(content: &str, start: usize, cache: &mut RegexScanCache) -> Option<usize> {
     let bytes = content.as_bytes();
     let len = bytes.len();
     let mut i = start + 1;
     let mut in_class = false;
+    let mut class_open: Option<usize> = None;
     while i < len {
         let c = bytes[i];
         if c == b'\n' || c == b'\r' {
+            if let Some(open) = class_open {
+                cache.no_rbracket_from = open;
+                cache.no_rbracket_eol = i;
+            }
             return None;
         }
         if c == b'\\' && i + 1 < len {
@@ -173,12 +187,19 @@ fn scan_js_regex(content: &str, start: usize) -> Option<usize> {
             continue;
         }
         if c == b'[' {
-            in_class = true;
+            if !in_class {
+                if i < cache.no_rbracket_eol && i >= cache.no_rbracket_from {
+                    return None;
+                }
+                in_class = true;
+                class_open = Some(i);
+            }
             i += 1;
             continue;
         }
         if c == b']' {
             in_class = false;
+            class_open = None;
             i += 1;
             continue;
         }
@@ -191,6 +212,10 @@ fn scan_js_regex(content: &str, start: usize) -> Option<usize> {
         }
         let ch_len = content[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
+    }
+    if let Some(open) = class_open {
+        cache.no_rbracket_from = open;
+        cache.no_rbracket_eol = len;
     }
     None
 }
@@ -259,4 +284,46 @@ pub(crate) fn is_js_posterman_global(word: &str) -> bool {
             | "url"
             | "now"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_repeated_unclosed_regex_classes_in_linear_time() {
+        // Without memoizing unclosed `[` to EOL, 100k `/[` repetitions triggers ~10^10 steps.
+        let pathological = format!("{}\nconst re = /[a-z]+/gi;", "/[".repeat(100_000));
+        let spans = js_spans(&pathological);
+
+        // Full byte coverage preserved.
+        let mut cursor = 0;
+        for span in &spans {
+            assert_eq!(span.range.start, cursor);
+            cursor = span.range.end;
+        }
+        assert_eq!(cursor, pathological.len());
+
+        // Subsequent lines still highlight regex literals normally.
+        let re_start = pathological.rfind("/[a-z]+/gi").unwrap();
+        let re_span = spans
+            .iter()
+            .find(|s| s.range.start <= re_start && re_start < s.range.end)
+            .expect("regex span on second line");
+        assert_eq!(re_span.kind, TokenKind::String);
+        assert_eq!(&pathological[re_span.range.clone()], "/[a-z]+/gi");
+    }
+
+    #[test]
+    fn preserves_valid_regex_after_unclosed_class_on_same_line() {
+        let line = "/[x + /ok/g";
+        let spans = js_spans(line);
+        let re_start = line.find("/ok/g").unwrap();
+        let re_span = spans
+            .iter()
+            .find(|s| s.range.start <= re_start && re_start < s.range.end)
+            .expect("regex span after unclosed class");
+        assert_eq!(re_span.kind, TokenKind::String);
+        assert_eq!(&line[re_span.range.clone()], "/ok/g");
+    }
 }
