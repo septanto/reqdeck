@@ -3,7 +3,10 @@ use crate::openapi::{
     OpenApiSpec,
     resolve::Resolver,
     sanitize_var_name,
-    schema::{MAX_SCHEMA_DEPTH, parameter_example, synthesize_media_value, synthesize_schema},
+    schema::{
+        MAX_SCHEMA_DEPTH, SchemaBudget, parameter_example, synthesize_media_value,
+        synthesize_schema_with_budget,
+    },
     slugify,
 };
 use serde_json::{Map, Value};
@@ -699,6 +702,7 @@ fn render_multipart_request_body(
     if let Some(raw_schema) = media_type_obj.get("schema") {
         let schema = resolver.resolve(raw_schema, context).into_owned();
         if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+            let mut budget = SchemaBudget::for_body();
             for (prop_name, raw_prop_schema) in props {
                 let prop_schema = resolver.resolve(raw_prop_schema, context).into_owned();
                 if prop_schema
@@ -721,7 +725,13 @@ fn render_multipart_request_body(
                     ));
                     placeholders.push(rel);
                 } else {
-                    let value = synthesize_schema(resolver, &prop_schema, true, context);
+                    let value = synthesize_schema_with_budget(
+                        resolver,
+                        &prop_schema,
+                        true,
+                        context,
+                        &mut budget,
+                    );
                     match value {
                         Value::Object(_) | Value::Array(_) => {
                             let pretty = serde_json::to_string_pretty(&value)

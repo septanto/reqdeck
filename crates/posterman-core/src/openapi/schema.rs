@@ -2,6 +2,119 @@ use super::resolve::Resolver;
 use serde_json::{Map, Value, json};
 
 pub const MAX_SCHEMA_DEPTH: usize = 16;
+/// Upper bound on schema traversal steps / synthesized JSON nodes per request body
+/// to defeat exponential `$ref` DAG amplification.
+pub const MAX_SYNTH_NODES: usize = 4_096;
+/// Upper bound on estimated raw string/key/scalar bytes per synthesized request body.
+pub const MAX_SYNTH_BYTES: usize = 256 * 1024;
+/// Upper bound on schema traversal steps per synthesized parameter example.
+pub const MAX_PARAM_STEPS: usize = 512;
+const MAX_PARAM_BYTES: usize = 16 * 1024;
+
+pub(crate) struct SchemaBudget {
+    nodes_left: usize,
+    bytes_left: usize,
+    exhausted: bool,
+}
+
+impl SchemaBudget {
+    pub(crate) fn for_body() -> Self {
+        Self {
+            nodes_left: MAX_SYNTH_NODES,
+            bytes_left: MAX_SYNTH_BYTES,
+            exhausted: false,
+        }
+    }
+
+    fn for_param() -> Self {
+        Self {
+            nodes_left: MAX_PARAM_STEPS,
+            bytes_left: MAX_PARAM_BYTES,
+            exhausted: false,
+        }
+    }
+
+    fn is_exhausted(&self) -> bool {
+        self.exhausted
+    }
+
+    fn has_node(&self) -> bool {
+        !self.exhausted && self.nodes_left > 0
+    }
+
+    fn take_node(&mut self, resolver: &mut Resolver<'_>, context: &str) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        if self.nodes_left == 0 {
+            self.mark_exhausted(resolver, context);
+            return false;
+        }
+        self.nodes_left -= 1;
+        true
+    }
+
+    fn take_bytes(&mut self, len: usize, resolver: &mut Resolver<'_>, context: &str) -> bool {
+        if self.exhausted {
+            return false;
+        }
+        if len > self.bytes_left {
+            self.mark_exhausted(resolver, context);
+            return false;
+        }
+        self.bytes_left -= len;
+        true
+    }
+
+    /// Charge nodes and estimated bytes for an explicit schema value (`example`/`default`/etc.)
+    /// *before* cloning it, defeating amplification of large examples across a `$ref` DAG.
+    fn take_value(&mut self, value: &Value, resolver: &mut Resolver<'_>, context: &str) -> bool {
+        let mut stack = vec![value];
+        while let Some(current) = stack.pop() {
+            if !self.take_node(resolver, context) {
+                return false;
+            }
+            match current {
+                Value::String(s) => {
+                    if !self.take_bytes(s.len(), resolver, context) {
+                        return false;
+                    }
+                }
+                Value::Number(n) => {
+                    if !self.take_bytes(n.to_string().len(), resolver, context) {
+                        return false;
+                    }
+                }
+                Value::Bool(_) | Value::Null => {
+                    if !self.take_bytes(5, resolver, context) {
+                        return false;
+                    }
+                }
+                Value::Array(items) => {
+                    for item in items {
+                        stack.push(item);
+                    }
+                }
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        if !self.take_bytes(k.len(), resolver, context) {
+                            return false;
+                        }
+                        stack.push(v);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn mark_exhausted(&mut self, resolver: &mut Resolver<'_>, context: &str) {
+        self.exhausted = true;
+        resolver.warn(format!(
+            "Truncated synthesized schema in {context} (exceeded expansion limit)"
+        ));
+    }
+}
 
 /// Synthesize a JSON value for a request body media type object (`content["application/json"]`).
 pub fn synthesize_media_value(
@@ -22,14 +135,13 @@ pub fn synthesize_media_value(
         }
     }
     let schema = obj.get("schema")?;
-    let mut visited = Vec::new();
-    Some(synthesize_schema_inner(
+    let mut budget = SchemaBudget::for_body();
+    Some(synthesize_schema_with_budget(
         resolver,
         schema,
-        0,
-        &mut visited,
         true,
         context,
+        &mut budget,
     ))
 }
 
@@ -40,8 +152,27 @@ pub fn synthesize_schema(
     skip_read_only: bool,
     context: &str,
 ) -> Value {
+    let mut budget = SchemaBudget::for_body();
+    synthesize_schema_with_budget(resolver, schema, skip_read_only, context, &mut budget)
+}
+
+pub(crate) fn synthesize_schema_with_budget(
+    resolver: &mut Resolver<'_>,
+    schema: &Value,
+    skip_read_only: bool,
+    context: &str,
+    budget: &mut SchemaBudget,
+) -> Value {
     let mut visited = Vec::new();
-    synthesize_schema_inner(resolver, schema, 0, &mut visited, skip_read_only, context)
+    synthesize_schema_inner(
+        resolver,
+        schema,
+        0,
+        &mut visited,
+        skip_read_only,
+        context,
+        budget,
+    )
 }
 
 /// Synthesize a single-line string value for a path, query, header, or cookie parameter.
@@ -60,7 +191,15 @@ pub fn parameter_example(resolver: &mut Resolver<'_>, param: &Value, context: &s
         }
         if let Some(schema) = obj.get("schema") {
             let mut visited = Vec::new();
-            return parameter_schema_example(resolver, schema, 0, &mut visited, context);
+            let mut budget = SchemaBudget::for_param();
+            return parameter_schema_example(
+                resolver,
+                schema,
+                0,
+                &mut visited,
+                context,
+                &mut budget,
+            );
         }
     }
     "example".into()
@@ -72,8 +211,9 @@ fn parameter_schema_example(
     depth: usize,
     visited: &mut Vec<String>,
     context: &str,
+    budget: &mut SchemaBudget,
 ) -> String {
-    parameter_schema_example_opt(resolver, schema, depth, visited, context)
+    parameter_schema_example_opt(resolver, schema, depth, visited, context, budget)
         .unwrap_or_else(|| "example".into())
 }
 
@@ -83,12 +223,16 @@ fn parameter_schema_example_opt(
     depth: usize,
     visited: &mut Vec<String>,
     context: &str,
+    budget: &mut SchemaBudget,
 ) -> Option<String> {
-    if depth >= MAX_SCHEMA_DEPTH {
+    if depth >= MAX_SCHEMA_DEPTH || !budget.take_node(resolver, context) {
         return None;
     }
     if let Some(val) = explicit_schema_value(schema) {
-        return Some(scalar_to_string(&val));
+        if !budget.take_value(val, resolver, context) {
+            return None;
+        }
+        return Some(scalar_to_string(val));
     }
     if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
         if visited.iter().any(|s| s == ref_str) {
@@ -96,7 +240,8 @@ fn parameter_schema_example_opt(
         }
         let resolved = resolver.resolve_one(schema, visited, context)?;
         visited.push(ref_str.to_owned());
-        let out = parameter_schema_example_opt(resolver, &resolved, depth, visited, context);
+        let out =
+            parameter_schema_example_opt(resolver, &resolved, depth, visited, context, budget);
         visited.pop();
         return out;
     }
@@ -104,7 +249,8 @@ fn parameter_schema_example_opt(
     let obj = schema.as_object()?;
 
     if let Some(all_of) = obj.get("allOf").and_then(Value::as_array)
-        && let Some(val) = parameter_all_of_example(resolver, all_of, obj, depth, visited, context)
+        && let Some(val) =
+            parameter_all_of_example(resolver, all_of, obj, depth, visited, context, budget)
     {
         return Some(val);
     }
@@ -113,15 +259,23 @@ fn parameter_schema_example_opt(
         if let Some(branches) = obj.get(key).and_then(Value::as_array)
             && let Some(branch) = pick_non_null_branch(resolver, branches, context)
         {
-            return parameter_schema_example_opt(resolver, branch, depth + 1, visited, context);
+            return parameter_schema_example_opt(
+                resolver,
+                branch,
+                depth + 1,
+                visited,
+                context,
+                budget,
+            );
         }
     }
 
     let ty = primary_type(obj);
     let format = obj.get("format").and_then(Value::as_str);
-    scalar_example_for_type(resolver, obj, ty, format, depth, visited, context)
+    scalar_example_for_type(resolver, obj, ty, format, depth, visited, context, budget)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scalar_example_for_type(
     resolver: &mut Resolver<'_>,
     obj: &Map<String, Value>,
@@ -130,6 +284,7 @@ fn scalar_example_for_type(
     depth: usize,
     visited: &mut Vec<String>,
     context: &str,
+    budget: &mut SchemaBudget,
 ) -> Option<String> {
     match ty {
         Some("integer") => Some("1".into()),
@@ -139,7 +294,7 @@ fn scalar_example_for_type(
         Some("array") => obj
             .get("items")
             .and_then(|items| {
-                parameter_schema_example_opt(resolver, items, depth + 1, visited, context)
+                parameter_schema_example_opt(resolver, items, depth + 1, visited, context, budget)
             })
             .or_else(|| Some("example".into())),
         _ => format.map(|f| string_for_format(Some(f), "example").into()),
@@ -153,8 +308,9 @@ fn parameter_all_of_example(
     depth: usize,
     visited: &mut Vec<String>,
     context: &str,
+    budget: &mut SchemaBudget,
 ) -> Option<String> {
-    if depth >= MAX_SCHEMA_DEPTH {
+    if depth >= MAX_SCHEMA_DEPTH || budget.is_exhausted() {
         return None;
     }
     let mut ty: Option<String> = primary_type(parent_obj).map(str::to_owned);
@@ -166,10 +322,19 @@ fn parameter_all_of_example(
     let mut fallback_example: Option<String> = None;
 
     for branch in branches {
+        if budget.is_exhausted() {
+            break;
+        }
         let mut hints = ParamHints::default();
-        if let Some(explicit) =
-            collect_param_hints(resolver, branch, depth + 1, visited, context, &mut hints)
-        {
+        if let Some(explicit) = collect_param_hints(
+            resolver,
+            branch,
+            depth + 1,
+            visited,
+            context,
+            budget,
+            &mut hints,
+        ) {
             return Some(explicit);
         }
         if ty.is_none() {
@@ -194,7 +359,14 @@ fn parameter_all_of_example(
         Some("array") => items_example
             .or_else(|| {
                 parent_obj.get("items").and_then(|items| {
-                    parameter_schema_example_opt(resolver, items, depth + 1, visited, context)
+                    parameter_schema_example_opt(
+                        resolver,
+                        items,
+                        depth + 1,
+                        visited,
+                        context,
+                        budget,
+                    )
                 })
             })
             .or_else(|| Some("example".into())),
@@ -222,13 +394,17 @@ fn collect_param_hints(
     depth: usize,
     visited: &mut Vec<String>,
     context: &str,
+    budget: &mut SchemaBudget,
     hints: &mut ParamHints,
 ) -> Option<String> {
-    if depth >= MAX_SCHEMA_DEPTH {
+    if depth >= MAX_SCHEMA_DEPTH || !budget.take_node(resolver, context) {
         return None;
     }
     if let Some(val) = explicit_schema_value(schema) {
-        return Some(scalar_to_string(&val));
+        if !budget.take_value(val, resolver, context) {
+            return None;
+        }
+        return Some(scalar_to_string(val));
     }
     if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
         if visited.iter().any(|s| s == ref_str) {
@@ -236,7 +412,7 @@ fn collect_param_hints(
         }
         let resolved = resolver.resolve_one(schema, visited, context)?;
         visited.push(ref_str.to_owned());
-        let out = collect_param_hints(resolver, &resolved, depth, visited, context, hints);
+        let out = collect_param_hints(resolver, &resolved, depth, visited, context, budget, hints);
         visited.pop();
         return out;
     }
@@ -251,12 +427,15 @@ fn collect_param_hints(
         && let Some(items) = obj.get("items")
     {
         hints.items_example =
-            parameter_schema_example_opt(resolver, items, depth + 1, visited, context);
+            parameter_schema_example_opt(resolver, items, depth + 1, visited, context, budget);
     }
     if let Some(nested_all_of) = obj.get("allOf").and_then(Value::as_array) {
         for sub in nested_all_of {
+            if budget.is_exhausted() {
+                break;
+            }
             if let Some(explicit) =
-                collect_param_hints(resolver, sub, depth + 1, visited, context, hints)
+                collect_param_hints(resolver, sub, depth + 1, visited, context, budget, hints)
             {
                 return Some(explicit);
             }
@@ -264,11 +443,12 @@ fn collect_param_hints(
     }
     for key in ["oneOf", "anyOf"] {
         if hints.fallback_example.is_none()
+            && !budget.is_exhausted()
             && let Some(branches) = obj.get(key).and_then(Value::as_array)
             && let Some(branch) = pick_non_null_branch(resolver, branches, context)
         {
             hints.fallback_example =
-                parameter_schema_example_opt(resolver, branch, depth + 1, visited, context);
+                parameter_schema_example_opt(resolver, branch, depth + 1, visited, context, budget);
         }
     }
     None
@@ -281,13 +461,17 @@ fn synthesize_schema_inner(
     visited: &mut Vec<String>,
     skip_read_only: bool,
     context: &str,
+    budget: &mut SchemaBudget,
 ) -> Value {
-    if depth >= MAX_SCHEMA_DEPTH {
+    if depth >= MAX_SCHEMA_DEPTH || !budget.take_node(resolver, context) {
         return Value::Object(Map::new());
     }
 
     if let Some(val) = explicit_schema_value(schema) {
-        return val;
+        if !budget.take_value(val, resolver, context) {
+            return Value::Object(Map::new());
+        }
+        return val.clone();
     }
 
     if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
@@ -299,8 +483,15 @@ fn synthesize_schema_inner(
             return Value::Object(Map::new());
         };
         visited.push(ref_str.to_owned());
-        let out =
-            synthesize_schema_inner(resolver, &resolved, depth, visited, skip_read_only, context);
+        let out = synthesize_schema_inner(
+            resolver,
+            &resolved,
+            depth,
+            visited,
+            skip_read_only,
+            context,
+            budget,
+        );
         visited.pop();
         return out;
     }
@@ -318,6 +509,7 @@ fn synthesize_schema_inner(
             visited,
             skip_read_only,
             context,
+            budget,
         );
     }
 
@@ -332,6 +524,7 @@ fn synthesize_schema_inner(
                 visited,
                 skip_read_only,
                 context,
+                budget,
             );
         }
     }
@@ -356,12 +549,16 @@ fn synthesize_schema_inner(
                 visited,
                 skip_read_only,
                 context,
+                budget,
                 &mut result,
             );
             Value::Object(result)
         }
         Some("array") => {
-            if depth + 1 >= MAX_SCHEMA_DEPTH {
+            if depth + 1 >= MAX_SCHEMA_DEPTH || !budget.has_node() {
+                if !budget.has_node() && !budget.is_exhausted() {
+                    budget.mark_exhausted(resolver, context);
+                }
                 return Value::Array(Vec::new());
             }
             if let Some(items) = obj.get("items") {
@@ -372,6 +569,7 @@ fn synthesize_schema_inner(
                     visited,
                     skip_read_only,
                     context,
+                    budget,
                 );
                 Value::Array(vec![item])
             } else {
@@ -380,7 +578,11 @@ fn synthesize_schema_inner(
         }
         Some("string") => {
             let format = obj.get("format").and_then(Value::as_str);
-            Value::String(string_for_format(format, "string").into())
+            let s = string_for_format(format, "string");
+            if !budget.take_bytes(s.len(), resolver, context) {
+                return Value::String(String::new());
+            }
+            Value::String(s.into())
         }
         Some("integer") => json!(0),
         Some("number") => json!(0.0),
@@ -390,6 +592,7 @@ fn synthesize_schema_inner(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn synthesize_all_of(
     resolver: &mut Resolver<'_>,
     all_of: &[Value],
@@ -398,11 +601,15 @@ fn synthesize_all_of(
     visited: &mut Vec<String>,
     skip_read_only: bool,
     context: &str,
+    budget: &mut SchemaBudget,
 ) -> Value {
     let mut merged = Map::new();
     let mut first_non_object = None;
 
     for branch in all_of {
+        if budget.is_exhausted() {
+            break;
+        }
         let synthesized = synthesize_schema_inner(
             resolver,
             branch,
@@ -410,6 +617,7 @@ fn synthesize_all_of(
             visited,
             skip_read_only,
             context,
+            budget,
         );
         match synthesized {
             Value::Object(map) => {
@@ -425,15 +633,18 @@ fn synthesize_all_of(
     }
 
     // Also include any sibling `properties` defined directly alongside `allOf`.
-    synthesize_object_properties(
-        resolver,
-        parent_obj,
-        depth,
-        visited,
-        skip_read_only,
-        context,
-        &mut merged,
-    );
+    if !budget.is_exhausted() {
+        synthesize_object_properties(
+            resolver,
+            parent_obj,
+            depth,
+            visited,
+            skip_read_only,
+            context,
+            budget,
+            &mut merged,
+        );
+    }
 
     if !merged.is_empty() {
         Value::Object(merged)
@@ -444,6 +655,7 @@ fn synthesize_all_of(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn synthesize_object_properties(
     resolver: &mut Resolver<'_>,
     obj: &Map<String, Value>,
@@ -451,14 +663,28 @@ fn synthesize_object_properties(
     visited: &mut Vec<String>,
     skip_read_only: bool,
     context: &str,
+    budget: &mut SchemaBudget,
     out: &mut Map<String, Value>,
 ) {
     let Some(props) = obj.get("properties").and_then(Value::as_object) else {
         return;
     };
     for (name, prop_schema) in props {
+        if budget.is_exhausted() {
+            break;
+        }
         if skip_read_only && is_read_only(resolver, prop_schema, context) {
+            if !budget.take_node(resolver, context) {
+                break;
+            }
             continue;
+        }
+        if !budget.has_node() {
+            budget.mark_exhausted(resolver, context);
+            break;
+        }
+        if !budget.take_bytes(name.len(), resolver, context) {
+            break;
         }
         let val = synthesize_schema_inner(
             resolver,
@@ -467,6 +693,7 @@ fn synthesize_object_properties(
             visited,
             skip_read_only,
             context,
+            budget,
         );
         out.insert(name.clone(), val);
     }
@@ -483,26 +710,26 @@ fn is_read_only(resolver: &mut Resolver<'_>, schema: &Value, context: &str) -> b
     false
 }
 
-fn explicit_schema_value(schema: &Value) -> Option<Value> {
+fn explicit_schema_value(schema: &Value) -> Option<&Value> {
     let obj = schema.as_object()?;
     if let Some(example) = obj.get("example") {
-        return Some(example.clone());
+        return Some(example);
     }
     if let Some(examples) = obj.get("examples").and_then(Value::as_array)
         && let Some(first) = examples.first()
     {
-        return Some(first.clone());
+        return Some(first);
     }
     if let Some(c) = obj.get("const") {
-        return Some(c.clone());
+        return Some(c);
     }
     if let Some(default) = obj.get("default") {
-        return Some(default.clone());
+        return Some(default);
     }
     if let Some(enum_vals) = obj.get("enum").and_then(Value::as_array)
         && let Some(first) = enum_vals.first()
     {
-        return Some(first.clone());
+        return Some(first);
     }
     None
 }
@@ -817,5 +1044,241 @@ mod tests {
             parameter_example(&mut resolver, &param_sibling_default, "GET /items"),
             "draft"
         );
+    }
+
+    fn count_json_nodes(value: &Value) -> usize {
+        let mut count = 0;
+        let mut stack = vec![value];
+        while let Some(v) = stack.pop() {
+            count += 1;
+            match v {
+                Value::Array(items) => stack.extend(items),
+                Value::Object(map) => stack.extend(map.values()),
+                _ => {}
+            }
+        }
+        count
+    }
+
+    #[test]
+    fn bounds_exponential_property_ref_dag() {
+        // 15-level DAG with branching factor 4 would expand to 4^15 (~1.07 billion) nodes unguarded.
+        let mut schemas = Map::new();
+        for level in 0..15 {
+            let next = format!("#/components/schemas/S{}", level + 1);
+            schemas.insert(
+                format!("S{level}"),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "a": { "$ref": next },
+                        "b": { "$ref": next },
+                        "c": { "$ref": next },
+                        "d": { "$ref": next }
+                    }
+                }),
+            );
+        }
+        schemas.insert("S15".into(), json!({ "type": "string" }));
+        let doc = json!({
+            "openapi": "3.0.3",
+            "info": { "title": "DAG", "version": "1" },
+            "components": { "schemas": schemas }
+        });
+
+        let mut resolver = Resolver::new(&doc);
+        let val = synthesize_schema(
+            &mut resolver,
+            &json!({ "$ref": "#/components/schemas/S0" }),
+            true,
+            "POST /dag",
+        );
+
+        assert!(count_json_nodes(&val) <= MAX_SYNTH_NODES);
+        assert!(
+            resolver
+                .warnings
+                .iter()
+                .any(|w| w.contains("Truncated synthesized schema in POST /dag")),
+            "expected truncation warning, got {:?}",
+            resolver.warnings
+        );
+    }
+
+    #[test]
+    fn bounds_exponential_all_of_ref_dag_for_body_and_parameter() {
+        let mut schemas = Map::new();
+        for level in 0..15 {
+            let next = format!("#/components/schemas/A{}", level + 1);
+            schemas.insert(
+                format!("A{level}"),
+                json!({
+                    "allOf": [
+                        { "$ref": next },
+                        { "$ref": next },
+                        { "$ref": next },
+                        { "$ref": next }
+                    ]
+                }),
+            );
+        }
+        schemas.insert(
+            "A15".into(),
+            json!({
+                "type": "object",
+                "properties": { "leaf": { "type": "string" } }
+            }),
+        );
+        let doc = json!({
+            "openapi": "3.0.3",
+            "info": { "title": "AllOfDAG", "version": "1" },
+            "components": { "schemas": schemas }
+        });
+
+        let mut resolver = Resolver::new(&doc);
+        let _ = synthesize_schema(
+            &mut resolver,
+            &json!({ "$ref": "#/components/schemas/A0" }),
+            true,
+            "POST /allof",
+        );
+        assert!(
+            resolver
+                .warnings
+                .iter()
+                .any(|w| w.contains("Truncated synthesized schema in POST /allof")),
+            "expected body allOf truncation warning, got {:?}",
+            resolver.warnings
+        );
+
+        let mut param_resolver = Resolver::new(&doc);
+        let param = json!({
+            "name": "q",
+            "in": "query",
+            "schema": { "$ref": "#/components/schemas/A0" }
+        });
+        let example = parameter_example(&mut param_resolver, &param, "GET /allof");
+        assert_eq!(example, "example");
+        assert!(
+            param_resolver
+                .warnings
+                .iter()
+                .any(|w| w.contains("Truncated synthesized schema in GET /allof")),
+            "expected param allOf truncation warning, got {:?}",
+            param_resolver.warnings
+        );
+    }
+
+    #[test]
+    fn bounds_amplified_large_example_refs() {
+        let big = "x".repeat(32 * 1024);
+        let mut props = Map::new();
+        for i in 0..32 {
+            props.insert(
+                format!("p{i}"),
+                json!({ "$ref": "#/components/schemas/BigExample" }),
+            );
+        }
+        let doc = json!({
+            "openapi": "3.0.3",
+            "info": { "title": "BigEx", "version": "1" },
+            "components": {
+                "schemas": {
+                    "BigExample": { "type": "string", "example": big },
+                    "Holder": { "type": "object", "properties": props }
+                }
+            }
+        });
+
+        let mut resolver = Resolver::new(&doc);
+        let val = synthesize_schema(
+            &mut resolver,
+            &json!({ "$ref": "#/components/schemas/Holder" }),
+            true,
+            "POST /big",
+        );
+
+        let rendered = serde_json::to_string(&val).unwrap();
+        assert!(
+            rendered.len() <= MAX_SYNTH_BYTES + 4096,
+            "rendered size {} exceeded budget",
+            rendered.len()
+        );
+        assert!(
+            resolver
+                .warnings
+                .iter()
+                .any(|w| w.contains("Truncated synthesized schema in POST /big")),
+            "expected byte-budget warning, got {:?}",
+            resolver.warnings
+        );
+    }
+
+    #[test]
+    fn bounds_multipart_shared_body_budget() {
+        let mut schemas = Map::new();
+        for level in 0..12 {
+            let next = format!("#/components/schemas/M{}", level + 1);
+            schemas.insert(
+                format!("M{level}"),
+                json!({
+                    "type": "object",
+                    "properties": {
+                        "a": { "$ref": next },
+                        "b": { "$ref": next },
+                        "c": { "$ref": next },
+                        "d": { "$ref": next }
+                    }
+                }),
+            );
+        }
+        schemas.insert("M12".into(), json!({ "type": "string" }));
+
+        let spec_json = json!({
+            "openapi": "3.0.3",
+            "info": { "title": "MultipartDAG", "version": "1.0" },
+            "paths": {
+                "/upload": {
+                    "post": {
+                        "requestBody": {
+                            "content": {
+                                "multipart/form-data": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "part1": { "$ref": "#/components/schemas/M0" },
+                                            "part2": { "$ref": "#/components/schemas/M0" },
+                                            "part3": { "$ref": "#/components/schemas/M0" }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            "components": { "schemas": schemas }
+        });
+
+        let spec = crate::openapi::load_spec_str(&spec_json.to_string(), Some("mp"), true).unwrap();
+        let plan = crate::openapi::plan_import(
+            &spec,
+            &crate::openapi::ImportOptions {
+                target_folder: std::path::PathBuf::from("mp"),
+                generate_env: false,
+                env_path: std::path::PathBuf::from("env/mp.env"),
+            },
+        )
+        .unwrap();
+
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("Truncated synthesized schema in POST /upload")),
+            "expected multipart truncation warning, got {:?}",
+            plan.warnings
+        );
+        assert_eq!(plan.files.len(), 1);
+        assert!(plan.files[0].contents.len() < 1024 * 1024);
     }
 }
