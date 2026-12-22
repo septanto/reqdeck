@@ -1,2 +1,3 @@
-.env.local
+# Gitignore personal or secret environment files as needed, e.g.:
+# env/*.secret.env
 .posterman/

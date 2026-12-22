@@ -33,7 +33,7 @@ struct CachedKnownVars {
 }
 
 struct CachedVariables {
-    path: PathBuf,
+    path: Option<PathBuf>,
     buffer_revision: u64,
     env_revision: u64,
     variables: Option<Arc<env::Variables>>,
@@ -87,7 +87,7 @@ struct PendingScriptDiagnostics {
 
 /// Key identifying a cached [`env::Variables`] snapshot for the active buffer.
 pub(super) struct VariablesCacheKey {
-    path: PathBuf,
+    path: Option<PathBuf>,
     buffer_revision: u64,
     env_revision: u64,
 }
@@ -214,14 +214,14 @@ impl EditorCaches {
         let buffer_rev = buffer.revision();
         let env_rev = workspace.env_names_revision();
         let key = VariablesCacheKey {
-            path: buffer.path().to_path_buf(),
+            path: Some(buffer.path().to_path_buf()),
             buffer_revision: buffer_rev,
             env_revision: env_rev,
         };
         if let Some(cached) = &self.variables
             && cached.buffer_revision == buffer_rev
             && cached.env_revision == env_rev
-            && cached.path.as_path() == buffer.path()
+            && cached.path.as_deref() == Some(buffer.path())
         {
             return Some((key, LazyVariables::cached(cached.variables.clone())));
         }
@@ -243,6 +243,46 @@ impl EditorCaches {
                 variables: loaded,
             });
         }
+    }
+
+    /// Return a cached [`env::Variables`] snapshot for the Variables Inspector popover,
+    /// working whether a `.http` file, another file, or no file is open.
+    /// Only invoked while the popover is open so no disk I/O occurs when closed.
+    pub(super) fn inspector_variables(
+        &mut self,
+        workspace: &Workspace,
+    ) -> Option<Arc<env::Variables>> {
+        let root = workspace.root()?;
+        let http_buffer = workspace
+            .buffer()
+            .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http);
+        let path = http_buffer.map(|b| b.path().to_path_buf());
+        let buffer_rev = http_buffer.map_or(0, |b| b.revision());
+        let env_rev = workspace.env_names_revision();
+        if let Some(cached) = &self.variables
+            && cached.buffer_revision == buffer_rev
+            && cached.env_revision == env_rev
+            && cached.path == path
+        {
+            return cached.variables.clone();
+        }
+        let source = http_buffer.map_or("", |b| b.text());
+        let overlay = workspace.script_vars().as_values();
+        let loaded = env::Variables::load_with_overlay_lossy(
+            root,
+            workspace.selected_environment(),
+            source,
+            &overlay,
+        )
+        .ok()
+        .map(Arc::new);
+        self.variables = Some(CachedVariables {
+            path,
+            buffer_revision: buffer_rev,
+            env_revision: env_rev,
+            variables: loaded.clone(),
+        });
+        loaded
     }
 
     /// Cached `(has_sidecar, paired_http)` lookup for the active buffer, invalidated whenever

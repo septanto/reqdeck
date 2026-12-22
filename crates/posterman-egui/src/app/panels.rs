@@ -62,6 +62,32 @@ impl PostermanApp {
                 Vec::new()
             };
         let env_label = self.workspace.environment_label();
+        let variables_count = if self
+            .workspace
+            .buffer()
+            .is_some_and(|b| b.syntax_kind() == SyntaxKind::Http)
+        {
+            self.caches
+                .cached_known_variables(&self.workspace)
+                .0
+                .as_deref()
+                .map_or(0, std::collections::BTreeSet::len)
+        } else {
+            self.workspace
+                .env_names()
+                .map_or(0, std::collections::BTreeSet::len)
+        };
+        let vars_open = self.workspace.root().is_some()
+            && egui::Popup::is_id_open(ctx, toolbar::variables_popup_id());
+        let variables_entries = if vars_open {
+            self.caches
+                .inspector_variables(&self.workspace)
+                .map(|vars| vars.inspect_all())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let variables_error = self.workspace.env_names_error().map(str::to_owned);
         let mut toolbar_action = None;
         egui::Panel::top("toolbar")
             .frame(theme::toolbar_frame(p))
@@ -74,6 +100,9 @@ impl PostermanApp {
                     environments: self.workspace.environments(),
                     selected_environment: self.workspace.selected_environment(),
                     environment_label: &env_label,
+                    variables_count,
+                    variables_entries: &variables_entries,
+                    variables_error: variables_error.as_deref(),
                     has_buffer: self.workspace.buffer().is_some(),
                     buffer_dirty,
                     folder_picker_busy: self.folder_picker.is_some(),
@@ -170,6 +199,11 @@ impl PostermanApp {
             ToolbarAction::RemoveScriptVar(name) => {
                 self.workspace.remove_script_var(&name);
                 self.status = format!("Removed script variable {name}");
+                ctx.request_repaint();
+            }
+            ToolbarAction::ClearScriptVars => {
+                self.workspace.clear_script_vars();
+                self.status = "Session variables cleared".into();
                 ctx.request_repaint();
             }
             ToolbarAction::ClearAllSession => {
