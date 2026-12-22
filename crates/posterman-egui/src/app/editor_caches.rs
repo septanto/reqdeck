@@ -60,7 +60,6 @@ pub(crate) struct PairedRequestSummary {
 pub(crate) struct PairedHttpMeta {
     pub(crate) blocks: Vec<PairedRequestSummary>,
     pub(crate) request_ids: Vec<String>,
-    pub(crate) file_var_names: BTreeSet<String>,
 }
 
 struct CachedPairedHttpMeta {
@@ -338,11 +337,9 @@ impl EditorCaches {
                 method: block.request.as_ref().ok().map(|req| req.method.clone()),
             });
         }
-        let file_var_names = env::file_variable_names_lossy(&source);
         let meta = Arc::new(PairedHttpMeta {
             blocks,
             request_ids,
-            file_var_names,
         });
         self.paired_http_meta = Some(CachedPairedHttpMeta {
             tree_revision: tree_rev,
@@ -439,7 +436,6 @@ impl EditorCaches {
                 script_path: &script_posix,
                 paired_http_name: paired_name.as_deref(),
                 paired_request_ids: paired_meta.map(|m| m.request_ids.as_slice()),
-                paired_file_var_names: paired_meta.map(|m| &m.file_var_names),
             },
         ));
         self.script_diagnostics = Some(CachedScriptDiagnostics {

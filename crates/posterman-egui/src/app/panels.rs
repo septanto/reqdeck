@@ -50,19 +50,12 @@ impl PostermanApp {
         };
         let script_vars: Vec<ScriptVarRow> =
             if session_open && !self.workspace.script_vars().is_empty() {
-                let open_file_vars = self
-                    .workspace
-                    .buffer()
-                    .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
-                    .map(|buffer| env::file_variable_names_lossy(buffer.text()))
-                    .unwrap_or_default();
                 self.workspace
                     .script_vars()
                     .iter()
                     .map(|(name, value)| ScriptVarRow {
                         name: name.to_owned(),
                         value: (!env::is_secret_name(name)).then(|| value.to_owned()),
-                        shadowed_by_file_var: open_file_vars.contains(name),
                     })
                     .collect()
             } else {

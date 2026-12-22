@@ -864,19 +864,21 @@ fn rapid_header_toggle_never_triggers_inline_rename() {
 }
 
 #[test]
-fn hovering_variable_placeholders_shows_provenance_and_masks_local_secrets() {
+fn hovering_variable_placeholders_shows_provenance_and_masks_env_secrets() {
     let dir = workspace(&[
-        (".env.local", "secret=super-secret\n"),
+        ("env/dev.env", "api_secret=super-secret\n"),
         (
             "api.http",
-            "### Get users\n@base = https://api.test\nGET {{base}}/users\nAuthorization: Bearer {{secret}}\n",
+            "### Get users\n@base = https://api.test\nGET {{base}}/users\nAuthorization: Bearer {{api_secret}}\nX-Pkg: {{$env.CARGO_PKG_NAME}}\n",
         ),
     ]);
     let mut h = harness(dir.path());
+    click(&mut h, "Environment");
+    click(&mut h, "dev");
     click(&mut h, "api.http");
 
-    // The URL field is the second text input after the preamble editor, whose `{{base}}`
-    // starts at the left.
+    // Inputs in top-to-bottom, left-to-right order:
+    // 0: preamble, 1: URL, 2: header0 name, 3: header0 value, 4: header1 name, 5: header1 value.
     let mut inputs: Vec<_> = h
         .get_all_by_role(Role::TextInput)
         .map(|node| node.rect())
@@ -895,25 +897,34 @@ fn hovering_variable_placeholders_shows_provenance_and_masks_local_secrets() {
             .is_some()
     );
 
-    // The header value (`Bearer {{secret}}`) is the fourth input: preamble, URL, name, value.
     let value_rect = inputs[3];
     h.hover_at(egui::pos2(value_rect.min.x + 80.0, value_rect.center().y));
     h.run_steps(4);
-    assert!(h.query_by_label("Local secrets · .env.local").is_some());
+    assert!(h.query_by_label("Environment · env/dev.env").is_some());
     assert!(h.query_by_label("••••••  masked").is_some());
     assert!(h.query_by_label("super-secret").is_none());
+
+    let proc_rect = inputs[5];
+    h.hover_at(egui::pos2(proc_rect.min.x + 20.0, proc_rect.center().y));
+    h.run_steps(4);
+    assert!(
+        h.query_by_label("Process environment · $env.CARGO_PKG_NAME")
+            .is_some()
+    );
 }
 
 #[test]
-fn hovering_variable_referencing_local_secret_masks_nested_secret_value() {
+fn hovering_variable_referencing_env_secret_masks_nested_secret_value() {
     let dir = workspace(&[
-        (".env.local", "api_token=super-secret-value\n"),
+        ("env/dev.env", "api_token=super-secret-value\n"),
         (
             "api.http",
             "### Get users\n@auth = Bearer {{api_token}}\nGET https://api.test/users\nAuthorization: {{auth}}\n",
         ),
     ]);
     let mut h = harness(dir.path());
+    click(&mut h, "Environment");
+    click(&mut h, "dev");
     click(&mut h, "api.http");
 
     let mut inputs: Vec<_> = h

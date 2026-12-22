@@ -10,7 +10,6 @@ pub struct ScriptVarRow {
     pub name: String,
     /// `None` when the variable is secret-named so secret values are never cloned into UI DTOs.
     pub value: Option<String>,
-    pub shadowed_by_file_var: bool,
 }
 
 pub fn session_popup_id() -> egui::Id {
@@ -392,7 +391,7 @@ fn show_env_popover(
         p,
     )
     .on_hover_text(
-        "File variables → script variables → selected environment → .env.local → process environment",
+        "Precedence: Session (vars.set) → File (@var) → Environment (env/*.env) · OS env: {{$env.NAME}}",
     );
     egui::Popup::menu(&env_btn)
         .id(env_popup_id)
@@ -628,13 +627,6 @@ fn show_script_var_row(
                     });
                 });
             });
-            if row.shadowed_by_file_var {
-                ui.label(
-                    egui::RichText::new(format!("Shadowed by @{} in open file", row.name))
-                        .small()
-                        .color(p.warning),
-                );
-            }
         });
 }
 

@@ -561,7 +561,7 @@ onError(() => {
         fs::write(
             dir.path().join("flow.http"),
             format!(
-                "@shadowed = from-file\n@cachedTok = {{{{login.response.body.access_token}}}}\n\n### Login\n# @name login\nGET {}/login\n\n### Run\n# @name run\nGET {}/run\n",
+                "@overridden = from-file\n@cachedTok = {{{{login.response.body.access_token}}}}\n\n### Login\n# @name login\nGET {}/login\n\n### Run\n# @name run\nGET {}/run\n",
                 server.url, server.url
             ),
         )
@@ -574,7 +574,13 @@ beforeEach(() => {
   expect(vars.require("cachedTok")).toBe("jwt-from-cache");
   vars.set("staged_ok", "committed");
   expect(vars.get("staged_ok")).toBe("committed");
-  vars.set("shadowed", "from-script");
+  // Session vars override file @var immediately without shadowing warnings.
+  expect(vars.get("overridden")).toBe("from-file");
+  vars.set("overridden", "from-script");
+  expect(vars.get("overridden")).toBe("from-script");
+  // Plain vars.get does not read OS env; vars.env reads it explicitly.
+  expect(vars.get("CARGO_PKG_NAME")).toBe(undefined);
+  expect(vars.env("CARGO_PKG_NAME")).toBeType("string");
 });
 
 request("run", {
@@ -639,10 +645,10 @@ request("typo_name", {
             report.warnings
         );
         assert!(
-            report
+            !report
                 .warnings
                 .iter()
-                .any(|w| w.contains("shadowed by a file @shadowed")),
+                .any(|w| w.contains("shadowed by a file")),
             "warnings={:?}",
             report.warnings
         );
@@ -744,9 +750,10 @@ request("typo_name", {
     fn secret_masking_and_log_and_overlay_caps_work() {
         let server = TestServer::start(200, "text/plain", "ok").unwrap();
         let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("env")).unwrap();
         fs::write(
-            dir.path().join(".env.local"),
-            "local_api_secret=my-super-local-secret\n",
+            dir.path().join("env/dev.env"),
+            "env_api_secret=my-super-env-secret\n",
         )
         .unwrap();
         fs::write(
@@ -758,10 +765,11 @@ request("typo_name", {
             dir.path().join("mask.http.js"),
             r#"
 beforeEach(() => {
-  const localVal = vars.require("local_api_secret");
+  const envVal = vars.require("env_api_secret");
+  const procVal = vars.env("CARGO_PKG_NAME");
   vars.set("session_token", "script-bearer-xyz");
   vars.set("plain_note", "hello-world");
-  log("local=" + localVal + " tok=" + vars.get("session_token") + " note=" + vars.get("plain_note"));
+  log("env=" + envVal + " proc=" + procVal + " tok=" + vars.get("session_token") + " note=" + vars.get("plain_note"));
   for (let i = 0; i < 300; i += 1) {
     log("line " + i);
   }
@@ -772,6 +780,8 @@ beforeEach(() => {
 
         let mut ws = Workspace::default();
         ws.open(dir.path()).unwrap();
+        ws.set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
         ws.select(Path::new("mask.http")).unwrap();
         let outcome = run_outcome(
             ws.prepare_request().unwrap(),
@@ -781,8 +791,11 @@ beforeEach(() => {
         let report = outcome.report.unwrap();
         assert_eq!(report.logs.len(), MAX_LOG_ENTRIES);
         assert!(report.logs_truncated);
-        assert_eq!(report.logs[0].message, "local=*** tok=*** note=hello-world");
-        assert!(!report.logs[0].message.contains("my-super-local-secret"));
+        assert_eq!(
+            report.logs[0].message,
+            "env=*** proc=*** tok=*** note=hello-world"
+        );
+        assert!(!report.logs[0].message.contains("my-super-env-secret"));
         assert!(!report.logs[0].message.contains("script-bearer-xyz"));
 
         // ScriptVars cap enforcement (64 entries).
@@ -839,9 +852,10 @@ beforeEach(() => {
     fn warnings_mask_secrets_and_overwritten_secrets_stay_masked() {
         let server = TestServer::start(200, "text/plain", "ok").unwrap();
         let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("env")).unwrap();
         fs::write(
-            dir.path().join(".env.local"),
-            "local_api_secret=my-super-local-secret\n",
+            dir.path().join("env/dev.env"),
+            "env_api_secret=my-super-env-secret\n",
         )
         .unwrap();
         fs::write(
@@ -852,7 +866,7 @@ beforeEach(() => {
         fs::write(
             dir.path().join("warn.http.js"),
             r#"
-request(vars.require("local_api_secret"), { before() {} });
+request(vars.require("env_api_secret"), { before() {} });
 beforeEach(() => {
   vars.set("session_token", "script-bearer-xyz");
   const held = vars.get("session_token");
@@ -865,6 +879,8 @@ beforeEach(() => {
         .unwrap();
         let mut ws = Workspace::default();
         ws.open(dir.path()).unwrap();
+        ws.set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
         ws.select(Path::new("warn.http")).unwrap();
         let outcome = run_outcome(
             ws.prepare_request().unwrap(),
@@ -1242,8 +1258,9 @@ afterEach((res) => {
     fn secret_masking_covers_test_names_hook_errors_aborts_and_pre_send_errors() {
         let server = TestServer::start(200, "application/json", r#"{"ok":true}"#).unwrap();
         let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("env")).unwrap();
         fs::write(
-            dir.path().join(".env.local"),
+            dir.path().join("env/dev.env"),
             "api_secret=top-secret-9999\n",
         )
         .unwrap();
@@ -1280,9 +1297,11 @@ request("after_err", {
 
         let mut ws = Workspace::default();
         ws.open(dir.path()).unwrap();
+        ws.set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
         ws.select(Path::new("mask.http")).unwrap();
 
-        // 1. Aborted before-hook masks both .env.local and staged secret in abort, hook error, and outcome err.
+        // 1. Aborted before-hook masks both env secret and staged secret in abort, hook error, and outcome err.
         let abort_outcome = run_outcome(
             ws.prepare_request_by_index(0).unwrap(),
             Arc::new(AtomicBool::new(false)),

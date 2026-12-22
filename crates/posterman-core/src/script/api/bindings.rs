@@ -152,6 +152,23 @@ pub(super) fn install_host_and_prelude<'js>(
         interrupt,
     )?;
 
+    // varEnv(name) -> JSON string or "null"
+    let st = Rc::clone(&state);
+    let int = interrupt.clone();
+    bind_host(
+        ctx,
+        &host,
+        "varEnv",
+        move |ctx: Ctx<'js>, name: String| -> rquickjs::Result<String> {
+            check_host_interrupt(&ctx, &int)?;
+            match st.borrow_mut().var_env(&name) {
+                Ok(val) => Ok(serde_json::to_string(&val).unwrap_or_else(|_| "null".into())),
+                Err(err) => Err(Exception::throw_message(&ctx, &format!("{err:#}"))),
+            }
+        },
+        interrupt,
+    )?;
+
     // urlQuery(json) -> JSON
     let int = interrupt.clone();
     bind_host(

@@ -111,11 +111,9 @@ fn execute_pipeline(
                 Default::default(),
                 None,
                 Default::default(),
-                Default::default(),
             ),
             cached_responses: ResponseCache::default(),
             known_request_ids: BTreeSet::new(),
-            file_var_names: BTreeSet::new(),
             accessed_process_vars: BTreeSet::new(),
             environment_label: None,
         });

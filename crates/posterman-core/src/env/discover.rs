@@ -51,44 +51,24 @@ pub fn discover(root: &Path) -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn read_env_source(root: &Path, relative: &Path, optional: bool) -> Result<Option<String>> {
+fn read_env_source(root: &Path, relative: &Path) -> Result<String> {
     let display = relative.display().to_string();
-    if optional {
-        fs_safe::read_workspace_utf8_optional(
-            root,
-            relative,
-            MAX_FILE_BYTES,
-            &display,
-            "8 MiB environment file limit",
-        )
-    } else {
-        fs_safe::read_workspace_utf8_bounded(
-            root,
-            relative,
-            MAX_FILE_BYTES,
-            &display,
-            "8 MiB environment file limit",
-        )
-        .map(Some)
-    }
+    fs_safe::read_workspace_utf8_bounded(
+        root,
+        relative,
+        MAX_FILE_BYTES,
+        &display,
+        "8 MiB environment file limit",
+    )
 }
 
-pub(super) fn read_values(root: &Path, relative: &Path, optional: bool) -> Result<Values> {
-    let Some(source) = read_env_source(root, relative, optional)? else {
-        return Ok(Values::new());
-    };
+pub(super) fn read_values(root: &Path, relative: &Path) -> Result<Values> {
+    let source = read_env_source(root, relative)?;
     parse_env(&source).with_context(|| format!("Invalid {}", relative.display()))
 }
 
-fn read_names(
-    root: &Path,
-    relative: &Path,
-    optional: bool,
-    out: &mut BTreeSet<String>,
-) -> Result<()> {
-    let Some(source) = read_env_source(root, relative, optional)? else {
-        return Ok(());
-    };
+fn read_names(root: &Path, relative: &Path, out: &mut BTreeSet<String>) -> Result<()> {
+    let source = read_env_source(root, relative)?;
     parse_env_names(&source, out).with_context(|| format!("Invalid {}", relative.display()))
 }
 
@@ -96,16 +76,6 @@ pub(super) fn process_values() -> Values {
     std::env::vars_os()
         .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
         .collect()
-}
-
-fn extend_process_names(out: &mut BTreeSet<String>) {
-    for (name, value) in std::env::vars_os() {
-        if value.to_str().is_some()
-            && let Ok(name) = name.into_string()
-        {
-            out.insert(name);
-        }
-    }
 }
 
 pub(crate) fn is_env_file_path(path: &Path) -> bool {
@@ -137,12 +107,13 @@ pub(super) fn selected_values(root: &Path, selected: Option<&Path>) -> Result<Va
         return Ok(Values::new());
     };
     check_selected_path(selected)?;
-    read_values(root, selected, false)
+    read_values(root, selected)
 }
 
-/// Names visible to interpolation, using the same layers and path checks as
+/// Names visible to plain `{{var}}` interpolation, using the same layers and path checks as
 /// [`super::Variables::load`]. An empty value still counts. File variables come from
-/// `source`; pass an empty source for the disk and process layers only.
+/// `source`; pass an empty source for the selected environment and script overlay only.
+/// OS process environment variables are excluded (they require explicit `{{$env.NAME}}`).
 pub fn known_names(root: &Path, selected: Option<&Path>, source: &str) -> Result<BTreeSet<String>> {
     known_names_with_overlay(root, selected, source, std::iter::empty())
 }
@@ -155,21 +126,19 @@ pub fn known_names_with_overlay<'a>(
     overlay_names: impl IntoIterator<Item = &'a str>,
 ) -> Result<BTreeSet<String>> {
     let mut names = BTreeSet::new();
-    extend_process_names(&mut names);
-    read_names(root, Path::new(".env.local"), true, &mut names)?;
     if let Some(selected) = selected {
         check_selected_path(selected)?;
-        read_names(root, selected, false, &mut names)?;
-    }
-    for name in overlay_names {
-        if !names.contains(name) {
-            names.insert(name.to_owned());
-        }
+        read_names(root, selected, &mut names)?;
     }
     scan_file_variables(source, true, |name, _value| {
         if !names.contains(name) {
             names.insert(name.to_owned());
         }
     })?;
+    for name in overlay_names {
+        if !names.contains(name) {
+            names.insert(name.to_owned());
+        }
+    }
     Ok(names)
 }

@@ -1,6 +1,7 @@
 use super::{
-    ResolvedVar, Values, VarInspection, VarLayer, Variables, is_masked_var, is_secret_name,
-    parse::is_valid_name,
+    ProcessEnvInspection, ResolvedVar, Values, VarEntrySummary, VarInspection, VarLayer, Variables,
+    is_masked_var, is_secret_name,
+    parse::{is_valid_name, parse_process_env_ref},
 };
 use crate::{
     body::{
@@ -32,27 +33,44 @@ struct ExpandState<'a> {
 
 impl Variables {
     /// Resolve the winning raw value and layer for `name`, honoring precedence:
-    /// `file @var → script overlay (literal) → env/*.env → .env.local → process`.
+    /// `script overlay (literal) → file @var → env/*.env`.
     ///
     /// When `live_overlay` is `Some(overlay)`, it replaces `self.script_overlay`:
-    /// keys removed from `overlay` fall back to any underlying `env/*.env`, `.env.local`, or
-    /// process entry in `base_entries`.
+    /// keys removed from `overlay` fall back to any underlying file `@var` or `env/*.env` entry.
     pub(super) fn resolve_raw_layer<'a>(
         &'a self,
         name: &str,
         live_overlay: Option<&'a Values>,
     ) -> Option<(&'a str, VarLayer)> {
         let overlay = live_overlay.unwrap_or(&self.script_overlay);
-        let base = self.base_entries.get(name);
-        if let Some(entry) = base
-            && entry.layer == VarLayer::File
-        {
-            return Some((entry.value.as_str(), VarLayer::File));
-        }
         if let Some(value) = overlay.get(name) {
             return Some((value.as_str(), VarLayer::Script));
         }
-        base.map(|entry| (entry.value.as_str(), entry.layer.clone()))
+        if let Some(value) = self.file_entries.get(name) {
+            return Some((value.as_str(), VarLayer::File));
+        }
+        if let Some(value) = self.env_entries.get(name) {
+            return Some((
+                value.as_str(),
+                VarLayer::Environment(self.env_path.clone().unwrap_or_default()),
+            ));
+        }
+        None
+    }
+
+    fn lower_layers_for(&self, name: &str, winning: &VarLayer) -> Vec<VarLayer> {
+        let mut overrides = Vec::new();
+        if matches!(winning, VarLayer::Script) && self.file_entries.contains_key(name) {
+            overrides.push(VarLayer::File);
+        }
+        if matches!(winning, VarLayer::Script | VarLayer::File)
+            && self.env_entries.contains_key(name)
+        {
+            overrides.push(VarLayer::Environment(
+                self.env_path.clone().unwrap_or_default(),
+            ));
+        }
+        overrides
     }
 
     pub fn get(&self, name: &str) -> Option<ResolvedVar> {
@@ -63,11 +81,17 @@ impl Variables {
             })
     }
 
+    /// Look up an OS process environment variable explicitly (`{{$env.NAME}}` / `vars.env(NAME)`).
+    pub fn get_process_env(&self, name: &str) -> Option<&str> {
+        self.process_env.get(name).map(String::as_str)
+    }
+
     /// Collect secret values (>= 4 chars, deduplicated, sorted longest-first) for
     /// best-effort log masking:
-    /// - all values from `.env.local`,
-    /// - process env values whose key was accessed or matches [`is_secret_name`], and
-    /// - script overlay values (initial or newly set) whose key matches [`is_secret_name`].
+    /// - secret-named values from the selected `env/*.env` file,
+    /// - secret-named values from the script overlay (initial or newly set), and
+    /// - OS process env values whose key matches [`is_secret_name`] or was accessed
+    ///   via `{{$env.NAME}}` / `vars.env(NAME)`.
     pub fn secret_mask_values(
         &self,
         accessed_process_names: &BTreeSet<String>,
@@ -79,17 +103,14 @@ impl Variables {
                 secrets.insert(value.to_owned());
             }
         };
-        for value in &self.local_secrets {
-            push(value);
+        for (name, value) in &self.env_entries {
+            if is_secret_name(name) {
+                push(value);
+            }
         }
-        for value in &self.process_secrets {
-            push(value);
-        }
-        for name in accessed_process_names {
-            if let Some(entry) = self.base_entries.get(name)
-                && entry.layer == VarLayer::Process
-            {
-                push(&entry.value);
+        for (name, value) in &self.process_env {
+            if is_secret_name(name) || accessed_process_names.contains(name) {
+                push(value);
             }
         }
         for (name, value) in &self.script_overlay {
@@ -125,16 +146,35 @@ impl Variables {
         self.expand(text, &mut state)
     }
 
+    /// Inspect an explicit OS process environment variable (`{{$env.NAME}}`) for UI hover previews.
+    /// Secret-named variables return `masked = true` and `value = None`.
+    pub fn inspect_process_env(&self, name: &str) -> Option<ProcessEnvInspection> {
+        let value = self.process_env.get(name)?;
+        if is_secret_name(name) {
+            Some(ProcessEnvInspection {
+                value: None,
+                masked: true,
+            })
+        } else {
+            Some(ProcessEnvInspection {
+                value: Some(value.clone()),
+                masked: false,
+            })
+        }
+    }
+
     /// Resolve a single variable for UI hover inspection, tracking transitive secret
-    /// dependencies across nested `{{...}}` placeholders.
+    /// dependencies across nested `{{...}}` and `{{$env.NAME}}` placeholders.
     pub fn inspect(&self, name: &str) -> Option<VarInspection> {
         let (raw_value, layer) = self.resolve_raw_layer(name, None)?;
+        let overrides = self.lower_layers_for(name, &layer);
         if is_masked_var(&layer, name) {
             return Some(VarInspection {
                 value: None,
                 layer,
                 expanded: false,
                 masked: true,
+                overrides,
             });
         }
         if layer == VarLayer::Script {
@@ -143,6 +183,7 @@ impl Variables {
                 layer,
                 expanded: true,
                 masked: false,
+                overrides,
             });
         }
         let mut touched_secret = false;
@@ -158,6 +199,7 @@ impl Variables {
                 layer,
                 expanded: expanded.is_ok(),
                 masked: true,
+                overrides,
             });
         }
         let (value, is_expanded) = match expanded {
@@ -169,12 +211,37 @@ impl Variables {
             layer,
             expanded: is_expanded,
             masked: false,
+            overrides,
         })
     }
 
-    /// Resolve a single variable by name (expanding nested `{{...}}` and `# @name` response
-    /// references except for literal `VarLayer::Script` values). Returns `Ok(None)` when
-    /// undefined, or `Ok(Some((expanded_value, layer, accessed_process_vars)))`.
+    /// Inspect all active variables across `Session`, `File`, and `Environment` in sorted order.
+    /// Secret-named variables and variables that transitively expand a secret always return
+    /// `value: None` and `masked: true`.
+    pub fn inspect_all(&self) -> Vec<VarEntrySummary> {
+        let mut names = BTreeSet::new();
+        names.extend(self.script_overlay.keys().map(String::as_str));
+        names.extend(self.file_entries.keys().map(String::as_str));
+        names.extend(self.env_entries.keys().map(String::as_str));
+        names
+            .into_iter()
+            .filter_map(|name| {
+                let info = self.inspect(name)?;
+                Some(VarEntrySummary {
+                    name: name.to_owned(),
+                    winning_layer: info.layer,
+                    value: info.value,
+                    expanded: info.expanded,
+                    masked: info.masked,
+                    overrides: info.overrides,
+                })
+            })
+            .collect()
+    }
+
+    /// Resolve a single variable by name (expanding nested `{{...}}`, `{{$env.NAME}}`, and
+    /// `# @name` response references except for literal `VarLayer::Script` values). Returns
+    /// `Ok(None)` when undefined, or `Ok(Some((expanded_value, layer, accessed_process_vars)))`.
     pub fn get_expanded_with_responses(
         &self,
         name: &str,
@@ -187,8 +254,8 @@ impl Variables {
     /// Like [`Self::get_expanded_with_responses`], but expands against a live script overlay.
     ///
     /// `script_overlay` is authoritative for `VarLayer::Script` entries: values present in the
-    /// overlay win over the send-start snapshot (except when a file `@var` shadows the name),
-    /// and script entries missing from the overlay are treated as unset for this send.
+    /// overlay win over file `@var` and `env/*.env` entries, and entries removed from the
+    /// overlay immediately fall back to lower layers.
     pub fn get_expanded_with_responses_and_overlay(
         &self,
         name: &str,
@@ -200,9 +267,6 @@ impl Variables {
             return Ok(None);
         };
         let mut accessed_process = BTreeSet::new();
-        if layer == VarLayer::Process {
-            accessed_process.insert(name.to_owned());
-        }
         if layer == VarLayer::Script {
             return Ok(Some((raw_value.to_owned(), layer, accessed_process)));
         }
@@ -227,6 +291,23 @@ impl Variables {
                 bail!("Unclosed variable placeholder");
             };
             let name = placeholder[..end].trim();
+            if let Some(env_name) = parse_process_env_ref(name)? {
+                let Some(value) = self.process_env.get(env_name) else {
+                    bail!("Process environment variable '{env_name}' is not set");
+                };
+                if let Some(set) = state.accessed_process.as_deref_mut() {
+                    set.insert(env_name.to_owned());
+                }
+                if let Some(secret_flag) = state.touched_secret.as_deref_mut()
+                    && is_secret_name(env_name)
+                {
+                    *secret_flag = true;
+                }
+                // Process environment values are inserted literally and never re-expanded.
+                push_bounded(&mut output, value)?;
+                rest = &placeholder[end + 2..];
+                continue;
+            }
             if let Some(reference) = ResponseRef::parse(name)? {
                 let value = match state.response_ctx {
                     Some((current_file, responses)) => {
@@ -269,11 +350,6 @@ impl Variables {
                 else {
                     bail!("Undefined variable: {name}");
                 };
-                if layer == VarLayer::Process
-                    && let Some(set) = state.accessed_process.as_deref_mut()
-                {
-                    set.insert(name.to_owned());
-                }
                 if let Some(secret_flag) = state.touched_secret.as_deref_mut()
                     && is_masked_var(&layer, name)
                 {
@@ -313,7 +389,7 @@ impl Variables {
     }
 
     /// Resolve a request and also return the set of process environment variable names
-    /// touched during resolution (for best-effort secret masking in script logs).
+    /// touched via `{{$env.NAME}}` during resolution (for best-effort secret masking in script logs).
     pub fn resolve_request_with_responses_tracking(
         &self,
         request: Request,

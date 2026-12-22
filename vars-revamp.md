@@ -38,9 +38,18 @@ Two orthogonal, **explicit-only** syntaxes (never collide with plain `{{name}}`)
 
 ---
 
+## Execution Phases
+
+The work is split into two phases so each phase compiles cleanly and passes the full CI suite:
+
+- **Phase 1 — Core Variable Model, Explicit `$env`, & Scripting**: Sections 1–3 below, plus the minimal `posterman-egui` updates (`variable_tooltip.rs`, removing `shadowed_by_file_var` in `Session (N)`, trust modal copy, and updating existing tests).
+- **Phase 2 — Unified Variables Inspector UI, Examples, & Docs**: Section 4's Variables Inspector popover (`toolbar_widgets.rs`, `toolbar.rs`, `editor_caches.rs`, `panels.rs`, inspector UI tests) and Section 5 (examples & documentation).
+
+---
+
 ## Proposed Changes
 
-### 1. Core Variable & Environment Engine (`crates/posterman-core/src/env/`)
+### Phase 1 · 1. Core Variable & Environment Engine (`crates/posterman-core/src/env/`)
 
 Store the three variable layers separately on `Variables` (plus `process_env` exclusively for explicit `$env.*` lookups) so provenance, override tracking, and `vars.unset()` fallback are clean and exact.
 
@@ -132,7 +141,7 @@ Store the three variable layers separately on `Variables` (plus `process_env` ex
 
 ---
 
-### 2. Syntax Highlighting (`crates/posterman-core/src/highlight/`)
+### Phase 1 · 2. Syntax Highlighting (`crates/posterman-core/src/highlight/`)
 
 #### Modify `crates/posterman-core/src/highlight/http.rs`
 - Update `placeholder_kind` to recognize `env::parse_process_env_ref(name)`:
@@ -145,7 +154,7 @@ Store the three variable layers separately on `Variables` (plus `process_env` ex
 
 ---
 
-### 3. Workspace & Scripting (`crates/posterman-core/src/workspace/`, `request.rs`, `script/`)
+### Phase 1 · 3. Workspace & Scripting (`crates/posterman-core/src/workspace/`, `request.rs`, `script/`)
 
 #### Modify `crates/posterman-core/src/workspace/mod.rs`
 - In `Workspace::save`, remove the `.env.local` special-case reload trigger (keep `self.session.selected_environment() == Some(buffer.path())`).
@@ -196,7 +205,7 @@ Store the three variable layers separately on `Variables` (plus `process_env` ex
 
 ---
 
-### 4. UI: Hover Tooltips & Unified Variables Inspector (`crates/posterman-egui/`)
+### Phase 1 & 2 · 4. UI: Hover Tooltips (Phase 1) & Unified Variables Inspector (Phase 2) (`crates/posterman-egui/`)
 
 #### Modify `crates/posterman-egui/src/variable_tooltip.rs`
 - Update `layer_label` and `masked_caption` for the 3 `VarLayer` variants:
@@ -255,7 +264,7 @@ Store the three variable layers separately on `Variables` (plus `process_env` ex
 
 ---
 
-### 5. Examples & Documentation
+### Phase 2 · 5. Examples & Documentation
 
 - **Delete** `examples/workspace/.env.local.example`
 - **New** `examples/workspace/env/dev.env` — ready-to-run `env/dev.env` matching `README.md` (`baseUrl=https://jsonplaceholder.typicode.com` plus commented `# token={{$env.API_TOKEN}}`).
