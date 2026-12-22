@@ -77,18 +77,16 @@ impl PostermanApp {
                 .env_names()
                 .map_or(0, std::collections::BTreeSet::len)
         };
-        let vars_open = self.workspace.root().is_some()
-            && egui::Popup::is_id_open(ctx, toolbar::variables_popup_id());
-        let variables_entries = if vars_open {
-            self.caches
-                .inspector_variables(&self.workspace)
-                .map(|vars| vars.inspect_all())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
         let variables_error = self.workspace.env_names_error().map(str::to_owned);
         let mut toolbar_action = None;
+        let workspace = &self.workspace;
+        let caches = &mut self.caches;
+        let mut load_variables = || {
+            caches
+                .inspector_variables(workspace)
+                .map(|vars| vars.inspect_all())
+                .unwrap_or_default()
+        };
         egui::Panel::top("toolbar")
             .frame(theme::toolbar_frame(p))
             .show(ui, |ui| {
@@ -96,14 +94,13 @@ impl PostermanApp {
                     ui.disable();
                 }
                 let toolbar_ctx = ToolbarContext {
-                    workspace_root: self.workspace.root(),
-                    environments: self.workspace.environments(),
-                    selected_environment: self.workspace.selected_environment(),
+                    workspace_root: workspace.root(),
+                    environments: workspace.environments(),
+                    selected_environment: workspace.selected_environment(),
                     environment_label: &env_label,
                     variables_count,
-                    variables_entries: &variables_entries,
                     variables_error: variables_error.as_deref(),
-                    has_buffer: self.workspace.buffer().is_some(),
+                    has_buffer: workspace.buffer().is_some(),
                     buffer_dirty,
                     folder_picker_busy: self.folder_picker.is_some(),
                     session_count,
@@ -114,7 +111,7 @@ impl PostermanApp {
                     dark: self.prefs.dark,
                     split: self.prefs.split,
                 };
-                toolbar_action = toolbar::show(ui, &toolbar_ctx);
+                toolbar_action = toolbar::show(ui, &toolbar_ctx, &mut load_variables);
             });
         if let Some(action) = toolbar_action {
             self.handle_toolbar_action(ctx, action);
@@ -202,8 +199,18 @@ impl PostermanApp {
                 ctx.request_repaint();
             }
             ToolbarAction::ClearScriptVars => {
+                let was_sending = self.session.is_sending();
+                let session_gen_before = self.workspace.session_generation();
                 self.workspace.clear_script_vars();
-                self.status = "Session variables cleared".into();
+                let cleared = self.workspace.session_generation() != session_gen_before;
+                if cleared {
+                    self.session.reset_for_session_change(false);
+                }
+                self.status = if was_sending && cleared {
+                    "Session variables cleared · in-flight request cancelled".into()
+                } else {
+                    "Session variables cleared".into()
+                };
                 ctx.request_repaint();
             }
             ToolbarAction::ClearAllSession => {

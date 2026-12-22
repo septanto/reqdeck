@@ -28,7 +28,6 @@ pub struct ToolbarContext<'a> {
     pub selected_environment: Option<&'a Path>,
     pub environment_label: &'a str,
     pub variables_count: usize,
-    pub variables_entries: &'a [VarEntrySummary],
     pub variables_error: Option<&'a str>,
     pub has_buffer: bool,
     pub buffer_dirty: bool,
@@ -69,7 +68,11 @@ struct Shortcuts {
     sidebar: String,
 }
 
-pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction> {
+pub fn show(
+    ui: &mut egui::Ui,
+    ctx: &ToolbarContext<'_>,
+    load_variables: &mut dyn FnMut() -> Vec<VarEntrySummary>,
+) -> Option<ToolbarAction> {
     let p = Palette::of(ui.ctx());
     let mut action = None;
     let has_workspace = ctx.workspace_root.is_some();
@@ -130,7 +133,7 @@ pub fn show(ui: &mut egui::Ui, ctx: &ToolbarContext<'_>) -> Option<ToolbarAction
 
         show_env_popover(ui, ctx, compact_env, &p, &mut action);
 
-        show_variables_popover(ui, ctx, compact_env, &p, &mut action);
+        show_variables_popover(ui, ctx, load_variables, compact_env, &p, &mut action);
 
         let scripts_tip = if ctx.scripts_enabled {
             "Scripts enabled · click to bypass .http.js sidecars"
@@ -489,6 +492,7 @@ impl VarLayerFilter {
 fn show_variables_popover(
     ui: &mut egui::Ui,
     ctx: &ToolbarContext<'_>,
+    load_variables: &mut dyn FnMut() -> Vec<VarEntrySummary>,
     compact: bool,
     p: &Palette,
     action: &mut Option<ToolbarAction>,
@@ -524,17 +528,18 @@ fn show_variables_popover(
         .show(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
 
+            let variables_entries = load_variables();
             let mut session_count = 0usize;
             let mut file_count = 0usize;
             let mut env_count = 0usize;
-            for entry in ctx.variables_entries {
+            for entry in &variables_entries {
                 match entry.winning_layer {
                     VarLayer::Script => session_count += 1,
                     VarLayer::File => file_count += 1,
                     VarLayer::Environment(_) => env_count += 1,
                 }
             }
-            let total_count = ctx.variables_entries.len();
+            let total_count = variables_entries.len();
 
             // Header: title, active env badge, and explicit OS env syntax reminder.
             egui::Frame::new()
@@ -631,8 +636,7 @@ fn show_variables_popover(
             theme::dropdown_divider(ui, p);
 
             let needle = query.trim().to_ascii_lowercase();
-            let filtered: Vec<&VarEntrySummary> = ctx
-                .variables_entries
+            let filtered: Vec<&VarEntrySummary> = variables_entries
                 .iter()
                 .filter(|entry| layer_filter.matches(&entry.winning_layer))
                 .filter(|entry| {
@@ -650,23 +654,39 @@ fn show_variables_popover(
                 .max_height(300.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    if ctx.variables_entries.is_empty() {
+                    if variables_entries.is_empty() {
                         egui::Frame::new()
                             .inner_margin(egui::Margin::symmetric(8, 10))
                             .show(ui, |ui| {
-                                ui.label(
-                                    egui::RichText::new("No active variables")
+                                if ctx.variables_error.is_some() {
+                                    ui.label(
+                                        egui::RichText::new("Unable to load variables")
+                                            .small()
+                                            .strong()
+                                            .color(p.weak),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Fix the environment file error above to inspect active variables.",
+                                        )
                                         .small()
-                                        .strong()
                                         .color(p.weak),
-                                );
-                                ui.label(
-                                    egui::RichText::new(
-                                        "Define @var in a .http file, select an env/*.env file, or call vars.set() in a script.",
-                                    )
-                                    .small()
-                                    .color(p.weak),
-                                );
+                                    );
+                                } else {
+                                    ui.label(
+                                        egui::RichText::new("No active variables")
+                                            .small()
+                                            .strong()
+                                            .color(p.weak),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Define @var in a .http file, select an env/*.env file, or call vars.set() in a script.",
+                                        )
+                                        .small()
+                                        .color(p.weak),
+                                    );
+                                }
                             });
                     } else if filtered.is_empty() {
                         egui::Frame::new()
@@ -824,21 +844,26 @@ fn show_variable_inspector_row(
                 }
                 Some(val) => {
                     let preview = variable_tooltip::value_preview(val);
-                    let resp = ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(&preview)
-                                .monospace()
-                                .small()
-                                .color(p.weak),
-                        )
-                        .truncate(),
-                    );
-                    if preview != val || val.len() > 40 {
-                        resp.on_hover_text(val);
-                    }
-                    if !entry.expanded {
-                        theme::pill(ui, "raw", p.warning, p.pill_bg(p.warning));
-                    }
+                    let show_hover = preview != val || val.len() > 40;
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !entry.expanded {
+                            theme::pill(ui, "raw", p.warning, p.pill_bg(p.warning));
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let resp = ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&preview)
+                                        .monospace()
+                                        .small()
+                                        .color(p.weak),
+                                )
+                                .truncate(),
+                            );
+                            if show_hover {
+                                resp.on_hover_text(&preview);
+                            }
+                        });
+                    });
                 }
             });
 

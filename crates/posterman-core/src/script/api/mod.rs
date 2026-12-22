@@ -581,6 +581,13 @@ beforeEach(() => {
   // Plain vars.get does not read OS env; vars.env reads it explicitly.
   expect(vars.get("CARGO_PKG_NAME")).toBe(undefined);
   expect(vars.env("CARGO_PKG_NAME")).toBeType("string");
+  expect(vars.env("POSTERMAN_TEST_UNSET_ENV_VAR_9F7A")).toBe(undefined);
+  let badNameErr = false;
+  try { vars.env("bad name"); } catch (e) { badNameErr = true; }
+  expect(badNameErr).toBe(true);
+  let nonStringErr = false;
+  try { vars.env(123); } catch (e) { nonStringErr = true; }
+  expect(nonStringErr).toBe(true);
 });
 
 request("run", {
@@ -625,7 +632,7 @@ request("typo_name", {
         let outcome = run_outcome(prepared, Arc::new(AtomicBool::new(false)));
 
         assert!(outcome.response.is_ok());
-        // `before` committed `staged_ok` and `shadowed`, while `after`'s `rolled_back` was discarded.
+        // `before` committed `staged_ok` and `overridden`, while `after`'s `rolled_back` was discarded.
         assert!(outcome.overlay.contains(&OverlayOp::Set {
             name: "staged_ok".into(),
             value: "committed".into(),

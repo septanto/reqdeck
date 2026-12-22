@@ -261,7 +261,7 @@ impl Workspace {
         Ok(())
     }
 
-    /// Disk, process, and script-overlay names. A failed load keeps the previous snapshot
+    /// Environment-file and script-overlay names. A failed load keeps the previous snapshot
     /// marked unusable so the editor does not paint every placeholder red.
     fn reload_env_names(&mut self) -> Result<()> {
         self.env_names_revision = self.env_names_revision.wrapping_add(1);

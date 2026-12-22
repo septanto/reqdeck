@@ -10,7 +10,7 @@ use std::{
 
 /// A single `###` request block extracted from a workspace `.http` file for quick-finder search.
 ///
-/// Always stores the raw, unexpanded URL from the `.http` source so `.env.local` or process
+/// Always stores the raw, unexpanded URL from the `.http` source so `env/*.env` or process
 /// environment secrets can never leak into search results.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IndexedRequest {

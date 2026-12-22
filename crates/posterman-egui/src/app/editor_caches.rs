@@ -329,7 +329,7 @@ impl EditorCaches {
         self.sidecar_status(workspace).1
     }
 
-    /// Cached parsed metadata (blocks, `# @name` IDs, `@var` names) for the paired `.http`
+    /// Cached parsed metadata (blocks and `# @name` IDs) for the paired `.http`
     /// file when the active buffer is a `.http.js` sidecar.
     pub(super) fn paired_http_meta(
         &mut self,

@@ -114,16 +114,12 @@ fn masked_caption(layer: &VarLayer, name: &str) -> &'static str {
 
 /// Compact one-line preview for a value (newlines become `↵`).
 pub(crate) fn value_preview(value: &str) -> String {
-    let flattened: String = value
-        .chars()
-        .map(|ch| match ch {
-            '\n' => '↵',
-            '\r' => ' ',
-            ch if ch.is_control() => '·',
-            ch => ch,
-        })
-        .collect();
-    let mut chars = flattened.chars();
+    let mut chars = value.chars().map(|ch| match ch {
+        '\n' => '↵',
+        '\r' => ' ',
+        ch if ch.is_control() => '·',
+        ch => ch,
+    });
     let mut preview: String = chars.by_ref().take(MAX_VALUE_CHARS).collect();
     if chars.next().is_some() {
         preview.push('…');
