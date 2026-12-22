@@ -64,17 +64,17 @@ impl<'de> DeserializeSeed<'de> for BoundedYamlSeed<'_> {
     }
 }
 
-struct TagSeed;
+struct TagSeed<'a>(&'a mut YamlBudget);
 
-impl<'de> DeserializeSeed<'de> for TagSeed {
+impl<'de> DeserializeSeed<'de> for TagSeed<'_> {
     type Value = Tag;
 
     fn deserialize<D>(self, deserializer: D) -> Result<Self::Value, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        struct TagVisitor;
-        impl Visitor<'_> for TagVisitor {
+        struct TagVisitor<'a>(&'a mut YamlBudget);
+        impl Visitor<'_> for TagVisitor<'_> {
             type Value = Tag;
 
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -82,10 +82,16 @@ impl<'de> DeserializeSeed<'de> for TagSeed {
             }
 
             fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                self.0.take_bytes(v.len())?;
+                Ok(Tag::new(v))
+            }
+
+            fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+                self.0.take_bytes(v.len())?;
                 Ok(Tag::new(v))
             }
         }
-        deserializer.deserialize_identifier(TagVisitor)
+        deserializer.deserialize_identifier(TagVisitor(self.0))
     }
 }
 
@@ -161,7 +167,7 @@ impl<'de> Visitor<'de> for BoundedYamlVisitor<'_> {
 
     fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
         self.0.take_node()?;
-        let (tag, variant) = data.variant_seed(TagSeed)?;
+        let (tag, variant) = data.variant_seed(TagSeed(self.0))?;
         let value = variant.newtype_variant_seed(BoundedYamlSeed(self.0))?;
         Ok(YamlValue::Tagged(Box::new(TaggedValue { tag, value })))
     }
@@ -428,5 +434,27 @@ g: &g [*f, *f, *f, *f, *f, *f, *f, *f, *f]
         let (pretty, tree) = prepare_yaml(bomb.as_bytes());
         assert!(pretty.is_none() && tree.is_none());
         assert!(parse_yaml_to_json(bomb.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn rejects_tagged_anchor_byte_budget_bypass() {
+        // 64 KiB tag aliased 600 times (~38.4 MiB > MAX_YAML_EXPANDED_BYTES) using ~1,200 nodes.
+        let tag = "t".repeat(64 * 1024);
+        let aliases = std::iter::repeat_n("*a", 600)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let bomb = format!("a: &a !{tag} 1\nb: [{aliases}]\n");
+
+        let err = parse_yaml_str_to_json_bounded(&bomb).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("YAML byte expansion limit exceeded"),
+            "unexpected error: {err:#}"
+        );
+        let (pretty, tree) = prepare_yaml(bomb.as_bytes());
+        assert!(pretty.is_none() && tree.is_none());
+
+        // Normal tagged values still parse cleanly.
+        let ok = parse_yaml_str_to_json_bounded("a: !custom 42\n").unwrap();
+        assert_eq!(ok["a"], 42);
     }
 }
