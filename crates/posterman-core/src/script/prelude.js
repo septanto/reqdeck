@@ -298,13 +298,11 @@
     if (err.name === "InternalError" || err.name === "PostermanAbortError") {
       return true;
     }
-    const msg = String(err.message || "").toLowerCase();
-    return (
-      msg.includes("out of memory") ||
-      msg.includes("stack overflow") ||
-      msg.includes("maximum call stack") ||
-      msg === "interrupted"
-    );
+    if (err.name === "RangeError") {
+      const msg = String(err.message || "").toLowerCase();
+      return msg.includes("maximum call stack");
+    }
+    return false;
   }
 
   function isPromiseLike(val) {
