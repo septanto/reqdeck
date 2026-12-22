@@ -453,7 +453,7 @@ fn read_file_bytes_bounded(
         bail!("{display_name} exceeds the {limit_desc}");
     }
     let mut bytes = Vec::new();
-    file.take(max_bytes + 1)
+    file.take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .with_context(|| format!("Could not read {display_name}"))?;
     if bytes.len() as u64 > max_bytes {
@@ -676,25 +676,39 @@ pub fn read_relative_utf8_bounded(
 /// Atomically replace `path` using a sibling `NamedTempFile`, optionally preserving existing
 /// file permissions. Syncs file contents before persisting so interrupted writes never truncate.
 pub fn write_atomic(path: &Path, bytes: &[u8], preserve_permissions: bool) -> Result<()> {
+    let target_permissions = if preserve_permissions {
+        let metadata = fs::symlink_metadata(path)
+            .with_context(|| format!("Could not inspect {}", path.display()))?;
+        if metadata.file_type().is_symlink() {
+            bail!("Refusing to overwrite symlink at {}", path.display());
+        }
+        Some(metadata.permissions())
+    } else {
+        None
+    };
+
     let parent = match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
         _ => Path::new("."),
     };
     let mut temp =
         tempfile::NamedTempFile::new_in(parent).context("Could not create temporary file")?;
-    if preserve_permissions {
-        let metadata = fs::symlink_metadata(path)
-            .with_context(|| format!("Could not inspect {}", path.display()))?;
-        if metadata.file_type().is_symlink() {
-            bail!("Refusing to overwrite symlink at {}", path.display());
-        }
-        temp.as_file().set_permissions(metadata.permissions())?;
-    }
     temp.write_all(bytes).context("Could not write file")?;
     temp.as_file().sync_all().context("Could not sync file")?;
-    temp.persist(path)
-        .map_err(|error| error.error)
-        .context("Could not replace file")?;
+    if let Some(perms) = &target_permissions {
+        temp.as_file().set_permissions(perms.clone())?;
+    }
+    if let Err(persist_err) = temp.persist(path) {
+        #[cfg(windows)]
+        if let Some(mut perms) = target_permissions
+            && perms.readonly()
+        {
+            // On Windows, `NamedTempFile::drop` cannot unlink a read-only file.
+            perms.set_readonly(false);
+            let _ = persist_err.file.as_file().set_permissions(perms);
+        }
+        return Err(persist_err.error).context("Could not replace file");
+    }
     Ok(())
 }
 
@@ -1178,5 +1192,30 @@ mod tests {
             }
             .is_noop()
         );
+    }
+
+    #[test]
+    fn read_bytes_bounded_handles_u64_max_without_overflow() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.txt");
+        fs::write(&file, b"hello bounded").unwrap();
+
+        let bytes = read_bytes_bounded(&file, u64::MAX, "sample.txt", "max limit").unwrap();
+        assert_eq!(bytes, b"hello bounded");
+    }
+
+    #[test]
+    fn write_atomic_cleans_up_temp_files_when_persist_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        // Persisting onto an existing directory fails on all platforms; verify no `.tmp*` leaks.
+        let target_dir = dir.path().join("existing_dir");
+        fs::create_dir(&target_dir).unwrap();
+
+        assert!(write_atomic(&target_dir, b"payload", true).is_err());
+        let entries: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(entries, vec!["existing_dir"]);
     }
 }
