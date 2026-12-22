@@ -33,7 +33,7 @@ struct CachedKnownVars {
 }
 
 struct CachedVariables {
-    path: PathBuf,
+    path: Option<PathBuf>,
     buffer_revision: u64,
     env_revision: u64,
     variables: Option<Arc<env::Variables>>,
@@ -60,7 +60,6 @@ pub(crate) struct PairedRequestSummary {
 pub(crate) struct PairedHttpMeta {
     pub(crate) blocks: Vec<PairedRequestSummary>,
     pub(crate) request_ids: Vec<String>,
-    pub(crate) file_var_names: BTreeSet<String>,
 }
 
 struct CachedPairedHttpMeta {
@@ -88,7 +87,7 @@ struct PendingScriptDiagnostics {
 
 /// Key identifying a cached [`env::Variables`] snapshot for the active buffer.
 pub(super) struct VariablesCacheKey {
-    path: PathBuf,
+    path: Option<PathBuf>,
     buffer_revision: u64,
     env_revision: u64,
 }
@@ -215,14 +214,14 @@ impl EditorCaches {
         let buffer_rev = buffer.revision();
         let env_rev = workspace.env_names_revision();
         let key = VariablesCacheKey {
-            path: buffer.path().to_path_buf(),
+            path: Some(buffer.path().to_path_buf()),
             buffer_revision: buffer_rev,
             env_revision: env_rev,
         };
         if let Some(cached) = &self.variables
             && cached.buffer_revision == buffer_rev
             && cached.env_revision == env_rev
-            && cached.path.as_path() == buffer.path()
+            && cached.path.as_deref() == Some(buffer.path())
         {
             return Some((key, LazyVariables::cached(cached.variables.clone())));
         }
@@ -244,6 +243,46 @@ impl EditorCaches {
                 variables: loaded,
             });
         }
+    }
+
+    /// Return a cached [`env::Variables`] snapshot for the Variables Inspector popover,
+    /// working whether a `.http` file, another file, or no file is open.
+    /// Only invoked while the popover is open so no disk I/O occurs when closed.
+    pub(super) fn inspector_variables(
+        &mut self,
+        workspace: &Workspace,
+    ) -> Option<Arc<env::Variables>> {
+        let root = workspace.root()?;
+        let http_buffer = workspace
+            .buffer()
+            .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http);
+        let path = http_buffer.map(|b| b.path().to_path_buf());
+        let buffer_rev = http_buffer.map_or(0, |b| b.revision());
+        let env_rev = workspace.env_names_revision();
+        if let Some(cached) = &self.variables
+            && cached.buffer_revision == buffer_rev
+            && cached.env_revision == env_rev
+            && cached.path == path
+        {
+            return cached.variables.clone();
+        }
+        let source = http_buffer.map_or("", |b| b.text());
+        let overlay = workspace.script_vars().as_values();
+        let loaded = env::Variables::load_with_overlay_lossy(
+            root,
+            workspace.selected_environment(),
+            source,
+            &overlay,
+        )
+        .ok()
+        .map(Arc::new);
+        self.variables = Some(CachedVariables {
+            path,
+            buffer_revision: buffer_rev,
+            env_revision: env_rev,
+            variables: loaded.clone(),
+        });
+        loaded
     }
 
     /// Cached `(has_sidecar, paired_http)` lookup for the active buffer, invalidated whenever
@@ -290,7 +329,7 @@ impl EditorCaches {
         self.sidecar_status(workspace).1
     }
 
-    /// Cached parsed metadata (blocks, `# @name` IDs, `@var` names) for the paired `.http`
+    /// Cached parsed metadata (blocks and `# @name` IDs) for the paired `.http`
     /// file when the active buffer is a `.http.js` sidecar.
     pub(super) fn paired_http_meta(
         &mut self,
@@ -338,11 +377,9 @@ impl EditorCaches {
                 method: block.request.as_ref().ok().map(|req| req.method.clone()),
             });
         }
-        let file_var_names = env::file_variable_names_lossy(&source);
         let meta = Arc::new(PairedHttpMeta {
             blocks,
             request_ids,
-            file_var_names,
         });
         self.paired_http_meta = Some(CachedPairedHttpMeta {
             tree_revision: tree_rev,
@@ -439,7 +476,6 @@ impl EditorCaches {
                 script_path: &script_posix,
                 paired_http_name: paired_name.as_deref(),
                 paired_request_ids: paired_meta.map(|m| m.request_ids.as_slice()),
-                paired_file_var_names: paired_meta.map(|m| &m.file_var_names),
             },
         ));
         self.script_diagnostics = Some(CachedScriptDiagnostics {

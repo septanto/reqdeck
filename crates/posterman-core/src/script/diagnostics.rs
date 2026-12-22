@@ -45,8 +45,6 @@ pub struct DiagnosticsContext<'a> {
     pub paired_http_name: Option<&'a str>,
     /// `# @name` request IDs from the paired `.http` file.
     pub paired_request_ids: Option<&'a [String]>,
-    /// File-level `@var` names from the paired `.http` file.
-    pub paired_file_var_names: Option<&'a BTreeSet<String>>,
 }
 
 /// Analyze `source` for directive errors/warnings, static hook mistakes, and
@@ -247,30 +245,6 @@ fn check_static_hooks(
         }
 
         let preceded_by_dot = i > 0 && tokens[i - 1].text == ".";
-
-        // Check `vars.set("<name>", ...)` shadowing anywhere in the file.
-        if !preceded_by_dot
-            && tok.text == "vars"
-            && let Some(file_vars) = ctx.paired_file_var_names
-            && tokens.get(i + 1).is_some_and(|t| t.text == ".")
-            && tokens.get(i + 2).is_some_and(|t| t.text == "set")
-            && tokens.get(i + 3).is_some_and(|t| t.text == "(")
-            && let Some(arg) = tokens.get(i + 4)
-            && arg.kind == TokenKind::String
-            && let Some(var_name) = decode_simple_js_string(arg.text)
-            && file_vars.contains(&var_name)
-        {
-            let line = line_index.byte_to_line(arg.start) + 1;
-            diags.push(ScriptDiagnostic {
-                line,
-                col: None,
-                severity: DiagnosticSeverity::Warning,
-                code: "vars.shadowed-by-file",
-                message: format!(
-                    "Shadowed by `@{var_name}` in `{paired_name}` (file variables take precedence)."
-                ),
-            });
-        }
 
         // Top-level hook registrations only (`brace_depth == 0`, not a property access).
         if brace_depth == 0 && !preceded_by_dot && tokens.get(i + 1).is_some_and(|t| t.text == "(")
@@ -556,7 +530,7 @@ mod tests {
     }
 
     #[test]
-    fn reports_async_duplicate_unmatched_unknown_keys_and_shadowed_vars() {
+    fn reports_async_duplicate_unmatched_and_unknown_keys_without_var_shadow_warning() {
         let src = r#"
 beforeEach(async (req) => {
   vars.set("base_url", "https://override");
@@ -572,20 +546,18 @@ request("typo", {
 });
 "#;
         let paired_ids = vec!["login".to_owned()];
-        let file_vars: BTreeSet<String> = ["base_url".to_owned()].into_iter().collect();
         let diags = analyze(
             src,
             DiagnosticsContext {
                 script_path: "api.http.js",
                 paired_http_name: Some("api.http"),
                 paired_request_ids: Some(&paired_ids),
-                paired_file_var_names: Some(&file_vars),
             },
         );
 
         let codes: Vec<&str> = diags.iter().map(|d| d.code).collect();
         assert!(codes.contains(&"hook.async"));
-        assert!(codes.contains(&"vars.shadowed-by-file"));
+        assert!(!codes.contains(&"vars.shadowed-by-file"));
         assert!(codes.contains(&"hook.duplicate"));
         assert!(codes.contains(&"request.unknown-hook"));
         assert!(codes.contains(&"request.duplicate-id"));

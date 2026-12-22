@@ -46,6 +46,21 @@ fn placeholder_kind(
     responses: Option<ResponseHighlightContext<'_>>,
     name: &str,
 ) -> TokenKind {
+    match crate::env::parse_process_env_ref(name) {
+        Ok(Some(env_name)) => {
+            let resolved = known.is_none()
+                || std::env::var_os(env_name)
+                    .and_then(|val| val.into_string().ok())
+                    .is_some();
+            return if resolved {
+                TokenKind::Variable
+            } else {
+                TokenKind::MissingVariable
+            };
+        }
+        Err(_) => return TokenKind::MissingVariable,
+        Ok(None) => {}
+    }
     match crate::response_ref::ResponseRef::parse(name) {
         Ok(Some(reference)) => match responses {
             Some(ctx) => {

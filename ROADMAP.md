@@ -31,7 +31,7 @@ All work preserves Posterman's core guarantees:
 - [x] **JavaScript scripting (pre-request & post-response hooks)**: sandboxed QuickJS-NG (`rquickjs`) `<file>.http.js` sidecars with top-level `beforeEach`/`afterEach`/`onError`/`request` hooks, `test()`/`expect()` assertions, literal session variable overlay (`vars`), `Session (N)` popover, workspace trust + revocation in user-local `state.json`, immediate **Cancel**, and in-place re-run from `.http.js`.
 - [ ] **Scripting V2 (deferred)**: `req.mock`, `# @script` path overrides, workspace-level shared hooks/helper includes, opt-in `vars.persist`, and killable child-process isolation.
 - [ ] **cURL import & export**: paste a `curl` command to append a formatted `.http` request block, and copy any request (with or without resolved variables) as a `curl` command.
-- [ ] **Authentication helpers**: first-class ergonomic workflows for Bearer tokens, Basic auth, API keys, and OAuth2 token inspection while keeping credentials strictly in `.env.local` or process env.
+- [ ] **Authentication helpers**: first-class ergonomic workflows for Bearer tokens, Basic auth, API keys, and OAuth2 token inspection while keeping credentials strictly in gitignored `env/*.env` files or explicit OS env (`{{$env.NAME}}`).
 - [x] **Multipart & binary request bodies**: support `multipart/form-data` file uploads (`< ./file.bin`), template file includes (`<@ ./template.json`), and binary payload references with workspace-containment safety checks, syntax highlighting, and OpenAPI import templates.
 - [ ] **Configurable HTTP options**: per-request or session toggles for following redirects, custom timeouts, proxy support, and TLS certificate options.
 
@@ -62,7 +62,7 @@ All work preserves Posterman's core guarantees:
 
 - [x] **Layout & navigation shell**: branded main menu toolbar, collapsible sidebar (`Ctrl+B`), horizontal/vertical split layouts, and light/dark theme toggle.
 - [ ] **In-editor find & replace (`Ctrl+F` / `Ctrl+H`)**: search within Raw view or jump directly to matching lines/cards.
-- [x] **Variable inspection on hover**: hover any `{{variable}}` placeholder to preview which layer provides it (`file`, `env/*.env`, `.env.local`, or `process`) while masking secret values from `.env.local`.
+- [x] **Variable inspection on hover & Variables Inspector**: hover any `{{variable}}` or `{{$env.NAME}}` placeholder—or open the toolbar **Variables** popover—to inspect the winning layer (`Session`, `File @var`, `env/*.env`), overridden layers, and resolved values while keeping secret-named values masked.
 - [ ] **Undo/redo across card edits**: unified per-file undo stack that works seamlessly across `Cards` and `Raw` views.
 - [x] **UI preference persistence**: persist theme, split direction, sidebar visibility, and default `Cards`/`Raw` mode in user-local `state.json`.
 - [ ] **CLI runner (`posterman-cli`)**: run `.http` requests or entire files headlessly from CI/terminal using the shared `posterman-core` crate, with exit codes and optional response assertions.

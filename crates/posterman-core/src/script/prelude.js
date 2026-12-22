@@ -422,6 +422,14 @@
       }
       host.varUnset(name);
     },
+    env(name) {
+      if (typeof name !== "string") {
+        throw new TypeError("vars.env() expects a variable name string");
+      }
+      const raw = host.varEnv(name);
+      const parsed = jsonParse(raw);
+      return parsed === null ? undefined : parsed;
+    },
   });
 
   function requireString(val, label) {

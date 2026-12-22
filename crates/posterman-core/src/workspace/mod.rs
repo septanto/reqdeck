@@ -30,7 +30,7 @@ pub struct Workspace {
     buffer: Option<EditorBuffer>,
     cursor_index: usize,
     environments: Vec<PathBuf>,
-    /// Process, env-file, and script-overlay names. Refreshed on open, environment
+    /// Env-file and script-overlay names. Refreshed on open, environment
     /// change, overlay updates, and Refresh. File-level names are added by the editor.
     env_names: Arc<BTreeSet<String>>,
     env_names_ok: bool,
@@ -195,8 +195,6 @@ impl Workspace {
         self.cursor_index = 0;
         self.environments = environments;
         self.session.reset(None);
-        // Record any .env.local error in `env_names_error` instead of returning Err after
-        // committing the workspace switch (which would desync callers like StateStore/UI).
         let _ = self.reload_env_names();
         Ok(())
     }
@@ -223,10 +221,10 @@ impl Workspace {
             _ => false,
         };
         if saved
-            && self.buffer.as_ref().is_some_and(|buffer| {
-                buffer.path().as_os_str().eq_ignore_ascii_case(".env.local")
-                    || self.session.selected_environment() == Some(buffer.path())
-            })
+            && self
+                .buffer
+                .as_ref()
+                .is_some_and(|buffer| self.session.selected_environment() == Some(buffer.path()))
         {
             // Keep syntax-highlight env names in sync when saving active env files.
             let _ = self.reload_env_names();
@@ -263,7 +261,7 @@ impl Workspace {
         Ok(())
     }
 
-    /// Disk, process, and script-overlay names. A failed load keeps the previous snapshot
+    /// Environment-file and script-overlay names. A failed load keeps the previous snapshot
     /// marked unusable so the editor does not paint every placeholder red.
     fn reload_env_names(&mut self) -> Result<()> {
         self.env_names_revision = self.env_names_revision.wrapping_add(1);
@@ -816,17 +814,12 @@ mod tests {
         fs::create_dir(dir.path().join("env")).unwrap();
         fs::write(
             dir.path().join("env/dev.env"),
-            "baseUrl=http://dev\nvalue=env\n",
+            "baseUrl=http://dev\nvalue=env\ntoken=private-secret\n",
         )
         .unwrap();
         fs::write(
             dir.path().join("env/prod.env"),
-            "baseUrl=http://prod\nvalue=prod\n",
-        )
-        .unwrap();
-        fs::write(
-            dir.path().join(".env.local"),
-            "token=private-secret\nvalue=local\n",
+            "baseUrl=http://prod\nvalue=prod\ntoken=prod-secret\n",
         )
         .unwrap();
         workspace.refresh().unwrap();
@@ -1512,26 +1505,21 @@ paths:
     fn open_and_set_environment_record_env_errors_without_failing_after_commit() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("env")).unwrap();
-        // Malformed .env.local (missing `=`) and malformed env/bad.env.
+        // Malformed .env.local is ignored; malformed env/bad.env surfaces via env_names_error.
         fs::write(dir.path().join(".env.local"), "NOT_AN_ASSIGNMENT\n").unwrap();
         fs::write(dir.path().join("env/bad.env"), "BROKEN_LINE\n").unwrap();
         fs::write(dir.path().join("api.http"), "GET https://api.test\n").unwrap();
 
         let mut ws = Workspace::default();
-        // `open` commits the workspace cleanly and surfaces the .env.local error via `env_names_error`.
         ws.open(dir.path()).unwrap();
         assert_eq!(
             ws.root(),
             Some(dir.path().canonicalize().unwrap().as_path())
         );
-        assert!(ws.env_names().is_none());
-        assert!(ws.env_names_error().is_some());
-
-        // Fixing .env.local and switching to malformed `env/bad.env` still commits the env switch.
-        fs::write(dir.path().join(".env.local"), "ok=1\n").unwrap();
-        ws.refresh().unwrap();
+        assert!(ws.env_names().is_some());
         assert!(ws.env_names_error().is_none());
 
+        // Switching to malformed `env/bad.env` still commits the env switch and records the error.
         ws.set_environment(Some(PathBuf::from("env/bad.env")))
             .unwrap();
         assert_eq!(ws.selected_environment(), Some(Path::new("env/bad.env")));

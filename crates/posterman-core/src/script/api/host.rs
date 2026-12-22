@@ -17,13 +17,11 @@ pub(super) struct HostState {
     file_path: PathBuf,
     variables: env::Variables,
     cached_responses: ResponseCache,
-    file_var_names: BTreeSet<String>,
     accessed_process_vars: BTreeSet<String>,
     working_overlay: ScriptVars,
     staged_overlay: Option<ScriptVars>,
     staged_ops: Vec<OverlayOp>,
     committed_ops: Vec<OverlayOp>,
-    warned_shadowed: BTreeSet<String>,
     secret_mask_cache: Vec<String>,
     observed_secrets: BTreeSet<String>,
     pub(super) report: HookReport,
@@ -49,13 +47,11 @@ impl HostState {
             file_path,
             variables: ctx.variables,
             cached_responses: ctx.cached_responses,
-            file_var_names: ctx.file_var_names,
             accessed_process_vars: ctx.accessed_process_vars,
             working_overlay,
             staged_overlay: None,
             staged_ops: Vec::new(),
             committed_ops: Vec::new(),
-            warned_shadowed: BTreeSet::new(),
             secret_mask_cache: Vec::new(),
             observed_secrets: BTreeSet::new(),
             report: HookReport {
@@ -113,17 +109,7 @@ impl HostState {
     /// (outside a per-hook transaction) after the file has loaded cleanly.
     pub(super) fn commit_staged_ops(&mut self) {
         let ops = std::mem::take(&mut self.staged_ops);
-        for op in ops {
-            if let OverlayOp::Set { name, .. } = &op
-                && self.file_var_names.contains(name)
-                && self.warned_shadowed.insert(name.clone())
-            {
-                self.push_warning(format!(
-                    "Script variable '{name}' is shadowed by a file @{name} declaration"
-                ));
-            }
-            self.committed_ops.push(op);
-        }
+        self.committed_ops.extend(ops);
         self.refresh_secret_mask();
     }
 
@@ -229,6 +215,19 @@ impl HostState {
         }
         self.staged_ops.push(OverlayOp::Unset { name });
         Ok(())
+    }
+
+    pub(super) fn var_env(&mut self, name: &str) -> Result<Option<String>> {
+        if !env::is_valid_name(name) {
+            bail!("Invalid process environment variable name: {name}");
+        }
+        let Some(value) = self.variables.get_process_env(name).map(str::to_owned) else {
+            return Ok(None);
+        };
+        if self.accessed_process_vars.insert(name.to_owned()) {
+            self.refresh_secret_mask();
+        }
+        Ok(Some(value))
     }
 
     pub(super) fn record_test(&mut self, raw_json: &str) -> Result<()> {

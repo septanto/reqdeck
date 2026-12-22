@@ -132,8 +132,10 @@ its executable as a GitHub Actions artifact.
 - **Split (Horizontal / Vertical)**: in the response pane header, switch between a
   horizontal split (request on top, response on bottom) and a vertical split
   (request on the left, response on the right).
-- **Env selector**: choose an `env/*.env` file, or **None** for local/process values
-  only (file variables still take precedence). Changing it saves the buffer first.
+- **Env selector & Variables inspector**: choose an `env/*.env` file, or **None**
+  for file/session variables only. Changing environments saves the buffer first.
+  Click the **Variables** button beside the Env selector to inspect all active
+  variables, their winning layer, overrides, and masked secrets.
 - Switching files or workspaces, and closing the window, saves modified files.
   A failed save blocks the switch or close and keeps the buffer intact.
 - **Refresh** rescans the tree and environment choices; it does not reload or
@@ -288,28 +290,28 @@ Create `env/dev.env` with ordinary `NAME=value` lines:
 
 ```dotenv
 baseUrl=http://localhost:3000
-```
-
-Keep secrets in workspace-root `.env.local` and add that name to your workspace's
-`.gitignore` (Posterman does not modify ignore files automatically):
-
-```dotenv
-token=your-local-secret
+# Reference OS process env vars explicitly when keeping secrets out of git:
+token={{$env.API_TOKEN}}
 ```
 
 Resolution order, **highest precedence first**:
 
-1. File-level `@name = value` declarations.
-2. The selected `env/*.env` file.
-3. Workspace-root `.env.local`.
-4. Process environment variables inherited at launch.
+1. **Session variables** (`vars.set(...)` from `.http.js` scripts; in-memory only, inserted literally).
+2. **File-level `@name = value`** declarations in the `.http` file.
+3. **Selected environment** (`env/<name>.env`).
+
+OS process environment variables never fall back implicitly for plain `{{var}}`.
+To read an OS environment variable, reference it explicitly with `{{$env.NAME}}`
+(for example, directly in a header or inside `env/dev.env` as `token={{$env.API_TOKEN}}`).
+Extracted OS values are inserted literally and never re-expanded for `{{...}}`.
 
 File variables may appear before a request in any block and share one file-wide
 scope; later duplicate names win. Declarations in bodies are literal body text,
 not variables. File-variable values are literal (quotes are retained).
-Env files support blank lines, full-line `#` / `//` comments, and optional outer
-single/double quotes on values. They do not evaluate shell commands, `export`,
-escapes, or inline comments. Empty values deliberately override lower-priority values.
+Env files support blank lines, full-line `#` / `//` comments, an optional leading
+`export ` prefix, and optional outer single/double quotes on values. They do not
+evaluate shell commands, escapes, or inline comments. Empty values deliberately
+override lower-priority values.
 
 `{{var}}` references may be nested in variable values and are substituted in the
 method, URL, header names/values, and body. Values are inserted literally: there
@@ -317,16 +319,18 @@ is no automatic URL encoding or JSON escaping. Missing variables, malformed
 declarations, cycles, and excessive expansion produce an error before any HTTP
 worker starts. Environment files and expanded values are bounded to 8 MiB, and
 recursive references to 32 levels. Errors name variables/lines, not secret values.
-Hover a `{{var}}` placeholder in Raw or Cards view to see its winning layer and
-resolved value. Values from `.env.local` (and secret-named process/script values)
-stay masked in the preview.
+Hover any `{{var}}` or `{{$env.NAME}}` placeholder in Raw or Cards view—or open
+the **Variables** inspector in the toolbar—to see the winning layer, overridden
+lower layers, and resolved value. Secret-named values (`*SECRET*`, `*TOKEN*`,
+`*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`) from `env/*.env`, session scripts,
+and `$env.*` (plus any variable that transitively expands one) stay masked.
 
-The selector lists direct `env/*.env` files even when gitignored. Each workspace
-starts with **None** selected; `.env.local` and process fallback still apply.
-If a selected file disappears, sending fails rather than silently changing
-environment. **Refresh** updates the list, and values are reread for each send.
-Paths escaping the workspace are rejected. Request snapshots retain the selected
-environment even if it is changed while the worker is running.
+The selector lists direct `env/*.env` files even when gitignored, so personal
+secret environment files can be gitignored while still selectable. Each workspace
+starts with **None** selected. If a selected file disappears, sending fails rather
+than silently changing environment. **Refresh** updates the list, and values are
+reread for each send. Paths escaping the workspace are rejected. Request snapshots
+retain the selected environment even if it is changed while the worker is running.
 
 Substitution never rewrites the editor buffer or saves expanded secrets to `.http`
 files. No variables or selected-environment state are written to a cache.
@@ -425,13 +429,15 @@ request("get_user", { // matches `# @name get_user` in users.http
     `toBeTruthy`, `toHaveKey`, `toHaveLength`, `toBeOneOf`, `toBeType`,
     `toBeGreaterThan`, and `toBeLessThan`. Bare `expect(...)` fails fast; `test(name, fn)`
     records named pass/fail results without aborting later `test(...)` blocks.
-  - Helpers: `log`, `console.log/warn/error`, `fail`, `vars.get/require/set/unset`,
+  - Helpers: `log`, `console.log/warn/error`, `fail`, `vars.get/require/set/unset/env`,
     `crypto.uuid/sha256/hmacSha256`, `base64.encode/decode`, `url.encode/decode`, `now`.
 - **Session variables & precedence:** `vars.set` / `vars.unset` stage per hook and commit
   only when the hook finishes without throwing. Precedence is
-  `file @var → script overlay (literal, never re-expanded for {{...}}) → env/*.env → .env.local → process`.
+  `Session (vars.set, literal) → File (@var) → Environment (env/*.env)`; OS process env
+  is read explicitly via `{{$env.NAME}}` or `vars.env("NAME")`.
   Script variables are bounded (64 entries / 1 MiB), live in memory only, and clear with
-  cached responses on workspace/environment switch or via the **Session (N)** toolbar popover.
+  cached responses on workspace/environment switch or via the **Session (N)** / **Variables**
+  toolbar popovers.
 - **Navigation & edit-run workflow:** `.http` files show a 1-click `<file>.http.js` pill
   (or `+ Script` to scaffold one pre-populated with `# @name` ids) using a cheap
   file-existence check—JS is never parsed or executed on file open. While editing
@@ -444,7 +450,7 @@ request("get_user", { // matches `# @name get_user` in users.http
   stored in user-local `state.json` (never inside the workspace), and can be reversed
   anytime via **Revoke script trust** in the workspace menu. Scripts cannot access the
   filesystem, modules, or direct network APIs, but they **can** read all workspace and
-  process variables (including `.env.local` secrets and cached responses) and transmit
+  process variables (including `env/*.env` secrets and cached responses) and transmit
   them by changing the outgoing request, so only trust scripts you have reviewed. Use the
   **Scripts** toolbar toggle to bypass sidecars completely.
 - **Limits, masking & caveats:**
@@ -455,9 +461,10 @@ request("get_user", { // matches `# @name get_user` in users.http
   - **What scripts cannot do:** no filesystem, network, subprocess, `import`/`require`,
     or response mutation.
   - **Best-effort secret masking:** log lines mask exact values (≥ 4 chars, longest-first)
-    from `.env.local`, accessed or secret-named process env vars, and secret-named script
-    variables (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`) without
-    mangling unrelated shell variables.
+    for secret-named variables (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`,
+    `*CREDENTIAL*`) from `env/*.env`, script session vars, and OS process env, plus any OS
+    process env var accessed via `{{$env.NAME}}` or `vars.env()` without mangling unrelated
+    shell variables.
   - **Best-effort timeout:** QuickJS checks its interrupt handler every 10,000 loop jumps
     (not inside long native calls like `JSON.parse` on huge inputs). Every host callback
     and HTTP body download chunk also checks cancellation, and the UI offers an immediate

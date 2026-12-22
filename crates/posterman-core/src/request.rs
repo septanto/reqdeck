@@ -81,7 +81,6 @@ where
             .iter()
             .filter_map(|b| b.request_id.clone())
             .collect::<BTreeSet<_>>();
-        let file_var_names = env::file_variable_names_lossy(source);
         let environment_label = selected_environment.map(|path| {
             path.file_stem()
                 .unwrap_or_default()
@@ -92,7 +91,6 @@ where
             variables,
             cached_responses: cached_responses.clone(),
             known_request_ids,
-            file_var_names,
             accessed_process_vars,
             environment_label,
         }

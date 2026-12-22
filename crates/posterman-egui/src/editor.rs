@@ -417,7 +417,7 @@ pub fn logical_line_row(galley: &egui::Galley, logical_line: usize) -> Option<us
     None
 }
 
-/// Merge disk/process variable names with file-level `@var` declarations.
+/// Merge environment/session variable names with file-level `@var` declarations.
 /// Returns `None` when `layers` is `None` (snapshot failed to load, so unknown
 /// names are not painted red).
 pub fn known_variables(
@@ -455,8 +455,8 @@ pub struct EditorHighlightContext<'a> {
 /// Full-file code editor with syntax highlighting, optional soft word wrap, and a
 /// line-number gutter anchored to the TextEdit's actual galley rows.
 ///
-/// `highlight.known` is the pre-merged disk, process, and file variable snapshot (`None` means
-/// the environment snapshot failed to load, so unknown names are not painted red).
+/// `highlight.known` is the pre-merged environment, session, and file variable snapshot (`None`
+/// means the environment snapshot failed to load, so unknown names are not painted red).
 #[cfg(test)]
 pub fn show(
     ui: &mut egui::Ui,

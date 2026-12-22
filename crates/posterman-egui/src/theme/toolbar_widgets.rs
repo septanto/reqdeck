@@ -508,6 +508,94 @@ pub fn toolbar_env_button(
     response
 }
 
+/// Compact `26px`-high Variables Inspector trigger button aligned to the top toolbar grid.
+///
+/// Renders `icons::VARIABLE` plus an optional active variable count badge when wide,
+/// collapsing to a `26×26` icon button in compact mode or when count is zero.
+pub fn toolbar_variables_button(
+    ui: &mut egui::Ui,
+    count: usize,
+    open: bool,
+    enabled: bool,
+    compact: bool,
+    p: &Palette,
+) -> egui::Response {
+    let show_count = enabled && !compact && count > 0;
+    let icon_font = crate::icons::font(ui.ctx(), 13.5);
+    let count_font = FontId::monospace(10.5);
+
+    let count_text = show_count.then(|| count.to_string());
+    let icon_galley = galley(ui, crate::icons::VARIABLE, &icon_font, Color32::PLACEHOLDER);
+    let count_galley = count_text
+        .as_deref()
+        .map(|text| galley(ui, text, &count_font, Color32::PLACEHOLDER));
+
+    let pad_x = 7.0;
+    let gap = 4.0;
+    let width = match &count_galley {
+        Some(cg) => (pad_x * 2.0 + icon_galley.size().x + gap + cg.size().x).max(38.0),
+        None => 26.0,
+    };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, 26.0), sense);
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+
+    let (bg, stroke, fg) = if !enabled {
+        (Color32::TRANSPARENT, Stroke::NONE, p.tint(p.weak, 95))
+    } else if open {
+        (
+            p.active_tint(p.accent),
+            Stroke::new(1.0, p.accent),
+            p.accent,
+        )
+    } else if pressed {
+        (p.widget_active, Stroke::new(1.0, p.border), p.text)
+    } else if hovered {
+        (
+            p.widget_hover,
+            Stroke::new(1.0, p.tint(p.text, if p.dark { 70 } else { 60 })),
+            p.text,
+        )
+    } else if show_count {
+        (p.widget, Stroke::new(1.0, p.border), p.text)
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE, p.weak)
+    };
+
+    let painter = ui.painter();
+    let radius = CornerRadius::same(7);
+    if bg != Color32::TRANSPARENT || stroke != Stroke::NONE {
+        painter.rect(rect, radius, bg, stroke, egui::StrokeKind::Inside);
+    }
+    paint_focus_ring(painter, rect, radius, &response, p);
+
+    let cy = rect.center().y;
+    if let Some(cg) = count_galley {
+        let icon_color = if open || hovered { p.accent } else { p.weak };
+        let icon_w = icon_galley.size().x;
+        painter.galley(
+            egui::pos2(rect.left() + pad_x, cy - icon_galley.size().y / 2.0),
+            icon_galley,
+            icon_color,
+        );
+        painter.galley(
+            egui::pos2(rect.left() + pad_x + icon_w + gap, cy - cg.size().y / 2.0),
+            cg,
+            fg,
+        );
+    } else {
+        painter.galley(rect.center() - icon_galley.size() / 2.0, icon_galley, fg);
+    }
+
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, "Variables"));
+    response
+}
+
 /// `26×26` Scripts toggle button (`</>`) aligned to the top toolbar grid.
 ///
 /// When enabled, highlights with the accent pill tint. When disabled, dims the `</>`

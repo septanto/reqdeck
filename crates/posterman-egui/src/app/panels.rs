@@ -50,26 +50,43 @@ impl PostermanApp {
         };
         let script_vars: Vec<ScriptVarRow> =
             if session_open && !self.workspace.script_vars().is_empty() {
-                let open_file_vars = self
-                    .workspace
-                    .buffer()
-                    .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
-                    .map(|buffer| env::file_variable_names_lossy(buffer.text()))
-                    .unwrap_or_default();
                 self.workspace
                     .script_vars()
                     .iter()
                     .map(|(name, value)| ScriptVarRow {
                         name: name.to_owned(),
                         value: (!env::is_secret_name(name)).then(|| value.to_owned()),
-                        shadowed_by_file_var: open_file_vars.contains(name),
                     })
                     .collect()
             } else {
                 Vec::new()
             };
         let env_label = self.workspace.environment_label();
+        let variables_count = if self
+            .workspace
+            .buffer()
+            .is_some_and(|b| b.syntax_kind() == SyntaxKind::Http)
+        {
+            self.caches
+                .cached_known_variables(&self.workspace)
+                .0
+                .as_deref()
+                .map_or(0, std::collections::BTreeSet::len)
+        } else {
+            self.workspace
+                .env_names()
+                .map_or(0, std::collections::BTreeSet::len)
+        };
+        let variables_error = self.workspace.env_names_error().map(str::to_owned);
         let mut toolbar_action = None;
+        let workspace = &self.workspace;
+        let caches = &mut self.caches;
+        let mut load_variables = || {
+            caches
+                .inspector_variables(workspace)
+                .map(|vars| vars.inspect_all())
+                .unwrap_or_default()
+        };
         egui::Panel::top("toolbar")
             .frame(theme::toolbar_frame(p))
             .show(ui, |ui| {
@@ -77,11 +94,13 @@ impl PostermanApp {
                     ui.disable();
                 }
                 let toolbar_ctx = ToolbarContext {
-                    workspace_root: self.workspace.root(),
-                    environments: self.workspace.environments(),
-                    selected_environment: self.workspace.selected_environment(),
+                    workspace_root: workspace.root(),
+                    environments: workspace.environments(),
+                    selected_environment: workspace.selected_environment(),
                     environment_label: &env_label,
-                    has_buffer: self.workspace.buffer().is_some(),
+                    variables_count,
+                    variables_error: variables_error.as_deref(),
+                    has_buffer: workspace.buffer().is_some(),
                     buffer_dirty,
                     folder_picker_busy: self.folder_picker.is_some(),
                     session_count,
@@ -92,7 +111,7 @@ impl PostermanApp {
                     dark: self.prefs.dark,
                     split: self.prefs.split,
                 };
-                toolbar_action = toolbar::show(ui, &toolbar_ctx);
+                toolbar_action = toolbar::show(ui, &toolbar_ctx, &mut load_variables);
             });
         if let Some(action) = toolbar_action {
             self.handle_toolbar_action(ctx, action);
@@ -177,6 +196,21 @@ impl PostermanApp {
             ToolbarAction::RemoveScriptVar(name) => {
                 self.workspace.remove_script_var(&name);
                 self.status = format!("Removed script variable {name}");
+                ctx.request_repaint();
+            }
+            ToolbarAction::ClearScriptVars => {
+                let was_sending = self.session.is_sending();
+                let session_gen_before = self.workspace.session_generation();
+                self.workspace.clear_script_vars();
+                let cleared = self.workspace.session_generation() != session_gen_before;
+                if cleared {
+                    self.session.reset_for_session_change(false);
+                }
+                self.status = if was_sending && cleared {
+                    "Session variables cleared · in-flight request cancelled".into()
+                } else {
+                    "Session variables cleared".into()
+                };
                 ctx.request_repaint();
             }
             ToolbarAction::ClearAllSession => {
