@@ -271,6 +271,12 @@ impl EditorBuffer {
             );
         }
         let bytes = self.encoded_text();
+        if bytes.len() as u64 > fs_safe::MAX_TEXT_FILE_BYTES {
+            bail!(
+                "{} exceeds the 8 MiB editor limit. Your edits are kept in the buffer; trim the file before saving.",
+                self.path.display()
+            );
+        }
         // Replace atomically, so a failed or interrupted write never truncates the file.
         fs_safe::write_atomic(&path, &bytes, true)?;
         self.original_bytes = bytes;
@@ -454,5 +460,34 @@ mod tests {
         assert_eq!(line_start_char_index(text, 1), 6);
         assert_eq!(line_start_char_index(text, 2), 9);
         assert_eq!(line_start_char_index(text, 99), 12);
+    }
+
+    #[test]
+    fn rejects_saving_past_editor_size_limit_without_lockout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.http");
+        fs::write(&path, "\u{feff}GET /ok\r\n").unwrap();
+
+        let mut buffer = EditorBuffer::load(dir.path(), Path::new("big.http")).unwrap();
+        // Exact 8 MiB in memory becomes >8 MiB once the UTF-8 BOM (3 bytes) is encoded.
+        buffer.set_text("a".repeat(fs_safe::MAX_TEXT_FILE_BYTES as usize));
+
+        let err = buffer.save(dir.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("8 MiB editor limit"),
+            "unexpected error: {err:#}"
+        );
+        assert!(buffer.is_dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}GET /ok\r\n");
+        buffer.ensure_unchanged(dir.path()).unwrap();
+
+        // Trimming back below the limit allows saving cleanly without lockout.
+        buffer.set_text("GET /trimmed\n");
+        assert!(buffer.save(dir.path()).unwrap());
+        assert!(!buffer.is_dirty());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "\u{feff}GET /trimmed\r\n"
+        );
     }
 }
