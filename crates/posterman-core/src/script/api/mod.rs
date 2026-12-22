@@ -1649,4 +1649,126 @@ afterEach((res, req, ctx) => {
             );
         }
     }
+
+    #[test]
+    fn test_assertions_with_resource_error_substrings_are_recorded_as_failures() {
+        let server = TestServer::start(
+            200,
+            "text/plain",
+            "out of memory; stack overflow; maximum call stack; interrupted",
+        )
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("api.http"),
+            format!("### Check\nGET {}/check\n", server.url),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("api.http.js"),
+            r#"
+afterEach((res) => {
+  vars.set("kept", "yes");
+  test("no OOM", () => expect(res.text()).not.toContain("out of memory"));
+  test("no stack overflow", () => expect(res.text()).not.toContain("stack overflow"));
+  test("no call stack", () => expect(res.text()).not.toContain("maximum call stack"));
+  test("interrupted literal", () => fail("interrupted"));
+  test("still runs", () => expect(res.status).toBe(200));
+});
+"#,
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("api.http")).unwrap();
+        let outcome = run_outcome(
+            ws.prepare_request_by_index(0).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(outcome.response.is_ok());
+        let report = outcome.report.as_ref().expect("script report");
+        assert!(
+            report.hooks.iter().all(|h| h.error.is_none()),
+            "expected no hook errors, got: {:?}",
+            report.hooks
+        );
+        let summary: Vec<(&str, bool)> = report
+            .tests
+            .iter()
+            .map(|t| (t.name.as_str(), t.passed))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("no OOM", false),
+                ("no stack overflow", false),
+                ("no call stack", false),
+                ("interrupted literal", false),
+                ("still runs", true),
+            ]
+        );
+        assert!(
+            outcome
+                .overlay
+                .iter()
+                .any(|op| matches!(op, OverlayOp::Set { name, value } if name == "kept" && value == "yes")),
+            "expected vars.set to commit, got: {:?}",
+            outcome.overlay
+        );
+    }
+
+    #[test]
+    fn test_real_resource_errors_still_escape_test_block() {
+        let server = TestServer::start(200, "text/plain", "ok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("api.http"),
+            format!("### Check\nGET {}/check\n", server.url),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("api.http.js"),
+            r#"
+afterEach(() => {
+  vars.set("rolled_back", "1");
+  test("overflow", () => {
+    function recurse() { return recurse(); }
+    recurse();
+  });
+  test("never reached", () => expect(true).toBe(true));
+});
+"#,
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("api.http")).unwrap();
+        let outcome = run_outcome(
+            ws.prepare_request_by_index(0).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(outcome.response.is_ok());
+        let report = outcome.report.as_ref().expect("script report");
+        assert!(
+            report.tests.is_empty(),
+            "fatal stack overflow should escape test() without recording tests: {:?}",
+            report.tests
+        );
+        let after_hook = report
+            .hooks
+            .iter()
+            .find(|h| h.phase == HookPhase::AfterEach)
+            .expect("afterEach hook entry");
+        assert_eq!(
+            after_hook.error.as_ref().map(|e| e.kind),
+            Some(ScriptErrorKind::StackOverflow)
+        );
+        assert!(
+            outcome.overlay.is_empty(),
+            "expected vars.set to roll back on fatal hook error, got: {:?}",
+            outcome.overlay
+        );
+    }
 }
