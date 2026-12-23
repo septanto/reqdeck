@@ -39,6 +39,7 @@ pub const PANEL_LEFT_CLOSE: &str = "\u{e21c}";
 pub const PANEL_LEFT_OPEN: &str = "\u{e21d}";
 pub const PANEL_RIGHT: &str = "\u{e431}";
 pub const PIN: &str = "\u{e259}";
+pub const PLAY: &str = "\u{e13c}";
 pub const PLUS: &str = "\u{e13d}";
 pub const REFRESH_CW: &str = "\u{e145}";
 pub const SAVE: &str = "\u{e14d}";
@@ -156,6 +157,7 @@ mod tests {
                 PANEL_LEFT_OPEN,
                 PANEL_RIGHT,
                 PIN,
+                PLAY,
                 PLUS,
                 REFRESH_CW,
                 SAVE,

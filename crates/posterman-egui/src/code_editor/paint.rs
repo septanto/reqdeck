@@ -31,6 +31,21 @@ pub struct EditorLineMarker {
     pub message: String,
 }
 
+/// Clickable action button painted in the code editor gutter for a specific logical line.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EditorGutterAction {
+    /// 0-based logical line index.
+    pub line: usize,
+    /// Opaque payload identifying the action (e.g., request block index).
+    pub index: usize,
+    /// Accessible label and hover tooltip text.
+    pub tooltip: String,
+    /// Whether this action is currently running/in-flight.
+    pub active: bool,
+    /// Whether clicking is enabled.
+    pub enabled: bool,
+}
+
 /// Optional IME preedit state to paint inline at the caret.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImePreedit<'a> {
@@ -259,7 +274,10 @@ pub fn paint_editor(
                 gutter_color
             };
             painter.text(
-                egui::pos2(gutter_right - GUTTER_RIGHT_PAD, first_row_center_y),
+                egui::pos2(
+                    gutter_right - GUTTER_RIGHT_PAD - args.metrics.gutter_action_width,
+                    first_row_center_y,
+                ),
                 egui::Align2::RIGHT_CENTER,
                 (args.metrics.first_line_number + line).to_string(),
                 args.font.clone(),

@@ -474,8 +474,9 @@ impl PostermanApp {
         let cached_doc = if self.prefs.editor_mode == EditorViewMode::Cards {
             self.ensure_reconciled_document()
         } else {
-            None
+            self.caches.cached_document(&self.workspace)
         };
+        let send_all_progress = self.session.send_all_progress();
         let buffer_dirty = self
             .workspace
             .buffer()
@@ -539,6 +540,7 @@ impl PostermanApp {
                             paired_request_ids,
                             diagnostic_counts,
                             any_sending,
+                            send_all_progress,
                         },
                         buffer,
                         &mut self.cards,
@@ -671,6 +673,38 @@ impl PostermanApp {
                                     || (is_js
                                         && !modal_open
                                         && self.completion_popup.is_active_for(buffer.path()));
+                                let gutter_actions: Vec<crate::code_editor::EditorGutterAction> =
+                                    if is_http && let Some(doc) = cached_doc.as_deref() {
+                                        editor_state.sync_buffer(buffer);
+                                        doc.blocks
+                                            .iter()
+                                            .enumerate()
+                                            .filter_map(|(index, block)| {
+                                                let layout = block.layout.as_ref()?;
+                                                let req_byte = layout
+                                                    .method_range
+                                                    .as_ref()
+                                                    .map_or(layout.url_range.start, |r| r.start);
+                                                let line =
+                                                    editor_state.line_index.byte_to_line(req_byte);
+                                                let active = sending_block_ref
+                                                    .as_ref()
+                                                    .is_some_and(|(p, idx)| {
+                                                        p.as_path() == buffer.path()
+                                                            && *idx == index
+                                                    });
+                                                Some(crate::code_editor::EditorGutterAction {
+                                                    line,
+                                                    index,
+                                                    tooltip: format!("Send: {}", block.name),
+                                                    active,
+                                                    enabled: !any_sending,
+                                                })
+                                            })
+                                            .collect()
+                                    } else {
+                                        Vec::new()
+                                    };
                                 let output = crate::code_editor::show_with_options(
                                     ui,
                                     buffer,
@@ -685,8 +719,12 @@ impl PostermanApp {
                                     },
                                     variable_inspector,
                                     &line_markers,
+                                    &gutter_actions,
                                     suppress_completion_keys,
                                 );
+                                if let Some(index) = output.clicked_gutter_action {
+                                    card_send_index = Some(index);
+                                }
                                 if is_js && !modal_open {
                                     self.completion_popup.update_after_editor(
                                         buffer,
@@ -758,6 +796,13 @@ impl PostermanApp {
             }
             Some(EditorHeaderAction::SendCurrent) => {
                 self.start_request(ctx, None);
+            }
+            Some(EditorHeaderAction::SendAll) => {
+                self.start_send_all(ctx);
+            }
+            Some(EditorHeaderAction::CancelSend) => {
+                self.cancel_in_flight();
+                ctx.request_repaint();
             }
             Some(EditorHeaderAction::SendPairedBlock(http_path, block_index)) => {
                 self.reconcile_active_buffer();
@@ -896,6 +941,8 @@ enum EditorHeaderAction {
     OpenFile(PathBuf),
     CreateSidecar(PathBuf),
     SendCurrent,
+    SendAll,
+    CancelSend,
     SendPairedBlock(PathBuf, usize),
     InsertSnippet(SnippetInsertion),
     JumpNextDiagnostic,
@@ -918,6 +965,7 @@ struct EditorHeaderCtx<'a> {
     paired_request_ids: &'a [String],
     diagnostic_counts: (usize, usize),
     any_sending: bool,
+    send_all_progress: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
@@ -971,6 +1019,7 @@ fn show_editor_header(
         paired_request_ids,
         diagnostic_counts,
         any_sending,
+        send_all_progress,
     } = ctx;
     let mut out = EditorHeaderOutput::default();
     let prefs_changed = &mut out.prefs_changed;
@@ -1023,7 +1072,37 @@ fn show_editor_header(
                     || cards.is_raw_fallback(buffer.path());
                 if showing_raw {
                     ui.add_space(4.0);
-                    if theme::accent_labeled_icon_button(
+                    let request_count = cached_doc.map_or(0, |doc| doc.blocks.len());
+                    if let Some((current, total)) = send_all_progress {
+                        if theme::accent_labeled_icon_button(
+                            ui,
+                            crate::icons::X,
+                            &format!("Cancel ({current}/{total})"),
+                            true,
+                            p,
+                        )
+                        .on_hover_text("Cancel Send All")
+                        .clicked()
+                        {
+                            header_action = Some(EditorHeaderAction::CancelSend);
+                        }
+                    } else if request_count > 1 {
+                        if theme::accent_labeled_icon_button(
+                            ui,
+                            crate::icons::SEND,
+                            "Send All",
+                            !any_sending,
+                            p,
+                        )
+                        .on_hover_text(format!(
+                            "Send all {request_count} requests sequentially · saves first (use {} for request under cursor)",
+                            theme::shortcut_label("Enter")
+                        ))
+                        .clicked()
+                        {
+                            header_action = Some(EditorHeaderAction::SendAll);
+                        }
+                    } else if theme::accent_labeled_icon_button(
                         ui,
                         crate::icons::SEND,
                         "Send",
@@ -1045,7 +1124,9 @@ fn show_editor_header(
                     }
                 }
                 ui.add_space(4.0);
-                let summary = cached_doc.and_then(|doc| cards.header_summary(buffer.path(), doc));
+                let summary = (!showing_raw)
+                    .then(|| cached_doc.and_then(|doc| cards.header_summary(buffer.path(), doc)))
+                    .flatten();
                 if let Some(summary) = summary {
                     ui.label(egui::RichText::new(summary).small().color(p.weak));
                 } else {

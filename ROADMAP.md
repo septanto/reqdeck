@@ -21,6 +21,7 @@ All work preserves Posterman's core guarantees:
 - [ ] **Card block management**: duplicate a request block, delete a block (with undo/confirmation), and drag-and-drop or keyboard-reorder blocks within a `.http` file.
 - [ ] **Interactive query parameter helpers**: clickable toggles to uncomment or comment optional `# ?param=value` / `# &param=value` lines (especially useful for OpenAPI-imported files), plus a structured query-parameter key-value editor synced directly back to the plain-text block.
 - [ ] **Keyboard card navigation**: move between request cards (`↑`/`↓` or `j`/`k` when not editing), expand/collapse with `Enter`/`Space`, and jump directly to a request via fuzzy search.
+- [ ] **Send All in Cards view**: run every request card in a `.http` file sequentially from the Cards header (matching Raw mode's `Send All` stop-on-error and assertion semantics).
 
 ---
 
@@ -65,4 +66,5 @@ All work preserves Posterman's core guarantees:
 - [x] **Variable inspection on hover & Variables Inspector**: hover any `{{variable}}` or `{{$env.NAME}}` placeholder—or open the toolbar **Variables** popover—to inspect the winning layer (`Session`, `File @var`, `env/*.env`), overridden layers, and resolved values while keeping secret-named values masked.
 - [ ] **Undo/redo across card edits**: unified per-file undo stack that works seamlessly across `Cards` and `Raw` views.
 - [x] **UI preference persistence**: persist theme, split direction, sidebar visibility, and default `Cards`/`Raw` mode in user-local `state.json`.
+- [x] **Raw mode per-request gutter play & Send All**: clickable play icon in the Raw editor gutter on each request line for one-click sending without moving the cursor, plus sequential `Send All` execution in the Raw header (stopping on transport/script errors or failed `expect()` assertions, while continuing on 4xx/5xx responses without failed assertions).
 - [ ] **CLI runner (`posterman-cli`)**: run `.http` requests or entire files headlessly from CI/terminal using the shared `posterman-core` crate, with exit codes and optional response assertions.

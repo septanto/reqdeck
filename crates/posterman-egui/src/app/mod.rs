@@ -27,7 +27,7 @@ use posterman_core::{
     state::{FontPreferences, StateStore, UiPreferences},
     workspace::Workspace,
 };
-use request_session::{InFlightRequest, RequestSession};
+use request_session::{InFlightRequest, RequestSession, SendAllBatch};
 use response_cache::{BlockKey, RequestIdentity, ResponseKey};
 use std::{
     collections::HashMap,
@@ -835,9 +835,14 @@ impl PostermanApp {
                     .zip(pending.buffer_path)
                     .map(|(idx, path)| (path, idx));
                 self.error = None;
-                self.status = "Sending request…".into();
+                self.status = if let Some((step, total)) = self.session.send_all_progress() {
+                    format!("Sending {step}/{total}…")
+                } else {
+                    "Sending request…".into()
+                };
             }
             Err(error) => {
+                self.session.send_all = None;
                 self.report_pre_send_error(ctx, pending.identity, pending.origin_prefix, error);
                 return;
             }
@@ -874,6 +879,149 @@ impl PostermanApp {
             .set_pre_send_error(identity, origin_prefix, message);
         self.status = "Request not sent".into();
         ctx.request_repaint();
+    }
+
+    pub(super) fn start_send_all(&mut self, ctx: &egui::Context) {
+        if self.session.is_sending() {
+            return;
+        }
+        self.reconcile_active_buffer();
+
+        let Some((buffer_path, total)) = self
+            .workspace
+            .buffer()
+            .filter(|b| b.syntax_kind() == SyntaxKind::Http)
+            .map(|b| {
+                (
+                    b.path().to_path_buf(),
+                    parser::parse_document(b.text()).blocks.len(),
+                )
+            })
+        else {
+            self.start_request(ctx, None);
+            return;
+        };
+
+        if total == 0 {
+            self.start_request(ctx, None);
+            return;
+        }
+        if total == 1 {
+            self.start_request(ctx, Some(0));
+            return;
+        }
+
+        if let Err(error) = self.workspace.save() {
+            let origin_prefix = self
+                .workspace
+                .root()
+                .map(|root| format_origin_prefix(root, &buffer_path))
+                .unwrap_or_else(|| "No selected request".into());
+            let identity = self.request_identity(Some(0));
+            self.report_pre_send_error(ctx, identity, origin_prefix, error);
+            return;
+        }
+
+        self.session.send_all = Some(SendAllBatch {
+            file_path: buffer_path,
+            next_index: 0,
+            total,
+            completed: 0,
+            scripts_allowed: self.scripts_enabled,
+            session_generation: self.workspace.session_generation(),
+            panel_generation: self.session.panel_generation,
+        });
+        self.advance_send_all(ctx);
+    }
+
+    fn advance_send_all(&mut self, ctx: &egui::Context) {
+        let Some((file_path, index, total, scripts_allowed, session_gen, panel_gen)) =
+            self.session.send_all.as_ref().map(|b| {
+                (
+                    b.file_path.clone(),
+                    b.next_index,
+                    b.total,
+                    b.scripts_allowed,
+                    b.session_generation,
+                    b.panel_generation,
+                )
+            })
+        else {
+            return;
+        };
+
+        if index >= total {
+            self.session.send_all = None;
+            self.status = format!("Sent all {total} requests");
+            ctx.request_repaint();
+            return;
+        }
+        if session_gen != self.workspace.session_generation()
+            || panel_gen != self.session.panel_generation
+        {
+            self.session.send_all = None;
+            return;
+        }
+
+        let Some(root) = self.workspace.root().map(Path::to_path_buf) else {
+            self.session.send_all = None;
+            return;
+        };
+        let origin_prefix = format_origin_prefix(&root, &file_path);
+        let env_label = self.workspace.environment_label();
+        let active_is_target = self
+            .workspace
+            .buffer()
+            .is_some_and(|b| b.path() == file_path.as_path());
+
+        let (prepared_result, identity) = if active_is_target {
+            let identity = self.request_identity(Some(index));
+            let prepared = self
+                .workspace
+                .prepare_request_by_index_with_scripts(index, scripts_allowed);
+            (prepared, identity)
+        } else {
+            let mut chosen_identity = None;
+            let cards = &mut self.cards;
+            let res = self.workspace.prepare_request_in_file(
+                &file_path,
+                index,
+                scripts_allowed,
+                |idx, block| {
+                    chosen_identity = Some(Self::build_request_identity(
+                        cards,
+                        file_path.clone(),
+                        idx,
+                        block,
+                    ));
+                },
+            );
+            (res.map(|(prepared, _)| prepared), chosen_identity)
+        };
+
+        match prepared_result {
+            Ok(prepared) => {
+                self.submit_prepared_request(
+                    ctx,
+                    PendingTrustRequest {
+                        prepared,
+                        identity,
+                        origin_prefix,
+                        environment_label: env_label,
+                        block_index: Some(index),
+                        buffer_path: Some(file_path),
+                    },
+                );
+            }
+            Err(error) => {
+                self.session.send_all = None;
+                self.report_pre_send_error(ctx, identity, origin_prefix, error);
+                self.status = format!(
+                    "Send All stopped at {}/{total} · request not sent",
+                    index + 1
+                );
+            }
+        }
     }
 
     pub(super) fn start_request(&mut self, ctx: &egui::Context, block_index: Option<usize>) {
@@ -989,7 +1137,7 @@ impl PostermanApp {
         }
     }
 
-    fn poll_http_worker(&mut self) {
+    fn poll_http_worker(&mut self, ctx: &egui::Context) {
         let Some(in_flight) = &self.session.http_worker else {
             return;
         };
@@ -1009,6 +1157,7 @@ impl PostermanApp {
         };
         self.session.sending_block = None;
         if in_flight.generation != self.session.panel_generation {
+            self.session.send_all = None;
             self.status = "Response discarded · workspace or environment changed".into();
             return;
         }
@@ -1050,6 +1199,24 @@ impl PostermanApp {
             in_flight.origin
         };
 
+        let transport_error = outcome.response.is_err();
+        let failed_tests = outcome
+            .report
+            .as_ref()
+            .map_or(0, posterman_core::script::HookReport::failed_test_count);
+        let aborted_by_script = outcome
+            .report
+            .as_ref()
+            .is_some_and(|report| report.aborted.is_some());
+        let has_hook_error = outcome
+            .report
+            .as_ref()
+            .is_some_and(posterman_core::script::HookReport::has_hook_error);
+        let has_script_failure = outcome
+            .report
+            .as_ref()
+            .is_some_and(posterman_core::script::HookReport::has_failures);
+
         self.status = format_outcome_status(
             &outcome.response,
             outcome.report.as_ref(),
@@ -1074,6 +1241,54 @@ impl PostermanApp {
                     outcome.report,
                     cached_as,
                 );
+            }
+        }
+
+        if self.session.send_all.is_some() {
+            if transport_error || has_script_failure {
+                let Some(batch) = self.session.send_all.take() else {
+                    return;
+                };
+                let step = batch.next_index + 1;
+                let total = batch.total;
+                self.status = if transport_error {
+                    if aborted_by_script {
+                        format!("Send All stopped at {step}/{total} · request aborted by script")
+                    } else if has_hook_error {
+                        format!("Send All stopped at {step}/{total} · script error")
+                    } else {
+                        format!("Send All stopped at {step}/{total} · request failed")
+                    }
+                } else if failed_tests > 0 {
+                    let noun = if failed_tests == 1 {
+                        "assertion"
+                    } else {
+                        "assertions"
+                    };
+                    format!("Send All stopped at {step}/{total} · {failed_tests} {noun} failed")
+                } else {
+                    format!("Send All stopped at {step}/{total} · script error")
+                };
+                ctx.request_repaint();
+            } else {
+                let finished_all = if let Some(batch) = &mut self.session.send_all {
+                    batch.completed += 1;
+                    batch.next_index += 1;
+                    if batch.next_index >= batch.total {
+                        Some(batch.total)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(total) = finished_all {
+                    self.session.send_all = None;
+                    self.status = format!("Sent all {total} requests");
+                    ctx.request_repaint();
+                } else {
+                    self.advance_send_all(ctx);
+                }
             }
         }
     }
@@ -1129,7 +1344,7 @@ impl PostermanApp {
         }
         let p = Palette::of(&ctx);
         self.poll_folder_picker();
-        self.poll_http_worker();
+        self.poll_http_worker(&ctx);
 
         let send_requested = self.handle_shortcuts_and_close(&ctx);
         let modal_open = self.modal.is_some();

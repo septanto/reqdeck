@@ -14,7 +14,7 @@ use galley_cache::LineGalleyCache;
 #[cfg(test)]
 use layout::LineHeightTable;
 use layout::{EditorMetrics, LayoutQuery, hovered_byte_at_pos};
-pub use paint::{EditorLineMarker, MarkerSeverity};
+pub use paint::{EditorGutterAction, EditorLineMarker, MarkerSeverity};
 use paint::{ImePreedit, PaintArgs, paint_editor};
 #[cfg(test)]
 use posterman_core::code_editor::{LineIndex, Selection};
@@ -42,6 +42,7 @@ pub struct CodeEditorConfig<'a> {
     pub show_line_numbers: bool,
     pub word_wrap: bool,
     pub line_markers: &'a [EditorLineMarker],
+    pub gutter_actions: &'a [EditorGutterAction],
     pub suppress_completion_keys: bool,
 }
 
@@ -51,6 +52,7 @@ pub struct CodeEditorOutput {
     pub changed: bool,
     pub caret_rect: egui::Rect,
     pub hovered_byte: Option<usize>,
+    pub clicked_gutter_action: Option<usize>,
     hovered_marker_line: Option<(usize, bool)>,
 }
 
@@ -78,6 +80,7 @@ pub fn show(
         responses_rev: config.responses_rev,
     });
 
+    let has_gutter_actions = !config.gutter_actions.is_empty();
     let prelim_metrics = EditorMetrics::compute(
         ui,
         &font,
@@ -85,6 +88,7 @@ pub fn show(
         config.first_line_number,
         config.min_gutter_digits,
         config.show_line_numbers,
+        has_gutter_actions,
         config.word_wrap,
         available.x,
         state.max_unwrapped_width,
@@ -116,6 +120,7 @@ pub fn show(
         config.first_line_number,
         config.min_gutter_digits,
         config.show_line_numbers,
+        has_gutter_actions,
         config.word_wrap,
         available.x,
         state.max_unwrapped_width,
@@ -196,6 +201,7 @@ pub fn show(
             config.first_line_number,
             config.min_gutter_digits,
             config.show_line_numbers,
+            has_gutter_actions,
             config.word_wrap,
             available.x,
             state.max_unwrapped_width,
@@ -307,6 +313,76 @@ pub fn show(
         None
     };
 
+    let mut clicked_gutter_action = None;
+    if config.show_line_numbers
+        && metrics.gutter_action_width > 0.0
+        && !config.gutter_actions.is_empty()
+    {
+        let palette = crate::theme::Palette::of(ui.ctx());
+        let painter = ui.painter_at(viewport_rect);
+        let gutter_right = rect.min.x + metrics.gutter_width;
+        let btn_x_max = gutter_right - 2.0;
+        let btn_x_min = btn_x_max - metrics.gutter_action_width;
+        let icon_font = crate::icons::font(ui.ctx(), 11.5);
+        for action in config.gutter_actions {
+            if !visible_lines.contains(&action.line) {
+                continue;
+            }
+            let line_top = metrics.line_top(
+                action.line,
+                config.word_wrap.then_some(&mut state.height_table),
+            );
+            let line_y = rect.min.y + line_top;
+            let btn_rect = egui::Rect::from_min_max(
+                egui::pos2(btn_x_min, line_y),
+                egui::pos2(btn_x_max, line_y + metrics.row_height),
+            );
+            if !viewport_rect.intersects(btn_rect) {
+                continue;
+            }
+            let interact_rect = btn_rect.intersect(viewport_rect);
+            let sense = if action.enabled {
+                egui::Sense::click()
+            } else {
+                egui::Sense::hover()
+            };
+            let btn_resp = ui.interact(
+                interact_rect,
+                config.id.with(("gutter_action", action.index)),
+                sense,
+            );
+            btn_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Button, action.enabled, &action.tooltip)
+            });
+            if btn_resp.hovered() && action.enabled {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if btn_resp.clicked() && action.enabled {
+                clicked_gutter_action = Some(action.index);
+            }
+            let pill_rect = egui::Rect::from_center_size(btn_rect.center(), egui::vec2(16.0, 16.0));
+            let icon_color = if action.active {
+                painter.rect_filled(pill_rect, 3.0, palette.tint(palette.accent, 45));
+                palette.accent
+            } else if btn_resp.hovered() && action.enabled {
+                painter.rect_filled(pill_rect, 3.0, palette.tint(palette.accent, 35));
+                palette.accent
+            } else if action.enabled {
+                palette.accent
+            } else {
+                palette.weak.gamma_multiply(0.5)
+            };
+            painter.text(
+                btn_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                crate::icons::PLAY,
+                icon_font.clone(),
+                icon_color,
+            );
+            btn_resp.on_hover_text(&action.tooltip);
+        }
+    }
+
     response.widget_info(|| {
         egui::WidgetInfo::text_edit(ui.is_enabled(), buffer.text(), buffer.text(), "")
     });
@@ -318,6 +394,7 @@ pub fn show(
         changed: input_result.changed,
         caret_rect: paint_result.caret_rect,
         hovered_byte,
+        clicked_gutter_action,
         hovered_marker_line,
     }
 }
@@ -332,11 +409,12 @@ pub fn show_with_tooltip(
     highlight: crate::editor::EditorHighlightContext<'_>,
     variables: Option<&crate::variable_tooltip::LazyVariables>,
 ) -> CodeEditorOutput {
-    show_with_options(ui, buffer, state, id, highlight, variables, &[], false)
+    show_with_options(ui, buffer, state, id, highlight, variables, &[], &[], false)
 }
 
 /// Render the retained code editor with hover tooltips, optional diagnostic/runtime line
-/// markers, and optional key suppression while a floating completion popup is open.
+/// markers, optional gutter action buttons, and optional key suppression while a floating
+/// completion popup is open.
 #[allow(clippy::too_many_arguments)]
 pub fn show_with_options(
     ui: &mut egui::Ui,
@@ -346,6 +424,7 @@ pub fn show_with_options(
     highlight: crate::editor::EditorHighlightContext<'_>,
     variables: Option<&crate::variable_tooltip::LazyVariables>,
     line_markers: &[EditorLineMarker],
+    gutter_actions: &[EditorGutterAction],
     suppress_completion_keys: bool,
 ) -> CodeEditorOutput {
     let syntax = buffer.syntax_kind();
@@ -370,6 +449,7 @@ pub fn show_with_options(
         show_line_numbers: true,
         word_wrap: highlight.word_wrap,
         line_markers,
+        gutter_actions,
         suppress_completion_keys,
     };
     let output = show(ui, buffer, state, &config);
@@ -478,6 +558,7 @@ pub fn show_readonly(
         config.first_line_number,
         config.min_gutter_digits,
         config.show_line_numbers,
+        !config.gutter_actions.is_empty(),
         config.word_wrap,
         available.x,
         max_unwrapped_width,
@@ -509,6 +590,7 @@ pub fn show_readonly(
         config.first_line_number,
         config.min_gutter_digits,
         config.show_line_numbers,
+        !config.gutter_actions.is_empty(),
         config.word_wrap,
         available.x,
         max_unwrapped_width,
@@ -590,6 +672,7 @@ mod tests {
             show_line_numbers: true,
             word_wrap: false,
             line_markers: &[],
+            gutter_actions: &[],
             suppress_completion_keys: false,
         };
 
@@ -712,6 +795,7 @@ mod tests {
             show_line_numbers: true,
             word_wrap: true,
             line_markers: &[],
+            gutter_actions: &[],
             suppress_completion_keys: false,
         };
 
@@ -802,6 +886,7 @@ mod tests {
                     1,
                     2,
                     true,
+                    false,
                     false,
                     400.0,
                     0.0,
@@ -904,6 +989,7 @@ mod tests {
                     show_line_numbers: true,
                     word_wrap: false,
                     line_markers: &[],
+                    gutter_actions: &[],
                     suppress_completion_keys: false,
                 };
                 let out = show(ui, buffer, state, &config);

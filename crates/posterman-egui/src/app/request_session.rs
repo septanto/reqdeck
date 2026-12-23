@@ -26,12 +26,24 @@ pub(super) struct InFlightRequest {
     pub(super) generation: u64,
 }
 
+/// Active sequential "Send All" execution across a single `.http` file.
+pub(super) struct SendAllBatch {
+    pub(super) file_path: PathBuf,
+    pub(super) next_index: usize,
+    pub(super) total: usize,
+    pub(super) completed: usize,
+    pub(super) scripts_allowed: bool,
+    pub(super) session_generation: u64,
+    pub(super) panel_generation: u64,
+}
+
 /// Owns the active HTTP/script worker, response panel view, per-request response cache,
 /// and paired-`.http` last-request memory so session resets and file mutations uphold
 /// all invariants in one place.
 #[derive(Default)]
 pub(super) struct RequestSession {
     pub(super) http_worker: Option<InFlightRequest>,
+    pub(super) send_all: Option<SendAllBatch>,
     pub(super) sending_block: Option<(PathBuf, usize)>,
     pub(super) response: ResponseView,
     pub(super) response_identity: Option<RequestIdentity>,
@@ -42,14 +54,21 @@ pub(super) struct RequestSession {
 
 impl RequestSession {
     pub(super) fn is_sending(&self) -> bool {
-        self.http_worker.is_some()
+        self.http_worker.is_some() || self.send_all.is_some()
     }
 
-    /// Signal cancellation and detach any in-flight HTTP/script worker.
-    /// Returns `true` when an active worker was cancelled.
+    pub(super) fn send_all_progress(&self) -> Option<(usize, usize)> {
+        self.send_all
+            .as_ref()
+            .map(|batch| ((batch.next_index + 1).min(batch.total), batch.total))
+    }
+
+    /// Signal cancellation and detach any in-flight HTTP/script worker or active Send All batch.
+    /// Returns `true` when an active worker or batch was cancelled.
     pub(super) fn cancel_in_flight(&mut self) -> bool {
+        let had_batch = self.send_all.take().is_some();
         let Some(worker) = self.http_worker.take() else {
-            return false;
+            return had_batch;
         };
         worker.cancel.store(true, Ordering::Relaxed);
         self.sending_block = None;
@@ -60,6 +79,7 @@ impl RequestSession {
     /// Cancel any in-flight worker and discard all cached responses (workspace or environment
     /// change). Pass `clear_last_blocks = true` when switching workspaces.
     pub(super) fn reset_for_session_change(&mut self, clear_last_blocks: bool) {
+        self.send_all = None;
         if let Some(worker) = self.http_worker.take() {
             worker.cancel.store(true, Ordering::Relaxed);
         }
@@ -170,6 +190,11 @@ impl RequestSession {
                 {
                     worker.file_path = next;
                 }
+                if let Some(batch) = &mut self.send_all
+                    && let Some(next) = mutation.rewrite(&batch.file_path)
+                {
+                    batch.file_path = next;
+                }
                 let mut migrated = Vec::new();
                 self.last_http_block.retain(|path, entry| {
                     if let Some(next) = mutation.rewrite(path) {
@@ -193,6 +218,13 @@ impl RequestSession {
                 {
                     self.response_identity = None;
                     self.response.load_state(ResponseState::default());
+                }
+                if self
+                    .send_all
+                    .as_ref()
+                    .is_some_and(|batch| mutation.matches_deleted(&batch.file_path))
+                {
+                    self.send_all = None;
                 }
                 let cancel_worker = self.http_worker.as_ref().is_some_and(|worker| {
                     mutation.matches_deleted(&worker.file_path)

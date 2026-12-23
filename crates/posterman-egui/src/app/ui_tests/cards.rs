@@ -1165,3 +1165,144 @@ fn cards_raw_fallback_shows_variable_tooltip_on_hover() {
         "Raw fallback editor in Cards view should show variable hover tooltip"
     );
 }
+
+#[test]
+fn raw_mode_gutter_play_button_sends_individual_request_without_moving_cursor() {
+    let server = TestServer::start(200, "application/json", r#"{"which":"second"}"#).unwrap();
+    let dir = workspace(&[(
+        "multi.http",
+        &format!(
+            "### First\nGET http://127.0.0.1:1/never-called\n\n### Second\nPOST {}/second\n",
+            server.url
+        ),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "multi.http");
+    click(&mut h, "Raw");
+
+    // Multi-request file in Raw mode shows "Send All" in the header and per-request gutter buttons.
+    assert!(h.query_by_label("Send All").is_some());
+    assert!(h.query_by_label("Send: First").is_some());
+    assert!(h.query_by_label("Send: Second").is_some());
+
+    // Cursor stays at the top (First request), yet clicking Second's gutter play icon sends Second.
+    assert_eq!(h.state().workspace.cursor_index(), 0);
+    click(&mut h, "Send: Second");
+    wait_for_response(&mut h);
+
+    let received = server.received();
+    assert_eq!(received.method, "POST");
+    assert_eq!(received.path, "/second");
+}
+
+#[test]
+fn raw_mode_send_all_executes_sequentially_and_continues_on_4xx_without_assertion() {
+    let server1 = TestServer::start(200, "application/json", r#"{"token":"tok-42"}"#).unwrap();
+    let server2 = TestServer::start(404, "application/json", r#"{"error":"not found"}"#).unwrap();
+    let server3 = TestServer::start(200, "application/json", r#"{"done":true}"#).unwrap();
+    let dir = workspace(&[(
+        "flow.http",
+        &format!(
+            "### Login\n# @name login\nPOST {}/login\n\n### Missing resource\nGET {}/missing\nAuthorization: Bearer {{{{login.response.body.token}}}}\n\n### Finalize\nGET {}/done\n",
+            server1.url, server2.url, server3.url
+        ),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "flow.http");
+    click(&mut h, "Raw");
+
+    click(&mut h, "Send All");
+    wait_for_response(&mut h);
+
+    let r1 = server1.received();
+    let r2 = server2.received();
+    let r3 = server3.received();
+    assert_eq!(r1.path, "/login");
+    assert_eq!(r2.path, "/missing");
+    assert_eq!(r2.header("Authorization"), Some("Bearer tok-42"));
+    assert_eq!(r3.path, "/done");
+    assert_eq!(h.state().status, "Sent all 3 requests");
+}
+
+#[test]
+fn raw_mode_send_all_stops_on_failed_expect_assertion() {
+    let server1 = TestServer::start(200, "application/json", r#"{"ok":true}"#).unwrap();
+    let server2 = TestServer::start(500, "application/json", r#"{"ok":false}"#).unwrap();
+    let listener3 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener3.set_nonblocking(true).unwrap();
+    let port3 = listener3.local_addr().unwrap().port();
+
+    let dir = workspace(&[
+        (
+            "checks.http",
+            &format!(
+                "### Step 1\n# @name step1\nGET {}/step1\n\n### Step 2\n# @name step2\nGET {}/step2\n\n### Step 3\n# @name step3\nGET http://127.0.0.1:{port3}/step3\n",
+                server1.url, server2.url
+            ),
+        ),
+        (
+            "checks.http.js",
+            r#"
+request("step2", {
+  after(res) {
+    test("must be 200", () => {
+      expect(res.status).toBe(200);
+    });
+  }
+});
+"#,
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    // Pre-trust the workspace so Send All runs scripts immediately without the trust modal.
+    let ws_root = h.state().workspace.root().unwrap().to_path_buf();
+    h.state_mut().state.trust_workspace(&ws_root);
+    click(&mut h, "checks.http");
+    click(&mut h, "Raw");
+
+    click(&mut h, "Send All");
+    wait_for_response(&mut h);
+
+    assert_eq!(server1.received().path, "/step1");
+    assert_eq!(server2.received().path, "/step2");
+    assert!(
+        listener3.accept().is_err(),
+        "Step 3 must not execute after Step 2 failed an expect() assertion"
+    );
+    assert_eq!(
+        h.state().status,
+        "Send All stopped at 2/3 · 1 assertion failed"
+    );
+}
+
+#[test]
+fn raw_mode_send_all_stops_on_pre_send_error() {
+    let server1 = TestServer::start(200, "application/json", r#"{"ok":true}"#).unwrap();
+    let listener3 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener3.set_nonblocking(true).unwrap();
+    let port3 = listener3.local_addr().unwrap().port();
+
+    let dir = workspace(&[(
+        "broken.http",
+        &format!(
+            "### Step 1\nGET {}/step1\n\n### Step 2\nGET https://{{{{missing_host}}}}/step2\n\n### Step 3\nGET http://127.0.0.1:{port3}/step3\n",
+            server1.url
+        ),
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "broken.http");
+    click(&mut h, "Raw");
+
+    click(&mut h, "Send All");
+    wait_for_response(&mut h);
+
+    assert_eq!(server1.received().path, "/step1");
+    assert!(
+        listener3.accept().is_err(),
+        "Step 3 must not execute after Step 2 failed before sending"
+    );
+    assert_eq!(
+        h.state().status,
+        "Send All stopped at 2/3 · request not sent"
+    );
+}
