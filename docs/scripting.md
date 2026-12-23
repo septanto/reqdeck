@@ -91,7 +91,7 @@ Press **`Ctrl+Enter`** (or click **Send**):
    - **Cancel** — abort without touching your previous response.
 2. Open the **Scripts** tab in the response pane to view hook timings, test pass/fail badges, warnings, and logs.
 
-> **Trust scope and data access:** trust applies to the whole workspace, so a `.http.js` sidecar added later (including via `git pull`) runs without a new prompt. Scripts are sandboxed from filesystem, module, and direct network APIs, but they can read every variable available to the workspace — including `.env.local` secrets, process environment variables, and cached response values — and can send those values anywhere by changing the request URL, headers, or body. Only trust sidecars you have reviewed.
+> **Trust scope and data access:** trust applies to the whole workspace, so a `.http.js` sidecar added later (including via `git pull`) runs without a new prompt. Scripts are sandboxed from filesystem, module, and direct network APIs, but they can read every variable available to the workspace — including `env/*.env` secrets, OS process environment variables via `vars.env()`, and cached response values — and can send those values anywhere by changing the request URL, headers, or body. Only trust sidecars you have reviewed.
 
 ---
 
@@ -140,21 +140,22 @@ Key behaviors to keep in mind:
 Use `vars` to read resolved variables and pass values from one request to another (such as an auth token or newly created ID).
 
 ```js
-vars.get("token");             // string or undefined
+vars.get("token");             // string or undefined (Session > File @var > Env)
 vars.require("token");         // string, or throws if not set
 vars.set("token", "abc123");   // accepts string, number, or boolean
 vars.unset("token");           // removes from the session overlay
+vars.env("API_SIGNING_SECRET"); // explicitly reads an OS process env var (string or undefined)
 ```
 
 ### Variable precedence
 
 Highest priority first:
 
-1. **File `@var = value`** declarations in the `.http` file
-2. **Script variables** (`vars.set(...)`)
+1. **Session variables** (`vars.set(...)`)
+2. **File `@var = value`** declarations in the `.http` file
 3. **Selected environment** (`env/*.env`)
-4. **Local secrets** (`.env.local`)
-5. **Process environment** variables
+
+OS process environment variables are never read implicitly by `vars.get()` or `{{name}}`. Use `vars.env("NAME")` in scripts or `{{$env.NAME}}` in `.http` / `env/*.env` files when you want an OS environment variable.
 
 Important details:
 
@@ -162,8 +163,8 @@ Important details:
 - **Module-scope writes:** `vars.set()` / `vars.unset()` may also be called while the sidecar is being evaluated (outside a hook). Those writes are committed once the file loads successfully; if evaluation fails, they are discarded.
 - **Variables resolve before `before`:** Calling `vars.set()` in `before` makes the value available to later hooks and future sends—not to `{{...}}` placeholders already expanded in the current request. To modify the current request, mutate `req` directly.
 - **Literal insertion:** Script-set values are never re-expanded for `{{...}}` placeholders, preventing accidental template injection when storing API response strings.
-- **Shadowing warnings:** If you call `vars.set("foo", ...)` while the open `.http` file defines `@foo = ...`, Posterman shows a warning in the **Scripts** tab and in the **Session (N)** popover so you know the file variable takes precedence.
-- **Inspecting & clearing:** Click **Session (N)** in the toolbar to view script variables alongside cached `# @name` responses, reveal non-secret values with **Show**, remove individual entries, or click **Clear all**. Session state lives in memory only and clears automatically when you switch workspaces or environments.
+- **Runtime overrides:** `vars.set("foo", ...)` overrides both `@foo` in the `.http` file and `foo` in `env/*.env`. Calling `vars.unset("foo")` (or removing it in the **Variables** / **Session** popover) immediately falls back to the underlying file or environment value.
+- **Inspecting & clearing:** Click **Variables** in the toolbar to inspect all active variables across `Session`, `File`, and `Env` (with override indicators and layer filtering), or click **Session (N)** to manage script variables alongside cached `# @name` responses. Session state lives in memory only and clears automatically when you switch workspaces or environments.
 
 ---
 
@@ -378,11 +379,11 @@ beforeEach((req) => {
 
 Log lines written via `log()` / `console.*` apply best-effort masking (replacing exact values of 4+ characters with `***`) for:
 
-1. All values from `.env.local`
-2. Process environment variables that were accessed or have secret-like names
-3. Script variables (`vars.set`) with secret-like names (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`)
+1. Secret-named values (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`) from the selected `env/*.env` file
+2. Process environment variables that were accessed (via `{{$env.NAME}}` or `vars.env()`) or have secret-like names
+3. Script variables (`vars.set`) with secret-like names
 
-Secret-named script variables are also always masked in the **Session (N)** popover. Non-secret values can be toggled with **Show** / **Hide**.
+Secret-named variables from `env/*.env`, session scripts, and `$env.*` are also always masked in hover tooltips and the **Variables** / **Session (N)** popovers.
 
 ### What scripts cannot do
 
@@ -392,7 +393,7 @@ Secret-named script variables are also always masked in the **Session (N)** popo
 - No response mutation (`res` is strictly read-only)
 - No automatic execution on file open, save, or environment switch
 
-**Scripts are sandboxed, not a data boundary.** They can read all variables available to the workspace (`.env.local`, selected environment files, process environment variables, script variables, and cached `# @name` response values) and can transmit those values by changing the request URL, headers, or body. Workspace trust also applies to sidecars added later (for example by `git pull`), so only trust workspaces and sidecars you have reviewed.
+**Scripts are sandboxed, not a data boundary.** They can read all variables available to the workspace (selected environment files, process environment variables via `vars.env()`, script variables, and cached `# @name` response values) and can transmit those values by changing the request URL, headers, or body. Workspace trust also applies to sidecars added later (for example by `git pull`), so only trust workspaces and sidecars you have reviewed.
 
 ### Good to know
 

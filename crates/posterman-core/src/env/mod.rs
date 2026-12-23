@@ -6,6 +6,7 @@ pub(crate) use discover::is_env_file_path;
 pub use discover::{discover, known_names, known_names_with_overlay};
 pub use parse::{
     file_variable_names_lossy, file_variables, file_variables_lossy, is_valid_name, parse_env,
+    parse_process_env_ref,
 };
 
 use anyhow::Result;
@@ -17,25 +18,16 @@ use std::{
 pub type Values = BTreeMap<String, String>;
 
 /// Provenance layer indicating where a variable value was defined.
+///
+/// Precedence (highest first): `Script` → `File` → `Environment`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VarLayer {
+    /// Set by a script (`vars.set`) in the active session overlay. Highest precedence; inserted literally.
+    Script,
     /// Declared with `@name = value` inside the active `.http` file.
     File,
-    /// Set by a script (`vars.set`) in the active session overlay. Inserted literally.
-    Script,
     /// Loaded from a selected `env/<name>.env` file.
     Environment(PathBuf),
-    /// Loaded from the workspace-root `.env.local` secret file.
-    Local,
-    /// Inherited from the operating system process environment.
-    Process,
-}
-
-impl VarLayer {
-    /// Returns `true` when values from this layer should be treated as secrets and masked in UI previews.
-    pub fn is_secret(&self) -> bool {
-        matches!(self, Self::Local)
-    }
 }
 
 /// Returns `true` when `name` matches common secret variable naming patterns
@@ -48,10 +40,19 @@ pub fn is_secret_name(name: &str) -> bool {
 }
 
 /// Returns `true` when a variable from `layer` with `name` must be masked in UI previews:
-/// all `.env.local` values and secret-named process/script variables.
+/// secret-named variables from `env/*.env` files or script session overlays.
 pub fn is_masked_var(layer: &VarLayer, name: &str) -> bool {
-    layer.is_secret()
-        || (matches!(layer, VarLayer::Process | VarLayer::Script) && is_secret_name(name))
+    !matches!(layer, VarLayer::File) && is_secret_name(name)
+}
+
+/// Result of inspecting an explicit OS process environment variable (`{{$env.NAME}}`)
+/// for UI hover previews.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProcessEnvInspection {
+    /// Process environment value, or `None` when `masked`.
+    pub value: Option<String>,
+    /// `true` when the variable name matches [`is_secret_name`].
+    pub masked: bool,
 }
 
 /// Result of inspecting a single variable for UI hover previews.
@@ -68,6 +69,22 @@ pub struct VarInspection {
     pub expanded: bool,
     /// `true` when the variable itself or any transitively expanded variable is secret.
     pub masked: bool,
+    /// Lower-precedence layers that also define this variable (in precedence order).
+    pub overrides: Vec<VarLayer>,
+}
+
+/// Summary of a single variable across active layers (`Session`, `File`, `Environment`)
+/// for the Variables Inspector UI.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VarEntrySummary {
+    pub name: String,
+    pub winning_layer: VarLayer,
+    /// Expanded value (or raw stored value if expansion failed), or `None` when `masked`.
+    pub value: Option<String>,
+    pub expanded: bool,
+    pub masked: bool,
+    /// Lower-precedence layers that also define this variable (in precedence order).
+    pub overrides: Vec<VarLayer>,
 }
 
 /// A resolved variable together with the layer that provided its winning value.
@@ -79,14 +96,15 @@ pub struct ResolvedVar {
 
 #[derive(Clone, Debug)]
 pub struct Variables {
-    /// Non-script layers (`file @var → env/*.env → .env.local → process`) stored once without
-    /// duplicating process env maps.
-    base_entries: BTreeMap<String, ResolvedVar>,
-    /// Session script overlay (`vars.set`), resolved between `file @var` and `env/*.env`.
+    /// Session script overlay (`vars.set`), highest precedence and inserted literally.
     script_overlay: Values,
-    local_secrets: Vec<String>,
-    /// Secret-named process environment values (retained even if shadowed by a higher layer).
-    process_secrets: Vec<String>,
+    /// File-level `@var = value` declarations in the active `.http` file.
+    file_entries: Values,
+    /// Selected `env/<name>.env` entries.
+    env_entries: Values,
+    env_path: Option<PathBuf>,
+    /// OS process environment snapshot, accessed strictly via `{{$env.NAME}}` / `vars.env(NAME)`.
+    process_env: Values,
 }
 
 impl Variables {
@@ -105,14 +123,13 @@ impl Variables {
             overlay.clone(),
             discover::selected_values(root, selected)?,
             selected.map(Path::to_path_buf),
-            discover::read_values(root, Path::new(".env.local"), true)?,
             discover::process_values(),
         ))
     }
 
-    /// Best-effort variant of [`Self::load_with_overlay`] for editor hover inspection:
-    /// skips incomplete `@var` declarations in `source` so typing doesn't break tooltips
-    /// for all other valid variables.
+    /// Best-effort variant of [`Self::load_with_overlay`] for editor hover inspection and
+    /// the Variables Inspector: skips incomplete `@var` declarations in `source` so typing
+    /// doesn't break previews for all other valid variables.
     pub fn load_with_overlay_lossy(
         root: &Path,
         selected: Option<&Path>,
@@ -124,7 +141,6 @@ impl Variables {
             overlay.clone(),
             discover::selected_values(root, selected)?,
             selected.map(Path::to_path_buf),
-            discover::read_values(root, Path::new(".env.local"), true)?,
             discover::process_values(),
         ))
     }
@@ -136,83 +152,43 @@ impl Variables {
 
     #[cfg(test)]
     pub fn names(&self) -> std::collections::BTreeSet<String> {
-        self.base_entries
+        self.script_overlay
             .keys()
-            .chain(self.script_overlay.keys())
+            .chain(self.file_entries.keys())
+            .chain(self.env_entries.keys())
             .cloned()
             .collect()
     }
 
     #[cfg(test)]
-    fn from_layers(file: Values, environment: Values, local: Values, process: Values) -> Self {
+    fn from_layers(file: Values, environment: Values, process: Values) -> Self {
         Self::from_layers_with_overlay(
             file,
             Values::new(),
             environment,
             Some(PathBuf::from("env/default.env")),
-            local,
             process,
         )
     }
 
     /// Construct layered variables with explicit precedence:
-    /// `file @var → script overlay (literal) → env/*.env → .env.local → process`.
+    /// `script overlay (literal) → file @var → env/*.env`.
+    ///
+    /// `process` is stored separately and accessed only via explicit `{{$env.NAME}}`
+    /// placeholders or `vars.env("NAME")` in scripts.
     pub fn from_layers_with_overlay(
         file: Values,
         script_overlay: Values,
         environment: Values,
         env_path: Option<PathBuf>,
-        local: Values,
         process: Values,
     ) -> Self {
-        let local_secrets: Vec<String> = local.values().cloned().collect();
-        let mut process_secrets = Vec::new();
-        let mut base_entries = BTreeMap::new();
-        for (name, value) in process {
-            if is_secret_name(&name) && value.chars().count() >= 4 {
-                process_secrets.push(value.clone());
-            }
-            base_entries.insert(
-                name,
-                ResolvedVar {
-                    value,
-                    layer: VarLayer::Process,
-                },
-            );
-        }
-        for (name, value) in local {
-            base_entries.insert(
-                name,
-                ResolvedVar {
-                    value,
-                    layer: VarLayer::Local,
-                },
-            );
-        }
-        let env_layer = VarLayer::Environment(env_path.unwrap_or_default());
-        for (name, value) in environment {
-            base_entries.insert(
-                name,
-                ResolvedVar {
-                    value,
-                    layer: env_layer.clone(),
-                },
-            );
-        }
-        for (name, value) in file {
-            base_entries.insert(
-                name,
-                ResolvedVar {
-                    value,
-                    layer: VarLayer::File,
-                },
-            );
-        }
         Self {
-            base_entries,
             script_overlay,
-            local_secrets,
-            process_secrets,
+            file_entries: file,
+            env_entries: environment,
+            env_path,
+            process_env: process,
         }
     }
 }
@@ -232,24 +208,43 @@ mod tests {
     }
 
     #[test]
-    fn precedence_is_file_then_selected_then_local_then_process() {
-        let vars = Variables::from_layers(
-            values(&[("all", "file"), ("empty", "")]),
-            values(&[("all", "env"), ("selected", "env")]),
-            values(&[("all", "local"), ("selected", "local"), ("secret", "local")]),
+    fn precedence_is_session_then_file_then_environment_with_explicit_process_env() {
+        let vars = Variables::from_layers_with_overlay(
+            values(&[("all", "file"), ("file_only", "file"), ("empty", "")]),
+            values(&[("all", "session"), ("session_only", "session")]),
             values(&[
-                ("all", "process"),
-                ("selected", "process"),
-                ("secret", "process"),
-                ("fallback", "process"),
+                ("all", "env"),
+                ("file_only", "env"),
+                ("env_only", "env"),
                 ("empty", "fallback"),
+            ]),
+            Some(PathBuf::from("env/dev.env")),
+            values(&[
+                ("PROC_VAL", "from-os"),
+                ("PROC_LITERAL", "{{env_only}}"),
+                ("USER", "os-user"),
             ]),
         );
         assert_eq!(
-            vars.interpolate("{{all}}/{{selected}}/{{secret}}/{{fallback}}/{{empty}}")
-                .unwrap(),
-            "file/env/local/process/"
+            vars.interpolate(
+                "{{all}}/{{session_only}}/{{file_only}}/{{env_only}}/{{empty}}/{{$env.PROC_VAL}}/{{$env.PROC_LITERAL}}"
+            )
+            .unwrap(),
+            "session/session/file/env//from-os/{{env_only}}"
         );
+        // Plain {{USER}} does NOT fall back to OS process env.
+        let err = format!("{:#}", vars.interpolate("{{USER}}").unwrap_err());
+        assert!(err.contains("Undefined variable: USER"), "{err}");
+        // Missing explicit process env reports a clear error.
+        let err = format!("{:#}", vars.interpolate("{{$env.MISSING}}").unwrap_err());
+        assert!(
+            err.contains("Process environment variable 'MISSING' is not set"),
+            "{err}"
+        );
+        // Incomplete or invalid $env references fail cleanly.
+        for bad in ["{{$env}}", "{{$env.}}", "{{$env.bad name}}"] {
+            assert!(vars.interpolate(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -304,7 +299,6 @@ mod tests {
             ]),
             Values::new(),
             Values::new(),
-            Values::new(),
         );
         assert_eq!(
             vars.interpolate("{{ base }}/{{имя}}/{{host}}").unwrap(),
@@ -316,13 +310,14 @@ mod tests {
     }
 
     #[test]
-    fn discovery_and_loading_read_gitignored_files_fresh() {
+    fn discovery_and_loading_read_gitignored_env_files_fresh_and_ignore_dotenv_local() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("env")).unwrap();
         fs::write(dir.path().join(".gitignore"), "env/\n.env.local\n").unwrap();
         fs::write(dir.path().join("env/prod.env"), "base=http://prod\n").unwrap();
         fs::write(dir.path().join("env/dev.env"), "base=http://dev\n").unwrap();
-        fs::write(dir.path().join(".env.local"), "token=secret\n").unwrap();
+        // Workspace-root .env.local is no longer loaded automatically.
+        fs::write(dir.path().join(".env.local"), "token=ignored\n").unwrap();
         assert_eq!(
             discover(dir.path()).unwrap(),
             [PathBuf::from("env/dev.env"), PathBuf::from("env/prod.env")]
@@ -330,9 +325,10 @@ mod tests {
         let vars =
             Variables::load(dir.path(), Some(Path::new("env/dev.env")), "@path = users").unwrap();
         assert_eq!(
-            vars.interpolate("{{base}}/{{path}}/{{token}}").unwrap(),
-            "http://dev/users/secret"
+            vars.interpolate("{{base}}/{{path}}").unwrap(),
+            "http://dev/users"
         );
+        assert!(vars.interpolate("{{token}}").is_err());
         fs::write(dir.path().join("env/dev.env"), "base=http://changed").unwrap();
         assert_eq!(
             Variables::load(dir.path(), Some(Path::new("env/dev.env")), "")
@@ -346,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn known_names_match_load_including_empty_values() {
+    fn known_names_match_load_and_exclude_process_env_and_dotenv_local() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("env")).unwrap();
         fs::write(dir.path().join("env/dev.env"), "selected=\n").unwrap();
@@ -355,9 +351,9 @@ mod tests {
         let loaded = Variables::load(dir.path(), Some(Path::new("env/dev.env")), source).unwrap();
         let known = known_names(dir.path(), Some(Path::new("env/dev.env")), source).unwrap();
         assert_eq!(known, loaded.names());
-        assert!(known.contains("selected"));
-        assert!(known.contains("file"));
-        assert!(known.contains("secret"));
+        assert_eq!(known, BTreeSet::from(["selected".into(), "file".into()]));
+        assert!(!known.contains("secret"));
+        assert!(!known.contains("PATH"));
         assert!(known_names(dir.path(), Some(Path::new("../outside.env")), "").is_err());
     }
 
@@ -368,54 +364,74 @@ mod tests {
         for i in 0..=MAX_DEPTH {
             entries.insert(format!("v{i}"), format!("{{{{v{}}}}}", i + 1));
         }
-        let vars = Variables::from_layers(entries, Values::new(), Values::new(), Values::new());
+        let vars = Variables::from_layers(entries, Values::new(), Values::new());
         assert!(vars.interpolate("{{twice}}").is_err());
         assert!(vars.interpolate("{{v0}}").is_err());
     }
 
     #[test]
-    fn tracks_variable_layer_provenance_and_secret_flag() {
+    fn tracks_variable_layer_provenance_overrides_and_secret_masking() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("env")).unwrap();
         fs::write(
             dir.path().join("env/dev.env"),
-            "shared=from-env\nenv_only=1\n",
+            "shared=from-env\nenv_only=1\napi_token=s3cr3t-env\n",
         )
         .unwrap();
-        fs::write(
-            dir.path().join(".env.local"),
-            "shared=from-local\nsecret_key=s3cr3t\n",
-        )
-        .unwrap();
-        let vars = Variables::load(
+        let vars = Variables::load_with_overlay(
             dir.path(),
             Some(Path::new("env/dev.env")),
             "@shared = from-file\n@file_only = 2\n",
+            &values(&[("shared", "from-session")]),
         )
         .unwrap();
-        assert_eq!(vars.get("shared").unwrap().layer, VarLayer::File);
+        assert_eq!(vars.get("shared").unwrap().layer, VarLayer::Script);
         assert_eq!(vars.get("file_only").unwrap().layer, VarLayer::File);
         assert_eq!(
             vars.get("env_only").unwrap().layer,
             VarLayer::Environment(PathBuf::from("env/dev.env"))
         );
-        let secret = vars.get("secret_key").unwrap();
-        assert_eq!(secret.layer, VarLayer::Local);
-        assert!(secret.layer.is_secret());
-        assert!(!vars.get("env_only").unwrap().layer.is_secret());
+        let shared = vars.inspect("shared").unwrap();
+        assert_eq!(shared.layer, VarLayer::Script);
+        assert_eq!(shared.value.as_deref(), Some("from-session"));
+        assert_eq!(
+            shared.overrides,
+            vec![
+                VarLayer::File,
+                VarLayer::Environment(PathBuf::from("env/dev.env")),
+            ]
+        );
+        let secret = vars.inspect("api_token").unwrap();
+        assert_eq!(
+            secret.layer,
+            VarLayer::Environment(PathBuf::from("env/dev.env"))
+        );
+        assert!(secret.masked);
+        assert!(secret.value.is_none());
+        assert!(!is_masked_var(
+            &VarLayer::Environment(PathBuf::from("env/dev.env")),
+            "env_only"
+        ));
     }
 
     #[cfg(unix)]
     #[test]
-    fn refuses_secret_symlinks_outside_workspace() {
+    fn refuses_env_file_symlinks_outside_workspace() {
         let dir = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
-        fs::write(outside.path().join("secret"), "token=secret").unwrap();
-        std::os::unix::fs::symlink(outside.path().join("secret"), dir.path().join(".env.local"))
-            .unwrap();
-        let error = format!("{:#}", known_names(dir.path(), None, "").unwrap_err());
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(outside.path().join("secret.env"), "token=secret").unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("secret.env"),
+            dir.path().join("env/dev.env"),
+        )
+        .unwrap();
+        let error = format!(
+            "{:#}",
+            known_names(dir.path(), Some(Path::new("env/dev.env")), "").unwrap_err()
+        );
         assert!(!error.contains("secret"), "{error}");
-        assert!(Variables::load(dir.path(), None, "").is_err());
+        assert!(Variables::load(dir.path(), Some(Path::new("env/dev.env")), "").is_err());
     }
 
     #[test]
@@ -432,8 +448,7 @@ mod tests {
                 ("injected", "{{evil.response.body.payload}}"),
                 ("wrapped", "Bearer {{injected}}"),
             ]),
-            Values::new(),
-            values(&[("secret", "do-not-exfiltrate")]),
+            values(&[("api_secret", "do-not-exfiltrate")]),
             Values::new(),
         );
         let mut responses = ResponseCache::default();
@@ -489,7 +504,7 @@ mod tests {
             CachedResponse {
                 status: 200,
                 headers: vec![],
-                body: br#"{"payload":"{{secret}}"}"#.to_vec(),
+                body: br#"{"payload":"{{api_secret}}"}"#.to_vec(),
             },
         );
 
@@ -503,17 +518,16 @@ mod tests {
             "Bearer same-file-jwt / cross-file-jwt / req-99"
         );
 
-        // Server-supplied `{{secret}}` must NEVER be expanded!
+        // Server-supplied `{{api_secret}}` must NEVER be expanded!
         assert_eq!(
             vars.interpolate_with_responses("{{wrapped}}", Path::new("users.http"), &responses)
                 .unwrap(),
-            "Bearer {{secret}}"
+            "Bearer {{api_secret}}"
         );
     }
 
     #[test]
     fn bom_in_http_source_lossy_file_variables_and_case_insensitive_env_ext() {
-        // Leading UTF-8 BOM does not break line-0 file variable parsing.
         let bom_source = "\u{feff}@base = https://api.test\n@token = abc\nGET {{base}}\n";
         let vars = file_variables(bom_source).unwrap();
         assert_eq!(
@@ -522,8 +536,6 @@ mod tests {
         );
         assert_eq!(vars.get("token").map(String::as_str), Some("abc"));
 
-        // An incomplete `@foo` declaration fails strict `file_variables` (for sending)
-        // while `file_variable_names_lossy` preserves all other valid names for highlighting.
         let typing = "\u{feff}@base = https://api.test\n@foo\n@token = abc\nGET {{base}}\n\n@in_body = nope\n";
         assert!(file_variables(typing).is_err());
         let lossy = file_variable_names_lossy(typing);
@@ -532,7 +544,6 @@ mod tests {
         assert!(!lossy.contains("foo"));
         assert!(!lossy.contains("in_body"));
 
-        // Case-insensitive `.ENV` files are discovered and accepted as selected environments.
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("env")).unwrap();
         fs::write(dir.path().join("env/STAGING.ENV"), "base=https://staging\n").unwrap();
@@ -543,19 +554,24 @@ mod tests {
     }
 
     #[test]
-    fn script_overlay_precedence_literal_non_expansion_and_secret_masking() {
+    fn script_overlay_wins_over_file_and_env_with_literal_non_expansion_and_secret_masking() {
         let vars = Variables::from_layers_with_overlay(
             values(&[("all", "file"), ("wrapped", "pre-{{scriptLiteral}}-post")]),
             values(&[
                 ("all", "script"),
                 ("fromScript", "script"),
-                ("scriptLiteral", "{{localSecret}}"),
+                ("scriptLiteral", "{{envSecret}}"),
                 ("api_token", "tok-from-script-999"),
                 ("plain_id", "user-42"),
             ]),
-            values(&[("all", "env"), ("fromScript", "env"), ("fromEnv", "env")]),
+            values(&[
+                ("all", "env"),
+                ("fromScript", "env"),
+                ("fromEnv", "env"),
+                ("envSecret", "super-env-secret"),
+                ("tiny_key", "abc"),
+            ]),
             Some(PathBuf::from("env/dev.env")),
-            values(&[("localSecret", "super-local-secret"), ("tiny", "abc")]),
             values(&[
                 ("PROC_KEY", "proc-secret-key"),
                 ("USER", "ordinary-user"),
@@ -563,26 +579,27 @@ mod tests {
             ]),
         );
 
-        assert_eq!(vars.get("all").unwrap().layer, VarLayer::File);
+        assert_eq!(vars.get("all").unwrap().layer, VarLayer::Script);
         assert_eq!(vars.get("fromScript").unwrap().layer, VarLayer::Script);
         assert_eq!(
             vars.interpolate("{{all}}/{{fromScript}}/{{fromEnv}}/{{wrapped}}")
                 .unwrap(),
-            "file/script/env/pre-{{localSecret}}-post"
+            "script/script/env/pre-{{envSecret}}-post"
         );
 
         let accessed = BTreeSet::from(["USED_PROC".to_owned()]);
         let extra = BTreeMap::from([("NEW_AUTH".to_owned(), "fresh-auth-value".to_owned())]);
         let secrets = vars.secret_mask_values(&accessed, &extra);
-        assert!(secrets.contains(&"super-local-secret".to_owned()));
+        assert!(secrets.contains(&"super-env-secret".to_owned()));
         assert!(secrets.contains(&"proc-secret-key".to_owned()));
         assert!(secrets.contains(&"accessed-proc-val".to_owned()));
         assert!(secrets.contains(&"tok-from-script-999".to_owned()));
         assert!(secrets.contains(&"fresh-auth-value".to_owned()));
-        // Short (<4 chars), benign unaccessed process vars, and non-secret script vars are excluded.
+        // Short (<4 chars), benign unaccessed process vars, and non-secret script/env vars are excluded.
         assert!(!secrets.contains(&"abc".to_owned()));
         assert!(!secrets.contains(&"ordinary-user".to_owned()));
         assert!(!secrets.contains(&"user-42".to_owned()));
+        assert!(!secrets.contains(&"env".to_owned()));
         // Sorted longest-first.
         for pair in secrets.windows(2) {
             assert!(pair[0].len() >= pair[1].len());
@@ -590,62 +607,73 @@ mod tests {
     }
 
     #[test]
-    fn inspect_masks_direct_and_transitively_referenced_secrets() {
+    fn inspect_and_inspect_all_mask_direct_and_transitive_secrets_and_report_overrides() {
         let vars = Variables::from_layers_with_overlay(
             values(&[
                 ("public_url", "https://{{host}}"),
-                ("file_auth", "Bearer {{local_secret}}"),
+                ("file_auth", "Bearer {{env_secret}}"),
                 ("deep_chain", "{{mid}}"),
-                ("mid", "prefix-{{PROC_TOKEN}}"),
+                ("mid", "prefix-{{$env.PROC_TOKEN}}"),
                 ("script_wrapped", "Bearer {{script_api_key}}"),
-                ("partial_secret", "{{local_secret}} {{missing}}"),
+                ("partial_secret", "{{env_secret}} {{missing}}"),
                 ("literal_script_ref", "{{plain_script}}"),
-                ("local_override", "plain-file-value"),
+                ("secret_override", "plain-file-value"),
             ]),
             values(&[
                 ("script_api_key", "script-secret-xyz"),
-                ("plain_script", "{{local_secret}}"),
+                ("plain_script", "{{env_secret}}"),
             ]),
-            values(&[("host", "api.test"), ("env_auth", "Token {{local_secret}}")]),
-            Some(PathBuf::from("env/dev.env")),
             values(&[
-                ("local_secret", "super-local-secret"),
-                ("local_override", "shadowed-local-secret"),
+                ("host", "api.test"),
+                ("env_secret", "super-env-secret"),
+                ("secret_override", "shadowed-env-secret"),
+                ("env_auth", "Token {{$env.PROC_TOKEN}}"),
             ]),
+            Some(PathBuf::from("env/dev.env")),
             values(&[("PROC_TOKEN", "proc-secret-123"), ("USER", "ordinary-user")]),
         );
 
-        // Non-secret variables expand normally.
         let public = vars.inspect("public_url").unwrap();
         assert_eq!(public.value.as_deref(), Some("https://api.test"));
         assert_eq!(public.layer, VarLayer::File);
         assert!(public.expanded);
         assert!(!public.masked);
+        assert!(public.overrides.is_empty());
 
-        let user = vars.inspect("USER").unwrap();
-        assert_eq!(user.value.as_deref(), Some("ordinary-user"));
-        assert!(!user.masked);
+        // Process env is only visible via inspect_process_env, not inspect().
+        assert!(vars.inspect("USER").is_none());
+        let proc_user = vars.inspect_process_env("USER").unwrap();
+        assert_eq!(proc_user.value.as_deref(), Some("ordinary-user"));
+        assert!(!proc_user.masked);
+        let proc_tok = vars.inspect_process_env("PROC_TOKEN").unwrap();
+        assert!(proc_tok.masked);
+        assert!(proc_tok.value.is_none());
 
-        // A file variable shadowing a .env.local name with a literal non-secret value is not masked.
-        let overridden = vars.inspect("local_override").unwrap();
+        // A file variable shadowing an env secret with a literal non-secret value is not masked
+        // and records that it overrides Environment.
+        let overridden = vars.inspect("secret_override").unwrap();
         assert_eq!(overridden.value.as_deref(), Some("plain-file-value"));
         assert_eq!(overridden.layer, VarLayer::File);
         assert!(!overridden.masked);
+        assert_eq!(
+            overridden.overrides,
+            vec![VarLayer::Environment(PathBuf::from("env/dev.env"))]
+        );
 
-        // A non-secret script variable containing literal `{{local_secret}}` is never expanded,
+        // A non-secret script variable containing literal `{{env_secret}}` is never expanded,
         // so it does not leak any secret and stays unmasked.
         let literal_script = vars.inspect("literal_script_ref").unwrap();
-        assert_eq!(literal_script.value.as_deref(), Some("{{local_secret}}"));
+        assert_eq!(literal_script.value.as_deref(), Some("{{env_secret}}"));
         assert!(!literal_script.masked);
 
-        // Direct secrets are masked and never return plaintext values.
-        for name in ["local_secret", "PROC_TOKEN", "script_api_key"] {
+        // Direct secrets in Env and Script are masked.
+        for name in ["env_secret", "script_api_key"] {
             let info = vars.inspect(name).unwrap();
             assert!(info.masked, "{name} should be masked");
             assert!(info.value.is_none(), "{name} must not expose value");
         }
 
-        // File and environment variables that transitively expand any secret are masked too.
+        // File and environment variables that transitively expand any secret (including $env.*) are masked too.
         for (name, expected_layer) in [
             ("file_auth", VarLayer::File),
             ("deep_chain", VarLayer::File),
@@ -661,39 +689,72 @@ mod tests {
             assert!(info.masked, "{name} should be transitively masked");
             assert!(info.value.is_none(), "{name} must not expose value");
         }
+
+        // inspect_all returns sorted union of Session, File, and Environment (no process env)
+        // and never exposes masked values.
+        let all = vars.inspect_all();
+        assert!(all.iter().all(|entry| entry.name != "USER"));
+        assert!(all.iter().all(|entry| entry.name != "PROC_TOKEN"));
+        assert!(
+            all.iter()
+                .all(|entry| !entry.masked || entry.value.is_none())
+        );
+        let by_name: BTreeMap<&str, &VarEntrySummary> =
+            all.iter().map(|e| (e.name.as_str(), e)).collect();
+        assert_eq!(
+            by_name["public_url"].value.as_deref(),
+            Some("https://api.test")
+        );
+        assert!(by_name["env_secret"].masked);
+        assert_eq!(
+            by_name["secret_override"].overrides,
+            vec![VarLayer::Environment(PathBuf::from("env/dev.env"))]
+        );
     }
 
     #[test]
-    fn unsetting_script_overlay_falls_back_to_underlying_layers_without_false_process_access() {
+    fn unsetting_script_overlay_falls_back_to_file_and_env_layers() {
         let vars = Variables::from_layers_with_overlay(
-            values(&[("file_ref", "token={{token}} user={{USER}}")]),
-            values(&[("token", "script-tok"), ("USER", "script-user")]),
-            values(&[("token", "env-tok")]),
+            values(&[
+                ("shared", "file-val"),
+                ("file_ref", "token={{token}} proc={{$env.USER}}"),
+            ]),
+            values(&[("shared", "script-shared"), ("token", "script-tok")]),
+            values(&[("shared", "env-val"), ("token", "env-tok")]),
             Some(PathBuf::from("env/dev.env")),
-            values(&[("local_only", "local-val")]),
             values(&[("USER", "os-user")]),
         );
         let responses = ResponseCache::default();
 
-        // While USER is overridden in the live script overlay, reading USER must NOT mark
-        // the underlying OS process variable as accessed.
-        let active_overlay = values(&[("token", "script-tok"), ("USER", "script-user")]);
+        // While active in overlay, Script wins over File and Env.
+        let active_overlay = values(&[("shared", "script-shared"), ("token", "script-tok")]);
         let (val, layer, accessed) = vars
             .get_expanded_with_responses_and_overlay(
-                "USER",
+                "shared",
                 Path::new("api.http"),
                 &responses,
                 Some(&active_overlay),
             )
             .unwrap()
             .unwrap();
-        assert_eq!(val, "script-user");
+        assert_eq!(val, "script-shared");
         assert_eq!(layer, VarLayer::Script);
         assert!(accessed.is_empty());
 
-        // After unsetting `token` and `USER` from the live overlay, both fall back to the
-        // underlying environment and process layers immediately within the same send.
+        // After unsetting from overlay, `shared` falls back to File and `token` falls back to Env.
         let empty_overlay = Values::new();
+        let (shared_val, shared_layer, _) = vars
+            .get_expanded_with_responses_and_overlay(
+                "shared",
+                Path::new("api.http"),
+                &responses,
+                Some(&empty_overlay),
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(shared_val, "file-val");
+        assert_eq!(shared_layer, VarLayer::File);
+
         let (tok_val, tok_layer, _) = vars
             .get_expanded_with_responses_and_overlay(
                 "token",
@@ -718,7 +779,7 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(expanded, "token=env-tok user=os-user");
+        assert_eq!(expanded, "token=env-tok proc=os-user");
         assert!(accessed.contains("USER"));
     }
 
@@ -728,7 +789,7 @@ mod tests {
         let root = dir.path();
         let mut file_vars = Values::new();
         file_vars.insert("bad_name".into(), "x.txt\r\nEvil: 1".into());
-        let vars = Variables::from_layers(file_vars, Values::new(), Values::new(), Values::new());
+        let vars = Variables::from_layers(file_vars, Values::new(), Values::new());
         let responses = crate::response_ref::ResponseCache::default();
 
         let req_crlf = crate::parser::Request {

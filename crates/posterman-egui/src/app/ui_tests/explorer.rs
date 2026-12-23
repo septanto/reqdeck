@@ -271,6 +271,7 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
     let sidebar_rect = h.get_by_label("Toggle sidebar").rect();
     let save_rect = h.get_by_label("Save").rect();
     let env_rect = h.get_by_label("Environment").rect();
+    let vars_rect = h.get_by_label("Variables").rect();
     let scripts_rect = h.get_by_label("Scripts").rect();
     let find_rect = h.get_by_label("Find…").rect();
     let light_rect = h.get_by_label("Light").rect();
@@ -280,6 +281,7 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
         ("Toggle sidebar", sidebar_rect),
         ("Save", save_rect),
         ("Environment", env_rect),
+        ("Variables", vars_rect),
         ("Scripts", scripts_rect),
         ("Find…", find_rect),
     ] {
@@ -292,12 +294,13 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
         sidebar_rect.max.x < menu_rect.min.x
             && menu_rect.max.x < save_rect.min.x
             && save_rect.max.x < env_rect.min.x
-            && env_rect.max.x < scripts_rect.min.x
+            && env_rect.max.x < vars_rect.min.x
+            && vars_rect.max.x < scripts_rect.min.x
             && scripts_rect.max.x < find_rect.min.x
             && find_rect.max.x < light_rect.min.x
             && light_rect.max.x < dark_rect.min.x
             && dark_rect.max.x <= 1000.0,
-        "toolbar items should lay out left-to-right inside 1000px: sidebar={sidebar_rect:?}, menu={menu_rect:?}, save={save_rect:?}, env={env_rect:?}, scripts={scripts_rect:?}, find={find_rect:?}, light={light_rect:?}, dark={dark_rect:?}"
+        "toolbar items should lay out left-to-right inside 1000px: sidebar={sidebar_rect:?}, menu={menu_rect:?}, save={save_rect:?}, env={env_rect:?}, vars={vars_rect:?}, scripts={scripts_rect:?}, find={find_rect:?}, light={light_rect:?}, dark={dark_rect:?}"
     );
 
     // Main menu dropdown opens on click, shows grouped items + version footer, and toggles View actions.
@@ -492,4 +495,88 @@ fn compact_toolbar_fits_at_720px_and_cached_popover_closes_on_outside_click() {
         h.query_by_label("auth.http#auth").is_none(),
         "clicking outside should dismiss the anchored Cached popover"
     );
+}
+
+#[test]
+fn variables_inspector_shows_layers_overrides_masks_secrets_filters_and_unsets_session_vars() {
+    use posterman_core::script::OverlayOp;
+
+    let dir = workspace(&[
+        (
+            "env/dev.env",
+            "baseUrl=https://dev.test\nshared=from-env\napi_token=super-secret-env-tok\n",
+        ),
+        (
+            "api.http",
+            "@shared = from-file\n@userId = 42\n\n### Get\nGET {{baseUrl}}/users/{{userId}}\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "Environment");
+    click(&mut h, "dev");
+    click(&mut h, "api.http");
+
+    // Seed session overlay vars (one overriding both File & Env, one secret-named).
+    {
+        let app = h.state_mut();
+        let root = app.workspace.root().unwrap().to_path_buf();
+        let generation = app.workspace.session_generation();
+        app.workspace
+            .apply_script_overlay_in_session(
+                generation,
+                &root,
+                &[
+                    OverlayOp::Set {
+                        name: "shared".into(),
+                        value: "from-session".into(),
+                    },
+                    OverlayOp::Set {
+                        name: "session_secret".into(),
+                        value: "super-secret-session-val".into(),
+                    },
+                ],
+            )
+            .unwrap();
+    }
+    h.run_steps(2);
+
+    // Open the Variables Inspector popover.
+    click(&mut h, "Variables");
+    assert!(
+        h.query_by_label("Precedence: Session › File @var › Environment")
+            .is_some()
+    );
+    assert!(h.query_by_label("from-session").is_some());
+    assert!(
+        h.query_by_label("Overrides File @var, env/dev.env")
+            .is_some()
+    );
+    assert!(h.query_by_label("https://dev.test").is_some());
+    assert!(h.query_by_label("42").is_some());
+    // Secret values from both Env and Session must never appear in plaintext.
+    assert!(h.query_by_label("super-secret-env-tok").is_none());
+    assert!(h.query_by_label("super-secret-session-val").is_none());
+    assert_eq!(h.query_all_by_label("••••••  masked").count(), 2);
+
+    // Filter by File layer -> only file-winning `userId` remains.
+    h.get_by_role_and_label(Role::Button, "File").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("42").is_some());
+    assert!(h.query_by_label("from-session").is_none());
+    assert!(h.query_by_label("https://dev.test").is_none());
+
+    // Filter by Env layer -> `baseUrl` and `api_token` appear, `userId` hidden.
+    h.get_by_role_and_label(Role::Button, "Env").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("https://dev.test").is_some());
+    assert!(h.query_by_label("42").is_none());
+
+    // Switch back to All and remove the session override on `shared` -> falls back to File @var.
+    h.get_by_role_and_label(Role::Button, "All").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("from-session").is_some());
+    click(&mut h, "Remove shared");
+    assert!(h.query_by_label("from-session").is_none());
+    assert!(h.query_by_label("from-file").is_some());
+    assert!(h.query_by_label("Overrides env/dev.env").is_some());
 }

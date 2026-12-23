@@ -18,7 +18,7 @@ use std::{
 pub struct CompletionContext<'a> {
     /// `# @name` request IDs from the paired `.http` file (in file order).
     pub paired_request_ids: &'a [String],
-    /// Known variable names (file `@var`, env, script overlay, process) — names only, never values.
+    /// Known variable names (session, file `@var`, selected `env/*.env`) — names only, never values.
     pub known_vars: Option<&'a BTreeSet<String>>,
 }
 
@@ -489,7 +489,7 @@ fn complete_string_context(
                             label: name.clone(),
                             kind: CompletionKind::Variable,
                             detail: "variable".to_owned(),
-                            doc: "Known variable name from file, environment, script overlay, or process."
+                            doc: "Known variable name from session, file @var, or selected environment."
                                 .to_owned(),
                             cursor_byte_offset: name.len(),
                             insert_text: name.clone(),

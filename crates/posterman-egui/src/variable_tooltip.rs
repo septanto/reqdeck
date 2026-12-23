@@ -1,8 +1,9 @@
-//! Hover inspection for `{{variable}}` placeholders in the Raw editor and Cards view.
+//! Hover inspection for `{{variable}}`, `{{$env.NAME}}`, and response-reference placeholders
+//! in the Raw editor and Cards view.
 //!
 //! The tooltip resolves a placeholder through the same layered [`env::Variables`] snapshot
 //! used by syntax highlighting and request execution, names the winning layer, and masks
-//! values that must not be shown (`.env.local` secrets and secret-named process/script vars).
+//! secret-named values from `env/*.env`, script session overlays, and `$env.*` process vars.
 
 use crate::{editor::HighlightCache, theme::Palette};
 use eframe::egui;
@@ -80,27 +81,31 @@ pub struct VariableTooltip<'a> {
 /// Human-readable layer description used in the tooltip heading.
 fn layer_label(layer: &VarLayer) -> String {
     match layer {
+        VarLayer::Script => "Session variable · vars.set()".into(),
         VarLayer::File => "File variable · @var in this .http file".into(),
-        VarLayer::Script => "Script variable · session overlay".into(),
         VarLayer::Environment(path) => format!(
             "Environment · {}",
             posterman_core::fs_safe::format_posix_path(path.as_path())
         ),
-        VarLayer::Local => "Local secrets · .env.local".into(),
-        VarLayer::Process => "Process environment".into(),
+    }
+}
+
+fn short_layer_name(layer: &VarLayer) -> String {
+    match layer {
+        VarLayer::Script => "Session".into(),
+        VarLayer::File => "File @var".into(),
+        VarLayer::Environment(path) => posterman_core::fs_safe::format_posix_path(path.as_path()),
     }
 }
 
 fn masked_caption(layer: &VarLayer, name: &str) -> &'static str {
-    if layer.is_secret() {
-        "Secret values from .env.local are never shown in hover previews."
-    } else if env::is_masked_var(layer, name) {
+    if env::is_masked_var(layer, name) {
         match layer {
-            VarLayer::Process => {
-                "Secret-named process environment values are never shown in hover previews."
+            VarLayer::Script => "Secret-named session variables are never shown in hover previews.",
+            VarLayer::Environment(_) => {
+                "Secret-named environment values are never shown in hover previews."
             }
-            VarLayer::Script => "Secret-named script variables are never shown in hover previews.",
-            _ => "Secret-named values are never shown in hover previews.",
+            VarLayer::File => "Secret-named values are never shown in hover previews.",
         }
     } else {
         "References a secret value and is masked in hover previews."
@@ -109,16 +114,12 @@ fn masked_caption(layer: &VarLayer, name: &str) -> &'static str {
 
 /// Compact one-line preview for a value (newlines become `↵`).
 pub(crate) fn value_preview(value: &str) -> String {
-    let flattened: String = value
-        .chars()
-        .map(|ch| match ch {
-            '\n' => '↵',
-            '\r' => ' ',
-            ch if ch.is_control() => '·',
-            ch => ch,
-        })
-        .collect();
-    let mut chars = flattened.chars();
+    let mut chars = value.chars().map(|ch| match ch {
+        '\n' => '↵',
+        '\r' => ' ',
+        ch if ch.is_control() => '·',
+        ch => ch,
+    });
     let mut preview: String = chars.by_ref().take(MAX_VALUE_CHARS).collect();
     if chars.next().is_some() {
         preview.push('…');
@@ -232,6 +233,30 @@ pub fn show_for_span(
         return;
     }
 
+    match env::parse_process_env_ref(name) {
+        Ok(Some(env_name)) => {
+            let Some(variables) = ctx.variables.get(ctx.file_source) else {
+                return;
+            };
+            let _ = response.clone().on_hover_ui_at_pointer(|ui| {
+                show_process_env(ui, name, env_name, variables);
+            });
+            return;
+        }
+        Err(error) => {
+            let _ = response.clone().on_hover_ui_at_pointer(|ui| {
+                tooltip_frame(ui, "{{", name, "}}");
+                ui.label(
+                    egui::RichText::new(format!("Invalid process environment reference: {error}"))
+                        .small()
+                        .color(Palette::of(ui.ctx()).danger),
+                );
+            });
+            return;
+        }
+        Ok(None) => {}
+    }
+
     match ResponseRef::parse(name) {
         Ok(Some(reference)) => {
             let _ = response.clone().on_hover_ui_at_pointer(|ui| {
@@ -277,6 +302,75 @@ fn tooltip_frame(ui: &mut egui::Ui, open: &str, name: &str, close: &str) {
     ui.add_space(2.0);
 }
 
+fn show_process_env(ui: &mut egui::Ui, expr: &str, env_name: &str, variables: &Variables) {
+    let p = Palette::of(ui.ctx());
+    tooltip_frame(ui, "{{", expr, "}}");
+    let Some(info) = variables.inspect_process_env(env_name) else {
+        ui.label(
+            egui::RichText::new("Undefined process environment variable")
+                .small()
+                .strong()
+                .color(p.danger),
+        );
+        ui.label(
+            egui::RichText::new(format!(
+                "'{env_name}' is not set in the current OS process environment."
+            ))
+            .small()
+            .color(p.weak),
+        );
+        return;
+    };
+
+    ui.label(
+        egui::RichText::new(format!("Process environment · $env.{env_name}"))
+            .small()
+            .strong()
+            .color(p.text),
+    );
+    let Some(value) = info.value.as_deref() else {
+        ui.horizontal(|ui| {
+            ui.label(egui::RichText::new("Value").small().color(p.weak));
+            ui.label(
+                egui::RichText::new("••••••  masked")
+                    .monospace()
+                    .small()
+                    .color(p.weak),
+            );
+        });
+        ui.label(
+            egui::RichText::new(
+                "Secret-named process environment values are never shown in hover previews.",
+            )
+            .small()
+            .color(p.weak),
+        );
+        return;
+    };
+
+    let preview = value_preview(value);
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Value").small().color(p.weak));
+        if value.is_empty() {
+            ui.label(
+                egui::RichText::new("⟨empty⟩")
+                    .monospace()
+                    .small()
+                    .color(p.weak),
+            );
+        } else {
+            let label = egui::Label::new(
+                egui::RichText::new(&preview)
+                    .monospace()
+                    .small()
+                    .color(p.text),
+            )
+            .truncate();
+            ui.add(label);
+        }
+    });
+}
+
 fn show_variable(ui: &mut egui::Ui, name: &str, variables: &Variables) {
     let p = Palette::of(ui.ctx());
     tooltip_frame(ui, "{{", name, "}}");
@@ -289,7 +383,7 @@ fn show_variable(ui: &mut egui::Ui, name: &str, variables: &Variables) {
         );
         ui.label(
             egui::RichText::new(
-                "Checked file @vars, the selected env/*.env, .env.local, process env, and script session vars.",
+                "Checked session vars, file @vars, and the selected env/*.env. Use {{$env.NAME}} for OS env.",
             )
             .small()
             .color(p.weak),
@@ -303,6 +397,19 @@ fn show_variable(ui: &mut egui::Ui, name: &str, variables: &Variables) {
             .strong()
             .color(p.text),
     );
+    if !info.overrides.is_empty() {
+        let overridden = info
+            .overrides
+            .iter()
+            .map(short_layer_name)
+            .collect::<Vec<_>>()
+            .join(", ");
+        ui.label(
+            egui::RichText::new(format!("Overrides {overridden}"))
+                .small()
+                .color(p.weak),
+        );
+    }
     let Some(value) = info.value.as_deref() else {
         ui.horizontal(|ui| {
             ui.label(egui::RichText::new("Value").small().color(p.weak));
@@ -403,13 +510,12 @@ mod tests {
     use posterman_core::env::Values;
     use std::path::PathBuf;
 
-    fn vars(file: Values, environment: Values, local: Values, process: Values) -> Variables {
+    fn vars(file: Values, environment: Values, process: Values) -> Variables {
         Variables::from_layers_with_overlay(
             file,
             Values::new(),
             environment,
             Some(PathBuf::from("env/dev.env")),
-            local,
             process,
         )
     }
@@ -427,7 +533,6 @@ mod tests {
             values(&[("base", "https://{{host}}")]),
             values(&[("host", "api.test")]),
             Values::new(),
-            Values::new(),
         );
         let info = variables.inspect("base").unwrap();
         assert_eq!(info.value.as_deref(), Some("https://api.test"));
@@ -441,25 +546,29 @@ mod tests {
     }
 
     #[test]
-    fn local_values_and_nested_secret_references_are_masked() {
+    fn secret_env_and_nested_secret_references_are_masked() {
         let variables = vars(
             values(&[
                 ("base", "file"),
-                ("auth", "Bearer {{local_secret}}"),
-                ("proc_wrapped", "Key {{PROC_KEY}}"),
+                ("auth", "Bearer {{env_secret}}"),
+                ("proc_wrapped", "Key {{$env.PROC_KEY}}"),
             ]),
-            values(&[("env_only", "env")]),
-            values(&[("local_secret", "super-secret")]),
+            values(&[("env_only", "env"), ("env_secret", "super-secret")]),
             values(&[("PROC_KEY", "process-secret"), ("USER", "ordinary-user")]),
         );
-        assert!(env::is_masked_var(&VarLayer::Local, "local_secret"));
-        assert!(env::is_masked_var(&VarLayer::Process, "PROC_KEY"));
-        assert!(!env::is_masked_var(&VarLayer::Process, "USER"));
-        assert!(!env::is_masked_var(&VarLayer::File, "local_secret"));
+        assert!(env::is_masked_var(
+            &VarLayer::Environment(PathBuf::from("env/dev.env")),
+            "env_secret"
+        ));
+        assert!(!env::is_masked_var(
+            &VarLayer::Environment(PathBuf::from("env/dev.env")),
+            "env_only"
+        ));
+        assert!(!env::is_masked_var(&VarLayer::File, "env_secret"));
 
-        let local = variables.inspect("local_secret").unwrap();
-        assert!(local.masked);
-        assert!(local.value.is_none());
+        let env_secret = variables.inspect("env_secret").unwrap();
+        assert!(env_secret.masked);
+        assert!(env_secret.value.is_none());
 
         let auth = variables.inspect("auth").unwrap();
         assert_eq!(auth.layer, VarLayer::File);
@@ -473,6 +582,14 @@ mod tests {
         let proc_wrapped = variables.inspect("proc_wrapped").unwrap();
         assert!(proc_wrapped.masked);
         assert!(proc_wrapped.value.is_none());
+
+        let proc_user = variables.inspect_process_env("USER").unwrap();
+        assert_eq!(proc_user.value.as_deref(), Some("ordinary-user"));
+        assert!(!proc_user.masked);
+
+        let proc_key = variables.inspect_process_env("PROC_KEY").unwrap();
+        assert!(proc_key.masked);
+        assert!(proc_key.value.is_none());
     }
 
     #[test]
@@ -491,7 +608,6 @@ mod tests {
                 ("nested", "{{missing}}"),
                 ("response", "{{login.response.body.token}}"),
             ]),
-            Values::new(),
             Values::new(),
             Values::new(),
         );

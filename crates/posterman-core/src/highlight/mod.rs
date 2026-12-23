@@ -185,6 +185,46 @@ mod tests {
     }
 
     #[test]
+    fn highlights_explicit_process_env_placeholders_in_http_and_env() {
+        let text = "GET https://example.test/{{$env.CARGO_PKG_NAME}}/{{$env.POSTERMAN_UNSET_TEST_VAR_XYZ}}/{{$env.}}/{{$env}}\n";
+        let known = BTreeSet::new();
+        let spans = http_spans(text, Some(&known));
+        assert_full_coverage(text, &spans);
+        assert_eq!(
+            kind_at(&spans, text.find("{{$env.CARGO_PKG_NAME}}").unwrap()),
+            TokenKind::Variable
+        );
+        for needle in [
+            "{{$env.POSTERMAN_UNSET_TEST_VAR_XYZ}}",
+            "{{$env.}}",
+            "{{$env}}",
+        ] {
+            assert_eq!(
+                kind_at(&spans, text.find(needle).unwrap()),
+                TokenKind::MissingVariable,
+                "{needle}"
+            );
+        }
+
+        let env_text = "token={{$env.CARGO_PKG_NAME}}\nbad={{$env.POSTERMAN_UNSET_TEST_VAR_XYZ}}\n";
+        let env_sp = env_spans(env_text, Some(&known));
+        assert_full_coverage(env_text, &env_sp);
+        assert_eq!(
+            kind_at(&env_sp, env_text.find("{{$env.CARGO_PKG_NAME}}").unwrap()),
+            TokenKind::Variable
+        );
+        assert_eq!(
+            kind_at(
+                &env_sp,
+                env_text
+                    .find("{{$env.POSTERMAN_UNSET_TEST_VAR_XYZ}}")
+                    .unwrap()
+            ),
+            TokenKind::MissingVariable
+        );
+    }
+
+    #[test]
     fn http_json_body_highlights_keys_strings_numbers_keywords_and_variables() {
         let text = "### Create user\nPOST {{base}}/users\nContent-Type: application/json; charset=utf-8\n\n{\n  \"name\": \"{{name}}\",\n  \"id\": {{user1}},\n  \"missing\": \"{{unknown}}\",\n  \"score\": -42.5,\n  \"active\": true,\n  \"deleted\": null\n}\n### Plain body\nPOST {{base}}/raw\nContent-Type: text/plain\n\nnot_json = 123\n### Inferred JSON body\nPOST {{base}}/auto\n\n[{\"ok\": false}]\n";
         let known = BTreeSet::from(["base".into(), "name".into(), "user1".into()]);

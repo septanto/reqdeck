@@ -76,7 +76,7 @@ impl TrustScriptsModal {
                 ui.add_space(6.0);
                 ui.label(
                     egui::RichText::new(
-                        "Scripts run in a sandboxed JS runtime, but scripts are not a data boundary. They can read every variable available to this workspace, including .env.local secrets, process environment variables, and cached response values, and they can modify the outgoing request's URL, headers, and body.",
+                        "Scripts run in a sandboxed JS runtime, but scripts are not a data boundary. They can read every variable available to this workspace, including selected env/*.env secrets, process environment variables, and cached response values, and they can modify the outgoing request's URL, headers, and body.",
                     )
                     .small()
                     .color(p.warning),

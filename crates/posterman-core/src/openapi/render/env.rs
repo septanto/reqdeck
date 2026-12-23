@@ -53,7 +53,7 @@ pub(super) fn render_env_file(
     }
 
     out.push_str(
-        "\n# Place secrets (such as token or apiKey) in workspace-root .env.local (gitignored).\n",
+        "\n# Supply secrets via explicit {{$env.VAR}} placeholders (e.g. token={{$env.API_TOKEN}}) or a gitignored env/*.env file.\n",
     );
     out
 }

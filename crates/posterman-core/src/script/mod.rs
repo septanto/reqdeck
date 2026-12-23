@@ -98,7 +98,6 @@ pub struct ScriptExecutionContext {
     pub variables: env::Variables,
     pub cached_responses: ResponseCache,
     pub known_request_ids: BTreeSet<String>,
-    pub file_var_names: BTreeSet<String>,
     pub accessed_process_vars: BTreeSet<String>,
     pub environment_label: Option<String>,
 }
