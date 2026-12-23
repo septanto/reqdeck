@@ -1053,7 +1053,7 @@ fn show_cards_toolbar(
     });
 }
 
-pub fn block_matches_filter(block: &RequestBlock, filter: &str) -> bool {
+fn block_matches_filter(block: &RequestBlock, filter: &str) -> bool {
     block.matches_filter(filter)
 }
 

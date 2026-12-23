@@ -1797,4 +1797,57 @@ afterEach(() => {
             outcome.overlay
         );
     }
+
+    #[test]
+    fn req_json_parses_fresh_object_and_tracks_body_updates() {
+        let server = TestServer::start(200, "text/plain", "ok").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("api.http"),
+            format!(
+                "POST {}\nContent-Type: application/json\n\n{{\"count\":1}}\n",
+                server.url
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("api.http.js"),
+            r#"
+beforeEach((req) => {
+  const first = req.json();
+  first.count = 99;
+  const second = req.json();
+  expect(second.count).toBe(1);
+  req.setBody('{"count":2}');
+  const third = req.json();
+  expect(third.count).toBe(2);
+  vars.set("count", String(third.count));
+});
+"#,
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("api.http")).unwrap();
+        let outcome = run_outcome(
+            ws.prepare_request_by_index(0).unwrap(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        assert!(
+            outcome.response.is_ok(),
+            "unexpected error: {:?}",
+            outcome.response
+        );
+        let report = outcome.report.as_ref().expect("script report");
+        assert!(
+            !report.has_hook_error(),
+            "unexpected hook error: {:?}",
+            report.hooks
+        );
+        assert!(outcome.overlay.contains(&OverlayOp::Set {
+            name: "count".into(),
+            value: "2".into(),
+        }));
+    }
 }

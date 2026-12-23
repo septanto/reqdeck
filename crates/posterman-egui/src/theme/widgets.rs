@@ -288,7 +288,7 @@ pub fn clickable_pill(
 }
 
 /// Measure the rendered size of [`pill`] for a given string without allocating space.
-pub fn pill_size(ui: &egui::Ui, text: &str) -> Vec2 {
+fn pill_size(ui: &egui::Ui, text: &str) -> Vec2 {
     let font = FontId::proportional(11.0);
     text_size(ui, text, &font) + Vec2::new(16.0, 7.0)
 }

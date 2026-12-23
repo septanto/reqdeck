@@ -137,7 +137,7 @@ pub fn should_auto_trigger(source: &str, cursor_byte: usize, spans: &[Span]) -> 
                 return comment_directive_range(source, cursor, span).is_some();
             }
             TokenKind::String => {
-                return string_call_context(source, cursor, spans, span).is_some();
+                return string_call_context(source, spans, span).is_some();
             }
             _ => {}
         }
@@ -184,7 +184,7 @@ pub fn complete(
             let inside_string =
                 cursor < span.range.end || !is_closed_string(&source[span.range.clone()]);
             if inside_string {
-                let call_ctx = string_call_context(source, cursor, spans, span)?;
+                let call_ctx = string_call_context(source, spans, span)?;
                 let content_start = span.range.start + 1;
                 let prefix = &source[content_start..cursor];
                 let range = content_start..cursor;
@@ -398,13 +398,7 @@ fn match_paren_backward(source: &str, close_paren_end: usize, spans: &[Span]) ->
     None
 }
 
-fn string_call_context(
-    source: &str,
-    cursor: usize,
-    spans: &[Span],
-    string_span: &Span,
-) -> Option<StringCallKind> {
-    let _ = cursor;
+fn string_call_context(source: &str, spans: &[Span], string_span: &Span) -> Option<StringCallKind> {
     let before_str = skip_trivia_backward(source, string_span.range.start, spans);
     if before_str == 0 || source.as_bytes()[before_str - 1] != b'(' {
         return None;

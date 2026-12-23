@@ -4,7 +4,7 @@ pub use posterman_core::fs_safe::format_workspace_path;
 pub use posterman_core::response::format_bytes;
 
 /// Primary shortcut modifier label for the current platform (`Cmd` on macOS, `Ctrl` elsewhere).
-pub const fn command_key_name() -> &'static str {
+const fn command_key_name() -> &'static str {
     if cfg!(target_os = "macos") {
         "Cmd"
     } else {

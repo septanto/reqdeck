@@ -39,8 +39,6 @@ struct RawJump {
     path: PathBuf,
     char_index: usize,
     select_end: Option<usize>,
-    #[allow(dead_code)]
-    line: usize,
 }
 
 pub struct PostermanApp {
@@ -204,7 +202,6 @@ impl PostermanApp {
             path: target_path,
             char_index,
             select_end: None,
-            line: target_line,
         });
         self.focus_editor = true;
         // Keep the paired `.http` response / Scripts report visible while fixing the error.
@@ -592,7 +589,6 @@ impl PostermanApp {
         block_index: usize,
         block: &parser::RequestBlock,
     ) -> String {
-        let target_line = block.lines.start;
         let block_name = block.name.clone();
 
         self.workspace.set_cursor_index(char_index);
@@ -605,7 +601,6 @@ impl PostermanApp {
                 path,
                 char_index,
                 select_end: None,
-                line: target_line,
             });
             self.focus_editor = true;
         }
@@ -1526,7 +1521,6 @@ mod tests {
             path: PathBuf::from("a.http"),
             char_index: 5,
             select_end: None,
-            line: 1,
         });
 
         app.sync_file_operation_state(&FileOperation::Rename(ticket.clone()), Path::new("c.http"));

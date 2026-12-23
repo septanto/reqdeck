@@ -74,7 +74,7 @@ pub(crate) fn execute_prepared(
         let mut content_types = request
             .headers
             .iter()
-            .filter(|(name, _)| name.eq_ignore_ascii_case("content-type"));
+            .filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"));
         if content_types.next().is_none() {
             bail!(
                 "Multipart request is missing its Content-Type header (expected boundary '{boundary}')"
@@ -607,6 +607,19 @@ mod tests {
                     ("Content-Type", "text/plain"),
                 ],
                 expected_msg: "multiple Content-Type headers",
+            },
+            Case {
+                label: "duplicate-ct-with-whitespace",
+                headers: &[
+                    (" Content-Type ", "multipart/form-data; boundary=B1"),
+                    ("Content-Type", "text/plain"),
+                ],
+                expected_msg: "multiple Content-Type headers",
+            },
+            Case {
+                label: "single-ct-with-whitespace-reaches-header-validation",
+                headers: &[(" Content-Type ", "multipart/form-data; boundary=B1")],
+                expected_msg: "Invalid header name",
             },
         ];
 

@@ -29,8 +29,6 @@ pub enum DiagnosticSeverity {
 pub struct ScriptDiagnostic {
     /// 1-based line number.
     pub line: usize,
-    /// Optional 1-based column number.
-    pub col: Option<usize>,
     pub severity: DiagnosticSeverity,
     pub code: &'static str,
     pub message: String,
@@ -91,7 +89,6 @@ fn check_directives(source: &str, diags: &mut Vec<ScriptDiagnostic>) {
                     if clamped != raw_ms {
                         diags.push(ScriptDiagnostic {
                             line,
-                            col: None,
                             severity: DiagnosticSeverity::Warning,
                             code: "directive.clamped-timeout",
                             message: format!(
@@ -103,7 +100,6 @@ fn check_directives(source: &str, diags: &mut Vec<ScriptDiagnostic>) {
                 Err(_) => {
                     diags.push(ScriptDiagnostic {
                         line,
-                        col: None,
                         severity: DiagnosticSeverity::Error,
                         code: "directive.invalid-timeout",
                         message: format!(
@@ -120,7 +116,6 @@ fn check_directives(source: &str, diags: &mut Vec<ScriptDiagnostic>) {
                     if clamped != raw_mib {
                         diags.push(ScriptDiagnostic {
                             line,
-                            col: None,
                             severity: DiagnosticSeverity::Warning,
                             code: "directive.clamped-memory",
                             message: format!(
@@ -132,7 +127,6 @@ fn check_directives(source: &str, diags: &mut Vec<ScriptDiagnostic>) {
                 Err(_) => {
                     diags.push(ScriptDiagnostic {
                         line,
-                        col: None,
                         severity: DiagnosticSeverity::Error,
                         code: "directive.invalid-memory",
                         message: format!(
@@ -260,7 +254,6 @@ fn check_static_hooks(
                     if !seen_top_hooks.insert(hook_name) {
                         diags.push(ScriptDiagnostic {
                             line,
-                            col: None,
                             severity: DiagnosticSeverity::Error,
                             code: "hook.duplicate",
                             message: format!(
@@ -272,7 +265,6 @@ fn check_static_hooks(
                         let async_line = line_index.byte_to_line(tokens[i + 2].start) + 1;
                         diags.push(ScriptDiagnostic {
                             line: async_line,
-                            col: None,
                             severity: DiagnosticSeverity::Error,
                             code: "hook.async",
                             message: "Posterman script hooks must be synchronous; async hooks fail at runtime."
@@ -289,7 +281,6 @@ fn check_static_hooks(
                         if !seen_request_ids.insert(id.clone()) {
                             diags.push(ScriptDiagnostic {
                                 line,
-                                col: None,
                                 severity: DiagnosticSeverity::Error,
                                 code: "request.duplicate-id",
                                 message: format!(
@@ -301,7 +292,6 @@ fn check_static_hooks(
                         {
                             diags.push(ScriptDiagnostic {
                                 line,
-                                col: None,
                                 severity: DiagnosticSeverity::Warning,
                                 code: "request.unmatched-id",
                                 message: format!("No `# @name {id}` found in `{paired_name}`."),
@@ -393,7 +383,6 @@ fn inspect_request_hook_object(
                         let line = line_index.byte_to_line(key_tok.start) + 1;
                         diags.push(ScriptDiagnostic {
                             line,
-                            col: None,
                             severity: DiagnosticSeverity::Error,
                             code: "request.unknown-hook",
                             message: format!(
@@ -405,7 +394,6 @@ fn inspect_request_hook_object(
                         let line = line_index.byte_to_line(tok.start) + 1;
                         diags.push(ScriptDiagnostic {
                             line,
-                            col: None,
                             severity: DiagnosticSeverity::Error,
                             code: "hook.async",
                             message: "Posterman script hooks must be synchronous; async hooks fail at runtime."
@@ -417,7 +405,6 @@ fn inspect_request_hook_object(
                         let line = line_index.byte_to_line(tokens[key_idx + 2].start) + 1;
                         diags.push(ScriptDiagnostic {
                             line,
-                            col: None,
                             severity: DiagnosticSeverity::Error,
                             code: "hook.async",
                             message: "Posterman script hooks must be synchronous; async hooks fail at runtime."
@@ -489,7 +476,6 @@ fn check_syntax_compile_only(source: &str, script_path: &str, diags: &mut Vec<Sc
                 let line = mapped.location.as_ref().map_or(1, |loc| loc.line.max(1));
                 diags.push(ScriptDiagnostic {
                     line,
-                    col: None,
                     severity: DiagnosticSeverity::Error,
                     code: "js.syntax",
                     message: mapped.message,

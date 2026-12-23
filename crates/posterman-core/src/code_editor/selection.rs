@@ -219,12 +219,8 @@ pub fn smart_home(text: &str, index: &LineIndex, byte: usize) -> usize {
         .find(|&(_, ch)| !ch.is_whitespace())
         .map(|(i, _)| content.start + i)
         .unwrap_or(content.start);
-    if pos == first_non_ws || (pos < first_non_ws && pos == content.start) {
-        if pos == content.start {
-            first_non_ws
-        } else {
-            content.start
-        }
+    if pos == first_non_ws && pos != content.start {
+        content.start
     } else {
         first_non_ws
     }

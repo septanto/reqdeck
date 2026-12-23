@@ -79,7 +79,7 @@ pub struct VariableTooltip<'a> {
 }
 
 /// Human-readable layer description used in the tooltip heading.
-pub(crate) fn layer_label(layer: &VarLayer) -> String {
+fn layer_label(layer: &VarLayer) -> String {
     match layer {
         VarLayer::Script => "Session variable · vars.set()".into(),
         VarLayer::File => "File variable · @var in this .http file".into(),

@@ -1,6 +1,6 @@
 use eframe::egui;
 use posterman_core::{
-    openapi::{self, ImportOptions, ImportPlan, OpenApiSpec},
+    openapi::{self, ImportOptions, ImportPlan},
     workspace::Workspace,
 };
 use std::{
@@ -24,7 +24,7 @@ impl Drop for PickerGuard {
     }
 }
 
-type LoadResult = Result<(OpenApiSpec, ImportOptions, ImportPlan), String>;
+type LoadResult = Result<(ImportOptions, ImportPlan), String>;
 
 pub enum ImportAction {
     Import(ImportPlan),
@@ -36,7 +36,6 @@ pub struct ImportDialog {
     pub target_folder: String,
     pub generate_env: bool,
     pub env_path: String,
-    spec: Option<OpenApiSpec>,
     /// Initial rendered plan so changing `target_folder` or `env_path` only retargets
     /// paths instead of re-resolving `$ref`s and re-rendering.
     base_plan: Option<ImportPlan>,
@@ -57,7 +56,6 @@ impl ImportDialog {
             target_folder: String::new(),
             generate_env: true,
             env_path: String::new(),
-            spec: None,
             base_plan: None,
             plan: None,
             path_errors: HashMap::new(),
@@ -96,7 +94,6 @@ impl ImportDialog {
 
     fn apply_loaded_spec(
         &mut self,
-        spec: OpenApiSpec,
         defaults: ImportOptions,
         plan: ImportPlan,
         workspace: &Workspace,
@@ -105,7 +102,6 @@ impl ImportDialog {
         self.generate_env = defaults.generate_env;
         self.env_path = defaults.env_path.display().to_string();
         self.base_plan = Some(plan.clone());
-        self.spec = Some(spec);
         self.error = None;
         self.plan = Some(plan);
         self.pending_validate_at = None;
@@ -113,7 +109,6 @@ impl ImportDialog {
     }
 
     fn clear_loaded_state(&mut self, error: String) {
-        self.spec = None;
         self.base_plan = None;
         self.plan = None;
         self.path_errors.clear();
@@ -128,8 +123,8 @@ impl ImportDialog {
         self.source_path = path.display().to_string();
         self.loader = None;
         match load_and_plan(path) {
-            Ok((spec, defaults, plan)) => {
-                self.apply_loaded_spec(spec, defaults, plan, workspace);
+            Ok((defaults, plan)) => {
+                self.apply_loaded_spec(defaults, plan, workspace);
             }
             Err(err) => {
                 self.clear_loaded_state(err);
@@ -162,9 +157,9 @@ impl ImportDialog {
             return;
         };
         match receiver.try_recv() {
-            Ok(Ok((spec, defaults, plan))) => {
+            Ok(Ok((defaults, plan))) => {
                 self.loader = None;
-                self.apply_loaded_spec(spec, defaults, plan, workspace);
+                self.apply_loaded_spec(defaults, plan, workspace);
             }
             Ok(Err(err)) => {
                 self.loader = None;
@@ -364,7 +359,7 @@ impl ImportDialog {
                     });
                 }
 
-                if self.spec.is_some() && !loading {
+                if self.base_plan.is_some() && !loading {
                     ui.add_space(8.0);
                     let mut text_changed = false;
                     let mut toggle_changed = false;
@@ -514,7 +509,7 @@ fn load_and_plan(path: &Path) -> LoadResult {
     let spec = openapi::load_spec(path).map_err(|err| format!("{err:#}"))?;
     let defaults = openapi::default_options(&spec);
     let plan = openapi::plan_import(&spec, &defaults).map_err(|err| format!("{err:#}"))?;
-    Ok((spec, defaults, plan))
+    Ok((defaults, plan))
 }
 
 #[cfg(test)]

@@ -77,14 +77,6 @@ impl LineIndex {
             .saturating_sub(1)
     }
 
-    /// Map a byte offset to `(line, byte_col)` where `byte_col` is bytes from line start.
-    pub fn byte_to_line_byte_col(&self, byte: usize) -> (usize, usize) {
-        let clamped = byte.min(self.text_len);
-        let line = self.byte_to_line(clamped);
-        let start = self.starts[line];
-        (line, clamped.saturating_sub(start))
-    }
-
     /// Map a byte offset to `(line, char_col)` where `char_col` is UTF-8 scalar count from line start.
     pub fn byte_to_line_col(&self, text: &str, byte: usize) -> (usize, usize) {
         let clamped = clamp_to_char_boundary(text, byte);

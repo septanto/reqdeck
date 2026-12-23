@@ -112,31 +112,6 @@ pub fn insert_text(
     )
 }
 
-/// Insert a newline at the current selection and break undo coalescing.
-pub fn insert_newline(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    timestamp_ms: u64,
-) -> bool {
-    history.break_group();
-    let sel = selection.clamp(buffer.text());
-    let range = sel.range();
-    let caret_after = range.start + 1;
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        range,
-        "\n",
-        Selection::collapsed(caret_after),
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
 /// Delete the current selection, or the single UTF-8 char before the caret.
 pub fn backspace(
     buffer: &mut EditorBuffer,

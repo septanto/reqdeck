@@ -93,16 +93,8 @@ impl EditHistory {
         !self.undo_stack.is_empty()
     }
 
-    pub fn can_redo(&self) -> bool {
-        !self.redo_stack.is_empty()
-    }
-
     pub fn undo_len(&self) -> usize {
         self.undo_stack.len()
-    }
-
-    pub fn redo_len(&self) -> usize {
-        self.redo_stack.len()
     }
 
     /// Record a new edit, clearing any redo history and coalescing when appropriate.
