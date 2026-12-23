@@ -88,7 +88,11 @@ impl WorkspaceSession {
     }
 
     pub fn remove_script_var(&mut self, name: &str) -> bool {
-        self.script_vars.unset(name)
+        let removed = self.script_vars.unset(name);
+        if removed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        removed
     }
 
     pub fn clear_script_vars(&mut self) -> bool {
@@ -101,7 +105,11 @@ impl WorkspaceSession {
     }
 
     pub fn remove_cached_response(&mut self, file_path: &Path, request_id: &str) -> bool {
-        self.cached_responses.remove(file_path, request_id)
+        let removed = self.cached_responses.remove(file_path, request_id);
+        if removed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        removed
     }
 
     pub fn clear_cached_responses(&mut self) {

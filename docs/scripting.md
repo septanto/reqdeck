@@ -202,7 +202,7 @@ Mutable in `beforeEach` and `request.before` hooks; read-only in `after`, `after
 | `req.query(name)` | First query parameter value matching `name`, or `undefined`. |
 | `req.setQuery(name, value)` | Replaces (or appends) query parameter `name` on `req.url`. Accepts string, number, or boolean. |
 | `req.removeQuery(name)` | Removes all query parameters matching `name` from `req.url`. |
-| `req.json()` | Lazily parses `req.body` as JSON (cached until body changes). |
+| `req.json()` | Lazily parses `req.body` as JSON on each call (returns a fresh object). |
 | `req.setBody(text)` | Sets `req.body` to `text` (or `null` to clear). |
 | `req.setJson(value)` | Serializes `value` as JSON, sets `req.body`, and sets `Content-Type: application/json` if no `Content-Type` header is already present. |
 | `req.abort(message)` | Immediately stops the send before any network call and records the reason on the **Scripts** tab. |

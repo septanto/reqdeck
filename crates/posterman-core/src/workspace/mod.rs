@@ -1671,4 +1671,55 @@ paths:
             "expected .http validation error, got: {err:#}"
         );
     }
+
+    #[test]
+    fn removing_session_entries_bumps_generation_only_when_present() {
+        let (_dir, mut ws) = workspace();
+        let root = ws.root().unwrap().to_path_buf();
+        let initial_gen = ws.session_generation();
+        assert!(
+            ws.apply_script_overlay_in_session(
+                initial_gen,
+                &root,
+                &[OverlayOp::Set {
+                    name: "token".into(),
+                    value: "abc".into(),
+                }],
+            )
+            .unwrap()
+        );
+        let dummy = HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            url: "https://api.test".into(),
+            elapsed: std::time::Duration::from_millis(1),
+            headers: vec![],
+            body: b"ok".to_vec(),
+            pretty_json: None,
+            json_tree: None,
+            format: crate::response_format::ResponseFormat::Plain,
+            prepared: None,
+        };
+        assert!(ws.record_named_response_in_session(
+            initial_gen,
+            &root,
+            PathBuf::from("api.http"),
+            "ping".into(),
+            &dummy,
+        ));
+
+        let gen_before_missing_var = ws.session_generation();
+        assert!(!ws.remove_script_var("missing"));
+        assert_eq!(ws.session_generation(), gen_before_missing_var);
+
+        assert!(ws.remove_script_var("token"));
+        let gen_after_var = ws.session_generation();
+        assert_ne!(gen_after_var, gen_before_missing_var);
+
+        assert!(!ws.remove_cached_response(Path::new("api.http"), "missing"));
+        assert_eq!(ws.session_generation(), gen_after_var);
+
+        assert!(ws.remove_cached_response(Path::new("api.http"), "ping"));
+        assert_ne!(ws.session_generation(), gen_after_var);
+    }
 }

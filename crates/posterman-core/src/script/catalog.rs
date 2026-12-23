@@ -630,7 +630,7 @@ const API_DOCS: &[ApiDoc] = &[
         receiver: ApiReceiver::Req,
         name: "json",
         signature: "req.json()",
-        summary: "Lazily parses `req.body` as JSON (cached until `req.body` changes).",
+        summary: "Lazily parses `req.body` as JSON on each call (returns a fresh object).",
         return_type: Some("any"),
         note: None,
         insert_template: "req.json()",
