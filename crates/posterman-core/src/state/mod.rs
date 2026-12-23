@@ -28,7 +28,6 @@ pub struct StateStore {
     pins: Vec<PinnedRequest>,
     trusted_workspaces: BTreeSet<String>,
     pending_trust_changes: BTreeMap<String, bool>,
-    last_workspace_dirty: bool,
     ui_dirty: bool,
     pins_dirty: bool,
     load_warning: Option<String>,
@@ -169,7 +168,6 @@ impl StateStore {
         if last_workspace_changed {
             self.last_workspace = Some(canonical);
         }
-        self.last_workspace_dirty = false;
         self.initial_disk = None;
         Ok(())
     }
@@ -185,15 +183,10 @@ impl StateStore {
 
     /// Persist pending changes atomically, preserving other workspaces in `state.json`.
     pub fn flush(&mut self) -> Result<()> {
-        if !self.last_workspace_dirty
-            && !self.ui_dirty
-            && !self.pins_dirty
-            && self.pending_trust_changes.is_empty()
-        {
+        if !self.ui_dirty && !self.pins_dirty && self.pending_trust_changes.is_empty() {
             return Ok(());
         }
         let Some(storage) = &self.storage_path else {
-            self.last_workspace_dirty = false;
             self.ui_dirty = false;
             self.pins_dirty = false;
             self.pending_trust_changes.clear();
@@ -203,9 +196,6 @@ impl StateStore {
             LoadOutcome::Loaded(disk) => disk,
             LoadOutcome::Missing | LoadOutcome::Corrupt(_) => DiskState::default(),
         };
-        if self.last_workspace_dirty {
-            disk.last_workspace = self.last_workspace.clone();
-        }
         if self.ui_dirty {
             disk.ui = self.ui.clone();
         }
@@ -228,7 +218,6 @@ impl StateStore {
         }
         save_disk_state(storage, &disk)?;
         self.initial_disk = None;
-        self.last_workspace_dirty = false;
         self.ui_dirty = false;
         self.pins_dirty = false;
         self.pending_trust_changes.clear();

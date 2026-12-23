@@ -194,10 +194,6 @@ impl ScriptVars {
         self.entries.is_empty()
     }
 
-    pub fn total_bytes(&self) -> usize {
-        self.total_bytes
-    }
-
     pub fn get(&self, name: &str) -> Option<&str> {
         self.entries.get(name).map(String::as_str)
     }

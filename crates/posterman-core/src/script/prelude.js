@@ -8,7 +8,6 @@
   const jsonStringify = JSON.stringify;
   const objectFreeze = Object.freeze;
   const objectKeys = Object.keys;
-  const objectEntries = Object.entries;
   const objectCreate = Object.create;
   const objectDefineProperty = Object.defineProperty;
   const toStr = String;

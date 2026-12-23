@@ -15,7 +15,7 @@ use galley_cache::LineGalleyCache;
 use layout::LineHeightTable;
 use layout::{EditorMetrics, LayoutQuery, hovered_byte_at_pos};
 pub use paint::{EditorLineMarker, MarkerSeverity};
-use paint::{ImePreedit, PaintArgs, PaintOverlayFn, paint_editor};
+use paint::{ImePreedit, PaintArgs, paint_editor};
 #[cfg(test)]
 use posterman_core::code_editor::{LineIndex, Selection};
 use posterman_core::{
@@ -60,7 +60,6 @@ pub fn show(
     buffer: &mut EditorBuffer,
     state: &mut CodeEditorState,
     config: &CodeEditorConfig<'_>,
-    overlay: Option<PaintOverlayFn<'_>>,
 ) -> CodeEditorOutput {
     state.sync_buffer(buffer);
 
@@ -241,7 +240,6 @@ pub fn show(
         },
         &mut state.cache,
         config.word_wrap.then_some(&mut state.height_table),
-        overlay,
     );
 
     if !config.word_wrap {
@@ -374,7 +372,7 @@ pub fn show_with_options(
         line_markers,
         suppress_completion_keys,
     };
-    let output = show(ui, buffer, state, &config, None);
+    let output = show(ui, buffer, state, &config);
     let mut api_tooltip_shown = false;
     if syntax == SyntaxKind::Js {
         api_tooltip_shown = crate::js_tooltip::show_for_byte(
@@ -456,7 +454,6 @@ pub fn show_readonly(
     mut height_table: Option<&mut LineHeightTable>,
     max_unwrapped_width: f32,
     config: &CodeEditorConfig<'_>,
-    overlay: Option<PaintOverlayFn<'_>>,
 ) -> CodeEditorViewOutput {
     let font: FontId = egui::TextStyle::Monospace.resolve(ui.style());
     let dark = ui.visuals().dark_mode;
@@ -550,7 +547,6 @@ pub fn show_readonly(
         },
         cache,
         height_table,
-        overlay,
     );
 
     CodeEditorViewOutput { visible_lines }
@@ -613,7 +609,6 @@ mod tests {
                             None,
                             0.0,
                             &config,
-                            None,
                         );
                         visible_frame1 = out.visible_lines;
                     });
@@ -645,7 +640,6 @@ mod tests {
                             None,
                             0.0,
                             &config,
-                            None,
                         );
                     });
             });
@@ -673,7 +667,6 @@ mod tests {
                             None,
                             0.0,
                             &config,
-                            None,
                         );
                         visible_scrolled = out.visible_lines;
                     });
@@ -733,7 +726,6 @@ mod tests {
                     Some(&mut height_table),
                     0.0,
                     &config,
-                    None,
                 );
             });
         })
@@ -760,7 +752,6 @@ mod tests {
                     Some(&mut height_table),
                     0.0,
                     &config,
-                    None,
                 );
             });
         })
@@ -915,7 +906,7 @@ mod tests {
                     line_markers: &[],
                     suppress_completion_keys: false,
                 };
-                let out = show(ui, buffer, state, &config, None);
+                let out = show(ui, buffer, state, &config);
                 changed = out.changed;
                 caret_rect = out.caret_rect;
             });

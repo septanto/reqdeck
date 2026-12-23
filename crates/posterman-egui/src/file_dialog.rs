@@ -90,7 +90,7 @@ impl FileDialog {
         self
     }
 
-    pub fn is_delete(&self) -> bool {
+    fn is_delete(&self) -> bool {
         matches!(
             self.operation,
             FileOperation::Delete(_) | FileOperation::DeleteDir(_)

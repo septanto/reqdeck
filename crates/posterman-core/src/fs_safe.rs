@@ -532,17 +532,6 @@ pub fn read_bytes_bounded(
     })
 }
 
-/// Read up to `max_bytes` from a regular file as UTF-8 text without following a symlink at `path`.
-pub fn read_utf8_bounded_no_follow(
-    path: &Path,
-    max_bytes: u64,
-    display_name: &str,
-    limit_desc: &str,
-) -> Result<String> {
-    let file = open_regular_no_follow(path, display_name)?;
-    read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)
-}
-
 /// Read up to `max_bytes` raw bytes from a regular file without following a symlink at `path`.
 pub fn read_bytes_bounded_no_follow(
     path: &Path,

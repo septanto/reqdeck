@@ -15,21 +15,6 @@ use posterman_core::{
 };
 use std::ops::Range;
 
-/// Read-only context passed to optional editor overlay painters (e.g. search highlights,
-/// bracket matching, diagnostic squiggles).
-#[allow(dead_code)]
-pub struct PaintOverlayContext<'a> {
-    pub text: &'a str,
-    pub line_index: &'a LineIndex,
-    pub metrics: &'a EditorMetrics,
-    pub origin: egui::Pos2,
-    pub visible_lines: Range<usize>,
-    pub palette: &'a Palette,
-}
-
-/// Callback signature for custom painter overlays (search matches, brackets, diagnostics).
-pub type PaintOverlayFn<'a> = &'a mut dyn FnMut(&egui::Painter, &PaintOverlayContext<'_>);
-
 /// Severity of a diagnostic or runtime line marker in the code editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum MarkerSeverity {
@@ -77,13 +62,11 @@ pub struct PaintResult {
 }
 
 /// Paint the virtualized code editor viewport onto `ui.painter()` clipped to `args.viewport_rect`.
-#[allow(clippy::too_many_arguments)]
 pub fn paint_editor(
     ui: &egui::Ui,
     args: &PaintArgs<'_>,
     cache: &mut LineGalleyCache,
     mut height_table: Option<&mut LineHeightTable>,
-    overlay: Option<PaintOverlayFn<'_>>,
 ) -> PaintResult {
     let palette = Palette::of(ui.ctx());
     let dark = palette.dark;
@@ -343,20 +326,7 @@ pub fn paint_editor(
         }
     }
 
-    // 6. Optional overlay hook (search matches, bracket highlights, diagnostics)
-    if let Some(draw_overlay) = overlay {
-        let ctx = PaintOverlayContext {
-            text: args.text,
-            line_index: args.line_index,
-            metrics: args.metrics,
-            origin: args.content_origin,
-            visible_lines: args.visible_lines.clone(),
-            palette: &palette,
-        };
-        draw_overlay(&painter, &ctx);
-    }
-
-    // 7. Caret
+    // 6. Caret
     let caret_rect = byte_to_rect(ui, &query, cache, height_table, args.selection.head);
 
     if args.focused && args.show_caret {

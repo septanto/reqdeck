@@ -175,16 +175,6 @@ impl Variables {
     /// Resolve a single variable by name (expanding nested `{{...}}` and `# @name` response
     /// references except for literal `VarLayer::Script` values). Returns `Ok(None)` when
     /// undefined, or `Ok(Some((expanded_value, layer, accessed_process_vars)))`.
-    pub fn get_expanded_with_responses(
-        &self,
-        name: &str,
-        current_file: &Path,
-        responses: &ResponseCache,
-    ) -> Result<Option<(String, VarLayer, BTreeSet<String>)>> {
-        self.get_expanded_with_responses_and_overlay(name, current_file, responses, None)
-    }
-
-    /// Like [`Self::get_expanded_with_responses`], but expands against a live script overlay.
     ///
     /// `script_overlay` is authoritative for `VarLayer::Script` entries: values present in the
     /// overlay win over the send-start snapshot (except when a file `@var` shadows the name),
@@ -297,32 +287,6 @@ impl Variables {
         Ok(output)
     }
 
-    pub fn resolve_request(&self, request: Request) -> Result<Request> {
-        Ok(self.resolve_request_inner(request, None)?.0)
-    }
-
-    pub fn resolve_request_with_responses(
-        &self,
-        request: Request,
-        current_file: &Path,
-        responses: &ResponseCache,
-    ) -> Result<Request> {
-        Ok(self
-            .resolve_request_inner(request, Some((current_file, responses)))?
-            .0)
-    }
-
-    /// Resolve a request and also return the set of process environment variable names
-    /// touched during resolution (for best-effort secret masking in script logs).
-    pub fn resolve_request_with_responses_tracking(
-        &self,
-        request: Request,
-        current_file: &Path,
-        responses: &ResponseCache,
-    ) -> Result<(Request, BTreeSet<String>)> {
-        self.resolve_request_inner(request, Some((current_file, responses)))
-    }
-
     /// Resolve a request, parsing any `< path` / `<@ path` file references and multipart
     /// structure *before* variable interpolation so variable values cannot inject file
     /// directives or spoof multipart boundaries.
@@ -338,16 +302,6 @@ impl Variables {
             Some((current_file, responses)),
             Some(workspace_root),
         )
-    }
-
-    fn resolve_request_inner(
-        &self,
-        request: Request,
-        response_ctx: Option<(&Path, &ResponseCache)>,
-    ) -> Result<(Request, BTreeSet<String>)> {
-        let (resolved, _, accessed_process) =
-            self.resolve_request_core(request, response_ctx, None)?;
-        Ok((resolved, accessed_process))
     }
 
     fn resolve_request_core(

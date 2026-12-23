@@ -1,6 +1,6 @@
 //! Hover documentation tooltips for Posterman's JavaScript scripting API in Raw mode.
 //!
-//! Reuses [`HighlightCache`]'s retained token spans and [`crate::variable_tooltip::byte_offset_at_pointer`]
+//! Reuses the retained code editor's token spans and precomputed hovered byte offset
 //! so hovering globals (`beforeEach`, `vars`, `expect`), member methods (`req.setHeader`,
 //! `res.json`, `expect(...).toBeOneOf`), or leading directives (`// @timeout`, `// @memory`)
 //! incurs zero per-frame re-lexing or disk I/O.
@@ -13,7 +13,7 @@ use posterman_core::{
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum JsHoverDoc {
+enum JsHoverDoc {
     Api(&'static ApiDoc),
     Directive(&'static DirectiveDoc),
 }
@@ -91,11 +91,7 @@ fn render_directive_tooltip(ui: &mut egui::Ui, doc: &DirectiveDoc) {
 }
 
 /// Resolve the Posterman JS API or directive doc covering `byte_offset` in `text`.
-pub(crate) fn resolve_hover_doc(
-    text: &str,
-    spans: &[Span],
-    byte_offset: usize,
-) -> Option<JsHoverDoc> {
+fn resolve_hover_doc(text: &str, spans: &[Span], byte_offset: usize) -> Option<JsHoverDoc> {
     let span_idx = span_index_at_byte(spans, byte_offset)?;
     let span = &spans[span_idx];
     let raw = text.get(span.range.clone())?;

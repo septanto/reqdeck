@@ -113,23 +113,11 @@ pub fn card_field_frame_focused(p: &Palette, focused: bool) -> egui::Frame {
 /// Recessed single-line input frame (URL bar, search/filter bar) matching the Explorer
 /// filter input's height, radius, and focus highlight.
 pub fn inline_input_frame(p: &Palette, focused: bool) -> egui::Frame {
-    inline_input_frame_state(p, focused, false)
-}
-
-/// Recessed single-line input frame with optional validation error border (`p.danger`).
-pub fn inline_input_frame_state(p: &Palette, focused: bool, invalid: bool) -> egui::Frame {
-    let stroke_color = if invalid {
-        p.danger
-    } else if focused {
-        p.accent
-    } else {
-        p.border
-    };
     egui::Frame::new()
         .fill(p.text_edit)
         .corner_radius(6)
         .inner_margin(Margin::symmetric(7, 2))
-        .stroke(Stroke::new(1.0, stroke_color))
+        .stroke(Stroke::new(1.0, if focused { p.accent } else { p.border }))
 }
 
 /// Outer bordered container for two-column key-value tables (request headers, response headers).
@@ -190,7 +178,7 @@ pub fn response_content_frame() -> egui::Frame {
     egui::Frame::new().inner_margin(Margin::symmetric(10, 8))
 }
 
-pub fn modal_frame(p: &Palette) -> egui::Frame {
+fn modal_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.window)
         .corner_radius(12)
@@ -200,7 +188,7 @@ pub fn modal_frame(p: &Palette) -> egui::Frame {
 }
 
 /// Consistent modal title typography used across all Posterman modal dialogs.
-pub fn modal_header(ui: &mut egui::Ui, title: &str, danger: bool, p: &Palette) {
+fn modal_header(ui: &mut egui::Ui, title: &str, danger: bool, p: &Palette) {
     ui.label(
         egui::RichText::new(title)
             .size(15.0)

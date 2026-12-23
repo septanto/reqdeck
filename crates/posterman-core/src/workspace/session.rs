@@ -112,11 +112,6 @@ impl WorkspaceSession {
         removed
     }
 
-    pub fn clear_cached_responses(&mut self) {
-        self.cached_responses.clear();
-        self.generation = self.generation.wrapping_add(1);
-    }
-
     /// Update cached responses and `selected_environment` after a workspace path mutation.
     /// Returns `true` if the selected environment was invalidated and reset.
     pub fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) -> bool {

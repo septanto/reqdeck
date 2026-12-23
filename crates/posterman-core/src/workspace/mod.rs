@@ -72,10 +72,6 @@ impl Workspace {
         &self.environments
     }
 
-    pub fn session(&self) -> &WorkspaceSession {
-        &self.session
-    }
-
     pub fn selected_environment(&self) -> Option<&Path> {
         self.session.selected_environment()
     }
@@ -86,10 +82,6 @@ impl Workspace {
 
     pub fn env_names(&self) -> Option<&BTreeSet<String>> {
         self.env_names_ok.then_some(self.env_names.as_ref())
-    }
-
-    pub fn env_names_arc(&self) -> Option<Arc<BTreeSet<String>>> {
-        self.env_names_ok.then(|| Arc::clone(&self.env_names))
     }
 
     pub fn env_names_revision(&self) -> u64 {
@@ -145,21 +137,21 @@ impl Workspace {
             return Ok(true);
         }
         self.session.apply_script_overlay(ops)?;
-        let _ = self.reload_env_names();
+        self.reload_env_names();
         Ok(true)
     }
 
     pub fn remove_script_var(&mut self, name: &str) -> bool {
         let removed = self.session.remove_script_var(name);
         if removed {
-            let _ = self.reload_env_names();
+            self.reload_env_names();
         }
         removed
     }
 
     pub fn clear_script_vars(&mut self) {
         if self.session.clear_script_vars() {
-            let _ = self.reload_env_names();
+            self.reload_env_names();
         }
     }
 
@@ -167,15 +159,11 @@ impl Workspace {
         self.session.remove_cached_response(file_path, request_id)
     }
 
-    pub fn clear_cached_responses(&mut self) {
-        self.session.clear_cached_responses();
-    }
-
     /// Clear all in-memory session state (`cached_responses` and `script_vars`) and
     /// refresh known editor variable names.
     pub fn clear_session_state(&mut self) {
         self.session.clear();
-        let _ = self.reload_env_names();
+        self.reload_env_names();
     }
 
     pub fn open(&mut self, path: &Path) -> Result<()> {
@@ -197,7 +185,7 @@ impl Workspace {
         self.session.reset(None);
         // Record any .env.local error in `env_names_error` instead of returning Err after
         // committing the workspace switch (which would desync callers like StateStore/UI).
-        let _ = self.reload_env_names();
+        self.reload_env_names();
         Ok(())
     }
 
@@ -229,7 +217,7 @@ impl Workspace {
             })
         {
             // Keep syntax-highlight env names in sync when saving active env files.
-            let _ = self.reload_env_names();
+            self.reload_env_names();
         }
         Ok(saved)
     }
@@ -243,7 +231,7 @@ impl Workspace {
             self.environments = environments;
             // A missing selected env must not fail the rescan. Sending still errors,
             // and the editor shows the load error instead of painting every placeholder red.
-            let _ = self.reload_env_names();
+            self.reload_env_names();
         }
         Ok(())
     }
@@ -259,19 +247,19 @@ impl Workspace {
         self.session.set_environment(selected);
         // Record env-file parse errors in `env_names_error` instead of returning Err after
         // committing the environment switch.
-        let _ = self.reload_env_names();
+        self.reload_env_names();
         Ok(())
     }
 
     /// Disk, process, and script-overlay names. A failed load keeps the previous snapshot
     /// marked unusable so the editor does not paint every placeholder red.
-    fn reload_env_names(&mut self) -> Result<()> {
+    fn reload_env_names(&mut self) {
         self.env_names_revision = self.env_names_revision.wrapping_add(1);
         let Some(root) = &self.root else {
             self.env_names = Arc::new(BTreeSet::new());
             self.env_names_ok = true;
             self.env_names_error = None;
-            return Ok(());
+            return;
         };
         match env::known_names_with_overlay(
             root,
@@ -283,12 +271,10 @@ impl Workspace {
                 self.env_names = Arc::new(names);
                 self.env_names_ok = true;
                 self.env_names_error = None;
-                Ok(())
             }
             Err(error) => {
                 self.env_names_ok = false;
                 self.env_names_error = Some(format!("{error:#}"));
-                Err(error)
             }
         }
     }
@@ -502,7 +488,7 @@ impl Workspace {
         });
         let warning = self.refresh_warning("File renamed");
         if warning.is_some() && env_reset {
-            let _ = self.reload_env_names();
+            self.reload_env_names();
         }
         Ok(warning)
     }
@@ -531,7 +517,7 @@ impl Workspace {
             .apply_path_mutation(PathMutation::FileDeleted(&ticket.path));
         let warning = self.refresh_warning("File deleted");
         if warning.is_some() && env_reset {
-            let _ = self.reload_env_names();
+            self.reload_env_names();
         }
         Ok(warning)
     }
@@ -586,7 +572,7 @@ impl Workspace {
         });
         let warning = self.refresh_warning("Folder renamed");
         if warning.is_some() && env_reset {
-            let _ = self.reload_env_names();
+            self.reload_env_names();
         }
         Ok(warning)
     }
@@ -617,7 +603,7 @@ impl Workspace {
             .apply_path_mutation(PathMutation::DirDeleted(&ticket.path));
         let warning = self.refresh_warning("Folder deleted");
         if warning.is_some() && env_reset {
-            let _ = self.reload_env_names();
+            self.reload_env_names();
         }
         Ok(warning)
     }
@@ -638,14 +624,11 @@ impl Workspace {
     /// the workspace tree/environments, open the first `.http` file, and auto-select
     /// the generated `env/*.env` file only if no environment is currently selected.
     pub fn import_openapi(&mut self, plan: &ImportPlan) -> Result<ImportSummary> {
-        let root = self.root.clone().context("Open a workspace first")?;
-        if plan.files.is_empty() {
-            bail!("Nothing to import from this OpenAPI specification");
-        }
         let errors = self.validate_import_plan(plan);
         if let Some((_, first)) = errors.first() {
             bail!("{first}");
         }
+        let root = self.root.clone().context("Open a workspace first")?;
         self.save()?;
 
         let batch: Vec<(&Path, &str)> = plan
@@ -686,7 +669,7 @@ impl Workspace {
             && self.environments.contains(env_path)
         {
             self.session.reset(Some(env_path.clone()));
-            let _ = self.reload_env_names();
+            self.reload_env_names();
         }
 
         Ok(ImportSummary {

@@ -117,10 +117,6 @@ impl ResponseCache {
         self.get(file, request_id).is_some()
     }
 
-    pub fn keys(&self) -> BTreeSet<(PathBuf, String)> {
-        (*self.keys_snapshot).clone()
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = (&Path, &str, &CachedResponse)> {
         self.entries.iter().flat_map(|(path, by_id)| {
             by_id

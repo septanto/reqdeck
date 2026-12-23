@@ -767,7 +767,6 @@ impl PostermanApp {
                         posterman_core::editor::line_start_char_index(buffer.text(), target_line);
                     self.pending_raw_jump = Some(super::RawJump {
                         path: buffer.path().to_path_buf(),
-                        line: target_line,
                         char_index,
                         select_end: None,
                     });
