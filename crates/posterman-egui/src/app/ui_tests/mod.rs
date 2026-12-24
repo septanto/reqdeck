@@ -97,7 +97,7 @@ fn wait_for_import_load(h: &mut Harness<'_, PostermanApp>) {
 
 fn wait_for_response(h: &mut Harness<'_, PostermanApp>) {
     for _ in 0..600 {
-        if h.state().session.http_worker.is_none() {
+        if !h.state().session.is_sending() {
             h.run_steps(2);
             if !h.state().session.response.is_decoding_image() {
                 return;

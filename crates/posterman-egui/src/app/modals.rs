@@ -475,17 +475,22 @@ impl PostermanApp {
                 self.launch_prepared_request(ctx, modal.pending);
             }
             Some(TrustScriptsAction::SendWithout) => {
+                if let Some(batch) = &mut self.session.send_all {
+                    batch.scripts_allowed = false;
+                }
                 modal.pending.prepared.script = None;
                 modal.pending.prepared.script_context = None;
                 self.launch_prepared_request(ctx, modal.pending);
             }
             Some(TrustScriptsAction::ViewScript) => {
+                self.session.send_all = None;
                 if let Some(plan) = modal.pending.prepared.script {
                     let res = self.open_file(&plan.path);
                     self.report(res, "Opened sidecar script");
                 }
             }
             Some(TrustScriptsAction::Cancel) => {
+                self.session.send_all = None;
                 self.status = "Request cancelled · workspace scripts not trusted".into();
             }
             None => self.modal = Some(ActiveModal::TrustScripts(modal)),

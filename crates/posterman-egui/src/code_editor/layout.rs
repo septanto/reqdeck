@@ -12,6 +12,8 @@ pub const TEXT_LEFT_PAD: f32 = 6.0;
 pub const GUTTER_RIGHT_PAD: f32 = 8.0;
 /// Left padding inside the gutter.
 pub const GUTTER_LEFT_PAD: f32 = 8.0;
+/// Extra width reserved inside the gutter for per-line clickable action icons.
+pub const GUTTER_ACTION_WIDTH: f32 = 18.0;
 
 /// Per-line height table with prefix sums for wrapped virtualized scrolling.
 ///
@@ -166,6 +168,7 @@ pub struct EditorMetrics {
     pub row_height: f32,
     pub char_width: f32,
     pub gutter_width: f32,
+    pub gutter_action_width: f32,
     pub text_x_offset: f32,
     pub wrap_width: Option<f32>,
     pub total_height: f32,
@@ -183,6 +186,7 @@ impl EditorMetrics {
         first_line_number: usize,
         min_gutter_digits: usize,
         show_line_numbers: bool,
+        has_gutter_actions: bool,
         word_wrap: bool,
         available_width: f32,
         max_unwrapped_width: f32,
@@ -195,10 +199,15 @@ impl EditorMetrics {
             )
         });
 
+        let gutter_action_width = if show_line_numbers && has_gutter_actions {
+            GUTTER_ACTION_WIDTH
+        } else {
+            0.0
+        };
         let gutter_width = if show_line_numbers {
             let max_line = first_line_number + line_count.saturating_sub(1);
             let digits = (max_line.max(1).ilog10() as usize + 1).max(min_gutter_digits);
-            char_width * digits as f32 + GUTTER_LEFT_PAD + GUTTER_RIGHT_PAD
+            char_width * digits as f32 + GUTTER_LEFT_PAD + GUTTER_RIGHT_PAD + gutter_action_width
         } else {
             0.0
         };
@@ -223,6 +232,7 @@ impl EditorMetrics {
             row_height,
             char_width,
             gutter_width,
+            gutter_action_width,
             text_x_offset,
             wrap_width,
             total_height,
