@@ -45,6 +45,9 @@ pub(super) struct RequestSession {
     pub(super) http_worker: Option<InFlightRequest>,
     pub(super) send_all: Option<SendAllBatch>,
     pub(super) sending_block: Option<(PathBuf, usize)>,
+    /// Keeps the response panel anchored to a request triggered via Raw gutter play or
+    /// `Send All` until the cursor moves or the active file changes: `(path, cursor_index, block_index)`.
+    pub(super) raw_panel_override: Option<(PathBuf, usize, usize)>,
     pub(super) response: ResponseView,
     pub(super) response_identity: Option<RequestIdentity>,
     pub(super) panel_cache: PanelResponseCache,
@@ -80,6 +83,7 @@ impl RequestSession {
     /// change). Pass `clear_last_blocks = true` when switching workspaces.
     pub(super) fn reset_for_session_change(&mut self, clear_last_blocks: bool) {
         self.send_all = None;
+        self.raw_panel_override = None;
         if let Some(worker) = self.http_worker.take() {
             worker.cancel.store(true, Ordering::Relaxed);
         }
@@ -195,6 +199,11 @@ impl RequestSession {
                 {
                     batch.file_path = next;
                 }
+                if let Some((override_path, _, _)) = &mut self.raw_panel_override
+                    && let Some(next) = mutation.rewrite(override_path)
+                {
+                    *override_path = next;
+                }
                 let mut migrated = Vec::new();
                 self.last_http_block.retain(|path, entry| {
                     if let Some(next) = mutation.rewrite(path) {
@@ -225,6 +234,13 @@ impl RequestSession {
                     .is_some_and(|batch| mutation.matches_deleted(&batch.file_path))
                 {
                     self.send_all = None;
+                }
+                if self
+                    .raw_panel_override
+                    .as_ref()
+                    .is_some_and(|(path, _, _)| mutation.matches_deleted(path))
+                {
+                    self.raw_panel_override = None;
                 }
                 let cancel_worker = self.http_worker.as_ref().is_some_and(|worker| {
                     mutation.matches_deleted(&worker.file_path)

@@ -1193,6 +1193,69 @@ fn raw_mode_gutter_play_button_sends_individual_request_without_moving_cursor() 
     let received = server.received();
     assert_eq!(received.method, "POST");
     assert_eq!(received.path, "/second");
+    let body = h
+        .state()
+        .session
+        .response
+        .response
+        .as_ref()
+        .expect("response panel should stay on the gutter-sent request");
+    assert!(String::from_utf8_lossy(&body.body).contains("second"));
+}
+
+#[test]
+fn raw_mode_single_request_send_and_shortcut_work_from_preamble_cursor() {
+    let server1 = TestServer::start(200, "application/json", r#"{"via":"button"}"#).unwrap();
+    let server2 = TestServer::start(200, "application/json", r#"{"via":"shortcut"}"#).unwrap();
+    let dir = workspace(&[
+        (
+            "btn.http",
+            &format!(
+                "@host = {}\n# preamble comment\n\n### Only\nGET {{{{host}}}}/only\n",
+                server1.url
+            ),
+        ),
+        (
+            "key.http",
+            &format!(
+                "@host = {}\n# preamble comment\n\n### Only\nGET {{{{host}}}}/shortcut\n",
+                server2.url
+            ),
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "btn.http");
+    click(&mut h, "Raw");
+
+    // Cursor starts at index 0 (in the preamble above `### Only`).
+    assert_eq!(h.state().workspace.cursor_index(), 0);
+    click(&mut h, "Send");
+    wait_for_response(&mut h);
+    assert_eq!(server1.received().path, "/only");
+    let resp = h
+        .state()
+        .session
+        .response
+        .response
+        .as_ref()
+        .expect("single-request response should remain visible with cursor in preamble");
+    assert!(String::from_utf8_lossy(&resp.body).contains("button"));
+
+    // Ctrl+Enter from preamble on a single-request file should also send without moving cursor.
+    click(&mut h, "key.http");
+    assert_eq!(h.state().workspace.cursor_index(), 0);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    assert_eq!(server2.received().path, "/shortcut");
+    let resp = h
+        .state()
+        .session
+        .response
+        .response
+        .as_ref()
+        .expect("single-request Ctrl+Enter response should remain visible");
+    assert!(String::from_utf8_lossy(&resp.body).contains("shortcut"));
 }
 
 #[test]

@@ -448,7 +448,8 @@ impl PostermanApp {
                 let line = parser::cursor_line(buffer.text(), self.workspace.cursor_index());
                 doc.blocks
                     .iter()
-                    .position(|block| block.lines.contains(&line))?
+                    .position(|block| block.lines.contains(&line))
+                    .or_else(|| (doc.blocks.len() == 1).then_some(0))?
             }
         };
         let block = doc.blocks.get(index)?;
@@ -487,9 +488,22 @@ impl PostermanApp {
             return None;
         }
         if self.prefs.editor_mode == EditorViewMode::Cards && !self.cards.is_raw_fallback(&path) {
+            self.session.raw_panel_override = None;
             let index = self.cards.active_block(&path)?;
             self.request_identity(Some(index))
         } else {
+            let cursor = self.workspace.cursor_index();
+            if let Some((override_path, override_cursor, override_index)) =
+                self.session.raw_panel_override.clone()
+            {
+                if override_path == path && override_cursor == cursor {
+                    if let Some(identity) = self.request_identity(Some(override_index)) {
+                        return Some(identity);
+                    }
+                } else {
+                    self.session.raw_panel_override = None;
+                }
+            }
             self.request_identity(None)
         }
     }
@@ -834,6 +848,17 @@ impl PostermanApp {
                     .block_index
                     .zip(pending.buffer_path)
                     .map(|(idx, path)| (path, idx));
+                if let Some((path, idx)) = &self.session.sending_block
+                    && self
+                        .workspace
+                        .buffer()
+                        .is_some_and(|b| b.path() == path.as_path())
+                    && (self.prefs.editor_mode == EditorViewMode::Raw
+                        || self.cards.is_raw_fallback(path))
+                {
+                    self.session.raw_panel_override =
+                        Some((path.clone(), self.workspace.cursor_index(), *idx));
+                }
                 self.error = None;
                 self.status = if let Some((step, total)) = self.session.send_all_progress() {
                     format!("Sending {step}/{total}…")
@@ -1015,6 +1040,13 @@ impl PostermanApp {
             }
             Err(error) => {
                 self.session.send_all = None;
+                if active_is_target
+                    && (self.prefs.editor_mode == EditorViewMode::Raw
+                        || self.cards.is_raw_fallback(&file_path))
+                {
+                    self.session.raw_panel_override =
+                        Some((file_path.clone(), self.workspace.cursor_index(), index));
+                }
                 self.report_pre_send_error(ctx, identity, origin_prefix, error);
                 self.status = format!(
                     "Send All stopped at {}/{total} · request not sent",
@@ -1374,15 +1406,19 @@ impl PostermanApp {
         if let Some(index) = card_send_index {
             self.start_request(&ctx, Some(index));
         } else if send_requested {
-            let block_index = self
-                .workspace
-                .buffer()
-                .filter(|buffer| {
-                    buffer.syntax_kind() == SyntaxKind::Http
-                        && self.prefs.editor_mode == EditorViewMode::Cards
-                        && !self.cards.is_raw_fallback(buffer.path())
-                })
-                .and_then(|buffer| self.cards.active_block(buffer.path()));
+            let block_index = self.workspace.buffer().and_then(|buffer| {
+                if buffer.syntax_kind() != SyntaxKind::Http {
+                    return None;
+                }
+                if self.prefs.editor_mode == EditorViewMode::Cards
+                    && !self.cards.is_raw_fallback(buffer.path())
+                {
+                    self.cards.active_block(buffer.path())
+                } else {
+                    let doc = self.caches.cached_document(&self.workspace)?;
+                    (doc.blocks.len() == 1).then_some(0)
+                }
+            });
             self.start_request(&ctx, block_index);
         }
 

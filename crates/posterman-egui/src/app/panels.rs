@@ -1110,12 +1110,12 @@ fn show_editor_header(
                         p,
                     )
                     .on_hover_text(format!(
-                        "Send request under cursor · {} · saves first",
+                        "Send request · {} · saves first",
                         theme::shortcut_label("Enter")
                     ))
                     .clicked()
                     {
-                        header_action = Some(EditorHeaderAction::SendCurrent);
+                        header_action = Some(EditorHeaderAction::SendAll);
                     }
                     ui.add_space(2.0);
                     if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
