@@ -192,6 +192,15 @@ impl Palette {
         self.adaptive_tint(color, 62, 44)
     }
 
+    /// Mode-adaptive icon color for `.env` files (bright emerald when active, softer emerald otherwise).
+    pub fn env_icon_color(&self, active: bool) -> Color32 {
+        if active {
+            self.success
+        } else {
+            self.adaptive_tint(self.success, 175, 190)
+        }
+    }
+
     /// Muted gutter line-number color shared by editors and response viewers.
     pub fn gutter_line_number(&self) -> Color32 {
         self.adaptive_tint(self.weak, 140, 165)
@@ -305,11 +314,10 @@ fn visuals(p: &Palette) -> Visuals {
 pub fn file_icon(path: &Path, is_active_env: bool, p: &Palette) -> (&'static str, Color32) {
     match posterman_core::editor::SyntaxKind::for_path(path) {
         posterman_core::editor::SyntaxKind::Http => (crate::icons::GLOBE, p.accent),
-        posterman_core::editor::SyntaxKind::Env => (
-            crate::icons::FILE_KEY,
-            if is_active_env { p.success } else { p.warning },
-        ),
-        posterman_core::editor::SyntaxKind::Js => (crate::icons::CODE, p.weak),
+        posterman_core::editor::SyntaxKind::Env => {
+            (crate::icons::FILE_KEY, p.env_icon_color(is_active_env))
+        }
+        posterman_core::editor::SyntaxKind::Js => (crate::icons::CODE, p.warning),
         posterman_core::editor::SyntaxKind::Plain => {
             let ext = path
                 .extension()
@@ -377,11 +385,11 @@ mod tests {
         );
         assert_eq!(
             file_icon(Path::new(".env.local"), false, &p),
-            (crate::icons::FILE_KEY, p.warning)
+            (crate::icons::FILE_KEY, p.env_icon_color(false))
         );
         assert_eq!(
             file_icon(Path::new("api/users.http.js"), false, &p),
-            (crate::icons::CODE, p.weak)
+            (crate::icons::CODE, p.warning)
         );
         assert_eq!(
             file_icon(Path::new("schema.yaml"), false, &p),

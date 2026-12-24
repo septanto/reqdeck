@@ -191,7 +191,7 @@ fn card_filter_append_request_and_cards_raw_view_switching() {
     click(&mut h, "api.http");
 
     // Filter by method ("delete") hides "Get users" and shows "1 / 2 shown".
-    h.get_by_role(Role::TextInput).click();
+    editor_text_inputs(&h)[0].click();
     h.run_steps(2);
     h.event(egui::Event::Text("delete".into()));
     h.run_steps(3);
@@ -362,7 +362,7 @@ fn card_title_inline_rename_via_double_click_context_menu_escape_and_pin_sync() 
     h.get_by_label("Unnamed request").click();
     h.run_steps(3);
     assert_eq!(
-        h.query_all_by_role(Role::TextInput).count(),
+        editor_text_inputs(&h).len(),
         3,
         "double-clicking title should open inline rename TextEdit (filter + rename + card URL)"
     );
@@ -402,14 +402,7 @@ fn card_structured_method_url_headers_and_body_editing_roundtrip_and_send() {
     assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
 
     // Verify NAME and VALUE column headers align directly above the header Name and Value inputs.
-    let mut initial_inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
-    initial_inputs.sort_by(|a, b| {
-        a.rect()
-            .min
-            .y
-            .total_cmp(&b.rect().min.y)
-            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
-    });
+    let initial_inputs = editor_text_inputs(&h);
     let accept_rect = initial_inputs[2].rect();
     let accept_val_rect = initial_inputs[3].rect();
     assert!(
@@ -441,14 +434,7 @@ fn card_structured_method_url_headers_and_body_editing_roundtrip_and_send() {
     assert!(h.query_by_label("+ Body").is_none());
 
     // Edit the dedicated URL field (append `/42`).
-    let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
-    inputs.sort_by(|a, b| {
-        a.rect()
-            .min
-            .y
-            .total_cmp(&b.rect().min.y)
-            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
-    });
+    let inputs = editor_text_inputs(&h);
     // Order: [0] filter, [1] URL, [2] Accept, [3] text/plain, [4] X-Remove, [5] bye.
     assert_eq!(inputs.len(), 6);
     inputs[1].click();
@@ -620,7 +606,7 @@ fn request_panel_and_cards_follow_explorer_icon_layout_and_filter_escape() {
         "panel header items should align left-to-right cleanly: path={path_rect:?}, summary={summary_rect:?}, cards={cards_rect:?}, raw={raw_rect:?}"
     );
 
-    let filter_rect = h.get_by_role(Role::TextInput).rect();
+    let filter_rect = editor_text_inputs(&h)[0].rect();
     let expand_rect = h.get_by_label("Expand all").rect();
     let collapse_rect = h.get_by_label("Collapse all").rect();
     let add_rect = h.get_by_label("+ Request").rect();
@@ -664,7 +650,7 @@ fn request_panel_and_cards_follow_explorer_icon_layout_and_filter_escape() {
     );
 
     // Escape clears a focused card filter, and empty query state offers Clear filter.
-    h.get_by_role(Role::TextInput).click();
+    editor_text_inputs(&h)[0].click();
     h.run_steps(2);
     h.event(egui::Event::Text("zzzz".into()));
     h.run_steps(3);
@@ -676,7 +662,7 @@ fn request_panel_and_cards_follow_explorer_icon_layout_and_filter_escape() {
 
     // Vertical split keeps panel header and card action bar cleanly separated.
     click(&mut h, "Vertical");
-    let v_filter = h.get_by_role(Role::TextInput).rect();
+    let v_filter = editor_text_inputs(&h)[0].rect();
     let v_expand = h.get_by_label("Expand all").rect();
     let v_add = h.get_by_label("+ Request").rect();
     let v_resp = h.get_by_label("RESPONSE").rect();
@@ -695,20 +681,13 @@ fn card_draft_validation_feedback_survives_blur_and_shifts_on_header_delete() {
     let mut h = harness(dir.path());
     click(&mut h, "req.http");
 
-    // Helper to list TextInputs sorted top-to-bottom, left-to-right:
+    // Helper to list editor TextInputs sorted top-to-bottom, left-to-right:
     // [0] filter, [1] URL, [2] X-First, [3] 1, [4] X-Second, [5] 2
     let sorted_inputs = |h: &Harness<'_, PostermanApp>| -> Vec<egui::Rect> {
-        let mut rects: Vec<_> = h
-            .get_all_by_role(Role::TextInput)
+        editor_text_inputs(h)
+            .into_iter()
             .map(|n| n.rect())
-            .collect();
-        rects.sort_by(|a, b| {
-            a.min
-                .y
-                .total_cmp(&b.min.y)
-                .then_with(|| a.min.x.total_cmp(&b.min.x))
-        });
-        rects
+            .collect()
     };
 
     // 1. Enter a space in URL -> inline validation appears and survives losing focus.
@@ -857,7 +836,7 @@ fn rapid_header_toggle_never_triggers_inline_rename() {
 
     assert!(h.query_by_label("HEADERS").is_none());
     assert_eq!(
-        h.query_all_by_role(Role::TextInput).count(),
+        editor_text_inputs(&h).len(),
         1,
         "only card filter input should exist; rapid header collapse must not open rename"
     );
@@ -879,16 +858,10 @@ fn hovering_variable_placeholders_shows_provenance_and_masks_env_secrets() {
 
     // Inputs in top-to-bottom, left-to-right order:
     // 0: preamble, 1: URL, 2: header0 name, 3: header0 value, 4: header1 name, 5: header1 value.
-    let mut inputs: Vec<_> = h
-        .get_all_by_role(Role::TextInput)
+    let inputs: Vec<_> = editor_text_inputs(&h)
+        .into_iter()
         .map(|node| node.rect())
         .collect();
-    inputs.sort_by(|a, b| {
-        a.min
-            .y
-            .total_cmp(&b.min.y)
-            .then_with(|| a.min.x.total_cmp(&b.min.x))
-    });
     let url_rect = inputs[1];
     h.hover_at(egui::pos2(url_rect.min.x + 10.0, url_rect.center().y));
     h.run_steps(4);
@@ -927,16 +900,10 @@ fn hovering_variable_referencing_env_secret_masks_nested_secret_value() {
     click(&mut h, "dev");
     click(&mut h, "api.http");
 
-    let mut inputs: Vec<_> = h
-        .get_all_by_role(Role::TextInput)
+    let inputs: Vec<_> = editor_text_inputs(&h)
+        .into_iter()
         .map(|node| node.rect())
         .collect();
-    inputs.sort_by(|a, b| {
-        a.min
-            .y
-            .total_cmp(&b.min.y)
-            .then_with(|| a.min.x.total_cmp(&b.min.x))
-    });
 
     // Hover `{{auth}}` in the Authorization header value (4th input: preamble, URL, name, value).
     let value_rect = inputs[3];
@@ -964,14 +931,7 @@ fn typing_into_hovered_variable_field_in_cards_view_does_not_panic() {
     let mut h = harness(dir.path());
     click(&mut h, "api.http");
 
-    let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
-    inputs.sort_by(|a, b| {
-        a.rect()
-            .min
-            .y
-            .total_cmp(&b.rect().min.y)
-            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
-    });
+    let inputs = editor_text_inputs(&h);
 
     // Click and hover near the right side of the short URL, then extend it with a placeholder
     // whose span lies beyond the pre-edit text length.
@@ -991,14 +951,7 @@ fn typing_into_hovered_variable_field_in_cards_view_does_not_panic() {
     );
 
     // Repeat on the existing header value input (`a` -> `a {{base}}`) while hovering past byte 1.
-    let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
-    inputs.sort_by(|a, b| {
-        a.rect()
-            .min
-            .y
-            .total_cmp(&b.rect().min.y)
-            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
-    });
+    let inputs = editor_text_inputs(&h);
     inputs[3].click();
     drop(inputs);
     h.run_steps(2);

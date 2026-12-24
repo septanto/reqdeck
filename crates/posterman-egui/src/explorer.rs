@@ -4,7 +4,7 @@ use crate::{
 };
 use eframe::egui::{self, Color32, CornerRadius, FontId, Sense, Stroke, Vec2};
 use posterman_core::{
-    explorer::{self, Entry},
+    explorer::{self, Entry, FileTypeCounts, FileTypeFilter},
     fs_safe::PathMutation,
 };
 use std::{
@@ -41,37 +41,37 @@ struct FlatExplorerRow {
 pub struct ExplorerState {
     collapsed: HashSet<PathBuf>,
     collapsed_rev: u64,
-    pub filter_open: bool,
     pub filter_query: String,
+    pub type_filter: FileTypeFilter,
     focus_filter: bool,
     cached_dirs_rev: Option<u64>,
     cached_dirs: Vec<PathBuf>,
-    cached_rows_key: Option<(u64, u64, String)>,
+    cached_counts_key: Option<(u64, String)>,
+    cached_counts: FileTypeCounts,
+    cached_rows_key: Option<(u64, u64, String, FileTypeFilter)>,
     cached_rows: Vec<FlatExplorerRow>,
+    cached_visible_files: usize,
 }
 
 impl ExplorerState {
     pub fn reset(&mut self) {
         self.collapsed.clear();
         self.collapsed_rev = self.collapsed_rev.wrapping_add(1);
-        self.filter_open = false;
         self.filter_query.clear();
+        self.type_filter = FileTypeFilter::All;
         self.focus_filter = false;
         self.cached_dirs_rev = None;
         self.cached_dirs.clear();
+        self.cached_counts_key = None;
+        self.cached_counts = FileTypeCounts::default();
         self.cached_rows_key = None;
         self.cached_rows.clear();
+        self.cached_visible_files = 0;
     }
 
-    pub fn toggle_filter(&mut self) {
-        if self.filter_open {
-            self.filter_open = false;
-            self.filter_query.clear();
-            self.focus_filter = false;
-        } else {
-            self.filter_open = true;
-            self.focus_filter = true;
-        }
+    #[cfg(test)]
+    pub fn counts(&self) -> FileTypeCounts {
+        self.cached_counts
     }
 
     pub fn set_collapsed(&mut self, path: PathBuf, collapsed: bool) {
@@ -141,22 +141,59 @@ impl ExplorerState {
     }
 
     fn ensure_rows(&mut self, entries: &[Entry], tree_rev: u64) {
-        let filtering = !self.filter_query.trim().is_empty();
-        let effective_collapsed_rev = if filtering { 0 } else { self.collapsed_rev };
-        let needs_rebuild = self.cached_rows_key.as_ref().is_none_or(|(t, c, q)| {
-            *t != tree_rev || *c != effective_collapsed_rev || q != &self.filter_query
+        let query_active = !self.filter_query.trim().is_empty();
+        let type_active = self.type_filter != FileTypeFilter::All;
+        let force_expanded = query_active || type_active;
+        let effective_collapsed_rev = if force_expanded {
+            0
+        } else {
+            self.collapsed_rev
+        };
+        let counts_stale = self
+            .cached_counts_key
+            .as_ref()
+            .is_none_or(|(t, q)| *t != tree_rev || q != &self.filter_query);
+        let rows_stale = self.cached_rows_key.as_ref().is_none_or(|(t, c, q, f)| {
+            *t != tree_rev
+                || *c != effective_collapsed_rev
+                || q != &self.filter_query
+                || *f != self.type_filter
         });
-        if !needs_rebuild {
+        if !counts_stale && !rows_stale {
             return;
         }
-        self.cached_rows.clear();
-        if filtering {
-            let filtered = explorer::filter_tree(entries, &self.filter_query);
-            flatten_entries(&filtered, 0, true, &self.collapsed, &mut self.cached_rows);
-        } else {
-            flatten_entries(entries, 0, false, &self.collapsed, &mut self.cached_rows);
+        let search_owned = query_active.then(|| explorer::filter_tree(entries, &self.filter_query));
+        let search_slice = search_owned.as_deref().unwrap_or(entries);
+        if counts_stale {
+            self.cached_counts = explorer::count_file_types(search_slice);
+            self.cached_counts_key = Some((tree_rev, self.filter_query.clone()));
         }
-        self.cached_rows_key = Some((tree_rev, effective_collapsed_rev, self.filter_query.clone()));
+        if rows_stale {
+            self.cached_rows.clear();
+            if type_active {
+                let typed = explorer::filter_tree_by_type(search_slice, self.type_filter);
+                flatten_entries(&typed, 0, true, &self.collapsed, &mut self.cached_rows);
+            } else {
+                flatten_entries(
+                    search_slice,
+                    0,
+                    query_active,
+                    &self.collapsed,
+                    &mut self.cached_rows,
+                );
+            }
+            self.cached_visible_files = self
+                .cached_rows
+                .iter()
+                .filter(|row| !row.is_directory)
+                .count();
+            self.cached_rows_key = Some((
+                tree_rev,
+                effective_collapsed_rev,
+                self.filter_query.clone(),
+                self.type_filter,
+            ));
+        }
     }
 }
 
@@ -205,12 +242,14 @@ pub struct ExplorerContext<'a> {
     pub selected: Option<&'a Path>,
     pub selected_dirty: bool,
     pub selected_env: Option<&'a Path>,
+    pub environments: &'a [PathBuf],
 }
 
 pub enum ExplorerUiAction {
     Core(Action),
     Refresh,
     OpenWorkspace,
+    SelectEnvironment(Option<PathBuf>),
 }
 
 pub fn show_panel(
@@ -222,6 +261,7 @@ pub fn show_panel(
     let mut action = None;
 
     state.ensure_dirs(ctx.entries, ctx.tree_revision);
+    state.ensure_rows(ctx.entries, ctx.tree_revision);
     let has_dirs = !state.cached_dirs.is_empty();
     let all_collapsed = has_dirs
         && state
@@ -229,124 +269,125 @@ pub fn show_panel(
             .iter()
             .all(|dir| state.collapsed.contains(dir));
 
-    // Single-row sleek Explorer header with compact Lucide icon actions.
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        theme::section(ui, "Explorer");
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-
-            if theme::icon_button(
+    let mut needs_repaint = false;
+    if ctx.has_workspace {
+        // Row 1: always-visible search bar + burger actions menu.
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let menu_btn_w = 26.0;
+            let search_w = (ui.available_width() - menu_btn_w - 4.0).max(108.0);
+            let input_id = ui.make_persistent_id("explorer_filter_input");
+            let focus = std::mem::take(&mut state.focus_filter);
+            let query_non_empty = !state.filter_query.trim().is_empty();
+            let count_text = state.cached_visible_files.to_string();
+            let badge =
+                query_non_empty.then_some((count_text.as_str(), p.weak, p.subtle_pill_bg()));
+            let res = theme::inline_filter_bar(
                 ui,
-                icons::REFRESH_CW,
-                "Refresh",
-                false,
-                ctx.has_workspace,
+                &mut state.filter_query,
+                theme::FilterBarConfig {
+                    id: input_id,
+                    hint: "Search files…",
+                    badge,
+                    clear_label: "Clear search",
+                    request_focus: focus,
+                    dismissible: false,
+                    width: Some(search_w),
+                },
                 &p,
-            )
-            .on_hover_text("Reload workspace tree from disk")
-            .clicked()
-            {
-                action = Some(ExplorerUiAction::Refresh);
-            }
+            );
+            needs_repaint |= res.changed;
 
-            let (collapse_icon, collapse_label, collapse_tip) = if all_collapsed {
-                (
-                    icons::CHEVRONS_UP_DOWN,
-                    "Expand all folders",
-                    "Expand all folders",
-                )
-            } else {
-                (
-                    icons::CHEVRONS_DOWN_UP,
-                    "Collapse all folders",
-                    "Collapse all folders",
-                )
-            };
-            if theme::icon_button(ui, collapse_icon, collapse_label, false, has_dirs, &p)
-                .on_hover_text(collapse_tip)
-                .clicked()
-            {
-                if all_collapsed {
-                    state.expand_all();
-                } else {
-                    state.collapse_all_cached();
-                }
-            }
-
-            if theme::icon_button(
-                ui,
-                icons::FOLDER_PLUS,
-                "New folder…",
-                false,
-                ctx.has_workspace,
-                &p,
-            )
-            .on_hover_text("New folder in workspace root")
-            .clicked()
-            {
-                action = Some(ExplorerUiAction::Core(Action::CreateDir(PathBuf::new())));
-            }
-
-            if theme::icon_button(
-                ui,
-                icons::FILE_PLUS,
-                "New file…",
-                false,
-                ctx.has_workspace,
-                &p,
-            )
-            .on_hover_text("New file in workspace root")
-            .clicked()
-            {
-                action = Some(ExplorerUiAction::Core(Action::Create(PathBuf::new())));
-            }
-
-            let filter_active = state.filter_open || !state.filter_query.trim().is_empty();
-            if theme::icon_button(
-                ui,
-                icons::SEARCH,
-                "Filter files",
-                filter_active,
-                ctx.has_workspace,
-                &p,
-            )
-            .on_hover_text("Filter workspace files")
-            .clicked()
-            {
-                state.toggle_filter();
-            }
+            let force_expanded =
+                !state.filter_query.trim().is_empty() || state.type_filter != FileTypeFilter::All;
+            let menu_popup_id = ui.make_persistent_id("explorer_actions_menu");
+            let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_popup_id);
+            let menu_btn =
+                explorer_menu_button(ui, menu_open, &p).on_hover_text("Explorer actions");
+            egui::Popup::menu(&menu_btn)
+                .id(menu_popup_id)
+                .align(egui::RectAlign::BOTTOM_END)
+                .gap(6.0)
+                .width(196.0)
+                .frame(theme::dropdown_frame(&p))
+                .show(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 2.0);
+                    if theme::dropdown_item(ui, icons::FILE_PLUS, "New file…", None, true, None, &p)
+                        .on_hover_text("New file in workspace root")
+                        .clicked()
+                    {
+                        action = Some(ExplorerUiAction::Core(Action::Create(PathBuf::new())));
+                        ui.close();
+                    }
+                    if theme::dropdown_item(
+                        ui,
+                        icons::FOLDER_PLUS,
+                        "New folder…",
+                        None,
+                        true,
+                        None,
+                        &p,
+                    )
+                    .on_hover_text("New folder in workspace root")
+                    .clicked()
+                    {
+                        action = Some(ExplorerUiAction::Core(Action::CreateDir(PathBuf::new())));
+                        ui.close();
+                    }
+                    theme::dropdown_divider(ui, &p);
+                    let (collapse_icon, collapse_label) = if all_collapsed {
+                        (icons::CHEVRONS_UP_DOWN, "Expand all folders")
+                    } else {
+                        (icons::CHEVRONS_DOWN_UP, "Collapse all folders")
+                    };
+                    if theme::dropdown_item(
+                        ui,
+                        collapse_icon,
+                        collapse_label,
+                        None,
+                        has_dirs && !force_expanded,
+                        None,
+                        &p,
+                    )
+                    .clicked()
+                    {
+                        if all_collapsed {
+                            state.expand_all();
+                        } else {
+                            state.collapse_all_cached();
+                        }
+                        ui.close();
+                    }
+                    theme::dropdown_divider(ui, &p);
+                    if theme::dropdown_item(ui, icons::REFRESH_CW, "Refresh", None, true, None, &p)
+                        .on_hover_text("Reload workspace tree from disk")
+                        .clicked()
+                    {
+                        action = Some(ExplorerUiAction::Refresh);
+                        ui.close();
+                    }
+                });
         });
-    });
 
-    // Optional inline quick-filter bar.
-    if state.filter_open && ctx.has_workspace {
+        // Recompute counts if search query changed this frame before painting chips.
+        state.ensure_rows(ctx.entries, ctx.tree_revision);
+
+        // Row 2: responsive single-row file-type filter chips with dynamic search-matched counts.
+        ui.add_space(5.0);
+        let type_before = state.type_filter;
+        show_type_filter_chips(ui, &mut state.type_filter, state.cached_counts, &p);
+        needs_repaint |= state.type_filter != type_before;
+
+        ui.add_space(5.0);
+        theme::hairline(ui, &p);
         ui.add_space(4.0);
-        let input_id = ui.make_persistent_id("explorer_filter_input");
-        let focus = std::mem::take(&mut state.focus_filter);
-        let res = theme::inline_filter_bar(
-            ui,
-            &mut state.filter_query,
-            theme::FilterBarConfig {
-                id: input_id,
-                hint: "Filter files…",
-                badge: None,
-                clear_label: "Close filter",
-                request_focus: focus,
-                dismissible: true,
-                width: None,
-            },
-            &p,
-        );
-        if res.dismissed {
-            state.filter_open = false;
-        }
+
+        // Recompute visible rows if the user toggled a type chip this frame.
+        state.ensure_rows(ctx.entries, ctx.tree_revision);
     }
 
-    ui.add_space(4.0);
-
-    let filtering = !state.filter_query.trim().is_empty();
-    state.ensure_rows(ctx.entries, ctx.tree_revision);
+    let force_expanded =
+        !state.filter_query.trim().is_empty() || state.type_filter != FileTypeFilter::All;
 
     let mut toggle_dir: Option<(PathBuf, bool)> = None;
     let total_rows = state.cached_rows.len();
@@ -379,16 +420,30 @@ pub fn show_panel(
                     ) {
                         action = Some(ExplorerUiAction::Core(Action::Create(PathBuf::new())));
                     }
-                } else if theme::empty_state(
-                    ui,
-                    Some(icons::SEARCH),
-                    "No matching files",
-                    Some("Try a different filename or folder query."),
-                    Some("Clear filter"),
-                    &p,
-                ) {
-                    state.filter_query.clear();
-                    state.focus_filter = true;
+                } else {
+                    let empty_title = if state.filter_query.trim().is_empty() {
+                        match state.type_filter {
+                            FileTypeFilter::All => "No matching files",
+                            FileTypeFilter::Http => "No .http files",
+                            FileTypeFilter::Env => "No .env files",
+                            FileTypeFilter::Js => "No .js files",
+                        }
+                    } else {
+                        "No matching files"
+                    };
+                    if theme::empty_state(
+                        ui,
+                        Some(icons::SEARCH),
+                        empty_title,
+                        Some("Try a different search or file type filter."),
+                        Some("Clear filters"),
+                        &p,
+                    ) {
+                        state.filter_query.clear();
+                        state.type_filter = FileTypeFilter::All;
+                        state.focus_filter = true;
+                        needs_repaint = true;
+                    }
                 }
             });
     } else {
@@ -401,15 +456,16 @@ pub fn show_panel(
                     for row in &state.cached_rows[row_range] {
                         ui.push_id(&row.path, |ui| {
                             if row.is_directory {
-                                let (row_action, toggled) = show_folder_row(ui, row, filtering, &p);
+                                let (row_action, toggled) =
+                                    show_folder_row(ui, row, force_expanded, &p);
                                 if let Some(core_action) = row_action {
                                     action = Some(ExplorerUiAction::Core(core_action));
                                 }
                                 if toggled {
                                     toggle_dir = Some((row.path.clone(), row.expanded));
                                 }
-                            } else if let Some(core_action) = show_file_row(ui, row, ctx, &p) {
-                                action = Some(ExplorerUiAction::Core(core_action));
+                            } else if let Some(row_action) = show_file_row(ui, row, ctx, &p) {
+                                action = Some(row_action);
                             }
                         });
                     }
@@ -419,10 +475,255 @@ pub fn show_panel(
 
     if let Some((path, was_expanded)) = toggle_dir {
         state.set_collapsed(path, was_expanded);
+        needs_repaint = true;
+    }
+    if needs_repaint {
         ui.ctx().request_repaint();
     }
 
     action
+}
+
+fn explorer_menu_button(ui: &mut egui::Ui, open: bool, p: &Palette) -> egui::Response {
+    let size = Vec2::splat(26.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    let hovered = response.hovered();
+    let pressed = response.is_pointer_button_down_on();
+
+    let (bg, stroke, fg) = if open {
+        (
+            p.active_tint(p.accent),
+            Stroke::new(1.0, p.tint(p.accent, if p.dark { 130 } else { 110 })),
+            p.accent,
+        )
+    } else if pressed {
+        (p.widget_active, Stroke::new(1.0, p.border), p.text)
+    } else if hovered {
+        (p.surface_hover(), Stroke::new(1.0, p.border), p.text)
+    } else {
+        (
+            p.text_edit,
+            Stroke::new(1.0, p.tint(p.border, if p.dark { 200 } else { 220 })),
+            p.weak,
+        )
+    };
+    let radius = CornerRadius::same(6);
+    ui.painter()
+        .rect(rect, radius, bg, stroke, egui::StrokeKind::Inside);
+    theme::paint_focus_ring(ui.painter(), rect, radius, &response, p);
+    let icon_font = icons::font(ui.ctx(), 13.5);
+    paint_centered_glyph(ui, ui.painter(), icons::MENU, &icon_font, fg, rect.center());
+    response.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Explorer menu")
+    });
+    response
+}
+
+struct TypeChipSpec<'a> {
+    filter: FileTypeFilter,
+    label: &'a str,
+    count: Option<usize>,
+    accent: Color32,
+    dot: Option<Color32>,
+}
+
+struct MeasuredTypeChip<'a> {
+    spec: &'a TypeChipSpec<'a>,
+    label_g: std::sync::Arc<egui::Galley>,
+    count_g: Option<std::sync::Arc<egui::Galley>>,
+    pad_x: f32,
+}
+
+impl<'a> MeasuredTypeChip<'a> {
+    fn new(ui: &egui::Ui, spec: &'a TypeChipSpec<'a>) -> Self {
+        let label_font = FontId::proportional(11.0);
+        let count_font = FontId::monospace(10.0);
+        let label_g = theme::galley(ui, spec.label, &label_font, Color32::PLACEHOLDER);
+        let count_g = spec
+            .count
+            .map(|n| theme::galley(ui, &n.to_string(), &count_font, Color32::PLACEHOLDER));
+        let pad_x = if spec.dot.is_none() { 7.0 } else { 6.0 };
+        Self {
+            spec,
+            label_g,
+            count_g,
+            pad_x,
+        }
+    }
+
+    fn width(&self, show_dots: bool, show_counts: bool) -> f32 {
+        let dot_w = if show_dots && self.spec.dot.is_some() {
+            5.0 + 4.0
+        } else {
+            0.0
+        };
+        let count_w = if show_counts {
+            self.count_g.as_ref().map_or(0.0, |g| 4.0 + g.size().x)
+        } else {
+            0.0
+        };
+        self.pad_x * 2.0 + dot_w + self.label_g.size().x + count_w
+    }
+}
+
+fn chip_display_mode(chips: &[MeasuredTypeChip<'_>], gap: f32, avail_w: f32) -> (bool, bool) {
+    let total_w = |dots: bool, show_counts: bool| -> f32 {
+        chips
+            .iter()
+            .map(|chip| chip.width(dots, show_counts))
+            .sum::<f32>()
+            + gap * (chips.len().saturating_sub(1) as f32)
+    };
+    if total_w(true, true) <= avail_w {
+        (true, true)
+    } else if total_w(true, false) <= avail_w {
+        (true, false)
+    } else {
+        (false, false)
+    }
+}
+
+fn show_type_filter_chips(
+    ui: &mut egui::Ui,
+    active: &mut FileTypeFilter,
+    counts: FileTypeCounts,
+    p: &Palette,
+) {
+    let specs = [
+        TypeChipSpec {
+            filter: FileTypeFilter::All,
+            label: "All",
+            count: None,
+            accent: p.accent,
+            dot: None,
+        },
+        TypeChipSpec {
+            filter: FileTypeFilter::Http,
+            label: ".http",
+            count: Some(counts.http),
+            accent: p.accent,
+            dot: Some(p.accent),
+        },
+        TypeChipSpec {
+            filter: FileTypeFilter::Env,
+            label: ".env",
+            count: Some(counts.env),
+            accent: p.success,
+            dot: Some(p.success),
+        },
+        TypeChipSpec {
+            filter: FileTypeFilter::Js,
+            label: ".js",
+            count: Some(counts.js),
+            accent: p.warning,
+            dot: Some(p.warning),
+        },
+    ];
+
+    let gap = 4.0;
+    let chips: Vec<MeasuredTypeChip<'_>> = specs
+        .iter()
+        .map(|spec| MeasuredTypeChip::new(ui, spec))
+        .collect();
+    let (show_dots, show_counts) = chip_display_mode(&chips, gap, ui.available_width());
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for chip in chips {
+            let spec = chip.spec;
+            let is_active = *active == spec.filter;
+            let resp = paint_type_chip(ui, chip, is_active, show_dots, show_counts, p);
+            let resp = if let Some(count) = spec.count {
+                resp.on_hover_text(format!("Filter {} files ({count})", spec.label))
+            } else {
+                resp.on_hover_text("Show all files")
+            };
+            if resp.clicked() {
+                if is_active && spec.filter != FileTypeFilter::All {
+                    *active = FileTypeFilter::All;
+                } else {
+                    *active = spec.filter;
+                }
+            }
+        }
+    });
+}
+
+fn paint_type_chip(
+    ui: &mut egui::Ui,
+    chip: MeasuredTypeChip<'_>,
+    active: bool,
+    show_dots: bool,
+    show_counts: bool,
+    p: &Palette,
+) -> egui::Response {
+    let spec = chip.spec;
+    let has_dot = show_dots && spec.dot.is_some();
+    let w = chip.width(show_dots, show_counts);
+    let h = 21.0;
+
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+    let hovered = response.hovered();
+    let empty_type = spec.count == Some(0);
+
+    let (bg, stroke, label_fg, count_fg) = if active {
+        (
+            p.active_tint(spec.accent),
+            Stroke::new(1.0, p.tint(spec.accent, if p.dark { 130 } else { 110 })),
+            spec.accent,
+            p.tint(spec.accent, 215),
+        )
+    } else if hovered {
+        (
+            p.surface_hover(),
+            Stroke::new(1.0, p.tint(p.border, 210)),
+            p.text,
+            p.weak,
+        )
+    } else {
+        (
+            p.adaptive_tint(p.text, 8, 5),
+            Stroke::new(1.0, p.tint(p.border, if p.dark { 145 } else { 175 })),
+            if empty_type {
+                p.tint(p.weak, 150)
+            } else {
+                p.weak
+            },
+            p.tint(p.weak, if empty_type { 125 } else { 175 }),
+        )
+    };
+
+    let radius = CornerRadius::same(6);
+    let painter = ui.painter();
+    painter.rect(rect, radius, bg, stroke, egui::StrokeKind::Inside);
+    theme::paint_focus_ring(painter, rect, radius, &response, p);
+
+    let cy = rect.center().y;
+    let mut x = rect.left() + chip.pad_x;
+    if has_dot && let Some(dot_color) = spec.dot {
+        let color = if active || hovered || !empty_type {
+            dot_color
+        } else {
+            p.tint(dot_color, 130)
+        };
+        painter.circle_filled(egui::pos2(x + 2.5, cy), 2.5, color);
+        x += 5.0 + 4.0;
+    }
+
+    let label_w = chip.label_g.size().x;
+    let label_h = chip.label_g.size().y;
+    painter.galley(egui::pos2(x, cy - label_h / 2.0), chip.label_g, label_fg);
+    x += label_w;
+
+    if show_counts && let Some(cg) = chip.count_g {
+        let ch = cg.size().y;
+        painter.galley(egui::pos2(x + 4.0, cy - ch / 2.0), cg, count_fg);
+    }
+
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, spec.label)
+    });
+    response
 }
 
 fn show_folder_row(
@@ -579,13 +880,17 @@ fn show_file_row(
     row: &FlatExplorerRow,
     ctx: &ExplorerContext<'_>,
     p: &Palette,
-) -> Option<Action> {
+) -> Option<ExplorerUiAction> {
     let mut action = None;
     let name = row.name.as_str();
     let depth = row.depth;
     let is_selected = ctx.selected == Some(row.path.as_path());
     let is_dirty = is_selected && ctx.selected_dirty;
     let is_active_env = ctx.selected_env == Some(row.path.as_path());
+    let is_selectable_env = ctx
+        .environments
+        .iter()
+        .any(|env_path| env_path.as_path() == row.path.as_path());
 
     let width = ui.available_width().max(1.0);
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::click());
@@ -656,7 +961,7 @@ fn show_file_row(
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), name));
 
     if response.clicked() {
-        action = Some(Action::Open(row.path.clone()));
+        action = Some(ExplorerUiAction::Core(Action::Open(row.path.clone())));
     }
 
     let mut tooltip = row.path.display().to_string();
@@ -671,19 +976,30 @@ fn show_file_row(
     response.context_menu(|ui| {
         let parent = row.path.parent().unwrap_or(Path::new("")).to_path_buf();
         if ui.button("Open").clicked() {
-            action = Some(Action::Open(row.path.clone()));
+            action = Some(ExplorerUiAction::Core(Action::Open(row.path.clone())));
             ui.close();
         }
+        if is_selectable_env {
+            if is_active_env {
+                if ui.button("Clear active environment").clicked() {
+                    action = Some(ExplorerUiAction::SelectEnvironment(None));
+                    ui.close();
+                }
+            } else if ui.button("Set as active environment").clicked() {
+                action = Some(ExplorerUiAction::SelectEnvironment(Some(row.path.clone())));
+                ui.close();
+            }
+        }
         if ui.button("New file here…").clicked() {
-            action = Some(Action::Create(parent.clone()));
+            action = Some(ExplorerUiAction::Core(Action::Create(parent.clone())));
             ui.close();
         }
         if ui.button("New folder here…").clicked() {
-            action = Some(Action::CreateDir(parent));
+            action = Some(ExplorerUiAction::Core(Action::CreateDir(parent)));
             ui.close();
         }
         if ui.button("Rename…").clicked() {
-            action = Some(Action::Rename(row.path.clone()));
+            action = Some(ExplorerUiAction::Core(Action::Rename(row.path.clone())));
             ui.close();
         }
         ui.separator();
@@ -691,7 +1007,7 @@ fn show_file_row(
             .button(egui::RichText::new("Delete…").color(p.danger))
             .clicked()
         {
-            action = Some(Action::Delete(row.path.clone()));
+            action = Some(ExplorerUiAction::Core(Action::Delete(row.path.clone())));
             ui.close();
         }
     });
@@ -724,4 +1040,64 @@ fn paint_centered_glyph(
         .fonts_mut(|f| f.layout_no_wrap(glyph.to_owned(), font.clone(), color));
     let pos = center - galley.size() / 2.0;
     painter.galley(pos, galley, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chip_display_mode_drops_counts_then_dots_as_width_shrinks() {
+        let ctx = egui::Context::default();
+        crate::fonts::apply_default(&ctx);
+        let p = Palette::new(true);
+        let specs = [
+            TypeChipSpec {
+                filter: FileTypeFilter::All,
+                label: "All",
+                count: None,
+                accent: p.accent,
+                dot: None,
+            },
+            TypeChipSpec {
+                filter: FileTypeFilter::Http,
+                label: ".http",
+                count: Some(28),
+                accent: p.accent,
+                dot: Some(p.accent),
+            },
+            TypeChipSpec {
+                filter: FileTypeFilter::Env,
+                label: ".env",
+                count: Some(2),
+                accent: p.success,
+                dot: Some(p.success),
+            },
+            TypeChipSpec {
+                filter: FileTypeFilter::Js,
+                label: ".js",
+                count: Some(2),
+                accent: p.warning,
+                dot: Some(p.warning),
+            },
+        ];
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let chips: Vec<_> = specs
+                .iter()
+                .map(|spec| MeasuredTypeChip::new(ui, spec))
+                .collect();
+            let gap = 4.0;
+            let full_w = chips.iter().map(|c| c.width(true, true)).sum::<f32>() + gap * 3.0;
+            let dots_only_w = chips.iter().map(|c| c.width(true, false)).sum::<f32>() + gap * 3.0;
+            assert_eq!(chip_display_mode(&chips, gap, full_w), (true, true));
+            assert_eq!(chip_display_mode(&chips, gap, full_w - 1.0), (true, false));
+            assert_eq!(chip_display_mode(&chips, gap, dots_only_w), (true, false));
+            assert_eq!(
+                chip_display_mode(&chips, gap, dots_only_w - 1.0),
+                (false, false)
+            );
+        })
+        .textures_delta
+        .clear();
+    }
 }

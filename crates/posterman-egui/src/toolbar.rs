@@ -437,7 +437,7 @@ fn show_env_popover(
                 for path in ctx.environments {
                     let selected = ctx.selected_environment == Some(path.as_path());
                     let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                    let icon_color = if selected { p.success } else { p.warning };
+                    let icon_color = p.env_icon_color(selected);
                     if theme::dropdown_check_item(
                         ui,
                         Some(icons::FILE_KEY),

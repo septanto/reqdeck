@@ -12,6 +12,83 @@ pub struct Entry {
     pub children: Vec<Entry>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FileTypeFilter {
+    #[default]
+    All,
+    Http,
+    Env,
+    Js,
+}
+
+impl FileTypeFilter {
+    pub fn matches(self, path: &Path) -> bool {
+        match self {
+            Self::All => true,
+            Self::Http => {
+                crate::editor::SyntaxKind::for_path(path) == crate::editor::SyntaxKind::Http
+            }
+            Self::Env => {
+                crate::editor::SyntaxKind::for_path(path) == crate::editor::SyntaxKind::Env
+            }
+            Self::Js => crate::editor::SyntaxKind::for_path(path) == crate::editor::SyntaxKind::Js,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FileTypeCounts {
+    pub total: usize,
+    pub http: usize,
+    pub env: usize,
+    pub js: usize,
+}
+
+pub fn count_file_types(entries: &[Entry]) -> FileTypeCounts {
+    let mut counts = FileTypeCounts::default();
+    collect_file_type_counts(entries, &mut counts);
+    counts
+}
+
+fn collect_file_type_counts(entries: &[Entry], counts: &mut FileTypeCounts) {
+    for entry in entries {
+        if entry.is_directory {
+            collect_file_type_counts(&entry.children, counts);
+        } else {
+            counts.total += 1;
+            match crate::editor::SyntaxKind::for_path(&entry.path) {
+                crate::editor::SyntaxKind::Http => counts.http += 1,
+                crate::editor::SyntaxKind::Env => counts.env += 1,
+                crate::editor::SyntaxKind::Js => counts.js += 1,
+                crate::editor::SyntaxKind::Plain => {}
+            }
+        }
+    }
+}
+
+/// Filter a workspace tree to files matching `filter`, pruning directories with no matching descendants.
+pub fn filter_tree_by_type(entries: &[Entry], filter: FileTypeFilter) -> Vec<Entry> {
+    if filter == FileTypeFilter::All {
+        return entries.to_vec();
+    }
+    let mut out = Vec::new();
+    for entry in entries {
+        if entry.is_directory {
+            let children = filter_tree_by_type(&entry.children, filter);
+            if !children.is_empty() {
+                out.push(Entry {
+                    path: entry.path.clone(),
+                    is_directory: true,
+                    children,
+                });
+            }
+        } else if filter.matches(&entry.path) {
+            out.push(entry.clone());
+        }
+    }
+    out
+}
+
 pub fn file_paths(entries: &[Entry]) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     collect_file_paths(entries, &mut paths);
@@ -323,6 +400,84 @@ mod tests {
                 PathBuf::from("auth/nested/refresh.http"),
                 PathBuf::from("users.http"),
             ]
+        );
+    }
+
+    #[test]
+    fn filter_tree_by_type_and_counts_match_syntax_kinds_and_prune_empty_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        for path in ["auth", "env", "docs"] {
+            fs::create_dir_all(dir.path().join(path)).unwrap();
+        }
+        for path in [
+            "auth/login.http",
+            "auth/get-token.http",
+            "auth/get-token.http.js",
+            "env/dev.env",
+            "env/prod.env",
+            ".env.local",
+            "scripts.mjs",
+            "docs/README.md",
+        ] {
+            fs::write(dir.path().join(path), "").unwrap();
+        }
+        let tree = scan(dir.path()).unwrap();
+
+        assert_eq!(
+            count_file_types(&tree),
+            FileTypeCounts {
+                total: 8,
+                http: 2,
+                env: 3,
+                js: 2,
+            }
+        );
+
+        let http_only = filter_tree_by_type(&tree, FileTypeFilter::Http);
+        assert_eq!(
+            file_paths(&http_only),
+            vec![
+                PathBuf::from("auth/get-token.http"),
+                PathBuf::from("auth/login.http"),
+            ]
+        );
+        assert_eq!(directory_paths(&http_only), vec![PathBuf::from("auth")]);
+
+        let env_only = filter_tree_by_type(&tree, FileTypeFilter::Env);
+        assert_eq!(
+            file_paths(&env_only),
+            vec![
+                PathBuf::from(".env.local"),
+                PathBuf::from("env/dev.env"),
+                PathBuf::from("env/prod.env"),
+            ]
+        );
+        assert_eq!(directory_paths(&env_only), vec![PathBuf::from("env")]);
+
+        let js_only = filter_tree_by_type(&tree, FileTypeFilter::Js);
+        assert_eq!(
+            file_paths(&js_only),
+            vec![
+                PathBuf::from("auth/get-token.http.js"),
+                PathBuf::from("scripts.mjs"),
+            ]
+        );
+        assert_eq!(directory_paths(&js_only), vec![PathBuf::from("auth")]);
+
+        // Combining search query first lets counts reflect the active search text.
+        let token_search = filter_tree(&tree, "token");
+        assert_eq!(
+            count_file_types(&token_search),
+            FileTypeCounts {
+                total: 2,
+                http: 1,
+                env: 0,
+                js: 1,
+            }
+        );
+        assert_eq!(
+            file_paths(&filter_tree_by_type(&token_search, FileTypeFilter::Js)),
+            vec![PathBuf::from("auth/get-token.http.js")]
         );
     }
 

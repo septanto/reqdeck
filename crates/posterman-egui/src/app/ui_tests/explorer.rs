@@ -142,10 +142,10 @@ fn workspace_chip_keeps_name_and_offers_path_actions() {
 
     let root = h.state().workspace.root().unwrap().display().to_string();
     let sidebar_ws = h.get_by_label(&root).rect();
-    let explorer_hdr = h.get_by_label("EXPLORER").rect();
+    let explorer_menu = h.get_by_label("Explorer menu").rect();
     assert!(
-        sidebar_ws.max.y < explorer_hdr.min.y,
-        "workspace switcher should sit above EXPLORER in the sidebar: ws={sidebar_ws:?} explorer={explorer_hdr:?}"
+        sidebar_ws.max.y < explorer_menu.min.y,
+        "workspace switcher should sit above the explorer bar in the sidebar: ws={sidebar_ws:?} menu={explorer_menu:?}"
     );
 
     h.get_by_label(&root).click();
@@ -188,42 +188,47 @@ fn explorer_collapse_expand_header_actions_and_filter_bar() {
     click(&mut h, "auth");
     assert!(h.query_by_label("login.http").is_some());
 
-    // Collapse all folders hides all nested files and switches button to Expand all folders.
+    // Collapse all folders via the burger menu hides nested files and toggles to Expand all folders.
+    click(&mut h, "Explorer menu");
     click(&mut h, "Collapse all folders");
     assert!(h.query_by_label("login.http").is_none());
     assert!(h.query_by_label("dev.env").is_none());
     assert!(h.query_by_label("users.http").is_some());
-    assert!(h.query_by_label("Expand all folders").is_some());
 
-    // Filtering auto-expands matching branches even while folders are collapsed.
-    click(&mut h, "Filter files");
+    // Always-visible search bar auto-expands matching branches even while folders are collapsed.
+    h.get_by_role(Role::TextInput).click();
+    h.run_steps(2);
     h.event(egui::Event::Text("login".into()));
     h.run_steps(3);
     assert!(h.query_by_label("login.http").is_some());
     assert!(h.query_by_label("users.http").is_none());
 
-    // Non-matching query (including "http", which must ignore `.http` extensions) shows empty filter state;
-    // Clear filter clears query, Close filter closes bar.
-    click(&mut h, "Close filter");
-    click(&mut h, "Filter files");
+    // Clearing the search restores the collapsed tree; "http" ignores `.http` extensions and shows empty state.
+    click(&mut h, "Clear search");
+    assert!(h.state().explorer_ui.filter_query.is_empty());
+    assert!(h.query_by_label("login.http").is_none());
+    assert!(h.query_by_label("dev.env").is_none());
+    assert!(h.query_by_label("users.http").is_some());
+    h.get_by_role(Role::TextInput).click();
+    h.run_steps(2);
     h.event(egui::Event::Text("http".into()));
     h.run_steps(3);
     assert!(h.query_by_label("No matching files").is_some());
     assert!(h.query_by_label("users.http").is_none());
     assert!(h.query_by_label("login.http").is_none());
-    click(&mut h, "Clear filter");
-    assert!(h.state().explorer_ui.filter_open);
+    click(&mut h, "Clear search");
     assert!(h.state().explorer_ui.filter_query.is_empty());
     assert!(h.query_by_label("users.http").is_some());
-    click(&mut h, "Close filter");
-    assert!(!h.state().explorer_ui.filter_open);
 
-    // Expand all folders restores nested files.
+    // Expand all folders via the burger menu restores nested files.
+    click(&mut h, "Explorer menu");
+    assert!(h.query_by_label("Expand all folders").is_some());
     click(&mut h, "Expand all folders");
     assert!(h.query_by_label("login.http").is_some());
     assert!(h.query_by_label("dev.env").is_some());
 
-    // Header New folder… icon button creates a folder at workspace root.
+    // Burger menu New folder… creates a folder at workspace root.
+    click(&mut h, "Explorer menu");
     click(&mut h, "New folder…");
     h.event(egui::Event::Text("billing".into()));
     h.run_steps(2);
@@ -231,6 +236,136 @@ fn explorer_collapse_expand_header_actions_and_filter_bar() {
     h.run_steps(4);
     assert!(dir.path().join("billing").is_dir());
     assert!(h.query_by_label("billing").is_some());
+}
+
+#[test]
+fn explorer_type_filter_chips_dynamic_counts_and_env_context_menu() {
+    use posterman_core::explorer::{FileTypeCounts, FileTypeFilter};
+
+    let dir = workspace(&[
+        ("auth/login.http", "POST https://api.test/login\n"),
+        ("auth/get-token.http", "POST https://api.test/token\n"),
+        ("auth/get-token.http.js", "console.log('token');\n"),
+        ("env/dev.env", "baseUrl=https://dev.test\n"),
+        ("env/prod.env", "baseUrl=https://prod.test\n"),
+        (".env.local", "baseUrl=https://local.test\n"),
+        ("README.md", "# Docs\n"),
+    ]);
+    let mut h = harness(dir.path());
+
+    // All 4 chips render on a single row with full workspace counts.
+    let all_rect = h.get_by_role_and_label(Role::Button, "All").rect();
+    let http_rect = h.get_by_role_and_label(Role::Button, ".http").rect();
+    let env_rect = h.get_by_role_and_label(Role::Button, ".env").rect();
+    let js_rect = h.get_by_role_and_label(Role::Button, ".js").rect();
+    for (name, rect) in [(".http", http_rect), (".env", env_rect), (".js", js_rect)] {
+        assert!(
+            (rect.center().y - all_rect.center().y).abs() <= 1.0,
+            "{name} chip should stay on the same row as All: all={all_rect:?} {name}={rect:?}"
+        );
+    }
+    assert_eq!(
+        h.state().explorer_ui.counts(),
+        FileTypeCounts {
+            total: 7,
+            http: 2,
+            env: 3,
+            js: 1,
+        }
+    );
+
+    // Collapse all folders, then click `.env` chip -> auto-expands `env/` and hides non-env files.
+    click(&mut h, "Explorer menu");
+    click(&mut h, "Collapse all folders");
+    assert!(h.query_by_label("dev.env").is_none());
+
+    h.get_by_role_and_label(Role::Button, ".env").click();
+    h.run_steps(3);
+    assert_eq!(h.state().explorer_ui.type_filter, FileTypeFilter::Env);
+    assert!(h.query_by_label("dev.env").is_some());
+    assert!(h.query_by_label("prod.env").is_some());
+    assert!(h.query_by_label(".env.local").is_some());
+    assert!(h.query_by_label("login.http").is_none());
+    assert!(h.query_by_label("get-token.http.js").is_none());
+    assert!(h.query_by_label("README.md").is_none());
+
+    // Right-clicking `env/dev.env` activates it, switching directly to `env/prod.env` updates
+    // selection, and clearing reports "Environment cleared".
+    context_menu(&mut h, "dev.env", "Set as active environment");
+    assert_eq!(
+        h.state().workspace.selected_environment(),
+        Some(Path::new("env/dev.env"))
+    );
+    assert!(h.state().status.starts_with("Environment selected"));
+    context_menu(&mut h, "prod.env", "Set as active environment");
+    assert_eq!(
+        h.state().workspace.selected_environment(),
+        Some(Path::new("env/prod.env"))
+    );
+    assert!(h.state().status.starts_with("Environment selected"));
+    context_menu(&mut h, "prod.env", "Clear active environment");
+    assert_eq!(h.state().workspace.selected_environment(), None);
+    assert!(h.state().status.starts_with("Environment cleared"));
+
+    // A root `.env.local` file outside `env/` does not offer "Set as active environment".
+    h.get_by_label(".env.local").click_secondary();
+    h.run_steps(3);
+    assert!(h.query_by_label("Set as active environment").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(2);
+
+    // Clicking the active `.env` chip again toggles back to `All`.
+    h.get_by_role_and_label(Role::Button, ".env").click();
+    h.run_steps(3);
+    assert_eq!(h.state().explorer_ui.type_filter, FileTypeFilter::All);
+    assert!(h.query_by_label("README.md").is_some());
+
+    // Typing a search query updates chip counts dynamically to match the search text.
+    h.get_by_role(Role::TextInput).click();
+    h.run_steps(2);
+    h.event(egui::Event::Text("token".into()));
+    h.run_steps(3);
+    assert_eq!(
+        h.state().explorer_ui.counts(),
+        FileTypeCounts {
+            total: 2,
+            http: 1,
+            env: 0,
+            js: 1,
+        }
+    );
+    assert!(h.query_by_role_and_label(Role::Label, "2").is_some());
+    assert!(h.query_by_label("get-token.http").is_some());
+    assert!(h.query_by_label("get-token.http.js").is_some());
+    assert!(h.query_by_label("login.http").is_none());
+
+    // Combining `.js` chip with the `"token"` query narrows to `get-token.http.js` while keeping search counts.
+    h.get_by_role_and_label(Role::Button, ".js").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("get-token.http.js").is_some());
+    assert!(h.query_by_label("get-token.http").is_none());
+    assert!(h.query_by_role_and_label(Role::Label, "1").is_some());
+    assert!(h.query_by_role_and_label(Role::Label, "2").is_none());
+    assert_eq!(
+        h.state().explorer_ui.counts(),
+        FileTypeCounts {
+            total: 2,
+            http: 1,
+            env: 0,
+            js: 1,
+        }
+    );
+
+    // Combining `.env` chip (0 matches for `"token"`) shows empty state; Clear filters resets both.
+    h.get_by_role_and_label(Role::Button, ".env").click();
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Label, "0").is_some());
+    assert!(h.query_by_label("No matching files").is_some());
+    click(&mut h, "Clear filters");
+    assert!(h.state().explorer_ui.filter_query.is_empty());
+    assert_eq!(h.state().explorer_ui.type_filter, FileTypeFilter::All);
+    assert!(h.query_by_role_and_label(Role::Label, "0").is_none());
+    assert!(h.query_by_label("README.md").is_some());
 }
 
 #[test]
@@ -571,8 +706,13 @@ fn variables_inspector_shows_layers_overrides_masks_secrets_filters_and_unsets_s
     assert!(h.query_by_label("https://dev.test").is_some());
     assert!(h.query_by_label("42").is_none());
 
-    // Switch back to All and remove the session override on `shared` -> falls back to File @var.
-    h.get_by_role_and_label(Role::Button, "All").click();
+    // Switch back to All inside the Variables popover and remove the session override on `shared` -> falls back to File @var.
+    let all_buttons: Vec<_> = h.get_all_by_role_and_label(Role::Button, "All").collect();
+    all_buttons
+        .iter()
+        .max_by_key(|node| node.rect().min.x.to_bits())
+        .expect("Variables inspector All chip should exist")
+        .click();
     h.run_steps(3);
     assert!(h.query_by_label("from-session").is_some());
     click(&mut h, "Remove shared");

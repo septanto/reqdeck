@@ -180,3 +180,23 @@ fn click_leftmost(h: &mut Harness<'_, PostermanApp>, label: &str) {
     item.click();
     h.run_steps(3);
 }
+
+/// Single-line text inputs inside the central editor/cards pane (excluding the left sidebar search
+/// input), sorted top-to-bottom then left-to-right.
+fn editor_text_inputs<'a>(h: &'a Harness<'_, PostermanApp>) -> Vec<egui_kittest::Node<'a>> {
+    let sidebar_right = h
+        .query_by_label("Explorer menu")
+        .map_or(0.0, |node| node.rect().max.x);
+    let mut inputs: Vec<_> = h
+        .query_all_by_role(Role::TextInput)
+        .filter(|node| node.rect().min.x > sidebar_right)
+        .collect();
+    inputs.sort_by(|a, b| {
+        a.rect()
+            .min
+            .y
+            .total_cmp(&b.rect().min.y)
+            .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
+    });
+    inputs
+}
