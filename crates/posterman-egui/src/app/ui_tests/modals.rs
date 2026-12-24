@@ -350,15 +350,14 @@ fn escape_closes_explorer_filter_and_open_path_modal() {
     ]);
     let mut h = harness(dir.path());
 
-    // Pressing Escape inside the Explorer filter bar clears and closes it.
-    click(&mut h, "Filter files");
+    // Pressing Escape inside the always-visible Explorer search bar clears the query.
+    h.get_by_role(Role::TextInput).click();
+    h.run_steps(2);
     h.event(egui::Event::Text("login".into()));
     h.run_steps(3);
-    assert!(h.state().explorer_ui.filter_open);
     assert_eq!(h.state().explorer_ui.filter_query, "login");
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
-    assert!(!h.state().explorer_ui.filter_open);
     assert!(h.state().explorer_ui.filter_query.is_empty());
 
     // Pressing Escape closes the Open workspace path modal.

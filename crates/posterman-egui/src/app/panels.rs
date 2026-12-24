@@ -171,22 +171,7 @@ impl PostermanApp {
                 ctx.request_repaint();
             }
             ToolbarAction::SelectEnvironment(selected_environment) => {
-                self.reconcile_active_buffer();
-                let had_session = !self.workspace.cached_responses().is_empty()
-                    || !self.workspace.script_vars().is_empty();
-                let session_gen_before = self.workspace.session_generation();
-                let result = self.workspace.set_environment(selected_environment);
-                if result.is_ok() && self.workspace.session_generation() != session_gen_before {
-                    self.session.reset_for_session_change(false);
-                }
-                self.report(
-                    result,
-                    if had_session {
-                        "Environment selected · buffer saved · session state cleared"
-                    } else {
-                        "Environment selected · buffer saved"
-                    },
-                );
+                self.select_environment(selected_environment);
             }
             ToolbarAction::RemoveCached(path, id) => {
                 self.workspace.remove_cached_response(&path, &id);
@@ -339,6 +324,7 @@ impl PostermanApp {
                         selected: self.workspace.buffer().map(EditorBuffer::path),
                         selected_dirty: buffer_dirty,
                         selected_env: self.workspace.selected_environment(),
+                        environments: self.workspace.environments(),
                     };
                     if let Some(action) =
                         crate::explorer::show_panel(ui, &mut self.explorer_ui, &explorer_ctx)
@@ -363,8 +349,31 @@ impl PostermanApp {
                     self.report(result, "Explorer refreshed");
                 }
                 ExplorerUiAction::OpenWorkspace => self.pick_folder(ctx),
+                ExplorerUiAction::SelectEnvironment(selected_environment) => {
+                    self.select_environment(selected_environment);
+                    ctx.request_repaint();
+                }
             }
         }
+    }
+
+    fn select_environment(&mut self, selected_environment: Option<PathBuf>) {
+        self.reconcile_active_buffer();
+        let had_session = !self.workspace.cached_responses().is_empty()
+            || !self.workspace.script_vars().is_empty();
+        let session_gen_before = self.workspace.session_generation();
+        let result = self.workspace.set_environment(selected_environment);
+        if result.is_ok() && self.workspace.session_generation() != session_gen_before {
+            self.session.reset_for_session_change(false);
+        }
+        self.report(
+            result,
+            if had_session {
+                "Environment selected · buffer saved · session state cleared"
+            } else {
+                "Environment selected · buffer saved"
+            },
+        );
     }
 
     pub(super) fn show_response_panel(&mut self, ui: &mut egui::Ui, modal_open: bool, p: &Palette) {

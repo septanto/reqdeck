@@ -28,7 +28,7 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
     assert!(h.query_by_label("Pinned").is_some());
 
     // Apply a filter that hides "Login" in auth/login.http.
-    h.get_by_role(Role::TextInput).click();
+    editor_text_inputs(&h)[0].click();
     h.run_steps(2);
     h.event(egui::Event::Text("health".into()));
     h.run_steps(3);

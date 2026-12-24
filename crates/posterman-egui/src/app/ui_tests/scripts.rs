@@ -84,6 +84,7 @@ fn script_trust_dialog_cancel_preserves_response_and_send_without_scripts_works(
     )
     .unwrap();
     fs::write(ws.path().join("bypass.http.js"), [0xff, 0xfe]).unwrap();
+    click(&mut h, "Explorer menu");
     click(&mut h, "Refresh");
     click(&mut h, "bypass.http");
     // Toggle Scripts off via toolbar button.
