@@ -203,9 +203,12 @@ fn explorer_collapse_expand_header_actions_and_filter_bar() {
     assert!(h.query_by_label("login.http").is_some());
     assert!(h.query_by_label("users.http").is_none());
 
-    // Clearing the filter restores the collapsed tree; "http" ignores `.http` extensions and shows empty state.
-    click(&mut h, "Clear filter");
+    // Clearing the search restores the collapsed tree; "http" ignores `.http` extensions and shows empty state.
+    click(&mut h, "Clear search");
     assert!(h.state().explorer_ui.filter_query.is_empty());
+    assert!(h.query_by_label("login.http").is_none());
+    assert!(h.query_by_label("dev.env").is_none());
+    assert!(h.query_by_label("users.http").is_some());
     h.get_by_role(Role::TextInput).click();
     h.run_steps(2);
     h.event(egui::Event::Text("http".into()));
@@ -213,7 +216,7 @@ fn explorer_collapse_expand_header_actions_and_filter_bar() {
     assert!(h.query_by_label("No matching files").is_some());
     assert!(h.query_by_label("users.http").is_none());
     assert!(h.query_by_label("login.http").is_none());
-    click_leftmost(&mut h, "Clear filter");
+    click(&mut h, "Clear search");
     assert!(h.state().explorer_ui.filter_query.is_empty());
     assert!(h.query_by_label("users.http").is_some());
 
@@ -286,14 +289,23 @@ fn explorer_type_filter_chips_dynamic_counts_and_env_context_menu() {
     assert!(h.query_by_label("get-token.http.js").is_none());
     assert!(h.query_by_label("README.md").is_none());
 
-    // Right-clicking `env/dev.env` lets the user activate and clear it as the active environment.
+    // Right-clicking `env/dev.env` activates it, switching directly to `env/prod.env` updates
+    // selection, and clearing reports "Environment cleared".
     context_menu(&mut h, "dev.env", "Set as active environment");
     assert_eq!(
         h.state().workspace.selected_environment(),
         Some(Path::new("env/dev.env"))
     );
-    context_menu(&mut h, "dev.env", "Clear active environment");
+    assert!(h.state().status.starts_with("Environment selected"));
+    context_menu(&mut h, "prod.env", "Set as active environment");
+    assert_eq!(
+        h.state().workspace.selected_environment(),
+        Some(Path::new("env/prod.env"))
+    );
+    assert!(h.state().status.starts_with("Environment selected"));
+    context_menu(&mut h, "prod.env", "Clear active environment");
     assert_eq!(h.state().workspace.selected_environment(), None);
+    assert!(h.state().status.starts_with("Environment cleared"));
 
     // A root `.env.local` file outside `env/` does not offer "Set as active environment".
     h.get_by_label(".env.local").click_secondary();
@@ -322,6 +334,7 @@ fn explorer_type_filter_chips_dynamic_counts_and_env_context_menu() {
             js: 1,
         }
     );
+    assert!(h.query_by_role_and_label(Role::Label, "2").is_some());
     assert!(h.query_by_label("get-token.http").is_some());
     assert!(h.query_by_label("get-token.http.js").is_some());
     assert!(h.query_by_label("login.http").is_none());
@@ -331,6 +344,8 @@ fn explorer_type_filter_chips_dynamic_counts_and_env_context_menu() {
     h.run_steps(3);
     assert!(h.query_by_label("get-token.http.js").is_some());
     assert!(h.query_by_label("get-token.http").is_none());
+    assert!(h.query_by_role_and_label(Role::Label, "1").is_some());
+    assert!(h.query_by_role_and_label(Role::Label, "2").is_none());
     assert_eq!(
         h.state().explorer_ui.counts(),
         FileTypeCounts {
@@ -341,19 +356,15 @@ fn explorer_type_filter_chips_dynamic_counts_and_env_context_menu() {
         }
     );
 
-    // Combining `.env` chip (0 matches for `"token"`) shows empty state; Clear filter resets both.
+    // Combining `.env` chip (0 matches for `"token"`) shows empty state; Clear filters resets both.
     h.get_by_role_and_label(Role::Button, ".env").click();
     h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Label, "0").is_some());
     assert!(h.query_by_label("No matching files").is_some());
-    let clear_buttons: Vec<_> = h.get_all_by_label("Clear filter").collect();
-    clear_buttons
-        .iter()
-        .max_by_key(|n| n.rect().min.y.to_bits())
-        .unwrap()
-        .click();
-    h.run_steps(3);
+    click(&mut h, "Clear filters");
     assert!(h.state().explorer_ui.filter_query.is_empty());
     assert_eq!(h.state().explorer_ui.type_filter, FileTypeFilter::All);
+    assert!(h.query_by_role_and_label(Role::Label, "0").is_none());
     assert!(h.query_by_label("README.md").is_some());
 }
 

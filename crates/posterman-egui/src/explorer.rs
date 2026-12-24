@@ -269,33 +269,37 @@ pub fn show_panel(
             .iter()
             .all(|dir| state.collapsed.contains(dir));
 
+    let mut needs_repaint = false;
     if ctx.has_workspace {
         // Row 1: always-visible search bar + burger actions menu.
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let menu_btn_w = 26.0;
-            let search_w = (ui.available_width() - menu_btn_w - 4.0).max(80.0);
+            let search_w = (ui.available_width() - menu_btn_w - 4.0).max(108.0);
             let input_id = ui.make_persistent_id("explorer_filter_input");
             let focus = std::mem::take(&mut state.focus_filter);
             let query_non_empty = !state.filter_query.trim().is_empty();
             let count_text = state.cached_visible_files.to_string();
             let badge =
                 query_non_empty.then_some((count_text.as_str(), p.weak, p.subtle_pill_bg()));
-            let _ = theme::inline_filter_bar(
+            let res = theme::inline_filter_bar(
                 ui,
                 &mut state.filter_query,
                 theme::FilterBarConfig {
                     id: input_id,
                     hint: "Search files…",
                     badge,
-                    clear_label: "Clear filter",
+                    clear_label: "Clear search",
                     request_focus: focus,
                     dismissible: false,
                     width: Some(search_w),
                 },
                 &p,
             );
+            needs_repaint |= res.changed;
 
+            let force_expanded =
+                !state.filter_query.trim().is_empty() || state.type_filter != FileTypeFilter::All;
             let menu_popup_id = ui.make_persistent_id("explorer_actions_menu");
             let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_popup_id);
             let menu_btn =
@@ -341,7 +345,7 @@ pub fn show_panel(
                         collapse_icon,
                         collapse_label,
                         None,
-                        has_dirs,
+                        has_dirs && !force_expanded,
                         None,
                         &p,
                     )
@@ -370,7 +374,9 @@ pub fn show_panel(
 
         // Row 2: responsive single-row file-type filter chips with dynamic search-matched counts.
         ui.add_space(5.0);
+        let type_before = state.type_filter;
         show_type_filter_chips(ui, &mut state.type_filter, state.cached_counts, &p);
+        needs_repaint |= state.type_filter != type_before;
 
         ui.add_space(5.0);
         theme::hairline(ui, &p);
@@ -430,12 +436,13 @@ pub fn show_panel(
                         Some(icons::SEARCH),
                         empty_title,
                         Some("Try a different search or file type filter."),
-                        Some("Clear filter"),
+                        Some("Clear filters"),
                         &p,
                     ) {
                         state.filter_query.clear();
                         state.type_filter = FileTypeFilter::All;
                         state.focus_filter = true;
+                        needs_repaint = true;
                     }
                 }
             });
@@ -468,6 +475,9 @@ pub fn show_panel(
 
     if let Some((path, was_expanded)) = toggle_dir {
         state.set_collapsed(path, was_expanded);
+        needs_repaint = true;
+    }
+    if needs_repaint {
         ui.ctx().request_repaint();
     }
 
@@ -517,30 +527,60 @@ struct TypeChipSpec<'a> {
     dot: Option<Color32>,
 }
 
-fn measure_type_chip(
-    ui: &egui::Ui,
-    spec: &TypeChipSpec<'_>,
-    show_dots: bool,
-    show_counts: bool,
-) -> f32 {
-    let label_font = FontId::proportional(11.0);
-    let count_font = FontId::monospace(10.0);
-    let pad_x = if spec.dot.is_none() { 7.0 } else { 6.0 };
-    let mut w = pad_x * 2.0
-        + theme::galley(ui, spec.label, &label_font, Color32::WHITE)
-            .size()
-            .x;
-    if show_dots && spec.dot.is_some() {
-        w += 5.0 + 4.0;
+struct MeasuredTypeChip<'a> {
+    spec: &'a TypeChipSpec<'a>,
+    label_g: std::sync::Arc<egui::Galley>,
+    count_g: Option<std::sync::Arc<egui::Galley>>,
+    pad_x: f32,
+}
+
+impl<'a> MeasuredTypeChip<'a> {
+    fn new(ui: &egui::Ui, spec: &'a TypeChipSpec<'a>) -> Self {
+        let label_font = FontId::proportional(11.0);
+        let count_font = FontId::monospace(10.0);
+        let label_g = theme::galley(ui, spec.label, &label_font, Color32::PLACEHOLDER);
+        let count_g = spec
+            .count
+            .map(|n| theme::galley(ui, &n.to_string(), &count_font, Color32::PLACEHOLDER));
+        let pad_x = if spec.dot.is_none() { 7.0 } else { 6.0 };
+        Self {
+            spec,
+            label_g,
+            count_g,
+            pad_x,
+        }
     }
-    if show_counts && let Some(count) = spec.count {
-        let count_str = count.to_string();
-        w += 4.0
-            + theme::galley(ui, &count_str, &count_font, Color32::WHITE)
-                .size()
-                .x;
+
+    fn width(&self, show_dots: bool, show_counts: bool) -> f32 {
+        let dot_w = if show_dots && self.spec.dot.is_some() {
+            5.0 + 4.0
+        } else {
+            0.0
+        };
+        let count_w = if show_counts {
+            self.count_g.as_ref().map_or(0.0, |g| 4.0 + g.size().x)
+        } else {
+            0.0
+        };
+        self.pad_x * 2.0 + dot_w + self.label_g.size().x + count_w
     }
-    w
+}
+
+fn chip_display_mode(chips: &[MeasuredTypeChip<'_>], gap: f32, avail_w: f32) -> (bool, bool) {
+    let total_w = |dots: bool, show_counts: bool| -> f32 {
+        chips
+            .iter()
+            .map(|chip| chip.width(dots, show_counts))
+            .sum::<f32>()
+            + gap * (chips.len().saturating_sub(1) as f32)
+    };
+    if total_w(true, true) <= avail_w {
+        (true, true)
+    } else if total_w(true, false) <= avail_w {
+        (true, false)
+    } else {
+        (false, false)
+    }
 }
 
 fn show_type_filter_chips(
@@ -581,27 +621,18 @@ fn show_type_filter_chips(
     ];
 
     let gap = 4.0;
-    let avail_w = ui.available_width();
-    let total_w = |dots: bool, show_counts: bool| -> f32 {
-        specs
-            .iter()
-            .map(|spec| measure_type_chip(ui, spec, dots, show_counts))
-            .sum::<f32>()
-            + gap * (specs.len().saturating_sub(1) as f32)
-    };
-    let (show_dots, show_counts) = if total_w(true, true) <= avail_w {
-        (true, true)
-    } else if total_w(true, false) <= avail_w {
-        (true, false)
-    } else {
-        (false, false)
-    };
+    let chips: Vec<MeasuredTypeChip<'_>> = specs
+        .iter()
+        .map(|spec| MeasuredTypeChip::new(ui, spec))
+        .collect();
+    let (show_dots, show_counts) = chip_display_mode(&chips, gap, ui.available_width());
 
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
-        for spec in &specs {
+        for chip in chips {
+            let spec = chip.spec;
             let is_active = *active == spec.filter;
-            let resp = paint_type_chip(ui, spec, is_active, show_dots, show_counts, p);
+            let resp = paint_type_chip(ui, chip, is_active, show_dots, show_counts, p);
             let resp = if let Some(count) = spec.count {
                 resp.on_hover_text(format!("Filter {} files ({count})", spec.label))
             } else {
@@ -620,28 +651,15 @@ fn show_type_filter_chips(
 
 fn paint_type_chip(
     ui: &mut egui::Ui,
-    spec: &TypeChipSpec<'_>,
+    chip: MeasuredTypeChip<'_>,
     active: bool,
     show_dots: bool,
     show_counts: bool,
     p: &Palette,
 ) -> egui::Response {
-    let label_font = FontId::proportional(11.0);
-    let count_font = FontId::monospace(10.0);
-    let label_g = theme::galley(ui, spec.label, &label_font, Color32::PLACEHOLDER);
-    let count_str = (show_counts)
-        .then_some(spec.count)
-        .flatten()
-        .map(|n| n.to_string());
-    let count_g = count_str
-        .as_deref()
-        .map(|s| theme::galley(ui, s, &count_font, Color32::PLACEHOLDER));
-
+    let spec = chip.spec;
     let has_dot = show_dots && spec.dot.is_some();
-    let pad_x = if spec.dot.is_none() { 7.0 } else { 6.0 };
-    let dot_w = if has_dot { 5.0 + 4.0 } else { 0.0 };
-    let count_w = count_g.as_ref().map_or(0.0, |g| 4.0 + g.size().x);
-    let w = pad_x * 2.0 + dot_w + label_g.size().x + count_w;
+    let w = chip.width(show_dots, show_counts);
     let h = 21.0;
 
     let (rect, response) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
@@ -681,7 +699,7 @@ fn paint_type_chip(
     theme::paint_focus_ring(painter, rect, radius, &response, p);
 
     let cy = rect.center().y;
-    let mut x = rect.left() + pad_x;
+    let mut x = rect.left() + chip.pad_x;
     if has_dot && let Some(dot_color) = spec.dot {
         let color = if active || hovered || !empty_type {
             dot_color
@@ -692,12 +710,12 @@ fn paint_type_chip(
         x += 5.0 + 4.0;
     }
 
-    let label_w = label_g.size().x;
-    let label_h = label_g.size().y;
-    painter.galley(egui::pos2(x, cy - label_h / 2.0), label_g, label_fg);
+    let label_w = chip.label_g.size().x;
+    let label_h = chip.label_g.size().y;
+    painter.galley(egui::pos2(x, cy - label_h / 2.0), chip.label_g, label_fg);
     x += label_w;
 
-    if let Some(cg) = count_g {
+    if show_counts && let Some(cg) = chip.count_g {
         let ch = cg.size().y;
         painter.galley(egui::pos2(x + 4.0, cy - ch / 2.0), cg, count_fg);
     }
@@ -1022,4 +1040,64 @@ fn paint_centered_glyph(
         .fonts_mut(|f| f.layout_no_wrap(glyph.to_owned(), font.clone(), color));
     let pos = center - galley.size() / 2.0;
     painter.galley(pos, galley, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chip_display_mode_drops_counts_then_dots_as_width_shrinks() {
+        let ctx = egui::Context::default();
+        crate::fonts::apply_default(&ctx);
+        let p = Palette::new(true);
+        let specs = [
+            TypeChipSpec {
+                filter: FileTypeFilter::All,
+                label: "All",
+                count: None,
+                accent: p.accent,
+                dot: None,
+            },
+            TypeChipSpec {
+                filter: FileTypeFilter::Http,
+                label: ".http",
+                count: Some(28),
+                accent: p.accent,
+                dot: Some(p.accent),
+            },
+            TypeChipSpec {
+                filter: FileTypeFilter::Env,
+                label: ".env",
+                count: Some(2),
+                accent: p.success,
+                dot: Some(p.success),
+            },
+            TypeChipSpec {
+                filter: FileTypeFilter::Js,
+                label: ".js",
+                count: Some(2),
+                accent: p.warning,
+                dot: Some(p.warning),
+            },
+        ];
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let chips: Vec<_> = specs
+                .iter()
+                .map(|spec| MeasuredTypeChip::new(ui, spec))
+                .collect();
+            let gap = 4.0;
+            let full_w = chips.iter().map(|c| c.width(true, true)).sum::<f32>() + gap * 3.0;
+            let dots_only_w = chips.iter().map(|c| c.width(true, false)).sum::<f32>() + gap * 3.0;
+            assert_eq!(chip_display_mode(&chips, gap, full_w), (true, true));
+            assert_eq!(chip_display_mode(&chips, gap, full_w - 1.0), (true, false));
+            assert_eq!(chip_display_mode(&chips, gap, dots_only_w), (true, false));
+            assert_eq!(
+                chip_display_mode(&chips, gap, dots_only_w - 1.0),
+                (false, false)
+            );
+        })
+        .textures_delta
+        .clear();
+    }
 }

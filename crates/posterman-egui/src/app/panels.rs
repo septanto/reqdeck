@@ -362,18 +362,20 @@ impl PostermanApp {
         let had_session = !self.workspace.cached_responses().is_empty()
             || !self.workspace.script_vars().is_empty();
         let session_gen_before = self.workspace.session_generation();
+        let clearing = selected_environment.is_none();
         let result = self.workspace.set_environment(selected_environment);
-        if result.is_ok() && self.workspace.session_generation() != session_gen_before {
+        let session_changed =
+            result.is_ok() && self.workspace.session_generation() != session_gen_before;
+        if session_changed {
             self.session.reset_for_session_change(false);
         }
-        self.report(
-            result,
-            if had_session {
-                "Environment selected · buffer saved · session state cleared"
-            } else {
-                "Environment selected · buffer saved"
-            },
-        );
+        let message = match (clearing, had_session && session_changed) {
+            (true, true) => "Environment cleared · buffer saved · session state cleared",
+            (true, false) => "Environment cleared · buffer saved",
+            (false, true) => "Environment selected · buffer saved · session state cleared",
+            (false, false) => "Environment selected · buffer saved",
+        };
+        self.report(result, message);
     }
 
     pub(super) fn show_response_panel(&mut self, ui: &mut egui::Ui, modal_open: bool, p: &Palette) {
