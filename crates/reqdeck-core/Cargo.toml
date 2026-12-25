@@ -1,0 +1,37 @@
+[package]
+name = "reqdeck-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "UI-agnostic domain logic for ReqDeck"
+publish.workspace = true
+
+[features]
+scripting = [
+    "dep:rquickjs",
+    "dep:sha2",
+    "dep:hmac",
+    "dep:base64",
+    "dep:uuid",
+]
+test-support = []
+
+[dependencies]
+anyhow = "1"
+base64 = { version = "0.23", optional = true }
+fuzzy-matcher = "0.3"
+hmac = { version = "0.12", optional = true }
+ignore = "0.4"
+percent-encoding = "2"
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "http2"] }
+rquickjs = { version = "0.15", optional = true, default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+serde_yaml_ng = "0.10"
+sha2 = { version = "0.10", optional = true }
+tempfile = "3"
+uuid = { version = "1", optional = true, features = ["v4"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["fs"] }

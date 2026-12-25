@@ -1,12 +1,12 @@
-# Posterman Roadmap
+# ReqDeck Roadmap
 
-Tracking completed post-Milestone 7 enhancements and planned features for Posterman.
+Tracking completed post-Milestone 7 enhancements and planned features for ReqDeck.
 
-All work preserves Posterman's core guarantees:
+All work preserves ReqDeck's core guarantees:
 - Plain-text `.http` and `.env` files as the single source of truth
-- Zero hidden `.posterman` workspace state (and zero secrets persisted to disk)
+- Zero hidden `.reqdeck` workspace state (and zero secrets persisted to disk)
 - Lossless line endings/BOMs and atomic saves
-- Clean `posterman-core` / `posterman-egui` separation
+- Clean `reqdeck-core` / `reqdeck-egui` separation
 
 > **Legend:** `- [x]` Implemented · `- [ ]` Planned
 > Core Milestones 1–7 (syntax-highlighted editor, HTTP execution, layered environments, fuzzy file finder, safe explorer operations, OpenAPI 3.0/3.1 import, and initial Request Cards) are complete and documented in [`README.md`](README.md).
@@ -67,4 +67,4 @@ All work preserves Posterman's core guarantees:
 - [ ] **Undo/redo across card edits**: unified per-file undo stack that works seamlessly across `Cards` and `Raw` views.
 - [x] **UI preference persistence**: persist theme, split direction, sidebar visibility, and default `Cards`/`Raw` mode in user-local `state.json`.
 - [x] **Raw mode per-request gutter play & Send All**: clickable play icon in the Raw editor gutter on each request line for one-click sending without moving the cursor, plus sequential `Send All` execution in the Raw header (stopping on transport/script errors or failed `expect()` assertions, while continuing on 4xx/5xx responses without failed assertions).
-- [ ] **CLI runner (`posterman-cli`)**: run `.http` requests or entire files headlessly from CI/terminal using the shared `posterman-core` crate, with exit codes and optional response assertions.
+- [ ] **CLI runner (`reqdeck-cli`)**: run `.http` requests or entire files headlessly from CI/terminal using the shared `reqdeck-core` crate, with exit codes and optional response assertions.

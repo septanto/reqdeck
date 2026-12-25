@@ -1,4 +1,4 @@
-# Posterman
+# ReqDeck
 
 A local-only, file-based REST API client built with Rust and egui. **Milestones
 1–7** are implemented: collapsible per-request cards with a raw-text toggle,
@@ -6,7 +6,7 @@ a syntax-highlighted editor with line numbers,
 request sending, variables/environments, pretty-printed responses (JSON, YAML,
 XML/HTML, CSV/TSV, SSE, and images), fuzzy navigation,
 safe explorer file actions, and OpenAPI 3.0 / 3.1 import. The interface uses a
-modern flat design (see `crates/posterman-egui/src/theme.rs`): a dark theme by
+modern flat design (see `crates/reqdeck-egui/src/theme.rs`): a dark theme by
 default with an accent-colored wordmark, panels, badges, and a light-mode
 toggle in the toolbar.
 
@@ -57,7 +57,7 @@ From PowerShell in the project folder:
 ```powershell
 rustup default stable-msvc
 cargo build --locked --release
-.\target\release\posterman.exe .\examples\workspace
+.\target\release\reqdeck.exe .\examples\workspace
 ```
 
 The release `.exe` hides the console and uses the native Windows folder picker.
@@ -79,7 +79,7 @@ On Arch Linux, install `mingw-w64-gcc` instead. The script checks prerequisites,
 selects the cross-linker, and builds with `Cargo.lock`. The output is:
 
 ```text
-target/x86_64-pc-windows-gnu/release/posterman.exe
+target/x86_64-pc-windows-gnu/release/reqdeck.exe
 ```
 
 Extra Cargo arguments can be passed to the script (for example, `--offline`).
@@ -91,7 +91,7 @@ Rust also needs `x86_64-w64-mingw32-dlltool` when compiling Windows imports.
 With WSL interop enabled, run the executable natively on Windows:
 
 ```sh
-./target/x86_64-pc-windows-gnu/release/posterman.exe 'C:\Users\you\api'
+./target/x86_64-pc-windows-gnu/release/reqdeck.exe 'C:\Users\you\api'
 ```
 
 Otherwise, copy it to Windows and launch it there. Keep Windows workspaces on the
@@ -110,7 +110,7 @@ its executable as a GitHub Actions artifact.
 - **Open path…**: enter a folder path directly (also works without desktop services).
 - **Explorer**: select a text file; directories expand and collapse. The tree
   respects `.gitignore` even outside a Git repository, and always excludes `.git`
-  and `.posterman`. Symlinks are not followed.
+  and `.reqdeck`. Symlinks are not followed.
 - **Ctrl+S / Save**: save the current buffer.
 - **Ctrl+P / Find…**: fuzzy-search workspace files and `###` requests without tabs.
 - **Import…**: import a local OpenAPI 3.0 / 3.1 (`.yaml`, `.yml`, or `.json`)
@@ -144,16 +144,16 @@ its executable as a GitHub Actions artifact.
 Files must be UTF-8 text, at most 8 MiB. Saves are atomic and preserve file
 permissions, UTF-8 BOMs, existing LF/CRLF line endings, and the presence or absence
 of a final newline. New lines use the file's predominant ending style. Existing
-mixed endings are retained by line position. Posterman refuses to overwrite a file
+mixed endings are retained by line position. ReqDeck refuses to overwrite a file
 that has changed externally since it was loaded. Copy your edits elsewhere before
 reopening such a file; the failed-close dialog also offers a clipboard copy.
 
-There are no tabs, accounts, telemetry, or hidden `.posterman` workspace state.
+There are no tabs, accounts, telemetry, or hidden `.reqdeck` workspace state.
 User-local UI state—the last opened workspace (reopened automatically when
 launching without a CLI path argument) and per-workspace pinned requests—is
-stored atomically outside workspaces in `$XDG_STATE_HOME/posterman/state.json`
-(`~/.local/state/posterman/state.json` on Linux/WSL, or
-`%LOCALAPPDATA%\posterman\state.json` on Windows). Autosave is not a substitute
+stored atomically outside workspaces in `$XDG_STATE_HOME/reqdeck/state.json`
+(`~/.local/state/reqdeck/state.json` on Linux/WSL, or
+`%LOCALAPPDATA%\reqdeck\state.json` on Windows). Autosave is not a substitute
 for backups; forced process termination cannot guarantee a save.
 
 ## Navigation and file actions
@@ -190,7 +190,7 @@ Creation/rename never overwrite another file. Linux renames use atomic
 `RENAME_NOREPLACE`; moves must stay on the same filesystem and require filesystem
 support for that operation. The unverified non-Linux fallback uses hard links.
 File operations reject absolute paths, parent traversal, symlinks, `.git` and
-`.posterman` internals, and nonportable names (Windows device names, reserved
+`.reqdeck` internals, and nonportable names (Windows device names, reserved
 punctuation, control characters, or trailing dots/spaces). A failed autosave
 blocks a mutation. Rename/delete confirmations are bound to the original
 workspace and file metadata; changes detected since opening the dialog require
@@ -243,7 +243,7 @@ Content-Type: application/json
   template files preserve their original line endings (use CRLF in those parts/files
   if targeting a strict RFC 2046 server). Paths resolve relative to the `.http`
   file's folder and must remain inside the workspace (symlinks, absolute paths,
-  `.git`, and `.posterman` are rejected).
+  `.git`, and `.reqdeck` are rejected).
 - File-level `@var = value` declarations and `{{variable}}` references are supported
   (see below). Undefined variables prevent sending rather than being sent literally.
 - Sending autosaves first; save errors prevent network execution. One request
@@ -380,7 +380,7 @@ Authorization: Bearer {{token}}
 
 > See the full user guide in [`docs/scripting.md`](docs/scripting.md) for recipes, API details, and troubleshooting.
 
-Posterman supports sandboxed JavaScript hooks via optional `<file>.http.js` sidecar files
+ReqDeck supports sandboxed JavaScript hooks via optional `<file>.http.js` sidecar files
 (powered by QuickJS-NG via `rquickjs`), keeping `.http` and `.env` files untouched and
 fully compatible with VS Code REST Client and IntelliJ HTTP Client:
 
@@ -486,7 +486,7 @@ the editor header):
   or URL), **Expand all** / **Collapse all**, and **+ Request** to append a new
   block. Card edits splice directly into the single in-memory buffer with real
   file line numbers, preserving line endings, BOMs, and atomic autosave, with no
-  on-disk `.posterman` state.
+  on-disk `.reqdeck` state.
 
 The editor highlights `.http` separators, methods, URLs, header names, comments,
 declarations, and placeholders; `.env` files also highlight assignments. Line
@@ -531,7 +531,7 @@ Click **Import…** in the toolbar to import a local OpenAPI 3.0 or 3.1 file
   servers are commented, relative server URLs are prefixed with
   `http://localhost:8080` with a warning, and secrets are never written).
 - Importing autosaves the active buffer first, validates every destination
-  against Posterman's no-overwrite/symlink/containment rules before writing,
+  against ReqDeck's no-overwrite/symlink/containment rules before writing,
   refreshes the explorer and environment list, opens the first generated `.http`
   file, and auto-selects the new `.env` file only if no environment is currently
   selected.
@@ -543,9 +543,9 @@ A flake is provided for a reproducible toolchain (latest stable Rust, `rust-anal
 
 ```sh
 nix develop          # or `direnv allow` if you use direnv + nix-direnv
-cargo run            # build/run posterman
+cargo run            # build/run reqdeck
 nvim .               # rust-analyzer is on PATH
-nix build            # ./result/bin/posterman
+nix build            # ./result/bin/reqdeck
 ```
 
 The shell and package wrapper put `libdbus-1.so.3` on `LD_LIBRARY_PATH` and
@@ -572,8 +572,8 @@ sniffing, XML/HTML pretty printing and folds, YAML tree conversion, RFC 4180
 CSV/TSV parsing, SSE event parsing, and the markup/YAML/SSE highlighters; headless
 UI tests exercise each renderer, its raw toggle, filtering, folding, and the image
 preview (including an inline SVG).
-Milestone-5 tests live alongside the implementation in `crates/posterman-core/src/`
-and `crates/posterman-egui/src/` (`finder.rs`, `file_dialog.rs`, `file_ops.rs`,
+Milestone-5 tests live alongside the implementation in `crates/reqdeck-core/src/`
+and `crates/reqdeck-egui/src/` (`finder.rs`, `file_dialog.rs`, `file_ops.rs`,
 `explorer.rs`, `workspace.rs`, and `app.rs`). They
 cover ranking, Unicode, keyboard/modal behavior, autosave and cancellation,
 collisions (including a late Linux rename destination), traversal/symlink guards,
@@ -601,3 +601,13 @@ launch the `.exe`, open a folder via the native picker and **Open path…**, edi
 and save a CRLF file, create/rename/delete a file, send a request, and close after
 an edit. Native Windows GUI launch has not yet been verified in this Linux
 development environment.
+
+## License
+
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. Bundled third-party icon and font assets retain their respective
+licenses under `crates/reqdeck-egui/assets/`.

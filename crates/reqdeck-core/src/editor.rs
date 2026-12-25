@@ -1,0 +1,493 @@
+use crate::fs_safe;
+use anyhow::{Context, Result, bail};
+use std::{
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+fn next_buffer_revision() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum SyntaxKind {
+    Http,
+    Env,
+    Js,
+    #[default]
+    Plain,
+}
+
+impl SyntaxKind {
+    pub fn for_path(path: &Path) -> Self {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("http"))
+        {
+            Self::Http
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("env"))
+            || path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|name| {
+                    name.eq_ignore_ascii_case(".env")
+                        || name
+                            .get(..5)
+                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(".env."))
+                })
+        {
+            Self::Env
+        } else if path.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("js")
+                || ext.eq_ignore_ascii_case("mjs")
+                || ext.eq_ignore_ascii_case("cjs")
+        }) {
+            Self::Js
+        } else {
+            Self::Plain
+        }
+    }
+}
+
+/// Return the character index (0-based) where `target_line` (0-based) starts in `text`.
+/// If `target_line` is past the end of `text`, returns `text.chars().count()`.
+pub fn line_start_char_index(text: &str, target_line: usize) -> usize {
+    if target_line == 0 {
+        return 0;
+    }
+    let mut line = 0usize;
+    let mut chars = 0usize;
+    for ch in text.chars() {
+        chars += 1;
+        if ch == '\n' {
+            line += 1;
+            if line == target_line {
+                return chars;
+            }
+        }
+    }
+    chars
+}
+
+/// The only editor buffer. Its path is always relative to the workspace.
+pub struct EditorBuffer {
+    path: PathBuf,
+    text: String,
+    saved_text: String,
+    original_bytes: Vec<u8>,
+    endings: Vec<&'static str>,
+    preferred_ending: &'static str,
+    bom: bool,
+    revision: u64,
+    dirty_cached: bool,
+}
+
+impl EditorBuffer {
+    pub fn load(root: &Path, relative: &Path) -> Result<Self> {
+        let original_bytes = fs_safe::read_workspace_bytes_bounded(
+            root,
+            relative,
+            fs_safe::MAX_TEXT_FILE_BYTES,
+            &relative.display().to_string(),
+            "8 MiB editable text file limit",
+        )?;
+        let source = std::str::from_utf8(&original_bytes).context("File is not UTF-8 text")?;
+        if source.contains('\0') {
+            bail!("Binary files cannot be edited");
+        }
+        let (bom_len, source) = crate::split_utf8_bom(source);
+        let bom = bom_len > 0;
+        let endings: Vec<_> = source
+            .match_indices('\n')
+            .map(|(i, _)| {
+                if i > 0 && source.as_bytes()[i - 1] == b'\r' {
+                    "\r\n"
+                } else {
+                    "\n"
+                }
+            })
+            .collect();
+        let crlf_count = endings.iter().filter(|&&ending| ending == "\r\n").count();
+        let preferred_ending = if crlf_count > endings.len() / 2 {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let text = source.replace("\r\n", "\n");
+        Ok(Self {
+            path: relative.to_path_buf(),
+            saved_text: text.clone(),
+            text,
+            original_bytes,
+            endings,
+            preferred_ending,
+            bom,
+            revision: next_buffer_revision(),
+            dirty_cached: false,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.path = path;
+    }
+
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Replace the buffer contents, advancing `revision` and refreshing `dirty_cached`
+    /// when the text changes.
+    pub fn set_text(&mut self, text: impl Into<String>) {
+        let next = text.into();
+        if self.text != next {
+            self.text = next;
+            self.mark_modified();
+        }
+    }
+
+    /// Mutate the buffer text in place and record the modification.
+    pub fn edit_text<R>(&mut self, f: impl FnOnce(&mut String) -> R) -> R {
+        let result = f(&mut self.text);
+        self.mark_modified();
+        result
+    }
+
+    /// Mutate the buffer text in place and record the modification only when the closure
+    /// reports `changed == true`. Passes `&Path` so callers can read the buffer path without
+    /// cloning while mutating text.
+    pub fn edit_text_if_changed<R>(
+        &mut self,
+        f: impl FnOnce(&Path, &mut String) -> (R, bool),
+    ) -> R {
+        let (result, changed) = f(&self.path, &mut self.text);
+        if changed {
+            self.mark_modified();
+        }
+        result
+    }
+
+    /// Replace `range` (UTF-8 byte offsets on char boundaries) with `replacement`.
+    /// Returns `true` and advances `revision` when the buffer text actually changed.
+    pub fn replace_byte_range(&mut self, range: std::ops::Range<usize>, replacement: &str) -> bool {
+        assert!(
+            range.start <= range.end && range.end <= self.text.len(),
+            "byte range {range:?} out of bounds for len {}",
+            self.text.len()
+        );
+        assert!(
+            self.text.is_char_boundary(range.start) && self.text.is_char_boundary(range.end),
+            "byte range {range:?} not on UTF-8 char boundaries"
+        );
+        if &self.text[range.clone()] == replacement {
+            return false;
+        }
+        self.text.replace_range(range, replacement);
+        self.mark_modified();
+        true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_str_for_test(path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
+        let text = text.into();
+        let original_bytes = text.as_bytes().to_vec();
+        Self {
+            path: path.into(),
+            saved_text: text.clone(),
+            text,
+            original_bytes,
+            endings: Vec::new(),
+            preferred_ending: "\n",
+            bom: false,
+            revision: next_buffer_revision(),
+            dirty_cached: false,
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    /// Record that `self.text` was modified, advancing the monotonic revision counter
+    /// and refreshing the cached dirty flag.
+    fn mark_modified(&mut self) {
+        self.revision = next_buffer_revision();
+        self.dirty_cached = self.text != self.saved_text;
+    }
+
+    pub fn is_dirty_cached(&self) -> bool {
+        self.dirty_cached
+    }
+
+    pub fn syntax_kind(&self) -> SyntaxKind {
+        SyntaxKind::for_path(&self.path)
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.text != self.saved_text
+    }
+
+    pub fn ensure_unchanged(&self, root: &Path) -> Result<()> {
+        let disk_bytes = fs_safe::read_workspace_bytes_bounded(
+            root,
+            &self.path,
+            fs_safe::MAX_TEXT_FILE_BYTES,
+            &self.path.display().to_string(),
+            "8 MiB editor limit",
+        )?;
+        if disk_bytes != self.original_bytes {
+            bail!(
+                "{} changed outside ReqDeck. Reopen it after reviewing the changes before renaming or deleting it.",
+                self.path.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn save(&mut self, root: &Path) -> Result<bool> {
+        if !self.is_dirty_cached() {
+            return Ok(false);
+        }
+        if self.text.contains('\0') {
+            bail!("Binary files cannot be edited");
+        }
+        let path = fs_safe::resolve_existing_in_workspace(root, &self.path)?;
+        let disk_bytes = fs_safe::read_bytes_bounded_no_follow(
+            &path,
+            fs_safe::MAX_TEXT_FILE_BYTES,
+            &self.path.display().to_string(),
+            "8 MiB editor limit",
+        )?;
+        if disk_bytes != self.original_bytes {
+            bail!(
+                "{} changed outside ReqDeck. Your edits are kept in the buffer; save a copy elsewhere before reopening it.",
+                self.path.display()
+            );
+        }
+        let bytes = self.encoded_text();
+        if bytes.len() as u64 > fs_safe::MAX_TEXT_FILE_BYTES {
+            bail!(
+                "{} exceeds the 8 MiB editor limit. Your edits are kept in the buffer; trim the file before saving.",
+                self.path.display()
+            );
+        }
+        // Replace atomically, so a failed or interrupted write never truncates the file.
+        fs_safe::write_atomic(&path, &bytes, true)?;
+        self.original_bytes = bytes;
+        self.saved_text.clone_from(&self.text);
+        self.dirty_cached = false;
+        Ok(true)
+    }
+
+    fn encoded_text(&self) -> Vec<u8> {
+        let mut output = String::new();
+        if self.bom {
+            output.push('\u{feff}');
+        }
+        for (i, part) in self.text.split_inclusive('\n').enumerate() {
+            if let Some(line) = part.strip_suffix('\n') {
+                output.push_str(line);
+                output.push_str(
+                    self.endings
+                        .get(i)
+                        .copied()
+                        .unwrap_or(self.preferred_ending),
+                );
+            } else {
+                output.push_str(part);
+            }
+        }
+        output.into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn preserves_line_endings_bom_and_missing_final_newline() {
+        for original in [
+            "GET /\nHeader: old\n\nbody",
+            "GET /\r\nHeader: old\r\n\r\nbody",
+            "\u{feff}GET /\r\nHeader: old\n\r\nbody",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("test.http"), original).unwrap();
+            let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
+            assert!(!buffer.is_dirty());
+            assert!(!buffer.save(dir.path()).unwrap());
+            let replaced = buffer.text().replace("old", "new");
+            buffer.set_text(replaced);
+            assert!(buffer.save(dir.path()).unwrap());
+            assert_eq!(
+                fs::read_to_string(dir.path().join("test.http")).unwrap(),
+                original.replace("old", "new")
+            );
+            assert!(!buffer.is_dirty());
+        }
+    }
+
+    #[test]
+    fn new_lines_use_existing_style() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("test.http"), "GET /\r\n").unwrap();
+        let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
+        buffer.edit_text(|t| t.push_str("Header: new\n\n"));
+        buffer.save(dir.path()).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("test.http")).unwrap(),
+            "GET /\r\nHeader: new\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn refuses_to_overwrite_external_edits() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.http");
+        fs::write(&path, "GET /old").unwrap();
+        let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
+        buffer.set_text("GET /mine");
+        fs::write(&path, "GET /external").unwrap();
+        assert!(buffer.save(dir.path()).is_err());
+        assert!(buffer.is_dirty());
+        assert_eq!(fs::read_to_string(path).unwrap(), "GET /external");
+    }
+
+    #[test]
+    fn rejects_binary_and_paths_outside_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("binary"), [0, 255]).unwrap();
+        assert!(EditorBuffer::load(dir.path(), Path::new("binary")).is_err());
+        assert!(EditorBuffer::load(dir.path(), Path::new("../escape")).is_err());
+    }
+
+    #[test]
+    fn rejects_saving_nul_bytes_and_preserves_bare_cr_before_crlf() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.http");
+        fs::write(&path, "GET /\r\r\nHeader: old\r\n").unwrap();
+        let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
+        let replaced = buffer.text().replace("old", "new");
+        buffer.set_text(replaced);
+        assert!(buffer.save(dir.path()).unwrap());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "GET /\r\r\nHeader: new\r\n"
+        );
+
+        buffer.set_text("GET /\0bad");
+        assert!(buffer.save(dir.path()).is_err());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "GET /\r\r\nHeader: new\r\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn atomic_save_preserves_permissions_and_leaves_no_temporary_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.http");
+        fs::write(&path, "GET /old\n").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
+        buffer.set_text("GET /new\n");
+        buffer.save(dir.path()).unwrap();
+        assert_eq!(
+            fs::metadata(path).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_that_escape_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("secret.http");
+        fs::write(&target, "GET /secret").unwrap();
+        std::os::unix::fs::symlink(target, dir.path().join("link.http")).unwrap();
+        assert!(EditorBuffer::load(dir.path(), Path::new("link.http")).is_err());
+    }
+
+    #[test]
+    fn syntax_kind_for_path_classifies_workspace_files() {
+        assert_eq!(
+            SyntaxKind::for_path(Path::new("api/users.http")),
+            SyntaxKind::Http
+        );
+        assert_eq!(SyntaxKind::for_path(Path::new(".env")), SyntaxKind::Env);
+        assert_eq!(
+            SyntaxKind::for_path(Path::new(".env.local")),
+            SyntaxKind::Env
+        );
+        assert_eq!(
+            SyntaxKind::for_path(Path::new(".env.example")),
+            SyntaxKind::Env
+        );
+        assert_eq!(
+            SyntaxKind::for_path(Path::new("env/prod.env")),
+            SyntaxKind::Env
+        );
+        assert_eq!(
+            SyntaxKind::for_path(Path::new("api/users.http.js")),
+            SyntaxKind::Js
+        );
+        assert_eq!(
+            SyntaxKind::for_path(Path::new("helper.mjs")),
+            SyntaxKind::Js
+        );
+        assert_eq!(
+            SyntaxKind::for_path(Path::new("README.md")),
+            SyntaxKind::Plain
+        );
+    }
+
+    #[test]
+    fn line_start_char_index_handles_ascii_and_unicode() {
+        let text = "héllo\n世界\nend";
+        assert_eq!(line_start_char_index(text, 0), 0);
+        assert_eq!(line_start_char_index(text, 1), 6);
+        assert_eq!(line_start_char_index(text, 2), 9);
+        assert_eq!(line_start_char_index(text, 99), 12);
+    }
+
+    #[test]
+    fn rejects_saving_past_editor_size_limit_without_lockout() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.http");
+        fs::write(&path, "\u{feff}GET /ok\r\n").unwrap();
+
+        let mut buffer = EditorBuffer::load(dir.path(), Path::new("big.http")).unwrap();
+        // Exact 8 MiB in memory becomes >8 MiB once the UTF-8 BOM (3 bytes) is encoded.
+        buffer.set_text("a".repeat(fs_safe::MAX_TEXT_FILE_BYTES as usize));
+
+        let err = buffer.save(dir.path()).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("8 MiB editor limit"),
+            "unexpected error: {err:#}"
+        );
+        assert!(buffer.is_dirty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}GET /ok\r\n");
+        buffer.ensure_unchanged(dir.path()).unwrap();
+
+        // Trimming back below the limit allows saving cleanly without lockout.
+        buffer.set_text("GET /trimmed\n");
+        assert!(buffer.save(dir.path()).unwrap());
+        assert!(!buffer.is_dirty());
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "\u{feff}GET /trimmed\r\n"
+        );
+    }
+}
