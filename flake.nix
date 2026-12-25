@@ -164,6 +164,10 @@
             meta = with lib; {
               description = "A local-only, file-based REST API client";
               homepage = "https://github.com/septanto/reqdeck";
+              license = with licenses; [
+                mit
+                asl20
+              ];
               mainProgram = "reqdeck";
               platforms = platforms.unix;
             };

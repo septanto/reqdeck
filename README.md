@@ -601,3 +601,13 @@ launch the `.exe`, open a folder via the native picker and **Open path…**, edi
 and save a CRLF file, create/rename/delete a file, send a request, and close after
 an edit. Native Windows GUI launch has not yet been verified in this Linux
 development environment.
+
+## License
+
+Licensed under either of:
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT License ([LICENSE-MIT](LICENSE-MIT))
+
+at your option. Bundled third-party icon and font assets retain their respective
+licenses under `crates/reqdeck-egui/assets/`.
