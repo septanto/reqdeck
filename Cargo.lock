@@ -3064,42 +3064,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "posterman-core"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "base64",
- "fuzzy-matcher",
- "hmac",
- "ignore",
- "percent-encoding",
- "reqwest",
- "rquickjs",
- "rustix 1.1.7",
- "serde",
- "serde_json",
- "serde_yaml_ng",
- "sha2",
- "tempfile",
- "uuid",
-]
-
-[[package]]
-name = "posterman-egui"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "eframe",
- "egui_kittest",
- "fontdb",
- "image",
- "posterman-core",
- "resvg",
- "rfd",
- "tempfile",
-]
-
-[[package]]
 name = "potential_utf"
 version = "0.1.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3367,6 +3331,42 @@ name = "renderdoc-sys"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
+
+[[package]]
+name = "reqdeck-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "fuzzy-matcher",
+ "hmac",
+ "ignore",
+ "percent-encoding",
+ "reqwest",
+ "rquickjs",
+ "rustix 1.1.7",
+ "serde",
+ "serde_json",
+ "serde_yaml_ng",
+ "sha2",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "reqdeck-egui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "eframe",
+ "egui_kittest",
+ "fontdb",
+ "image",
+ "reqdeck-core",
+ "resvg",
+ "rfd",
+ "tempfile",
+]
 
 [[package]]
 name = "reqwest"

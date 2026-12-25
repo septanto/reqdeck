@@ -1,5 +1,5 @@
 {
-  description = "Posterman — a local-only, file-based REST API client";
+  description = "ReqDeck — a local-only, file-based REST API client";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -80,7 +80,7 @@
 
             shellHook = ''
               export PATH="$PWD/target/debug:$PATH"
-              echo "posterman dev shell — $(rustc --version 2>/dev/null)"
+              echo "reqdeck dev shell — $(rustc --version 2>/dev/null)"
               echo "rust-analyzer: $(command -v rust-analyzer)"
             ''
             + lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
@@ -105,8 +105,8 @@
             rustc = toolchain;
           };
 
-          posterman = rustPlatform.buildRustPackage {
-            pname = "posterman";
+          reqdeck = rustPlatform.buildRustPackage {
+            pname = "reqdeck";
             version = "0.1.0";
 
             src = self;
@@ -115,7 +115,7 @@
             # Only the GUI crate produces a binary; also exercise the core crate.
             cargoBuildFlags = [
               "--package"
-              "posterman-egui"
+              "reqdeck-egui"
             ];
             cargoTestFlags = [ "--workspace" ];
 
@@ -141,7 +141,7 @@
               ++ lib.optionals stdenv.hostPlatform.isDarwin [ apple-sdk_14 ];
 
             postInstall = lib.optionalString pkgs.stdenv.hostPlatform.isLinux ''
-              wrapProgram $out/bin/posterman \
+              wrapProgram $out/bin/reqdeck \
                 --prefix LD_LIBRARY_PATH : "${
                   lib.makeLibraryPath (
                     with pkgs;
@@ -163,15 +163,15 @@
 
             meta = with lib; {
               description = "A local-only, file-based REST API client";
-              homepage = "https://github.com/septanto/posterman";
-              mainProgram = "posterman";
+              homepage = "https://github.com/septanto/reqdeck";
+              mainProgram = "reqdeck";
               platforms = platforms.unix;
             };
           };
         in
         {
-          inherit posterman;
-          default = posterman;
+          inherit reqdeck;
+          default = reqdeck;
         }
       );
 

@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/posterman-core",
-    "crates/posterman-egui",
+    "crates/reqdeck-core",
+    "crates/reqdeck-egui",
 ]
-default-members = ["crates/posterman-egui"]
+default-members = ["crates/reqdeck-egui"]
 
 [workspace.package]
 version = "0.1.0"

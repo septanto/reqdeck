@@ -1,6 +1,6 @@
 # Scripting Guide
 
-Posterman lets you run sandboxed JavaScript before a request is sent and after a response arrives—without modifying your `.http` or `.env` files. Your `.http` files remain 100% compatible with VS Code REST Client and IntelliJ HTTP Client.
+ReqDeck lets you run sandboxed JavaScript before a request is sent and after a response arrives—without modifying your `.http` or `.env` files. Your `.http` files remain 100% compatible with VS Code REST Client and IntelliJ HTTP Client.
 
 ## Quick start
 
@@ -8,7 +8,7 @@ Every `.http` file can have a paired JavaScript **sidecar** in the same folder n
 
 ```text
 api/users.http       # standard HTTP file (unchanged)
-api/users.http.js    # optional Posterman script
+api/users.http.js    # optional ReqDeck script
 ```
 
 ### 1. Name the requests you want to target
@@ -33,7 +33,7 @@ Content-Type: application/json
 
 ### 2. Create the sidecar script
 
-Open `users.http` in Posterman and click **`+ Script`** in the editor header. Posterman creates `users.http.js` pre-populated with your `# @name` request IDs and opens it for editing.
+Open `users.http` in ReqDeck and click **`+ Script`** in the editor header. ReqDeck creates `users.http.js` pre-populated with your `# @name` request IDs and opens it for editing.
 
 ```js
 // api/users.http.js
@@ -84,7 +84,7 @@ request("create_user", {
 
 Press **`Ctrl+Enter`** (or click **Send**):
 
-1. The first time you send a request with a sidecar in a workspace, Posterman asks **"Trust scripts in this workspace?"** with four options:
+1. The first time you send a request with a sidecar in a workspace, ReqDeck asks **"Trust scripts in this workspace?"** with four options:
    - **Trust scripts** — allow scripts in this workspace and run the request.
    - **Send without scripts** — send once while ignoring the sidecar.
    - **View script** — open the `.http.js` file to inspect it first.
@@ -98,7 +98,7 @@ Press **`Ctrl+Enter`** (or click **Send**):
 ## Editing & running workflow
 
 - **1-click file switching:** In a `.http` file with a sidecar, click the `<file>.http.js` pill in the editor header to jump to the script. In a `.http.js` file, click `← <file>.http` to jump back.
-- **Re-run right from `.http.js`:** While editing a sidecar, press **`Ctrl+Enter`** or click **Re-run `<request>`** in the header. Posterman autosaves your script and re-runs the last active request from the paired `.http` file while keeping the **Scripts** tab visible.
+- **Re-run right from `.http.js`:** While editing a sidecar, press **`Ctrl+Enter`** or click **Re-run `<request>`** in the header. ReqDeck autosaves your script and re-runs the last active request from the paired `.http` file while keeping the **Scripts** tab visible.
 - **Click-to-jump on errors:** Any hook error or failed `test()` shows a clickable `file:line` badge in the **Scripts** tab. Clicking it opens the sidecar at that line without hiding the report.
 - **Turn scripts off temporarily:** Click the **`</>` (Scripts)** toggle button in the toolbar (or **Run scripts** in the main menu) to skip sidecars completely—even if a sidecar has syntax or validation errors.
 - **Cancel a slow script:** While a request or script is running, click **Cancel** in the response pane or status bar to stop it immediately and unblock sending.
@@ -108,7 +108,7 @@ Press **`Ctrl+Enter`** (or click **Send**):
 
 ## Hook lifecycle
 
-When you send a request, Posterman runs these steps in order:
+When you send a request, ReqDeck runs these steps in order:
 
 1. **Resolve variables** (`{{var}}` and `# @name` response references) so `before` hooks see concrete URLs, headers, and bodies (ready for hashing/signing).
 2. **Evaluate `<file>.http.js`** (`load`) to register top-level hooks.
@@ -179,11 +179,11 @@ Important details:
 | `onError(fn)` | `fn(err, req, ctx)` | Max once per file | Runs when transport/network fails before receiving an HTTP response (`err` is a string; `req` is read-only). |
 | `request(id, hooks)` | `id: string`, `hooks: { before?, after?, onError? }` | Max once per `id` per file | Registers per-request hooks matching `# @name <id>` in the paired `.http` file. Unknown keys on `hooks` throw a `TypeError`. |
 
-### `posterman`
+### `reqdeck`
 
 | Member | Description |
 |---|---|
-| `posterman.version` | Current Posterman version string. |
+| `reqdeck.version` | Current ReqDeck version string. |
 
 ### `req` (request object)
 
@@ -398,4 +398,4 @@ Secret-named variables from `env/*.env`, session scripts, and `$env.*` are also 
 ### Good to know
 
 - **Timeout granularity:** QuickJS checks its timeout every 10,000 loop jumps rather than inside long native calls (such as `JSON.parse` on very large inputs). Host callbacks and HTTP downloads also check cancellation, and you can always click **Cancel** immediately if a script hangs.
-- **Renaming or deleting a `.http` file:** Posterman does not automatically rename or delete the paired `.http.js` file, and shows a reminder in the Rename/Delete dialog so scripts aren't silently orphaned.
+- **Renaming or deleting a `.http` file:** ReqDeck does not automatically rename or delete the paired `.http.js` file, and shows a reminder in the Rename/Delete dialog so scripts aren't silently orphaned.

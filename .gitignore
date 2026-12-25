@@ -1,6 +1,6 @@
 .direnv/
 /target/
 .env.local
-.posterman/
+.reqdeck/
 /result
 /result-*
