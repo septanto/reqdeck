@@ -693,6 +693,7 @@ pub fn write_atomic(path: &Path, bytes: &[u8], preserve_permissions: bool) -> Re
             && perms.readonly()
         {
             // On Windows, `NamedTempFile::drop` cannot unlink a read-only file.
+            #[allow(clippy::permissions_set_readonly_false)]
             perms.set_readonly(false);
             let _ = persist_err.file.as_file().set_permissions(perms);
         }
