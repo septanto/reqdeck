@@ -267,7 +267,9 @@ mod tests {
         fs::write(dir.path().join("good.http"), "### OK\nGET https://x.test\n").unwrap();
         fs::write(dir.path().join("bad_utf8.http"), [0xff, 0xfe, 0xfd]).unwrap();
 
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut files = vec![PathBuf::from("good.http"), PathBuf::from("bad_utf8.http")];
+        #[cfg_attr(not(unix), allow(unused_mut))]
         let mut expected_skipped = 1usize;
 
         #[cfg(unix)]
