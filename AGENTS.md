@@ -45,7 +45,7 @@ cargo run -- examples/workspace
 bash scripts/build-windows.sh
 ```
 
-Nix users can enter the dev shell with `nix develop` (or `direnv allow` via `.envrc`), which configures the Rust toolchain, `bend`, and Linux runtime `LD_LIBRARY_PATH` (Wayland/X11/Vulkan/dbus + `zenity`).
+Nix users can enter the dev shell with `nix develop` (or `direnv allow` via `.envrc`), which configures the Rust toolchain, `bend`, and Linux runtime `LD_LIBRARY_PATH` (Wayland/X11/Vulkan/dbus + `zenity`). Use `nix develop .#verdict` for Lean 4.34.0 and the prebuilt `bendtt` kernel (`bend PROOF.bend --verdict`).
 
 ## Core Invariants
 
