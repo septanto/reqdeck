@@ -45,7 +45,7 @@ cargo run -- examples/workspace
 bash scripts/build-windows.sh
 ```
 
-Nix users can enter the dev shell with `nix develop` (or `direnv allow` via `.envrc`), which configures the Rust toolchain and Linux runtime `LD_LIBRARY_PATH` (Wayland/X11/Vulkan/dbus + `zenity`).
+Nix users can enter the dev shell with `nix develop` (or `direnv allow` via `.envrc`), which configures the Rust toolchain, `bend`, and Linux runtime `LD_LIBRARY_PATH` (Wayland/X11/Vulkan/dbus + `zenity`).
 
 ## Core Invariants
 
@@ -61,6 +61,15 @@ Nix users can enter the dev shell with `nix develop` (or `direnv allow` via `.en
 - All tests live in inline `#[cfg(test)]` modules (no `tests/` dirs) and run headlessly with loopback servers (`reqdeck_core::test_support::TestServer`, gated on `test-support` feature) and no external network or display server.
 - Full-UI tests in `crates/reqdeck-egui/src/app/ui_tests/` use `egui_kittest::Harness` with `icons::install(&cc.egui_ctx)`.
 - `ReqDeckApp::new` sets `storage_path = None` under `#[cfg(test)]` so tests do not touch real `state.json`; use `ReqDeckApp::new_with_state_path` when testing persistence.
+
+## Bend
+
+When using Bend:
+
+- run `bend guide` to learn it
+- use `LAWS.bend` to keep important rules
+- run `bend PROOF.bend` before committing
+- parallelize the code whenever possible
 
 ## References
 

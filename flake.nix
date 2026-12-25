@@ -7,6 +7,10 @@
       url = "github:oxalica/rust-overlay";
       inputs.nixpkgs.follows = "nixpkgs";
     };
+    bend = {
+      url = "github:bendlang/bend";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
   };
 
   outputs =
@@ -14,6 +18,7 @@
       self,
       nixpkgs,
       rust-overlay,
+      bend,
     }:
     let
       systems = [
@@ -66,6 +71,7 @@
               toolchain
               pkgs.pkg-config
               pkgs.jq
+              bend.packages.${system}.default
             ]
             ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux (
               linuxRuntimeLibs
