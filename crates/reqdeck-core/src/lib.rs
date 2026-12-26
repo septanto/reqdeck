@@ -33,6 +33,7 @@ pub mod finder;
 pub mod fs_safe;
 pub mod highlight;
 pub mod http;
+pub mod http_lang;
 pub mod json_tree;
 pub mod markup;
 pub mod openapi;
