@@ -30,6 +30,60 @@ impl CsvDelimiter {
     }
 }
 
+impl CsvTable {
+    /// Precompute the clamped widest character count for every column in one pass over the table.
+    pub fn column_max_chars(&self, max_column_chars: usize) -> Vec<usize> {
+        let mut max_chars = vec![0usize; self.column_count];
+        if self.has_header {
+            for (max_w, header) in max_chars.iter_mut().zip(&self.headers) {
+                *max_w = header.chars().count().min(max_column_chars);
+            }
+        }
+        for row in &self.rows {
+            for (max_w, cell) in max_chars.iter_mut().zip(row) {
+                if *max_w < max_column_chars {
+                    *max_w = (*max_w).max(cell.chars().count()).min(max_column_chars);
+                }
+            }
+        }
+        max_chars
+    }
+
+    /// Column labels: the header row when present, otherwise 1-based column numbers.
+    pub fn column_labels(&self) -> Vec<String> {
+        if self.has_header {
+            self.headers.clone()
+        } else {
+            (1..=self.column_count)
+                .map(|index| index.to_string())
+                .collect()
+        }
+    }
+}
+
+/// Flatten embedded line breaks for single-line table cell display while keeping the
+/// zero-allocation fast path for ordinary single-line cells.
+pub fn single_line_cell(cell: &str) -> std::borrow::Cow<'_, str> {
+    if !cell.contains(['\n', '\r']) {
+        return std::borrow::Cow::Borrowed(cell);
+    }
+    let mut flattened = String::with_capacity(cell.len());
+    let mut chars = cell.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                flattened.push('↵');
+            }
+            '\n' => flattened.push('↵'),
+            other => flattened.push(other),
+        }
+    }
+    std::borrow::Cow::Owned(flattened)
+}
+
 /// A parsed delimited table.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CsvTable {
@@ -210,31 +264,25 @@ impl<'a> RecordReader<'a> {
                 }
             }
             // Trailing characters after a closing quote belong to the same field.
-            let start = self.pos;
-            let mut end = self.pos;
-            while end < self.bytes.len()
-                && self.bytes[end] != self.delimiter
-                && self.bytes[end] != b'\n'
-                && self.bytes[end] != b'\r'
-            {
-                end += 1;
-            }
-            out.push_str(&self.text[start..end]);
-            self.pos = end;
+            out.push_str(self.read_until_field_end());
             (out, true)
         } else {
-            let start = self.pos;
-            let mut end = self.pos;
-            while end < self.bytes.len()
-                && self.bytes[end] != self.delimiter
-                && self.bytes[end] != b'\n'
-                && self.bytes[end] != b'\r'
-            {
-                end += 1;
-            }
-            self.pos = end;
-            (self.text[start..end].to_owned(), false)
+            (self.read_until_field_end().to_owned(), false)
         }
+    }
+
+    fn read_until_field_end(&mut self) -> &str {
+        let start = self.pos;
+        let mut end = self.pos;
+        while end < self.bytes.len()
+            && self.bytes[end] != self.delimiter
+            && self.bytes[end] != b'\n'
+            && self.bytes[end] != b'\r'
+        {
+            end += 1;
+        }
+        self.pos = end;
+        &self.text[start..end]
     }
 }
 
@@ -265,12 +313,13 @@ pub fn parse_table(text: &str, delimiter: Option<CsvDelimiter>) -> Option<CsvTab
         return None;
     }
 
-    let first = records[0].clone();
-    let has_header = !first.is_empty()
-        && first.iter().all(|cell| !cell.trim().is_empty())
-        && !first.iter().any(|cell| is_number(cell));
+    let has_header = !records[0].is_empty()
+        && records[0].iter().all(|cell| !cell.trim().is_empty())
+        && !records[0].iter().any(|cell| is_number(cell));
     let (headers, mut body) = if has_header {
-        (first, records.split_off(1))
+        let mut iter = records.into_iter();
+        let first = iter.next().unwrap_or_default();
+        (first, iter.collect())
     } else {
         (Vec::new(), records)
     };
@@ -470,5 +519,30 @@ mod tests {
         let parsed = parse_table(&format!("a,b,c,d\n{encoded}\n"), Some(CsvDelimiter::Comma))
             .expect("roundtrip");
         assert_eq!(parsed.rows[0], cells);
+    }
+
+    #[test]
+    fn column_labels_fall_back_to_numbers_without_a_header() {
+        assert_eq!(
+            parse_table("1,2\n3,4\n", Some(CsvDelimiter::Comma))
+                .unwrap()
+                .column_labels(),
+            ["1", "2"]
+        );
+        assert_eq!(
+            parse_table("id,name\n1,Ada\n", Some(CsvDelimiter::Comma))
+                .unwrap()
+                .column_labels(),
+            ["id", "name"]
+        );
+    }
+
+    #[test]
+    fn single_line_cell_flattens_line_breaks_without_allocating_plain_cells() {
+        assert!(matches!(
+            single_line_cell("plain"),
+            std::borrow::Cow::Borrowed("plain")
+        ));
+        assert_eq!(single_line_cell("a\nb\r\nc\rd").as_ref(), "a↵b↵c↵d");
     }
 }

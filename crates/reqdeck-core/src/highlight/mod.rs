@@ -5,12 +5,12 @@ mod markup;
 mod yaml;
 
 pub use http::{
-    body_spans_with_multipart, env_spans, headers_json_content_type, http_spans_with_responses,
-    is_json_content_type, variable_spans_with_responses,
+    body_spans_with_multipart, env_spans, http_spans_with_responses, variable_spans_with_responses,
 };
 #[cfg(test)]
 pub(crate) use js::is_js_reqdeck_global;
 pub use js::js_spans;
+pub(crate) use js::{is_js_ident_continue, is_js_ident_start};
 pub use json::json_spans;
 pub use markup::markup_spans;
 pub use yaml::yaml_spans;
@@ -79,6 +79,29 @@ pub fn plain_spans(text: &str) -> Vec<Span> {
             range: 0..text.len(),
             kind: TokenKind::Plain,
         }]
+    }
+}
+
+/// Binary-search sorted, non-overlapping `spans` for the span covering `byte`, returning
+/// `(span_index, span)` if found.
+pub fn span_at_byte(spans: &[Span], byte: usize) -> Option<(usize, &Span)> {
+    let idx = spans.partition_point(|s| s.range.end <= byte);
+    let span = spans.get(idx)?;
+    if span.range.start <= byte && byte < span.range.end {
+        Some((idx, span))
+    } else {
+        None
+    }
+}
+
+/// Syntax spans for a code document, chosen from the detected response format.
+pub fn spans_for_format(format: crate::response_format::ResponseFormat, text: &str) -> Vec<Span> {
+    use crate::response_format::ResponseFormat;
+    match format {
+        ResponseFormat::Json => json_spans(text),
+        ResponseFormat::Xml | ResponseFormat::Html => markup_spans(text),
+        ResponseFormat::Yaml => yaml_spans(text),
+        _ => plain_spans(text),
     }
 }
 
@@ -499,10 +522,13 @@ mod tests {
             "Content-Type".into(),
             "application/json; charset=utf-8".into(),
         )];
-        assert_eq!(headers_json_content_type(&headers), Some(true));
+        assert_eq!(
+            crate::response_format::headers_json_content_type(&headers),
+            Some(true)
+        );
         let body_spans = body_spans_with_multipart(
             body,
-            headers_json_content_type(&headers),
+            crate::response_format::headers_json_content_type(&headers),
             None,
             Some(&known),
             Some(ctx),
@@ -975,5 +1001,62 @@ mod tests {
             kind_at(&malformed_spans, malformed.find("./no_blank.json").unwrap()),
             TokenKind::Plain
         );
+    }
+
+    #[test]
+    fn span_at_byte_handles_boundaries_gaps_empty_and_zero_length_spans() {
+        assert!(span_at_byte(&[], 0).is_none());
+        let spans = [
+            Span {
+                range: 0..3,
+                kind: TokenKind::Method,
+            },
+            Span {
+                range: 3..3,
+                kind: TokenKind::Plain,
+            },
+            Span {
+                range: 3..6,
+                kind: TokenKind::Url,
+            },
+            Span {
+                range: 8..10,
+                kind: TokenKind::Header,
+            },
+        ];
+        assert_eq!(
+            span_at_byte(&spans, 0).map(|(i, s)| (i, s.kind)),
+            Some((0, TokenKind::Method))
+        );
+        assert_eq!(
+            span_at_byte(&spans, 2).map(|(i, s)| (i, s.kind)),
+            Some((0, TokenKind::Method))
+        );
+        // Exclusive end advances past the zero-length span to the adjacent span.
+        assert_eq!(
+            span_at_byte(&spans, 3).map(|(i, s)| (i, s.kind)),
+            Some((2, TokenKind::Url))
+        );
+        assert!(span_at_byte(&spans, 6).is_none());
+        assert!(span_at_byte(&spans, 7).is_none());
+        assert_eq!(
+            span_at_byte(&spans, 8).map(|(i, s)| (i, s.kind)),
+            Some((3, TokenKind::Header))
+        );
+        assert!(span_at_byte(&spans, 10).is_none());
+        assert!(span_at_byte(&spans, usize::MAX).is_none());
+    }
+
+    #[test]
+    fn spans_for_format_picks_a_lexer_from_the_response_format() {
+        use crate::response_format::ResponseFormat;
+        let json = spans_for_format(ResponseFormat::Json, "{\"ok\":true}");
+        assert!(json.iter().any(|span| span.kind == TokenKind::Header));
+        let markup = spans_for_format(ResponseFormat::Xml, "<a b=\"1\"/>");
+        assert!(markup.iter().any(|span| span.kind == TokenKind::Method));
+        let yaml = spans_for_format(ResponseFormat::Yaml, "key: 1");
+        assert!(yaml.iter().any(|span| span.kind == TokenKind::Header));
+        let plain = spans_for_format(ResponseFormat::Csv, "a,b");
+        assert!(plain.iter().all(|span| span.kind == TokenKind::Plain));
     }
 }

@@ -7,10 +7,7 @@ use super::super::{
 use crate::{env, http, response_ref::ResponseCache};
 use anyhow::{Context as _, Result, bail};
 use serde::Deserialize;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    path::PathBuf,
-};
+use std::{collections::BTreeSet, path::PathBuf};
 
 pub(super) struct HostState {
     script_filename: String,
@@ -74,14 +71,10 @@ impl HostState {
     }
 
     pub(super) fn refresh_secret_mask(&mut self) {
-        let overlay_values: BTreeMap<String, String> = self
-            .active_overlay()
-            .iter()
-            .map(|(k, v)| (k.to_owned(), v.to_owned()))
-            .collect();
-        let current = self
-            .variables
-            .secret_mask_values(&self.accessed_process_vars, &overlay_values);
+        let current = self.variables.secret_mask_values(
+            &self.accessed_process_vars,
+            self.active_overlay().as_values_ref(),
+        );
         // Secrets stay masked for the whole send, even after `vars.set` overwrites/unsets them
         // or a hook rolls back, because a JS closure may still hold the plaintext.
         self.observed_secrets
@@ -130,34 +123,39 @@ impl HostState {
 
     /// Record a warning, masking secrets and enforcing entry/byte caps.
     pub(super) fn push_warning(&mut self, raw_message: String) {
-        if self.report.warnings.len() >= MAX_WARNING_ENTRIES {
-            self.report.warnings_truncated = true;
-            return;
-        }
-        let masked = self.mask(&raw_message);
-        if self.warning_bytes.saturating_add(masked.len()) > MAX_WARNING_BYTES {
-            self.report.warnings_truncated = true;
-            return;
-        }
-        self.warning_bytes = self.warning_bytes.saturating_add(masked.len());
-        self.report.warnings.push(masked);
+        let secrets = &self.secret_mask_cache;
+        push_capped(
+            &mut self.report.warnings,
+            &mut self.warning_bytes,
+            &mut self.report.warnings_truncated,
+            MAX_WARNING_ENTRIES,
+            MAX_WARNING_BYTES,
+            || {
+                let masked = mask_secrets(&raw_message, secrets);
+                (masked.len(), masked)
+            },
+        );
     }
 
     pub(super) fn push_log(&mut self, level: LogLevel, raw_message: &str) {
-        if self.report.logs.len() >= MAX_LOG_ENTRIES {
-            self.report.logs_truncated = true;
-            return;
-        }
-        let masked = self.mask(raw_message);
-        if self.log_bytes.saturating_add(masked.len()) > MAX_LOG_BYTES {
-            self.report.logs_truncated = true;
-            return;
-        }
-        self.log_bytes = self.log_bytes.saturating_add(masked.len());
-        self.report.logs.push(LogEntry {
-            level,
-            message: masked,
-        });
+        let secrets = &self.secret_mask_cache;
+        push_capped(
+            &mut self.report.logs,
+            &mut self.log_bytes,
+            &mut self.report.logs_truncated,
+            MAX_LOG_ENTRIES,
+            MAX_LOG_BYTES,
+            || {
+                let masked = mask_secrets(raw_message, secrets);
+                (
+                    masked.len(),
+                    LogEntry {
+                        level,
+                        message: masked,
+                    },
+                )
+            },
+        );
     }
 
     pub(super) fn var_get(&mut self, name: &str) -> Result<Option<String>> {
@@ -240,26 +238,33 @@ impl HostState {
         }
         let parsed: RawTest =
             serde_json::from_str(raw_json).context("Invalid test result payload")?;
-        let location = parsed
-            .stack
-            .as_deref()
-            .and_then(|stack| js::parse_stack_location(stack, Some(&self.script_filename)));
-        let name = self.mask(&parsed.name);
-        let error = parsed.error.map(|msg| self.mask(&msg));
-        let size = name.len() + error.as_ref().map_or(0, String::len);
-        if self.report.tests.len() >= MAX_TEST_ENTRIES
-            || self.test_bytes.saturating_add(size) > MAX_TEST_BYTES
-        {
-            self.report.tests_truncated = true;
-            return Ok(());
-        }
-        self.test_bytes = self.test_bytes.saturating_add(size);
-        self.report.tests.push(TestResult {
-            name,
-            passed: parsed.passed,
-            error,
-            location,
-        });
+        let secrets = &self.secret_mask_cache;
+        let filename = &self.script_filename;
+        push_capped(
+            &mut self.report.tests,
+            &mut self.test_bytes,
+            &mut self.report.tests_truncated,
+            MAX_TEST_ENTRIES,
+            MAX_TEST_BYTES,
+            || {
+                let location = parsed
+                    .stack
+                    .as_deref()
+                    .and_then(|stack| js::parse_stack_location(stack, Some(filename)));
+                let name = mask_secrets(&parsed.name, secrets);
+                let error = parsed.error.map(|msg| mask_secrets(&msg, secrets));
+                let size = name.len() + error.as_ref().map_or(0, String::len);
+                (
+                    size,
+                    TestResult {
+                        name,
+                        passed: parsed.passed,
+                        error,
+                        location,
+                    },
+                )
+            },
+        );
         Ok(())
     }
 
@@ -309,6 +314,27 @@ impl HostState {
             effective_url,
         }
     }
+}
+
+fn push_capped<T>(
+    items: &mut Vec<T>,
+    bytes: &mut usize,
+    truncated: &mut bool,
+    max_entries: usize,
+    max_bytes: usize,
+    build: impl FnOnce() -> (usize, T),
+) {
+    if items.len() >= max_entries {
+        *truncated = true;
+        return;
+    }
+    let (size, item) = build();
+    if bytes.saturating_add(size) > max_bytes {
+        *truncated = true;
+        return;
+    }
+    *bytes = bytes.saturating_add(size);
+    items.push(item);
 }
 
 pub(super) fn mask_secrets(text: &str, secrets: &[String]) -> String {

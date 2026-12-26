@@ -104,19 +104,7 @@ impl LineGalleyCache {
 
     /// Binary-search the retained highlight span covering `byte_offset`, if any.
     pub fn span_at_byte(&self, byte_offset: usize) -> Option<&Span> {
-        let idx = self
-            .spans
-            .binary_search_by(|span| {
-                if byte_offset < span.range.start {
-                    std::cmp::Ordering::Greater
-                } else if byte_offset >= span.range.end {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            .ok()?;
-        self.spans.get(idx)
+        reqdeck_core::highlight::span_at_byte(&self.spans, byte_offset).map(|(_, span)| span)
     }
 
     /// Ensure full-file syntax spans are up to date for `req`.

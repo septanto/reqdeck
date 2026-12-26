@@ -253,7 +253,7 @@ fn is_coalesceable(entry: &EditEntry) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::code_editor::ops;
+    use crate::code_editor::EditCtx;
 
     #[test]
     fn coalesces_contiguous_typing_and_deletes_within_window() {
@@ -263,14 +263,14 @@ mod tests {
         let mut hist = EditHistory::new();
 
         // Typing "abc" within 500ms coalesces into 1 entry.
-        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "a", 100);
-        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "b", 200);
-        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "c", 300);
+        EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text("a", 100);
+        EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text("b", 200);
+        EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text("c", 300);
         assert_eq!(buf.text(), "abc");
         assert_eq!(hist.undo_stack.len(), 1);
 
         // Typing after >500ms starts a new entry.
-        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "d", 1000);
+        EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text("d", 1000);
         assert_eq!(buf.text(), "abcd");
         assert_eq!(hist.undo_stack.len(), 2);
 
@@ -291,8 +291,8 @@ mod tests {
         assert_eq!(sel, Selection::collapsed(4));
 
         // Contiguous backspaces coalesce.
-        ops::backspace(&mut buf, &mut idx, &mut sel, &mut hist, 2000);
-        ops::backspace(&mut buf, &mut idx, &mut sel, &mut hist, 2100);
+        EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).backspace(2000);
+        EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).backspace(2100);
         assert_eq!(buf.text(), "ab");
         assert_eq!(hist.undo_stack.len(), 3);
         sel = hist.undo(&mut buf, &mut idx).unwrap();
@@ -302,8 +302,8 @@ mod tests {
         // Contiguous forward deletes coalesce.
         sel = Selection::collapsed(1);
         hist.break_group();
-        ops::delete_forward(&mut buf, &mut idx, &mut sel, &mut hist, 3000);
-        ops::delete_forward(&mut buf, &mut idx, &mut sel, &mut hist, 3100);
+        EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).delete_forward(3000);
+        EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).delete_forward(3100);
         assert_eq!(buf.text(), "ad");
         sel = hist.undo(&mut buf, &mut idx).unwrap();
         assert_eq!(buf.text(), "abcd");
@@ -319,7 +319,7 @@ mod tests {
 
         for i in 0..5 {
             hist.break_group();
-            ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "x", i * 1000);
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text("x", i * 1000);
         }
         assert_eq!(hist.undo_stack.len(), 3);
     }
@@ -331,7 +331,7 @@ mod tests {
         let mut idx = LineIndex::from_text(buf.text());
         let mut sel = Selection::collapsed(buf.text().len());
         let mut hist = EditHistory::new();
-        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "Y", 100);
+        EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text("Y", 100);
 
         buf.edit_text(|t| *t = "GET /x".into());
         idx = LineIndex::from_text(buf.text());
@@ -344,7 +344,7 @@ mod tests {
         let mut idx = LineIndex::from_text(buf.text());
         let mut sel = Selection::collapsed(buf.text().len());
         let mut hist = EditHistory::new();
-        ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "Y", 100);
+        EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text("Y", 100);
 
         buf.edit_text(|t| *t = "GET /longer\nX: 1\n".into());
         idx = LineIndex::from_text(buf.text());
@@ -439,21 +439,21 @@ mod tests {
                         Action::Insert { anchor, head, text, dt } => {
                             now += dt;
                             sel = Selection::new(anchor, head).clamp(buf.text());
-                            if ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, &text, now) {
+                            if EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text(&text, now) {
                                 prop_assert!(hist.redo_stack.is_empty());
                             }
                         }
                         Action::DeleteBackward { anchor, head, dt } => {
                             now += dt;
                             sel = Selection::new(anchor, head).clamp(buf.text());
-                            if ops::backspace(&mut buf, &mut idx, &mut sel, &mut hist, now) {
+                            if EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).backspace(now) {
                                 prop_assert!(hist.redo_stack.is_empty());
                             }
                         }
                         Action::DeleteForward { anchor, head, dt } => {
                             now += dt;
                             sel = Selection::new(anchor, head).clamp(buf.text());
-                            if ops::delete_forward(&mut buf, &mut idx, &mut sel, &mut hist, now) {
+                            if EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).delete_forward(now) {
                                 prop_assert!(hist.redo_stack.is_empty());
                             }
                         }

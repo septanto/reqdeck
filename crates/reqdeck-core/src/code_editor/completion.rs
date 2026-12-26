@@ -61,15 +61,6 @@ pub struct CompletionList {
     pub items: Vec<CompletionItem>,
 }
 
-/// Clamp `byte` to a valid UTF-8 character boundary within `source`.
-pub fn clamp_byte(source: &str, byte: usize) -> usize {
-    let mut b = byte.min(source.len());
-    while b > 0 && !source.is_char_boundary(b) {
-        b -= 1;
-    }
-    b
-}
-
 /// Compute a fuzzy match score for `candidate` against `prefix`, boosting exact and prefix matches.
 pub fn match_score(matcher: &SkimMatcherV2, candidate: &str, prefix: &str) -> Option<i64> {
     if prefix.is_empty() {
@@ -86,6 +77,47 @@ pub fn match_score(matcher: &SkimMatcherV2, candidate: &str, prefix: &str) -> Op
         0
     };
     Some(score + bonus)
+}
+
+/// Build a [`CompletionItem`] for a snippet template with indentation and `\n` endings.
+pub fn snippet_completion_item(
+    trigger: &str,
+    label: &str,
+    description: &str,
+    body: &str,
+    indent: &str,
+) -> CompletionItem {
+    let expanded = crate::code_editor::snippet::expand_snippet(body, indent, "\n");
+    let (cursor_byte_offset, select_byte_len) = expanded.cursor_byte_span();
+    CompletionItem {
+        label: trigger.to_owned(),
+        kind: CompletionKind::Snippet,
+        detail: label.to_owned(),
+        doc: description.to_owned(),
+        insert_text: expanded.text,
+        cursor_byte_offset,
+        select_byte_len,
+    }
+}
+
+/// Score a snippet against `prefix` (taking the best match across `trigger` and `label`)
+/// and build its [`CompletionItem`] if matched.
+pub fn score_snippet_completion(
+    matcher: &SkimMatcherV2,
+    prefix: &str,
+    trigger: &str,
+    label: &str,
+    description: &str,
+    body: &str,
+    indent: &str,
+) -> Option<(i64, CompletionItem)> {
+    let trigger_score = match_score(matcher, trigger, prefix);
+    let label_score = match_score(matcher, label, prefix);
+    let score = trigger_score.into_iter().chain(label_score).max()?;
+    Some((
+        score,
+        snippet_completion_item(trigger, label, description, body, indent),
+    ))
 }
 
 /// Sort scored completion items by descending score (breaking ties alphabetically by label).

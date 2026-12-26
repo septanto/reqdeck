@@ -22,6 +22,66 @@ pub fn strip_utf8_bom_bytes(bytes: &[u8]) -> &[u8] {
     bytes.strip_prefix(UTF8_BOM_BYTES).unwrap_or(bytes)
 }
 
+/// Zero-allocation ASCII case-insensitive substring check matching
+/// `haystack.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())`.
+pub fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return true;
+    }
+    let haystack_bytes = haystack.as_bytes();
+    if needle_bytes.len() > haystack_bytes.len() {
+        return false;
+    }
+    let first = needle_bytes[0].to_ascii_lowercase();
+    let last_start = haystack_bytes.len() - needle_bytes.len();
+    let mut i = 0;
+    while i <= last_start {
+        if haystack_bytes[i].to_ascii_lowercase() == first
+            && haystack_bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Bounded `std::io::Write` buffer that fails with an error once output exceeds `max_bytes`.
+pub(crate) struct LimitedBuffer {
+    buf: Vec<u8>,
+    max_bytes: usize,
+    limit_error: &'static str,
+}
+
+impl LimitedBuffer {
+    pub(crate) fn new(max_bytes: usize, limit_error: &'static str) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_bytes,
+            limit_error,
+        }
+    }
+
+    pub(crate) fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+impl std::io::Write for LimitedBuffer {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if self.buf.len().saturating_add(bytes.len()) > self.max_bytes {
+            return Err(std::io::Error::other(self.limit_error));
+        }
+        self.buf.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub mod body;
 pub mod code_editor;
 pub mod csv_table;

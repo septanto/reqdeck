@@ -1,4 +1,7 @@
-use super::{AuthKind, OperationEntry, collapse_whitespace, truncate_chars};
+use super::{
+    AuthKind, OperationEntry, collapse_whitespace, is_reserved_env_var, replace_brace_templates,
+    truncate_chars,
+};
 use crate::openapi::{
     OpenApiSpec,
     resolve::Resolver,
@@ -68,7 +71,7 @@ pub(super) fn render_http_file(
     let mut blocks: Vec<String> = Vec::with_capacity(entries.len());
 
     let mut declare_var = |name: String, value: String| {
-        if matches!(name.as_str(), "baseUrl" | "token" | "basicAuth" | "apiKey") {
+        if is_reserved_env_var(&name) {
             return;
         }
         if seen_vars.insert(name.clone()) {
@@ -243,15 +246,7 @@ where
         .iter()
         .enumerate()
         .map(|(idx, (name, value))| {
-            let prefix = if idx == 0 { '?' } else { '&' };
-            let encoded_name = query_urlencode(&collapse_whitespace(name));
-            let clean_val = collapse_whitespace(value);
-            let encoded_val = if clean_val.starts_with("{{") && clean_val.ends_with("}}") {
-                clean_val
-            } else {
-                query_urlencode(&clean_val)
-            };
-            format!("{prefix}{encoded_name}={encoded_val}")
+            format_query_line(if idx == 0 { '?' } else { '&' }, name, value)
         })
         .collect();
 
@@ -265,14 +260,7 @@ where
             } else {
                 '&'
             };
-            let encoded_name = query_urlencode(&collapse_whitespace(name));
-            let clean_val = collapse_whitespace(value);
-            let encoded_val = if clean_val.starts_with("{{") && clean_val.ends_with("}}") {
-                clean_val
-            } else {
-                query_urlencode(&clean_val)
-            };
-            format!("{prefix}{encoded_name}={encoded_val}")
+            format_query_line(prefix, name, value)
         })
         .collect();
 
@@ -369,6 +357,17 @@ where
     })
 }
 
+fn format_query_line(prefix: char, name: &str, value: &str) -> String {
+    let encoded_name = query_urlencode(&collapse_whitespace(name));
+    let clean_val = collapse_whitespace(value);
+    let encoded_val = if clean_val.starts_with("{{") && clean_val.ends_with("}}") {
+        clean_val
+    } else {
+        query_urlencode(&clean_val)
+    };
+    format!("{prefix}{encoded_name}={encoded_val}")
+}
+
 fn replace_path_templates<F>(
     path: &str,
     examples: &BTreeMap<String, String>,
@@ -377,35 +376,21 @@ fn replace_path_templates<F>(
 where
     F: FnMut(String, String),
 {
-    let mut out = String::with_capacity(path.len());
-    let mut rest = path;
-    while let Some(open) = rest.find('{') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        if let Some(close) = after.find('}') {
-            let raw_name = after[..close].trim();
-            if raw_name.is_empty() {
-                out.push_str("{}");
-            } else {
-                let var = sanitize_var_name(raw_name);
-                let example = examples
-                    .get(raw_name)
-                    .cloned()
-                    .unwrap_or_else(|| "example".into());
-                declare_var(var.clone(), example);
-                out.push_str("{{");
-                out.push_str(&var);
-                out.push_str("}}");
-            }
-            rest = &after[close + 1..];
-        } else {
-            out.push_str(&rest[open..]);
-            rest = "";
-            break;
+    replace_brace_templates(path, |raw_name, out| {
+        if raw_name.is_empty() {
+            out.push_str("{}");
+            return;
         }
-    }
-    out.push_str(rest);
-    out
+        let var = sanitize_var_name(raw_name);
+        let example = examples
+            .get(raw_name)
+            .cloned()
+            .unwrap_or_else(|| "example".into());
+        declare_var(var.clone(), example);
+        out.push_str("{{");
+        out.push_str(&var);
+        out.push_str("}}");
+    })
 }
 
 fn resolve_auth(
@@ -648,16 +633,15 @@ fn schema_is_binary_inner(
     if depth >= MAX_SCHEMA_DEPTH {
         return false;
     }
-    if let Some(ref_str) = raw_schema.get("$ref").and_then(Value::as_str) {
-        if visited.iter().any(|s| s == ref_str) {
-            return false;
-        }
-        let Some(resolved) = resolver.resolve_one(raw_schema, visited, context) else {
-            return false;
-        };
-        visited.push(ref_str.to_owned());
-        let out = schema_is_binary_inner(resolver, &resolved, depth, visited, context);
-        visited.pop();
+    if let Some(out) = resolver.try_follow_ref(
+        raw_schema,
+        visited,
+        context,
+        || false,
+        |resolver, resolved, visited| {
+            schema_is_binary_inner(resolver, resolved, depth, visited, context)
+        },
+    ) {
         return out;
     }
     let Some(obj) = raw_schema.as_object() else {

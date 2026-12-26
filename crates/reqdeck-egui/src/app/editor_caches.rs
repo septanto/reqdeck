@@ -292,12 +292,12 @@ impl EditorCaches {
             return cached.variables.clone();
         }
         let source = http_buffer.map_or("", |b| b.text());
-        let overlay = workspace.script_vars().as_values();
+        let overlay = workspace.script_vars().as_values_ref();
         let loaded = env::Variables::load_with_overlay_lossy(
             root,
             workspace.selected_environment(),
             source,
-            &overlay,
+            overlay,
         )
         .ok()
         .map(Arc::new);
@@ -386,22 +386,18 @@ impl EditorCaches {
         .ok()
         .flatten()?;
         let doc = parser::parse_document(&source);
-        let mut seen_ids = BTreeSet::new();
-        let mut request_ids = Vec::new();
-        let mut blocks = Vec::with_capacity(doc.blocks.len());
-        for (index, block) in doc.blocks.iter().enumerate() {
-            if let Some(id) = &block.request_id
-                && seen_ids.insert(id.as_str())
-            {
-                request_ids.push(id.clone());
-            }
-            blocks.push(PairedRequestSummary {
+        let request_ids = reqdeck_core::http_lang::catalog::named_request_ids(&doc);
+        let blocks = doc
+            .blocks
+            .iter()
+            .enumerate()
+            .map(|(index, block)| PairedRequestSummary {
                 index,
                 name: block.name.clone(),
                 request_id: block.request_id.clone(),
                 method: block.request.as_ref().ok().map(|req| req.method.clone()),
-            });
-        }
+            })
+            .collect();
         let meta = Arc::new(PairedHttpMeta {
             blocks,
             request_ids,
@@ -451,7 +447,7 @@ impl EditorCaches {
             .script_diagnostics
             .as_ref()
             .is_none_or(|c| c.path.as_path() != path);
-        let run_now = if is_new_file || !buffer.is_dirty_cached() {
+        let run_now = if is_new_file || !buffer.is_dirty() {
             true
         } else {
             match &self.pending_script_diagnostics {
@@ -531,7 +527,7 @@ impl EditorCaches {
 
     /// Debounced live syntax & structural diagnostics for an open `.http` buffer.
     ///
-    /// Runs immediately on file open or save (`!buffer.is_dirty_cached()`), and after a 250 ms
+    /// Runs immediately on file open or save (`!buffer.is_dirty()`), and after a 250 ms
     /// typing pause while dirty so fast typing never stalls the frame loop.
     pub(super) fn http_diagnostics(
         &mut self,
@@ -565,7 +561,7 @@ impl EditorCaches {
             .http_diagnostics
             .as_ref()
             .is_none_or(|c| c.path.as_path() != path);
-        let run_now = if is_new_file || !buffer.is_dirty_cached() {
+        let run_now = if is_new_file || !buffer.is_dirty() {
             true
         } else {
             match &self.pending_http_diagnostics {

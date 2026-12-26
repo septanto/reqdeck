@@ -1,17 +1,7 @@
-use crate::highlight::{Span, TokenKind};
+use crate::highlight::{Span, TokenKind, span_at_byte};
 
 fn is_ignored_kind(kind: TokenKind) -> bool {
     matches!(kind, TokenKind::String | TokenKind::Comment)
-}
-
-fn span_at_byte(spans: &[Span], byte: usize) -> Option<(usize, &Span)> {
-    let idx = spans.partition_point(|s| s.range.end <= byte);
-    let span = spans.get(idx)?;
-    if span.range.start <= byte && byte < span.range.end {
-        Some((idx, span))
-    } else {
-        None
-    }
 }
 
 fn is_ignored_byte(spans: &[Span], byte: usize) -> bool {

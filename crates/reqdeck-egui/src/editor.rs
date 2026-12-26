@@ -136,19 +136,7 @@ impl HighlightCache {
 
     /// Binary-search the retained highlight span covering `byte_offset`, if any.
     pub fn span_at_byte(&self, byte_offset: usize) -> Option<&Span> {
-        let idx = self
-            .spans
-            .binary_search_by(|span| {
-                if byte_offset < span.range.start {
-                    std::cmp::Ordering::Greater
-                } else if byte_offset >= span.range.end {
-                    std::cmp::Ordering::Less
-                } else {
-                    std::cmp::Ordering::Equal
-                }
-            })
-            .ok()?;
-        self.spans.get(idx)
+        reqdeck_core::highlight::span_at_byte(&self.spans, byte_offset).map(|(_, span)| span)
     }
 
     fn layout_cached(&mut self, ui: &egui::Ui, req: LayoutRequest<'_>) -> Arc<egui::Galley> {
@@ -293,18 +281,7 @@ pub struct SliceConfig<'a> {
     pub hint_text: Option<&'a str>,
 }
 
-/// Merge environment/session variable names with file-level `@var` declarations.
-/// Returns `None` when `layers` is `None` (snapshot failed to load, so unknown
-/// names are not painted red).
-pub fn known_variables(
-    full_text: &str,
-    layers: Option<&BTreeSet<String>>,
-) -> Option<BTreeSet<String>> {
-    let layers = layers?;
-    let mut known = layers.clone();
-    known.extend(reqdeck_core::env::file_variable_names_lossy(full_text));
-    Some(known)
-}
+pub use reqdeck_core::env::known_variables;
 
 struct LayoutRequest<'a> {
     content: &'a str,

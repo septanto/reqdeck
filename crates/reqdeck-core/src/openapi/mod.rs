@@ -35,6 +35,20 @@ pub struct ImportPlan {
     pub warnings: Vec<String>,
 }
 
+pub(crate) fn validate_target_paths(
+    target_folder: &Path,
+    generate_env: bool,
+    env_path: &Path,
+) -> Result<()> {
+    if target_folder.as_os_str().is_empty() {
+        bail!("Enter a target folder path");
+    }
+    if generate_env && env_path.as_os_str().is_empty() {
+        bail!("Enter an environment file path");
+    }
+    Ok(())
+}
+
 impl ImportPlan {
     /// Retarget planned `.http` and `.env` file paths without re-resolving `$ref`s or
     /// re-rendering endpoint bodies.
@@ -44,12 +58,7 @@ impl ImportPlan {
         generate_env: bool,
         env_path: &Path,
     ) -> Result<Self> {
-        if target_folder.as_os_str().is_empty() {
-            bail!("Enter a target folder path");
-        }
-        if generate_env && env_path.as_os_str().is_empty() {
-            bail!("Enter an environment file path");
-        }
+        validate_target_paths(target_folder, generate_env, env_path)?;
         let mut files = Vec::with_capacity(self.files.len());
         for base in &self.files {
             if base.is_env {

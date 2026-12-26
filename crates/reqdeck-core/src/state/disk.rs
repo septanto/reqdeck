@@ -136,7 +136,7 @@ pub(super) fn load_disk_state(path: &Path) -> Result<LoadOutcome> {
     else {
         return Ok(LoadOutcome::Missing);
     };
-    let json_bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let json_bytes = crate::strip_utf8_bom_bytes(&bytes);
     let raw: StateFile = match serde_json::from_slice(json_bytes) {
         Ok(raw) => raw,
         Err(error) => {

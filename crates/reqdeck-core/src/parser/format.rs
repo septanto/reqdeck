@@ -1,4 +1,4 @@
-use super::Request;
+use super::{Request, format_header_line, sanitize_single_line};
 
 /// Formatting options for serializing a [`Request`] as a canonical `.http` block.
 #[derive(Clone, Debug)]
@@ -24,10 +24,6 @@ impl Default for HttpBlockFormat<'_> {
             eol: "\n",
         }
     }
-}
-
-fn sanitize_single_line(text: &str) -> String {
-    text.replace(['\r', '\n'], " ").trim().to_owned()
 }
 
 impl Request {
@@ -85,13 +81,7 @@ impl Request {
         for (name, value) in &self.headers {
             let clean_name = sanitize_single_line(name);
             let clean_val = sanitize_single_line(value);
-            out.push_str(&clean_name);
-            if clean_val.is_empty() {
-                out.push(':');
-            } else {
-                out.push_str(": ");
-                out.push_str(&clean_val);
-            }
+            out.push_str(&format_header_line(&clean_name, &clean_val));
             out.push_str(eol);
         }
         if let Some(body) = &self.body

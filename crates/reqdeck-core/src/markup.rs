@@ -144,23 +144,12 @@ struct Node {
 }
 
 fn is_html_void(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "area"
-            | "base"
-            | "br"
-            | "col"
-            | "embed"
-            | "hr"
-            | "img"
-            | "input"
-            | "link"
-            | "meta"
-            | "param"
-            | "source"
-            | "track"
-            | "wbr"
-    )
+    [
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param",
+        "source", "track", "wbr",
+    ]
+    .iter()
+    .any(|tag| name.eq_ignore_ascii_case(tag))
 }
 
 fn is_self_closing_tag(body: &str, name_len: usize) -> bool {
@@ -182,24 +171,29 @@ fn is_self_closing_tag(body: &str, name_len: usize) -> bool {
 }
 
 fn is_html_raw_text(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "script" | "style" | "pre" | "textarea"
-    )
+    ["script", "style", "pre", "textarea"]
+        .iter()
+        .any(|tag| name.eq_ignore_ascii_case(tag))
 }
 
 /// HTML elements whose end tag may be omitted when a sibling start tag follows.
 fn html_implies_close(open_name: &str, new_name: &str) -> bool {
-    let open = open_name.to_ascii_lowercase();
-    let new = new_name.to_ascii_lowercase();
-    match new.as_str() {
-        "li" => open == "li",
-        "dt" | "dd" => matches!(open.as_str(), "dt" | "dd"),
-        "option" | "optgroup" => matches!(open.as_str(), "option" | "optgroup"),
-        "tr" => matches!(open.as_str(), "tr" | "td" | "th"),
-        "td" | "th" => matches!(open.as_str(), "td" | "th"),
-        "p" => open == "p",
-        _ => false,
+    if new_name.eq_ignore_ascii_case("li") {
+        open_name.eq_ignore_ascii_case("li")
+    } else if new_name.eq_ignore_ascii_case("dt") || new_name.eq_ignore_ascii_case("dd") {
+        open_name.eq_ignore_ascii_case("dt") || open_name.eq_ignore_ascii_case("dd")
+    } else if new_name.eq_ignore_ascii_case("option") || new_name.eq_ignore_ascii_case("optgroup") {
+        open_name.eq_ignore_ascii_case("option") || open_name.eq_ignore_ascii_case("optgroup")
+    } else if new_name.eq_ignore_ascii_case("tr") {
+        open_name.eq_ignore_ascii_case("tr")
+            || open_name.eq_ignore_ascii_case("td")
+            || open_name.eq_ignore_ascii_case("th")
+    } else if new_name.eq_ignore_ascii_case("td") || new_name.eq_ignore_ascii_case("th") {
+        open_name.eq_ignore_ascii_case("td") || open_name.eq_ignore_ascii_case("th")
+    } else if new_name.eq_ignore_ascii_case("p") {
+        open_name.eq_ignore_ascii_case("p")
+    } else {
+        false
     }
 }
 
@@ -497,11 +491,8 @@ impl<'a> Parser<'a> {
                             }
                         }
                     }
-                    let preserve_whitespace = self.flavor == MarkupFlavor::Html
-                        && matches!(
-                            name.to_ascii_lowercase().as_str(),
-                            "pre" | "textarea" | "script" | "style"
-                        );
+                    let preserve_whitespace =
+                        self.flavor == MarkupFlavor::Html && is_html_raw_text(name);
                     let id = self.push(NodeKind::Element(Element {
                         name: name.to_owned(),
                         open_tag: raw.to_owned(),
@@ -514,7 +505,7 @@ impl<'a> Parser<'a> {
                         i = end;
                         continue;
                     }
-                    if self.flavor == MarkupFlavor::Html && is_html_raw_text(name) {
+                    if preserve_whitespace {
                         // Copy the raw text content verbatim up to the matching end tag.
                         match find_raw_text_close(source, name, end).and_then(|close_start| {
                             find_tag_end(source, close_start + 2)
@@ -746,11 +737,10 @@ impl Renderer<'_> {
                     .copied()
                     .filter(|&child| is_block_child(&self.nodes[child]))
                     .collect();
-                let mixed_content = has_element_child(self.nodes, &node.children)
-                    && has_meaningful_text(self.nodes, &node.children);
+                let has_elem = has_element_child(self.nodes, &node.children);
+                let mixed_content = has_elem && has_meaningful_text(self.nodes, &node.children);
                 let inline = block_children.is_empty()
-                    || (!has_element_child(self.nodes, &node.children)
-                        && !contains_newline(self.nodes, &node.children))
+                    || (!has_elem && !contains_newline(self.nodes, &node.children))
                     || mixed_content;
                 if inline {
                     let mut line = Self::indent(depth);

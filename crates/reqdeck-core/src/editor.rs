@@ -211,16 +211,12 @@ impl EditorBuffer {
         self.dirty_cached = self.text != self.saved_text;
     }
 
-    pub fn is_dirty_cached(&self) -> bool {
-        self.dirty_cached
-    }
-
     pub fn syntax_kind(&self) -> SyntaxKind {
         SyntaxKind::for_path(&self.path)
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.text != self.saved_text
+        self.dirty_cached
     }
 
     pub fn ensure_unchanged(&self, root: &Path) -> Result<()> {
@@ -241,7 +237,7 @@ impl EditorBuffer {
     }
 
     pub fn save(&mut self, root: &Path) -> Result<bool> {
-        if !self.is_dirty_cached() {
+        if !self.is_dirty() {
             return Ok(false);
         }
         if self.text.contains('\0') {
@@ -278,7 +274,7 @@ impl EditorBuffer {
     fn encoded_text(&self) -> Vec<u8> {
         let mut output = String::new();
         if self.bom {
-            output.push('\u{feff}');
+            output.push(crate::UTF8_BOM);
         }
         for (i, part) in self.text.split_inclusive('\n').enumerate() {
             if let Some(line) = part.strip_suffix('\n') {
@@ -479,6 +475,29 @@ mod tests {
             fs::read_to_string(&path).unwrap(),
             "\u{feff}GET /trimmed\r\n"
         );
+    }
+
+    #[test]
+    fn is_dirty_tracks_noop_and_reverted_edits() {
+        let mut buffer = EditorBuffer::from_str_for_test("a.http", "GET /a\n");
+        assert!(!buffer.is_dirty());
+
+        // No-op edit keeps dirty_cached false.
+        assert!(!buffer.edit_text_if_changed(|_, _| (false, false)));
+        assert!(!buffer.is_dirty());
+        buffer.edit_text(|_| {});
+        assert!(!buffer.is_dirty());
+
+        // Mutating marks dirty; reverting to exact saved text clears it.
+        buffer.edit_text(|t| *t = "GET /b\n".into());
+        assert!(buffer.is_dirty());
+        buffer.edit_text(|t| *t = "GET /a\n".into());
+        assert!(!buffer.is_dirty());
+
+        buffer.replace_byte_range(5..6, "b");
+        assert!(buffer.is_dirty());
+        buffer.replace_byte_range(5..6, "a");
+        assert!(!buffer.is_dirty());
     }
 
     mod props {

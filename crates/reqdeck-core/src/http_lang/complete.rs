@@ -6,10 +6,14 @@
 
 pub use crate::code_editor::completion::{CompletionItem, CompletionKind, CompletionList};
 use crate::{
-    body::extract_multipart_boundary,
-    code_editor::completion::{clamp_byte, finish_list, match_score},
+    body::extract_multipart_boundary_from_value,
+    code_editor::{
+        clamp_to_char_boundary,
+        completion::{finish_list, match_score, score_snippet_completion, snippet_completion_item},
+        expand_snippet,
+    },
     fs_safe,
-    http_lang::catalog::{self, HttpRefSection, expand_snippet},
+    http_lang::catalog::{self, HttpRefSection},
     parser::{HttpLineKind, scan_http_lines},
     response_ref::ResponseCache,
 };
@@ -78,7 +82,7 @@ enum CursorSection<'a> {
 /// Returns `true` when the cursor sits in a position that should auto-open the completion popup
 /// after an edit.
 pub fn should_auto_trigger(source: &str, cursor_byte: usize) -> bool {
-    let cursor = clamp_byte(source, cursor_byte);
+    let cursor = clamp_to_char_boundary(source, cursor_byte);
     if cursor == 0 {
         return false;
     }
@@ -138,7 +142,7 @@ pub fn complete(
     cursor_byte: usize,
     ctx: HttpCompletionContext<'_>,
 ) -> Option<CompletionList> {
-    let cursor = clamp_byte(source, cursor_byte);
+    let cursor = clamp_to_char_boundary(source, cursor_byte);
     let section = locate_cursor_section(source, cursor);
 
     // 1. Inside `{{...}}` placeholder (outside structural comments).
@@ -249,8 +253,7 @@ fn locate_cursor_section(source: &str, cursor: usize) -> CursorSection<'_> {
                         .eq_ignore_ascii_case("content-type")
                 {
                     let val = line.text[colon + 1..].trim();
-                    multipart_boundary =
-                        extract_multipart_boundary(&[("Content-Type".to_owned(), val.to_owned())]);
+                    multipart_boundary = extract_multipart_boundary_from_value(val);
                 }
             }
             HttpLineKind::Body => {
@@ -999,25 +1002,17 @@ fn complete_methods_and_snippets(
         if !include_directives && !snippet.top_level {
             continue;
         }
-        let trigger_score = match_score(&matcher, snippet.trigger, prefix);
-        let label_score = match_score(&matcher, snippet.label, prefix);
-        let Some(score) = trigger_score.into_iter().chain(label_score).max() else {
-            continue;
-        };
-        let expanded = expand_snippet(snippet.body, "", "\n");
-        let (cursor_byte_offset, select_byte_len) = expanded.cursor_byte_span();
-        scored.push((
-            score + 100,
-            CompletionItem {
-                label: snippet.trigger.to_owned(),
-                kind: CompletionKind::Snippet,
-                detail: snippet.label.to_owned(),
-                doc: snippet.description.to_owned(),
-                insert_text: expanded.text,
-                cursor_byte_offset,
-                select_byte_len,
-            },
-        ));
+        if let Some((score, item)) = score_snippet_completion(
+            &matcher,
+            prefix,
+            snippet.trigger,
+            snippet.label,
+            snippet.description,
+            snippet.body,
+            "",
+        ) {
+            scored.push((score + 100, item));
+        }
     }
 
     finish_list(replace_range, scored)
@@ -1044,19 +1039,15 @@ fn complete_headers_and_body_snippets(replace_range: Range<usize>) -> Option<Com
         .iter()
         .filter(|s| s.category == catalog::HttpSnippetCategory::BodyAndFiles)
     {
-        let expanded = expand_snippet(snippet.body, "", "\n");
-        let (cursor_byte_offset, select_byte_len) = expanded.cursor_byte_span();
         scored.push((
             100,
-            CompletionItem {
-                label: snippet.trigger.to_owned(),
-                kind: CompletionKind::Snippet,
-                detail: snippet.label.to_owned(),
-                doc: snippet.description.to_owned(),
-                insert_text: expanded.text,
-                cursor_byte_offset,
-                select_byte_len,
-            },
+            snippet_completion_item(
+                snippet.trigger,
+                snippet.label,
+                snippet.description,
+                snippet.body,
+                "",
+            ),
         ));
     }
     finish_list(replace_range, scored)
@@ -1069,25 +1060,17 @@ fn complete_body_snippets(prefix: &str, replace_range: Range<usize>) -> Option<C
         .iter()
         .filter(|s| s.category == catalog::HttpSnippetCategory::BodyAndFiles)
     {
-        let trigger_score = match_score(&matcher, snippet.trigger, prefix);
-        let label_score = match_score(&matcher, snippet.label, prefix);
-        let Some(score) = trigger_score.into_iter().chain(label_score).max() else {
-            continue;
-        };
-        let expanded = expand_snippet(snippet.body, "", "\n");
-        let (cursor_byte_offset, select_byte_len) = expanded.cursor_byte_span();
-        scored.push((
-            score,
-            CompletionItem {
-                label: snippet.trigger.to_owned(),
-                kind: CompletionKind::Snippet,
-                detail: snippet.label.to_owned(),
-                doc: snippet.description.to_owned(),
-                insert_text: expanded.text,
-                cursor_byte_offset,
-                select_byte_len,
-            },
-        ));
+        if let Some(entry) = score_snippet_completion(
+            &matcher,
+            prefix,
+            snippet.trigger,
+            snippet.label,
+            snippet.description,
+            snippet.body,
+            "",
+        ) {
+            scored.push(entry);
+        }
     }
     finish_list(replace_range, scored)
 }

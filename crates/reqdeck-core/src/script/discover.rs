@@ -14,8 +14,64 @@ use std::{
 /// Maximum sidecar script file size (1 MiB).
 pub const MAX_SCRIPT_BYTES: u64 = 1024 * 1024;
 
-const MIN_MEMORY_MIB: u64 = (MIN_MEMORY_BYTES / (1024 * 1024)) as u64;
-const MAX_MEMORY_MIB: u64 = (MAX_MEMORY_BYTES / (1024 * 1024)) as u64;
+pub(super) const MIN_MEMORY_MIB: u64 = (MIN_MEMORY_BYTES / (1024 * 1024)) as u64;
+pub(super) const MAX_MEMORY_MIB: u64 = (MAX_MEMORY_BYTES / (1024 * 1024)) as u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DirectiveKind {
+    Timeout,
+    Memory,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct DirectiveMatch {
+    pub line: usize,
+    pub kind: DirectiveKind,
+    /// `Ok((raw_value, clamped_value))` when valid integer, `Err(())` when invalid.
+    pub value: std::result::Result<(u64, u64), ()>,
+}
+
+/// Scan leading `//` comment lines for `@timeout` and `@memory` directives,
+/// stopping at the first non-blank, non-comment line.
+pub(super) fn scan_leading_directives(source: &str) -> Vec<DirectiveMatch> {
+    let mut out = Vec::new();
+    let text = crate::strip_utf8_bom(source);
+    for (index, raw_line) in text.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some(comment) = trimmed.strip_prefix("//") else {
+            break;
+        };
+        let comment = comment.trim_start();
+        let line = index + 1;
+        if let Some(rest) = strip_directive_name(comment, "@timeout") {
+            let token = rest.split_whitespace().next().unwrap_or_default();
+            let value = token
+                .parse::<u64>()
+                .map(|raw| (raw, raw.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)))
+                .map_err(|_| ());
+            out.push(DirectiveMatch {
+                line,
+                kind: DirectiveKind::Timeout,
+                value,
+            });
+        } else if let Some(rest) = strip_directive_name(comment, "@memory") {
+            let token = rest.split_whitespace().next().unwrap_or_default();
+            let value = token
+                .parse::<u64>()
+                .map(|raw| (raw, raw.clamp(MIN_MEMORY_MIB, MAX_MEMORY_MIB)))
+                .map_err(|_| ());
+            out.push(DirectiveMatch {
+                line,
+                kind: DirectiveKind::Memory,
+                value,
+            });
+        }
+    }
+    out
+}
 
 /// Map a `.http` workspace-relative path (`api/users.http`) to its sidecar (`api/users.http.js`).
 pub fn sidecar_path(http_path: &Path) -> PathBuf {
@@ -99,16 +155,10 @@ pub fn scaffold_sidecar(http_path: &Path, request_ids: &[String]) -> String {
             if !seen.insert(id.as_str()) {
                 continue;
             }
-            let id_lit = serde_json::to_string(id).unwrap_or_else(|_| format!("\"{id}\""));
-            let test_name = serde_json::to_string(&format!("{id} succeeds"))
-                .unwrap_or_else(|_| format!("\"{id} succeeds\""));
-            let _ = writeln!(out, "\nrequest({id_lit}, {{");
-            out.push_str("  after(res) {\n");
-            let _ = writeln!(out, "    test({test_name}, () => {{");
-            out.push_str("      expect(res.status).toBe(200);\n");
-            out.push_str("    });\n");
-            out.push_str("  },\n");
-            out.push_str("});\n");
+            let hook = super::catalog::format_request_hook(id, "200");
+            out.push('\n');
+            out.push_str(&hook);
+            out.push('\n');
         }
     } else {
         out.push('\n');
@@ -126,41 +176,29 @@ pub fn scaffold_sidecar(http_path: &Path, request_ids: &[String]) -> String {
 
 fn parse_directives(source: &str, display: &str) -> Result<ScriptLimits> {
     let mut limits = ScriptLimits::default();
-    let text = crate::strip_utf8_bom(source);
-    for (index, raw_line) in text.lines().enumerate() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some(comment) = trimmed.strip_prefix("//") else {
-            break;
-        };
-        let comment = comment.trim_start();
-        let line_no = index + 1;
-        if let Some(rest) = strip_directive_name(comment, "@timeout") {
-            let token = rest.split_whitespace().next().unwrap_or_default();
-            let raw_ms: u64 = token.parse().map_err(|_| {
-                anyhow::anyhow!(
+    for entry in scan_leading_directives(source) {
+        let line_no = entry.line;
+        match (entry.kind, entry.value) {
+            (DirectiveKind::Timeout, Ok((_, clamped))) => {
+                limits.timeout = Duration::from_millis(clamped);
+            }
+            (DirectiveKind::Timeout, Err(())) => {
+                bail!(
                     "Invalid @timeout directive in {display}:{line_no}: expected integer milliseconds"
-                )
-            })?;
-            let clamped = raw_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
-            limits.timeout = Duration::from_millis(clamped);
-        } else if let Some(rest) = strip_directive_name(comment, "@memory") {
-            let token = rest.split_whitespace().next().unwrap_or_default();
-            let raw_mib: u64 = token.parse().map_err(|_| {
-                anyhow::anyhow!(
-                    "Invalid @memory directive in {display}:{line_no}: expected integer MiB"
-                )
-            })?;
-            let clamped = raw_mib.clamp(MIN_MEMORY_MIB, MAX_MEMORY_MIB);
-            limits.memory_bytes = (clamped as usize) * 1024 * 1024;
+                );
+            }
+            (DirectiveKind::Memory, Ok((_, clamped))) => {
+                limits.memory_bytes = (clamped as usize) * 1024 * 1024;
+            }
+            (DirectiveKind::Memory, Err(())) => {
+                bail!("Invalid @memory directive in {display}:{line_no}: expected integer MiB");
+            }
         }
     }
     Ok(limits)
 }
 
-pub(super) fn strip_directive_name<'a>(comment: &'a str, directive: &str) -> Option<&'a str> {
+fn strip_directive_name<'a>(comment: &'a str, directive: &str) -> Option<&'a str> {
     let rest = comment.strip_prefix(directive)?;
     if rest.is_empty() || rest.starts_with(char::is_whitespace) {
         Some(rest.trim_start())
@@ -325,6 +363,11 @@ mod tests {
         assert!(with_ids.contains("request(\"quote\\\"and\\\\slash\", {"));
         assert!(with_ids.contains("test(\"quote\\\"and\\\\slash succeeds\", () => {"));
         assert_eq!(with_ids.matches("request(\"login\", {").count(), 1);
+
+        let with_dollar_zero = scaffold_sidecar(Path::new("api/edge.http"), &["id$0x".into()]);
+        assert!(with_dollar_zero.contains("request(\"id$0x\", {"));
+        assert!(with_dollar_zero.contains("test(\"id$0x succeeds\", () => {"));
+        assert!(with_dollar_zero.contains("expect(res.status).toBe(200);"));
 
         let empty = scaffold_sidecar(Path::new("plain.http"), &[]);
         assert!(empty.contains("beforeEach((req, ctx) => {"));

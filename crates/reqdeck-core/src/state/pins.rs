@@ -24,8 +24,8 @@ impl PinnedRequest {
             path,
             block_index,
             name: block.name.clone(),
-            method,
-            url,
+            method: method.map(str::to_owned),
+            url: url.map(str::to_owned),
         }
     }
 
@@ -35,7 +35,7 @@ impl PinnedRequest {
             return false;
         }
         let (method, url) = block_signature(block);
-        method == self.method && url == self.url
+        method == self.method.as_deref() && url == self.url.as_deref()
     }
 
     /// Whether `block` matches this pinned request by a non-generic `###` name alone
@@ -49,21 +49,21 @@ impl PinnedRequest {
         let (method, url) = block_signature(block);
         let changed = self.block_index != block_index
             || self.name != block.name
-            || self.method != method
-            || self.url != url;
+            || self.method.as_deref() != method
+            || self.url.as_deref() != url;
         if changed {
             self.block_index = block_index;
             self.name.clone_from(&block.name);
-            self.method = method;
-            self.url = url;
+            self.method = method.map(str::to_owned);
+            self.url = url.map(str::to_owned);
         }
         changed
     }
 }
 
-fn block_signature(block: &RequestBlock) -> (Option<String>, Option<String>) {
+fn block_signature(block: &RequestBlock) -> (Option<&str>, Option<&str>) {
     match &block.request {
-        Ok(req) => (Some(req.method.clone()), Some(req.url.clone())),
+        Ok(req) => (Some(req.method.as_str()), Some(req.url.as_str())),
         Err(_) => (None, None),
     }
 }
@@ -376,7 +376,7 @@ fn find_fallback_block(
                 return None;
             }
             let (method, url) = block_signature(block);
-            (method == pin.method && url == pin.url).then_some(i)
+            (method == pin.method.as_deref() && url == pin.url.as_deref()).then_some(i)
         });
         if let Some(first) = sig_matches.next()
             && sig_matches.next().is_none()

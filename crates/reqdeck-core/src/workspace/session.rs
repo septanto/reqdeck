@@ -44,13 +44,8 @@ impl WorkspaceSession {
 
     pub fn environment_label(&self) -> String {
         self.selected_environment
-            .as_ref()
-            .map(|path| {
-                path.file_stem()
-                    .unwrap_or_default()
-                    .to_string_lossy()
-                    .into_owned()
-            })
+            .as_deref()
+            .map(crate::env::env_label)
             .unwrap_or_else(|| "None".into())
     }
 

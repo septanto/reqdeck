@@ -398,13 +398,7 @@ fn handle_url_query(raw_json: &str) -> Result<String> {
             if !replaced {
                 next.push((req.name, new_val));
             }
-            {
-                let mut serializer = parsed.query_pairs_mut();
-                serializer.clear();
-                for (k, v) in &next {
-                    serializer.append_pair(k, v);
-                }
-            }
+            write_query_pairs(&mut parsed, &next);
             Ok(serde_json::to_string(parsed.as_str())?)
         }
         "remove" => {
@@ -413,18 +407,22 @@ fn handle_url_query(raw_json: &str) -> Result<String> {
                 .filter(|(k, _)| k.as_ref() != req.name)
                 .map(|(k, v)| (k.into_owned(), v.into_owned()))
                 .collect();
-            if remaining.is_empty() {
-                parsed.set_query(None);
-            } else {
-                let mut serializer = parsed.query_pairs_mut();
-                serializer.clear();
-                for (k, v) in &remaining {
-                    serializer.append_pair(k, v);
-                }
-            }
+            write_query_pairs(&mut parsed, &remaining);
             Ok(serde_json::to_string(parsed.as_str())?)
         }
         other => bail!("Unsupported query operation: {other}"),
+    }
+}
+
+fn write_query_pairs(parsed: &mut Url, pairs: &[(String, String)]) {
+    if pairs.is_empty() {
+        parsed.set_query(None);
+    } else {
+        let mut serializer = parsed.query_pairs_mut();
+        serializer.clear();
+        for (k, v) in pairs {
+            serializer.append_pair(k, v);
+        }
     }
 }
 
