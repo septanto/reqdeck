@@ -11,10 +11,29 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: read
 
 jobs:
+  changes:
+    name: Detect changes
+    runs-on: ubuntu-latest
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+    steps:
+      - uses: dorny/paths-filter@v3
+        id: filter
+        with:
+          filters: |
+            rust:
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/pr.yml'
+
   check:
     name: Check (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -33,3 +52,24 @@ jobs:
       - run: cargo check -p reqdeck-core --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  gate:
+    name: PR Check Gate
+    needs: [changes, check]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify check results
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHECK_RESULT: ${{ needs.check.result }}
+        run: |
+          if [ "$CHANGES_RESULT" != "success" ]; then
+            echo "Path filter job did not succeed ($CHANGES_RESULT)."
+            exit 1
+          fi
+          if [ "$CHECK_RESULT" != "success" ] && [ "$CHECK_RESULT" != "skipped" ]; then
+            echo "Check matrix did not succeed ($CHECK_RESULT)."
+            exit 1
+          fi
+          echo "PR checks passed (check=$CHECK_RESULT)."
