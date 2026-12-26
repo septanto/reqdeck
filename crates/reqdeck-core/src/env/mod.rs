@@ -43,7 +43,7 @@ impl VarLayer {
 }
 
 /// Extract the display stem label for an environment file path (e.g., `env/dev.env` → `"dev"`).
-pub fn env_label(path: &Path) -> String {
+pub(crate) fn env_label(path: &Path) -> String {
     path.file_stem()
         .unwrap_or_default()
         .to_string_lossy()
@@ -1116,6 +1116,25 @@ mod tests {
                 prop_assert_eq!(file_sec.value.as_deref(), Some("not-secret-in-file"));
             }
         }
+    }
+
+    #[test]
+    fn layer_labels_env_label_and_known_variables() {
+        assert_eq!(VarLayer::Script.short_label(), "Session");
+        assert_eq!(VarLayer::File.short_label(), "File @var");
+        assert_eq!(
+            VarLayer::Environment(PathBuf::from("env/dev.env")).short_label(),
+            "env/dev.env"
+        );
+        assert_eq!(env_label(Path::new("env/dev.env")), "dev");
+        assert_eq!(env_label(Path::new("")), "");
+
+        assert!(known_variables("@a = 1\n", None).is_none());
+        let mut layers = std::collections::BTreeSet::new();
+        layers.insert("baseUrl".to_owned());
+        let merged = known_variables("@token = abc\nGET {{baseUrl}}\n", Some(&layers)).unwrap();
+        assert!(merged.contains("baseUrl"));
+        assert!(merged.contains("token"));
     }
 }
 

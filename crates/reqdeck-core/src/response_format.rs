@@ -116,7 +116,7 @@ pub fn header_format(headers: &[(String, String)]) -> Option<ResponseFormat> {
 
 /// Whether a `Content-Type` header value explicitly declares JSON (`Some(true)`),
 /// explicitly declares a non-JSON media type (`Some(false)`), or is empty/templated (`None`).
-pub fn is_json_content_type(value: &str) -> Option<bool> {
+pub(crate) fn is_json_content_type(value: &str) -> Option<bool> {
     let media = media_type(value);
     if media.is_empty() || media.contains("{{") {
         None

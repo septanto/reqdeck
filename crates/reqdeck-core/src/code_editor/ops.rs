@@ -60,10 +60,10 @@ pub enum PairPolicy {
 
 /// Mutable bundle of buffer, line index, selection, and undo history for code-editor operations.
 pub struct EditCtx<'a> {
-    pub buffer: &'a mut EditorBuffer,
-    pub line_index: &'a mut LineIndex,
-    pub selection: &'a mut Selection,
-    pub history: &'a mut EditHistory,
+    buffer: &'a mut EditorBuffer,
+    line_index: &'a mut LineIndex,
+    selection: &'a mut Selection,
+    history: &'a mut EditHistory,
 }
 
 impl<'a> EditCtx<'a> {
@@ -1243,5 +1243,85 @@ mod tests {
             EditCtx::new(&mut jbuf, &mut jidx, &mut jsel, &mut jhist).backspace_pair(inside, 50)
         );
         assert_eq!(jbuf.text(), "{{}}");
+    }
+
+    #[test]
+    fn pair_policy_wrapping_backward_utf8_and_mid_prefix_clamping() {
+        let outside = PairPolicy::Http {
+            in_json_body: false,
+        };
+        let inside = PairPolicy::Http { in_json_body: true };
+
+        // Outside JSON body: wrapping a non-empty selection is NotHandled.
+        let mut buf = EditorBuffer::from_str_for_test("a.http", "café");
+        let mut idx = LineIndex::from_text(buf.text());
+        let mut sel = Selection::new(buf.text().len(), 0); // backward UTF-8 selection
+        let mut hist = EditHistory::new();
+        for ch in ['{', '[', '"'] {
+            assert_eq!(
+                EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                    .insert_pair_or_overtype(outside, ch, 10),
+                PairAction::NotHandled
+            );
+        }
+        assert_eq!(buf.text(), "café");
+
+        // Inside JSON body: backward UTF-8 selection wraps cleanly and preserves direction.
+        for (open, expected, expected_sel) in [
+            ('"', "\"café\"", Selection::new(6, 1)),
+            ('[', "[café]", Selection::new(6, 1)),
+            ('{', "{café}", Selection::new(6, 1)),
+        ] {
+            let mut jbuf = EditorBuffer::from_str_for_test("a.http", "café");
+            let mut jidx = LineIndex::from_text(jbuf.text());
+            let mut jsel = Selection::new(jbuf.text().len(), 0);
+            let mut jhist = EditHistory::new();
+            assert_eq!(
+                EditCtx::new(&mut jbuf, &mut jidx, &mut jsel, &mut jhist)
+                    .insert_pair_or_overtype(inside, open, 20),
+                PairAction::Mutated
+            );
+            assert_eq!(jbuf.text(), expected);
+            assert_eq!(jsel, expected_sel);
+            assert_eq!(jidx, LineIndex::from_text(jbuf.text()));
+        }
+
+        // Mid-prefix outdent clamps anchor/head inside the removed prefix to line start.
+        let mut obuf = EditorBuffer::from_str_for_test("a.http.js", "  alpha\n  beta");
+        let mut oidx = LineIndex::from_text(obuf.text());
+        let beta_mid = "  alpha\n".len() + 1;
+        let mut osel = Selection::new(1, beta_mid);
+        let mut ohist = EditHistory::new();
+        assert!(EditCtx::new(&mut obuf, &mut oidx, &mut osel, &mut ohist).outdent_selection(30));
+        assert_eq!(obuf.text(), "alpha\nbeta");
+        assert_eq!(osel, Selection::new(0, "alpha\n".len()));
+
+        // Mid-prefix uncomment clamps anchor/head inside the removed `// ` prefix.
+        let mut cbuf = EditorBuffer::from_str_for_test("a.http.js", "// one\n// two");
+        let mut cidx = LineIndex::from_text(cbuf.text());
+        let mut csel = Selection::new(1, "// one\n".len() + 2);
+        let mut chist = EditHistory::new();
+        assert!(
+            EditCtx::new(&mut cbuf, &mut cidx, &mut csel, &mut chist)
+                .toggle_line_comment(SyntaxKind::Js, 40)
+        );
+        assert_eq!(cbuf.text(), "one\ntwo");
+        assert_eq!(csel, Selection::new(0, "one\n".len()));
+
+        // All-blank/whitespace multiline selections: comment adds prefix at each line start,
+        // and indent skips truly empty lines while indenting whitespace-only lines.
+        let mut wbuf = EditorBuffer::from_str_for_test("a.http.js", "\n   \n");
+        let mut widx = LineIndex::from_text(wbuf.text());
+        let mut wsel = Selection::new(0, wbuf.text().len());
+        let mut whist = EditHistory::new();
+        assert!(EditCtx::new(&mut wbuf, &mut widx, &mut wsel, &mut whist).indent_selection(50));
+        assert_eq!(wbuf.text(), "\n     \n");
+        assert_eq!(widx, LineIndex::from_text(wbuf.text()));
+        assert!(
+            EditCtx::new(&mut wbuf, &mut widx, &mut wsel, &mut whist)
+                .toggle_line_comment(SyntaxKind::Js, 60)
+        );
+        assert_eq!(wbuf.text(), "// \n//      \n");
+        assert_eq!(widx, LineIndex::from_text(wbuf.text()));
     }
 }

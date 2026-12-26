@@ -477,6 +477,29 @@ mod tests {
         );
     }
 
+    #[test]
+    fn is_dirty_tracks_noop_and_reverted_edits() {
+        let mut buffer = EditorBuffer::from_str_for_test("a.http", "GET /a\n");
+        assert!(!buffer.is_dirty());
+
+        // No-op edit keeps dirty_cached false.
+        assert!(!buffer.edit_text_if_changed(|_, _| (false, false)));
+        assert!(!buffer.is_dirty());
+        buffer.edit_text(|_| {});
+        assert!(!buffer.is_dirty());
+
+        // Mutating marks dirty; reverting to exact saved text clears it.
+        buffer.edit_text(|t| *t = "GET /b\n".into());
+        assert!(buffer.is_dirty());
+        buffer.edit_text(|t| *t = "GET /a\n".into());
+        assert!(!buffer.is_dirty());
+
+        buffer.replace_byte_range(5..6, "b");
+        assert!(buffer.is_dirty());
+        buffer.replace_byte_range(5..6, "a");
+        assert!(!buffer.is_dirty());
+    }
+
     mod props {
         use super::*;
         use proptest::prelude::*;

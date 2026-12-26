@@ -168,11 +168,15 @@ pub fn lookup_directive(name: &str) -> Option<&'static DirectiveDoc> {
 /// Build the unexpanded `request("<id>", { ... })` template string (with `${0:200}` marker)
 /// for a `# @name` ID from the paired `.http` file.
 pub fn request_hook_template(id: &str) -> String {
+    format_request_hook(id, "${0:200}")
+}
+
+pub(crate) fn format_request_hook(id: &str, status_expr: &str) -> String {
     let id_lit = serde_json::to_string(id).unwrap_or_else(|_| format!("\"{id}\""));
     let test_name = serde_json::to_string(&format!("{id} succeeds"))
         .unwrap_or_else(|_| format!("\"{id} succeeds\""));
     format!(
-        "request({id_lit}, {{\n  after(res) {{\n    test({test_name}, () => {{\n      expect(res.status).toBe(${{0:200}});\n    }});\n  }},\n}});"
+        "request({id_lit}, {{\n  after(res) {{\n    test({test_name}, () => {{\n      expect(res.status).toBe({status_expr});\n    }});\n  }},\n}});"
     )
 }
 

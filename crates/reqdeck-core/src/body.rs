@@ -95,7 +95,7 @@ pub fn extract_multipart_boundary(headers: &[(String, String)]) -> Option<String
 }
 
 /// Extract the `boundary` parameter directly from a `Content-Type` header value string.
-pub fn extract_multipart_boundary_from_value(value: &str) -> Option<String> {
+pub(crate) fn extract_multipart_boundary_from_value(value: &str) -> Option<String> {
     let (raw_media, params) = match value.split_once(';') {
         Some((media, rest)) => (media, rest),
         None => (value, ""),

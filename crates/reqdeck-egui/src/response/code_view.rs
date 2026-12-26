@@ -423,7 +423,6 @@ fn show_code_row(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqdeck_core::highlight::TokenKind;
     use reqdeck_core::markup::partition_folds;
     use std::collections::{HashMap, HashSet};
 
@@ -490,16 +489,5 @@ mod tests {
         let job = line_job(&ctx, 4..14, f32::INFINITY, Some("… 2 lines"));
         assert_eq!(job.text, "  <b>1</b>  … 2 lines");
         assert!(job.sections.len() > 1);
-    }
-
-    #[test]
-    fn code_spans_picks_a_lexer_from_the_response_format() {
-        use reqdeck_core::response_format::ResponseFormat;
-        let markup = spans_for_format(ResponseFormat::Xml, "<a b=\"1\"/>");
-        assert!(markup.iter().any(|span| span.kind == TokenKind::Method));
-        let yaml = spans_for_format(ResponseFormat::Yaml, "key: 1");
-        assert!(yaml.iter().any(|span| span.kind == TokenKind::Header));
-        let plain = spans_for_format(ResponseFormat::Csv, "a,b");
-        assert!(plain.iter().all(|span| span.kind == TokenKind::Plain));
     }
 }

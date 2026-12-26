@@ -18,6 +18,9 @@ pub enum HttpHoverDoc {
 
 /// Resolve the `.http` syntax or header documentation covering `byte_offset` in `text`.
 pub fn resolve_hover_doc(text: &str, spans: &[Span], byte_offset: usize) -> Option<HttpHoverDoc> {
+    if !text.is_char_boundary(byte_offset) {
+        return None;
+    }
     let (_, span) = span_at_byte(spans, byte_offset)?;
     let raw = text.get(span.range.clone())?;
 
@@ -169,5 +172,14 @@ Content-Type: application/json
             Some(HttpHoverDoc::Syntax(s)) if s.name == "<"
         ));
         assert!(resolve_hover_doc(src, &spans, src.find("X-Unknown-Custom").unwrap()).is_none());
+    }
+
+    #[test]
+    fn non_char_boundary_offset_in_url_returns_none_without_panicking() {
+        let src = "GET https://api.test/café\n";
+        let spans = http_spans_with_responses(src, None, None);
+        let mid_e = src.find('é').unwrap() + 1;
+        assert!(!src.is_char_boundary(mid_e));
+        assert!(resolve_hover_doc(src, &spans, mid_e).is_none());
     }
 }

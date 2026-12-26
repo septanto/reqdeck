@@ -155,13 +155,9 @@ pub fn scaffold_sidecar(http_path: &Path, request_ids: &[String]) -> String {
             if !seen.insert(id.as_str()) {
                 continue;
             }
-            let expanded = super::catalog::expand_snippet(
-                &super::catalog::request_hook_template(id),
-                "",
-                "\n",
-            );
+            let hook = super::catalog::format_request_hook(id, "200");
             out.push('\n');
-            out.push_str(&expanded.text);
+            out.push_str(&hook);
             out.push('\n');
         }
     } else {
@@ -367,6 +363,11 @@ mod tests {
         assert!(with_ids.contains("request(\"quote\\\"and\\\\slash\", {"));
         assert!(with_ids.contains("test(\"quote\\\"and\\\\slash succeeds\", () => {"));
         assert_eq!(with_ids.matches("request(\"login\", {").count(), 1);
+
+        let with_dollar_zero = scaffold_sidecar(Path::new("api/edge.http"), &["id$0x".into()]);
+        assert!(with_dollar_zero.contains("request(\"id$0x\", {"));
+        assert!(with_dollar_zero.contains("test(\"id$0x succeeds\", () => {"));
+        assert!(with_dollar_zero.contains("expect(res.status).toBe(200);"));
 
         let empty = scaffold_sidecar(Path::new("plain.http"), &[]);
         assert!(empty.contains("beforeEach((req, ctx) => {"));

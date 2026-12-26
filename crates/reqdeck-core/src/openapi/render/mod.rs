@@ -30,7 +30,7 @@ pub(super) enum AuthKind {
     ApiKeyCookie(String),
 }
 
-pub(super) const RESERVED_ENV_VARS: &[&str] = &["baseUrl", "token", "basicAuth", "apiKey"];
+const RESERVED_ENV_VARS: &[&str] = &["baseUrl", "token", "basicAuth", "apiKey"];
 
 pub(super) fn is_reserved_env_var(name: &str) -> bool {
     RESERVED_ENV_VARS.contains(&name)
@@ -857,5 +857,20 @@ paths:
         let req = parsed.blocks[0].request.as_ref().unwrap();
         assert!(req.headers.iter().any(|(k, _)| k == "X-Good"));
         assert!(!req.headers.iter().any(|(k, _)| k == "#evil"));
+    }
+
+    #[test]
+    fn replace_brace_templates_preserves_unclosed_and_handles_empty_braces() {
+        let replace = |input: &str| {
+            replace_brace_templates(input, |name, out| {
+                out.push('<');
+                out.push_str(name);
+                out.push('>');
+            })
+        };
+        assert_eq!(replace("/items/{id"), "/items/{id");
+        assert_eq!(replace("/a/{id}/b/{rest"), "/a/<id>/b/{rest");
+        assert_eq!(replace("/items/{}"), "/items/<>");
+        assert_eq!(replace("/items/{ }/next"), "/items/<>/next");
     }
 }

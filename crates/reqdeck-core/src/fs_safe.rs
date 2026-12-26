@@ -684,7 +684,9 @@ fn write_temp_file_synced(
 
 /// Atomically create a brand-new file at `path` using a sibling `NamedTempFile` and
 /// `persist_noclobber`, syncing before persist and refusing to overwrite an existing file.
-pub fn write_atomic_noclobber(path: &Path, bytes: &[u8], display_name: &str) -> Result<()> {
+///
+/// Callers must validate parent directories against symlinks and workspace traversal first.
+pub(crate) fn write_atomic_noclobber(path: &Path, bytes: &[u8], display_name: &str) -> Result<()> {
     let temp = write_temp_file_synced(
         path,
         bytes,

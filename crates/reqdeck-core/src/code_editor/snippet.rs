@@ -18,11 +18,11 @@ pub struct SnippetEditPlan {
     pub replacement: String,
     pub selection: Selection,
     pub start_char: usize,
-    #[cfg(test)]
-    pub select_end: Option<usize>,
 }
 
 /// Compute the byte range, replacement text, and resulting UTF-8 selection for `insertion`.
+///
+/// `text` must be `\n`-normalized (matching [`crate::editor::EditorBuffer`]).
 pub fn plan_snippet_insertion(
     text: &str,
     cursor_char: usize,
@@ -48,7 +48,7 @@ pub fn plan_snippet_insertion(
     let mut suffix = String::new();
     if insertion.top_level {
         let before = &text[..byte_pos];
-        if !before.is_empty() && !before.ends_with("\n\n") && !before.ends_with("\r\n\r\n") {
+        if !before.is_empty() && !before.ends_with("\n\n") {
             if before.ends_with('\n') {
                 prefix.push_str(line_ending);
             } else {
@@ -57,12 +57,13 @@ pub fn plan_snippet_insertion(
             }
         }
         let after = &text[byte_pos..];
-        if after.is_empty() || (!after.starts_with('\n') && !after.starts_with("\r\n")) {
+        if after.is_empty() || !after.starts_with('\n') {
             suffix.push_str(line_ending);
         }
     }
 
-    let expanded = expand_snippet(&insertion.template, indent, line_ending);
+    let normalized_template = crate::code_editor::ops::normalize_newlines(&insertion.template);
+    let expanded = expand_snippet(&normalized_template, indent, line_ending);
     let prefix_chars = prefix.chars().count();
     let insert_start_char = text[..byte_pos].chars().count();
     let replacement = format!("{prefix}{}{suffix}", expanded.text);
@@ -81,17 +82,12 @@ pub fn plan_snippet_insertion(
     };
 
     let start_char = insert_start_char + prefix_chars + expanded.cursor_char_offset;
-    #[cfg(test)]
-    let select_end =
-        (expanded.select_char_len > 0).then_some(start_char + expanded.select_char_len);
 
     SnippetEditPlan {
         range: byte_pos..byte_pos,
         replacement,
         selection,
         start_char,
-        #[cfg(test)]
-        select_end,
     }
 }
 
@@ -212,10 +208,21 @@ mod tests {
         buffer: &mut crate::editor::EditorBuffer,
         cursor_char: usize,
         insertion: &SnippetInsertion,
-    ) -> (usize, Option<usize>) {
+    ) -> Selection {
+        use crate::code_editor::{EditCtx, EditHistory, LineIndex};
+
         let plan = plan_snippet_insertion(buffer.text(), cursor_char, insertion);
-        buffer.replace_byte_range(plan.range, &plan.replacement);
-        (plan.start_char, plan.select_end)
+        let mut line_index = LineIndex::from_text(buffer.text());
+        let mut selection = Selection::collapsed(plan.range.start);
+        let mut history = EditHistory::new();
+        EditCtx::new(buffer, &mut line_index, &mut selection, &mut history)
+            .replace_range_with_selection(plan.range, &plan.replacement, plan.selection, 0);
+        assert_eq!(selection, plan.selection);
+        assert_eq!(
+            plan.start_char,
+            buffer.text()[..selection.start()].chars().count()
+        );
+        selection
     }
 
     #[test]
@@ -231,7 +238,7 @@ mod tests {
         .unwrap();
         let mut buf = EditorBuffer::load(dir.path(), Path::new("users.http.js")).unwrap();
         let cursor = "beforeEach((req) => {\n  ".chars().count();
-        let (start, end) = apply_snippet_insertion(
+        let sel = apply_snippet_insertion(
             &mut buf,
             cursor,
             &SnippetInsertion {
@@ -245,9 +252,7 @@ mod tests {
             buf.text()
                 .contains("  req.setHeader(\"X-Id\", crypto.uuid());\n")
         );
-        let end = end.expect("placeholder should be selected");
-        let selected: String = buf.text().chars().skip(start).take(end - start).collect();
-        assert_eq!(selected, "X-Id");
+        assert_eq!(&buf.text()[sel.range()], "X-Id");
 
         buf.save(dir.path()).unwrap();
         let saved = std::fs::read_to_string(dir.path().join("users.http.js")).unwrap();
@@ -286,7 +291,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("empty.http.js"), "").unwrap();
         let mut empty = EditorBuffer::load(dir.path(), Path::new("empty.http.js")).unwrap();
-        let (start, end) = apply_snippet_insertion(
+        let sel = apply_snippet_insertion(
             &mut empty,
             0,
             &SnippetInsertion {
@@ -296,18 +301,12 @@ mod tests {
             },
         );
         assert_eq!(empty.text(), "// @timeout 1500\n");
-        let sel: String = empty
-            .text()
-            .chars()
-            .skip(start)
-            .take(end.unwrap() - start)
-            .collect();
-        assert_eq!(sel, "1500");
+        assert_eq!(&empty.text()[sel.range()], "1500");
 
         std::fs::write(dir.path().join("utf8.http.js"), "// 🚀 café\nconst x = ;\n").unwrap();
         let mut utf8 = EditorBuffer::load(dir.path(), Path::new("utf8.http.js")).unwrap();
         let cursor = "// 🚀 café\nconst x = ".chars().count();
-        let (start, end) = apply_snippet_insertion(
+        let sel = apply_snippet_insertion(
             &mut utf8,
             cursor,
             &SnippetInsertion {
@@ -317,12 +316,24 @@ mod tests {
             },
         );
         assert_eq!(utf8.text(), "// 🚀 café\nconst x = vars.get(\"token\");\n");
-        let sel: String = utf8
-            .text()
-            .chars()
-            .skip(start)
-            .take(end.unwrap() - start)
-            .collect();
-        assert_eq!(sel, "token");
+        assert_eq!(&utf8.text()[sel.range()], "token");
+    }
+
+    #[test]
+    fn plan_snippet_insertion_normalizes_crlf_templates_without_offset_drift() {
+        use crate::editor::EditorBuffer;
+
+        let mut buf = EditorBuffer::from_str_for_test("a.http.js", "  ");
+        let sel = apply_snippet_insertion(
+            &mut buf,
+            2,
+            &SnippetInsertion {
+                template: "foo();\r\nbar(\"${0:café}\");\rbaz();".into(),
+                top_level: false,
+                label: "crlf".into(),
+            },
+        );
+        assert_eq!(buf.text(), "  foo();\n  bar(\"café\");\n  baz();");
+        assert_eq!(&buf.text()[sel.range()], "café");
     }
 }

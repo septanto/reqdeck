@@ -506,6 +506,12 @@ const HEADER_DOCS: &[HttpHeaderDoc] = &[
         values: &[],
     },
     HttpHeaderDoc {
+        name: "X-Forwarded-For",
+        summary: "Identifies the originating IP address of a client connecting through a proxy.",
+        example: "X-Forwarded-For: 203.0.113.195",
+        values: &[],
+    },
+    HttpHeaderDoc {
         name: "Host",
         summary: "Specifies the host and optional port number of the server to which the request is being sent.",
         example: "Host: api.example.com",

@@ -16,15 +16,14 @@ use std::ops::Range;
 
 pub const UNNAMED_REQUEST: &str = "Unnamed request";
 
-/// Standard HTTP methods shown in request pickers and syntax validation.
+/// Standard HTTP methods shown in request pickers.
 pub const STANDARD_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
 
 /// Whether `method` typically carries a request body (`POST`, `PUT`, or `PATCH`).
 pub fn is_write_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_uppercase().as_str(),
-        "POST" | "PUT" | "PATCH"
-    )
+    method.eq_ignore_ascii_case("POST")
+        || method.eq_ignore_ascii_case("PUT")
+        || method.eq_ignore_ascii_case("PATCH")
 }
 
 pub(super) fn sanitize_single_line(text: &str) -> String {
@@ -919,5 +918,18 @@ mod tests {
                 "GET https://example.com\r\n\r\n### Fourth\r\nGET https://example.com\r\n"
             )
         );
+    }
+
+    #[test]
+    fn is_write_method_matches_case_insensitively() {
+        for method in ["POST", "post", "Post", "PUT", "put", "PATCH", "PaTcH"] {
+            assert!(is_write_method(method), "expected write method: {method}");
+        }
+        for method in ["GET", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT", ""] {
+            assert!(
+                !is_write_method(method),
+                "unexpected write method: {method}"
+            );
+        }
     }
 }
