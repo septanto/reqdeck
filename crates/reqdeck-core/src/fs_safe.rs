@@ -202,6 +202,11 @@ pub fn resolve_existing_in_workspace(root: &Path, relative: &Path) -> Result<Pat
     Ok(path)
 }
 
+fn has_windows_drive_prefix(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 /// Normalize a file reference (such as `./avatar.png` or `../fixtures/data.bin`) relative to
 /// `base_file`'s parent directory inside the workspace, rejecting absolute paths, drive prefixes,
 /// NUL bytes, workspace escapes, and `.git`/`.reqdeck` segments.
@@ -213,11 +218,9 @@ pub fn normalize_relative_file_in_workspace(base_file: &Path, reference: &str) -
     if trimmed.contains('\0') {
         bail!("File reference path contains a NUL byte");
     }
-    let bytes = trimmed.as_bytes();
-    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if trimmed.starts_with('/')
         || trimmed.starts_with('\\')
-        || has_drive_prefix
+        || has_windows_drive_prefix(trimmed)
         || Path::new(trimmed).is_absolute()
     {
         bail!("File reference '{trimmed}' must be a workspace-relative path");
@@ -227,7 +230,13 @@ pub fn normalize_relative_file_in_workspace(base_file: &Path, reference: &str) -
     if let Some(parent) = base_file.parent() {
         for component in parent.components() {
             match component {
-                Component::Normal(name) => stack.push(name.to_string_lossy().into_owned()),
+                Component::Normal(name) => {
+                    let name = name.to_string_lossy().into_owned();
+                    if has_windows_drive_prefix(&name) {
+                        bail!("Invalid base file path");
+                    }
+                    stack.push(name);
+                }
                 Component::CurDir => {}
                 _ => bail!("Invalid base file path"),
             }
@@ -243,6 +252,9 @@ pub fn normalize_relative_file_in_workspace(base_file: &Path, reference: &str) -
                 bail!("File reference '{trimmed}' escapes the workspace");
             }
             continue;
+        }
+        if has_windows_drive_prefix(segment) {
+            bail!("File reference '{trimmed}' cannot contain a drive prefix");
         }
         if segment.eq_ignore_ascii_case(".git") || segment.eq_ignore_ascii_case(".reqdeck") {
             bail!("Git internals and .reqdeck cache cannot be read");
@@ -966,6 +978,9 @@ mod tests {
             "/etc/passwd",
             "C:\\Windows\\win.ini",
             "C:/Windows/win.ini",
+            "A\\A:",
+            "./C:secret.txt",
+            "a/../C:secret.txt",
             "../../fixtures",
             "../../.git/config",
             "../../.git/../fixtures/payload.bin",
