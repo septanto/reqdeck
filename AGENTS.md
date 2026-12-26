@@ -38,6 +38,9 @@ cargo test -p reqdeck-core --features scripting script::api
 # Headless UI tests (submodules: cards, explorer, modals, pins, response, scripts)
 cargo test -p reqdeck-egui app::ui_tests::cards
 
+# Kani formal verification harnesses in reqdeck-core (requires cargo-kani)
+cargo kani -p reqdeck-core
+
 # Run GUI with sample workspace (unset WAYLAND_DISPLAY to force X11)
 cargo run -- examples/workspace
 
@@ -45,7 +48,7 @@ cargo run -- examples/workspace
 bash scripts/build-windows.sh
 ```
 
-Nix users can enter the dev shell with `nix develop` (or `direnv allow` via `.envrc`), which configures the Rust toolchain, `bend`, and Linux runtime `LD_LIBRARY_PATH` (Wayland/X11/Vulkan/dbus + `zenity`). Use `nix develop .#verdict` for Lean 4.34.0 and the prebuilt `bendtt` kernel (`bend PROOF.bend --verdict`).
+Nix users can enter the dev shell with `nix develop` (or `direnv allow` via `.envrc`), which configures the Rust toolchain and Linux runtime `LD_LIBRARY_PATH` (Wayland/X11/Vulkan/dbus + `zenity`).
 
 ## Core Invariants
 
@@ -59,17 +62,10 @@ Nix users can enter the dev shell with `nix develop` (or `direnv allow` via `.en
 ## Testing Notes
 
 - All tests live in inline `#[cfg(test)]` modules (no `tests/` dirs) and run headlessly with loopback servers (`reqdeck_core::test_support::TestServer`, gated on `test-support` feature) and no external network or display server.
+- Property-based tests (`proptest`) live in inline `#[cfg(test)]` modules in both `reqdeck-core` (variables/secret masking, `fs_safe`, `EditorBuffer`, `LineIndex`, `Selection`, `EditHistory`, `ScriptVars`) and `reqdeck-egui` (`PanelResponseCache`, `RequestSession`, `FileCardState`, `EditorCaches`, virtualized list ranges) and run as part of `cargo test --workspace`.
+- Kani bounded model-checking harnesses live in inline `#[cfg(kani)] mod kani_proofs` modules inside `reqdeck-core` and run in CI via `.github/workflows/kani.yml` (`cargo kani -p reqdeck-core`). Keep `[workspace.lints.rust] unexpected_cfgs` configured with `cfg(kani)` and avoid calling `#[cfg(test)]`-only helpers from `#[cfg(kani)]` modules.
 - Full-UI tests in `crates/reqdeck-egui/src/app/ui_tests/` use `egui_kittest::Harness` with `icons::install(&cc.egui_ctx)`.
 - `ReqDeckApp::new` sets `storage_path = None` under `#[cfg(test)]` so tests do not touch real `state.json`; use `ReqDeckApp::new_with_state_path` when testing persistence.
-
-## Bend
-
-When using Bend:
-
-- run `bend guide` to learn it
-- use `LAWS.bend` to keep important rules
-- run `bend PROOF.bend` before committing
-- parallelize the code whenever possible
 
 ## References
 
