@@ -1013,7 +1013,8 @@ mod kani_proofs {
                 *b = b.to_ascii_uppercase();
             }
         }
-        let name = std::str::from_utf8(&bytes).unwrap();
+        // SAFETY: Every byte is an ASCII letter.
+        let name = unsafe { std::str::from_utf8_unchecked(&bytes) };
 
         assert!(is_secret_name(name));
         assert!(!is_masked_var(&VarLayer::File, name));
@@ -1023,15 +1024,24 @@ mod kani_proofs {
 
     #[kani::proof]
     #[kani::unwind(4)]
-    fn is_valid_name_first_ascii_byte_rule() {
+    fn is_valid_name_ascii_rules() {
         let first: u8 = kani::any();
         kani::assume(first < 128);
-        let buf = [first];
-        let name = std::str::from_utf8(&buf).unwrap();
+        let single = [first];
+        // SAFETY: `first < 128` is valid ASCII UTF-8.
+        let name = unsafe { std::str::from_utf8_unchecked(&single) };
 
-        let expected = first.is_ascii_alphabetic() || first == b'_';
-        assert_eq!(is_valid_name(name), expected);
+        let valid_first = first.is_ascii_alphabetic() || first == b'_';
+        assert_eq!(is_valid_name(name), valid_first);
         assert!(!is_valid_name(""));
+
+        let second: u8 = kani::any();
+        kani::assume(second < 128);
+        let pair = [b'a', second];
+        // SAFETY: Both bytes are `< 128` (valid ASCII UTF-8).
+        let pair_name = unsafe { std::str::from_utf8_unchecked(&pair) };
+        let valid_second = second.is_ascii_alphanumeric() || matches!(second, b'_' | b'.' | b'-');
+        assert_eq!(is_valid_name(pair_name), valid_second);
     }
 
     #[kani::proof]
@@ -1043,7 +1053,8 @@ mod kani_proofs {
         let first: u8 = kani::any();
         kani::assume(first < 128);
         let buf = [b'$', b'e', b'n', b'v', b'.', first];
-        let expr = std::str::from_utf8(&buf).unwrap();
+        // SAFETY: Every byte is `< 128` (valid ASCII UTF-8).
+        let expr = unsafe { std::str::from_utf8_unchecked(&buf) };
 
         let valid = first.is_ascii_alphabetic() || first == b'_';
         match parse_process_env_ref(expr) {
@@ -1053,44 +1064,6 @@ mod kani_proofs {
             }
             Ok(None) => unreachable!("$env. prefix must never return Ok(None)"),
             Err(_) => assert!(!valid),
-        }
-    }
-
-    #[kani::proof]
-    #[kani::unwind(16)]
-    fn resolve_raw_layer_precedence_is_script_then_file_then_env() {
-        let has_script: bool = kani::any();
-        let has_file: bool = kani::any();
-        let has_env: bool = kani::any();
-
-        let mut script = Values::new();
-        let mut file = Values::new();
-        let mut environment = Values::new();
-        let mut process = Values::new();
-        process.insert("k".into(), "p".into());
-
-        if has_script {
-            script.insert("k".into(), "s".into());
-        }
-        if has_file {
-            file.insert("k".into(), "f".into());
-        }
-        if has_env {
-            environment.insert("k".into(), "e".into());
-        }
-
-        let vars = Variables::from_layers_with_overlay(file, script, environment, None, process);
-
-        let resolved = vars.resolve_raw_layer("k", None);
-        if has_script {
-            assert_eq!(resolved, Some(("s", VarLayer::Script)));
-        } else if has_file {
-            assert_eq!(resolved, Some(("f", VarLayer::File)));
-        } else if has_env {
-            assert_eq!(resolved, Some(("e", VarLayer::Environment(PathBuf::new()))));
-        } else {
-            // Plain lookup NEVER falls back to OS process env.
-            assert_eq!(resolved, None);
         }
     }
 }

@@ -77,15 +77,16 @@ mod kani_proofs {
         kani::assume(tail < 128);
 
         let mut buf = [0u8; 4];
+        // SAFETY: `tail < 128` is ASCII, and `[0xEF, 0xBB, 0xBF]` is the UTF-8 BOM.
         let text = if has_bom {
             buf[0] = 0xEF;
             buf[1] = 0xBB;
             buf[2] = 0xBF;
             buf[3] = tail;
-            std::str::from_utf8(&buf).unwrap()
+            unsafe { std::str::from_utf8_unchecked(&buf) }
         } else {
             buf[0] = tail;
-            std::str::from_utf8(&buf[..1]).unwrap()
+            unsafe { std::str::from_utf8_unchecked(&buf[..1]) }
         };
 
         let (bom_len, rest) = split_utf8_bom(text);

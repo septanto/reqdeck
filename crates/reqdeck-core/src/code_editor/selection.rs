@@ -435,7 +435,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(5)]
     fn selection_clamp_always_lands_on_utf8_boundaries() {
         // Multi-byte UTF-8 sample covering 1-, 2-, 3-, and 4-byte scalars.
         let text = "aé世🚀";

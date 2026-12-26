@@ -550,7 +550,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
     fn line_start_char_index_monotonic_and_bounded() {
         let mut bytes = [b'a'; 4];
         for slot in &mut bytes {
@@ -560,7 +560,8 @@ mod kani_proofs {
         }
         let len: usize = kani::any();
         kani::assume(len <= bytes.len());
-        let text = std::str::from_utf8(&bytes[..len]).unwrap();
+        // SAFETY: Every byte is either `b'a'` or `b'\n'`, both valid ASCII UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
 
         let a: usize = kani::any();
         let b: usize = kani::any();

@@ -1296,32 +1296,38 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(16)]
-    fn reserved_git_and_reqdeck_rejected_in_all_ascii_cases() {
+    #[kani::unwind(6)]
+    fn reserved_git_rejected_in_all_ascii_cases() {
         let mut git = *b".git";
         for b in &mut git[1..] {
             if kani::any() {
                 *b = b.to_ascii_uppercase();
             }
         }
-        let git_str = std::str::from_utf8(&git).unwrap();
+        // SAFETY: Every byte is valid ASCII.
+        let git_str = unsafe { std::str::from_utf8_unchecked(&git) };
         assert!(is_reserved_name(OsStr::new(git_str)));
         assert!(check_component_name(OsStr::new(git_str)).is_err());
+    }
 
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn reserved_reqdeck_rejected_in_all_ascii_cases() {
         let mut reqdeck = *b".reqdeck";
         for b in &mut reqdeck[1..] {
             if kani::any() {
                 *b = b.to_ascii_uppercase();
             }
         }
-        let reqdeck_str = std::str::from_utf8(&reqdeck).unwrap();
+        // SAFETY: Every byte is valid ASCII.
+        let reqdeck_str = unsafe { std::str::from_utf8_unchecked(&reqdeck) };
         assert!(is_reserved_name(OsStr::new(reqdeck_str)));
         assert!(check_component_name(OsStr::new(reqdeck_str)).is_err());
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
-    fn windows_device_names_rejected_in_all_cases() {
+    #[kani::unwind(8)]
+    fn windows_com_device_names_rejected_in_all_cases() {
         let mut com = *b"com1";
         for b in &mut com[..3] {
             if kani::any() {
@@ -1332,28 +1338,35 @@ mod kani_proofs {
         kani::assume((b'1'..=b'9').contains(&digit));
         com[3] = digit;
 
-        let com_str = std::str::from_utf8(&com).unwrap();
+        // SAFETY: Every byte is valid ASCII.
+        let com_str = unsafe { std::str::from_utf8_unchecked(&com) };
         assert!(is_windows_device_name(com_str));
         assert!(check_component_name(OsStr::new(com_str)).is_err());
+    }
 
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn windows_nul_device_name_rejected_in_all_cases() {
         let mut nul = *b"nul";
         for b in &mut nul {
             if kani::any() {
                 *b = b.to_ascii_uppercase();
             }
         }
-        let nul_str = std::str::from_utf8(&nul).unwrap();
+        // SAFETY: Every byte is valid ASCII.
+        let nul_str = unsafe { std::str::from_utf8_unchecked(&nul) };
         assert!(is_windows_device_name(nul_str));
         assert!(check_component_name(OsStr::new(nul_str)).is_err());
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
     fn control_chars_and_reserved_punctuation_always_rejected() {
         let b: u8 = kani::any();
         kani::assume(b < 128);
         let buf = [b'a', b];
-        let name = std::str::from_utf8(&buf).unwrap();
+        // SAFETY: Both bytes are `< 128` (valid ASCII UTF-8).
+        let name = unsafe { std::str::from_utf8_unchecked(&buf) };
 
         let forbidden = (b as char).is_control()
             || matches!(

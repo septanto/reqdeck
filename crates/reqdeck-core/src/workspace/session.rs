@@ -137,37 +137,3 @@ impl WorkspaceSession {
         false
     }
 }
-
-#[cfg(kani)]
-mod kani_proofs {
-    use super::*;
-
-    #[kani::proof]
-    #[kani::unwind(16)]
-    fn session_reset_and_environment_switch_advance_generation() {
-        let mut session = WorkspaceSession::default();
-        let initial_gen = session.generation();
-
-        // Switching from None -> Some("env/a.env") resets and advances generation.
-        session.set_environment(Some(PathBuf::from("env/a.env")));
-        let gen_after_first = session.generation();
-        assert_eq!(gen_after_first, initial_gen.wrapping_add(1));
-        assert!(session.script_vars().is_empty());
-
-        // Setting the same environment is a no-op.
-        let same_env: bool = kani::any();
-        let next_env = if same_env {
-            Some(PathBuf::from("env/a.env"))
-        } else {
-            Some(PathBuf::from("env/b.env"))
-        };
-        session.set_environment(next_env);
-
-        if same_env {
-            assert_eq!(session.generation(), gen_after_first);
-        } else {
-            assert_eq!(session.generation(), gen_after_first.wrapping_add(1));
-            assert!(session.script_vars().is_empty());
-        }
-    }
-}

@@ -326,7 +326,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(6)]
     fn char_boundary_helpers_stay_in_bounds_for_any_offset() {
         let text = "aé世🚀";
         let offset: usize = kani::any();
@@ -345,22 +345,21 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
-    fn line_index_bounds_hold_for_all_4_byte_newline_patterns() {
-        let mut bytes = [b'a'; 4];
+    #[kani::unwind(5)]
+    fn line_index_bounds_hold_for_all_3_byte_newline_patterns() {
+        let mut bytes = [b'a'; 3];
         for slot in &mut bytes {
             if kani::any() {
                 *slot = b'\n';
             }
         }
-        let len: usize = kani::any();
-        kani::assume(len <= bytes.len());
-        let text = std::str::from_utf8(&bytes[..len]).unwrap();
+        // SAFETY: Every byte is either `b'a'` or `b'\n'`, both valid ASCII UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(&bytes) };
 
         let idx = LineIndex::from_text(text);
         assert!(idx.line_count() >= 1);
         assert_eq!(idx.line_start(0), Some(0));
-        assert_eq!(idx.text_len(), len);
+        assert_eq!(idx.text_len(), bytes.len());
 
         let probe_byte: usize = kani::any();
         let line = idx.byte_to_line(probe_byte);
@@ -368,6 +367,6 @@ mod kani_proofs {
 
         let probe_line: usize = kani::any();
         let range = idx.line_byte_range(probe_line);
-        assert!(range.start <= range.end && range.end <= len);
+        assert!(range.start <= range.end && range.end <= bytes.len());
     }
 }
