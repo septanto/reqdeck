@@ -49,3 +49,57 @@ pub mod state;
 pub mod test_support;
 pub mod workspace;
 pub mod yaml;
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn strip_utf8_bom_bytes_exact_behavior() {
+        let bytes: [u8; 4] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let slice = &bytes[..len];
+
+        let stripped = strip_utf8_bom_bytes(slice);
+        if len >= 3 && slice[0] == 0xEF && slice[1] == 0xBB && slice[2] == 0xBF {
+            assert_eq!(stripped.len(), len - 3);
+            assert_eq!(stripped, &slice[3..]);
+        } else {
+            assert_eq!(stripped, slice);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn split_utf8_bom_preserves_length_invariant() {
+        let has_bom: bool = kani::any();
+        let tail: u8 = kani::any();
+        kani::assume(tail < 128);
+
+        let mut buf = [0u8; 4];
+        // SAFETY: `tail < 128` is ASCII, and `[0xEF, 0xBB, 0xBF]` is the UTF-8 BOM.
+        let text = if has_bom {
+            buf[0] = 0xEF;
+            buf[1] = 0xBB;
+            buf[2] = 0xBF;
+            buf[3] = tail;
+            unsafe { std::str::from_utf8_unchecked(&buf) }
+        } else {
+            buf[0] = tail;
+            unsafe { std::str::from_utf8_unchecked(&buf[..1]) }
+        };
+
+        let (bom_len, rest) = split_utf8_bom(text);
+        assert_eq!(bom_len + rest.len(), text.len());
+        assert_eq!(strip_utf8_bom(text), rest);
+        if has_bom {
+            assert_eq!(bom_len, 3);
+            assert_eq!(rest.as_bytes(), &[tail]);
+        } else {
+            assert_eq!(bom_len, 0);
+            assert_eq!(rest.as_bytes(), &[tail]);
+        }
+    }
+}

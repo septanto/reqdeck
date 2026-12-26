@@ -137,3 +137,117 @@ impl WorkspaceSession {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const ENVS: &[&str] = &["env/dev.env", "env/prod.env", "env/staging.env"];
+
+    #[derive(Clone, Debug)]
+    enum SessionOp {
+        SetEnv(Option<usize>),
+        SetScriptVar { name: String, value: String },
+        Clear,
+        Reset(Option<usize>),
+        RenameEnvInPlace,
+        RenameEnvOutsideEnvDir,
+        DeleteDevEnv,
+    }
+
+    fn op_strategy() -> impl Strategy<Value = SessionOp> {
+        prop_oneof![
+            prop::option::of(0usize..ENVS.len()).prop_map(SessionOp::SetEnv),
+            ("[a-zA-Z_][a-zA-Z0-9_]{0,6}", "[a-z0-9]{1,8}")
+                .prop_map(|(name, value)| SessionOp::SetScriptVar { name, value }),
+            Just(SessionOp::Clear),
+            prop::option::of(0usize..ENVS.len()).prop_map(SessionOp::Reset),
+            Just(SessionOp::RenameEnvInPlace),
+            Just(SessionOp::RenameEnvOutsideEnvDir),
+            Just(SessionOp::DeleteDevEnv),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn workspace_session_generation_and_path_mutation_invariants(
+            ops in prop::collection::vec(op_strategy(), 1..40),
+        ) {
+            let mut session = WorkspaceSession::default();
+
+            for op in ops {
+                let prev_gen = session.generation();
+                match op {
+                    SessionOp::SetEnv(idx) => {
+                        let next = idx.map(|i| PathBuf::from(ENVS[i]));
+                        let changed = session.selected_environment().map(Path::to_path_buf) != next;
+                        session.set_environment(next.clone());
+                        prop_assert_eq!(session.selected_environment(), next.as_deref());
+                        if changed {
+                            prop_assert_eq!(session.generation(), prev_gen.wrapping_add(1));
+                            prop_assert!(session.script_vars().is_empty());
+                        } else {
+                            prop_assert_eq!(session.generation(), prev_gen);
+                        }
+                    }
+                    SessionOp::SetScriptVar { name, value } => {
+                        let _ = session.apply_script_overlay(&[OverlayOp::Set { name, value }]);
+                        prop_assert_eq!(session.generation(), prev_gen);
+                    }
+                    SessionOp::Clear => {
+                        session.clear();
+                        prop_assert_eq!(session.generation(), prev_gen.wrapping_add(1));
+                        prop_assert!(session.script_vars().is_empty());
+                    }
+                    SessionOp::Reset(idx) => {
+                        let next = idx.map(|i| PathBuf::from(ENVS[i]));
+                        session.reset(next.clone());
+                        prop_assert_eq!(session.selected_environment(), next.as_deref());
+                        prop_assert_eq!(session.generation(), prev_gen.wrapping_add(1));
+                        prop_assert!(session.script_vars().is_empty());
+                    }
+                    SessionOp::RenameEnvInPlace => {
+                        let was_dev = session.selected_environment() == Some(Path::new("env/dev.env"));
+                        let invalidated = session.apply_path_mutation(PathMutation::FileRenamed {
+                            old: Path::new("env/dev.env"),
+                            new: Path::new("env/local.env"),
+                        });
+                        prop_assert!(!invalidated);
+                        if was_dev {
+                            prop_assert_eq!(
+                                session.selected_environment(),
+                                Some(Path::new("env/local.env"))
+                            );
+                        }
+                    }
+                    SessionOp::RenameEnvOutsideEnvDir => {
+                        let was_prod = session.selected_environment() == Some(Path::new("env/prod.env"));
+                        let invalidated = session.apply_path_mutation(PathMutation::FileRenamed {
+                            old: Path::new("env/prod.env"),
+                            new: Path::new("prod.txt"),
+                        });
+                        prop_assert_eq!(invalidated, was_prod);
+                        if was_prod {
+                            prop_assert!(session.selected_environment().is_none());
+                            prop_assert!(session.script_vars().is_empty());
+                            prop_assert_eq!(session.generation(), prev_gen.wrapping_add(1));
+                        }
+                    }
+                    SessionOp::DeleteDevEnv => {
+                        let was_dev = session.selected_environment() == Some(Path::new("env/dev.env"));
+                        let invalidated = session.apply_path_mutation(PathMutation::FileDeleted(
+                            Path::new("env/dev.env"),
+                        ));
+                        prop_assert_eq!(invalidated, was_dev);
+                        if was_dev {
+                            prop_assert!(session.selected_environment().is_none());
+                            prop_assert!(session.script_vars().is_empty());
+                            prop_assert_eq!(session.generation(), prev_gen.wrapping_add(1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

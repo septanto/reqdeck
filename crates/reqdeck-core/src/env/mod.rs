@@ -33,10 +33,14 @@ pub enum VarLayer {
 /// Returns `true` when `name` matches common secret variable naming patterns
 /// (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`).
 pub fn is_secret_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
+    let bytes = name.as_bytes();
     ["SECRET", "TOKEN", "KEY", "PASS", "AUTH", "CREDENTIAL"]
         .iter()
-        .any(|needle| upper.contains(needle))
+        .any(|needle| {
+            bytes
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+        })
 }
 
 /// Returns `true` when a variable from `layer` with `name` must be masked in UI previews:
@@ -852,5 +856,242 @@ mod tests {
 
         // Also reject roots inside .git or .reqdeck.
         assert!(discover(&root.join(".git")).is_err());
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn var_name() -> impl Strategy<Value = String> {
+            "[a-zA-Z_][a-zA-Z0-9_.-]{0,12}"
+        }
+
+        fn plain_value() -> impl Strategy<Value = String> {
+            "[a-zA-Z0-9:/._ -]{0,24}"
+        }
+
+        fn secret_name() -> impl Strategy<Value = String> {
+            (
+                "[a-zA-Z_][a-zA-Z0-9_]{0,6}",
+                prop_oneof![
+                    Just("SECRET"),
+                    Just("secret"),
+                    Just("Token"),
+                    Just("API_KEY"),
+                    Just("pass"),
+                    Just("Auth"),
+                    Just("credential"),
+                ],
+                "[a-zA-Z0-9_]{0,6}",
+            )
+                .prop_map(|(pre, mid, post)| format!("{pre}{mid}{post}"))
+        }
+
+        proptest! {
+            #[test]
+            fn layer_precedence_and_literal_non_reexpansion(
+                name in var_name(),
+                script_val in prop::option::of(plain_value()),
+                file_val in prop::option::of(plain_value()),
+                env_val in prop::option::of(plain_value()),
+                proc_val in plain_value(),
+            ) {
+                let mut script = Values::new();
+                let mut file = Values::new();
+                let mut environment = Values::new();
+                let mut process = Values::new();
+
+                if let Some(ref v) = script_val {
+                    // Wrap with {{...}} to prove script values are NEVER re-expanded.
+                    script.insert(name.clone(), format!("{{{{{v}}}}}"));
+                }
+                if let Some(ref v) = file_val {
+                    file.insert(name.clone(), v.clone());
+                }
+                if let Some(ref v) = env_val {
+                    environment.insert(name.clone(), v.clone());
+                }
+                process.insert(name.clone(), format!("{{{{{proc_val}}}}}"));
+
+                let vars = Variables::from_layers_with_overlay(
+                    file,
+                    script,
+                    environment,
+                    Some(PathBuf::from("env/dev.env")),
+                    process,
+                );
+
+                // Plain {{name}} follows Script > File > Environment and NEVER reads process_env.
+                let placeholder = format!("{{{{{name}}}}}");
+                match (&script_val, &file_val, &env_val) {
+                    (Some(s), _, _) => {
+                        let expected = format!("{{{{{s}}}}}");
+                        prop_assert_eq!(vars.interpolate(&placeholder).unwrap(), expected);
+                        prop_assert_eq!(vars.get(&name).unwrap().layer, VarLayer::Script);
+                    }
+                    (None, Some(f), _) => {
+                        prop_assert_eq!(vars.interpolate(&placeholder).unwrap(), f.as_str());
+                        prop_assert_eq!(vars.get(&name).unwrap().layer, VarLayer::File);
+                    }
+                    (None, None, Some(e)) => {
+                        prop_assert_eq!(vars.interpolate(&placeholder).unwrap(), e.as_str());
+                        prop_assert!(matches!(vars.get(&name).unwrap().layer, VarLayer::Environment(_)));
+                    }
+                    (None, None, None) => {
+                        prop_assert!(vars.interpolate(&placeholder).is_err());
+                        prop_assert!(vars.get(&name).is_none());
+                    }
+                }
+
+                // Explicit {{$env.name}} always returns literal process_env without re-expansion.
+                let proc_placeholder = format!("{{{{$env.{name}}}}}");
+                prop_assert_eq!(
+                    vars.interpolate(&proc_placeholder).unwrap(),
+                    format!("{{{{{proc_val}}}}}")
+                );
+            }
+
+            #[test]
+            fn secrets_from_env_script_and_process_are_always_masked_including_transitively(
+                sec_name in secret_name(),
+                secret_val in "[a-zA-Z0-9]{4,24}",
+                from_script in any::<bool>(),
+            ) {
+                let mut script = Values::new();
+                let mut file = Values::new();
+                let mut environment = Values::new();
+                let mut process = Values::new();
+
+                if from_script {
+                    script.insert(sec_name.clone(), secret_val.clone());
+                } else {
+                    environment.insert(sec_name.clone(), secret_val.clone());
+                }
+                process.insert(sec_name.clone(), secret_val.clone());
+                // Non-secret file variables transitively referencing the secret (1-hop and 2-hop).
+                file.insert("wrapper".into(), format!("Bearer {{{{{sec_name}}}}}"));
+                file.insert("wrapper2".into(), "prefix-{{wrapper}}".into());
+                file.insert("proc_wrapper".into(), format!("Bearer {{{{$env.{sec_name}}}}}"));
+                // Secret-named File @var is plain text in the workspace, so NOT directly masked.
+                file.insert("FILE_SECRET_TOKEN".into(), "not-secret-in-file".into());
+
+                let vars = Variables::from_layers_with_overlay(
+                    file,
+                    script,
+                    environment,
+                    Some(PathBuf::from("env/prod.env")),
+                    process,
+                );
+
+                // Direct inspection hides value.
+                let direct = vars.inspect(&sec_name).unwrap();
+                prop_assert!(direct.masked);
+                prop_assert!(direct.value.is_none());
+
+                // Process env inspection hides value.
+                let proc_insp = vars.inspect_process_env(&sec_name).unwrap();
+                prop_assert!(proc_insp.masked);
+                prop_assert!(proc_insp.value.is_none());
+
+                // Transitive wrappers (1-hop & 2-hop) via file @var also hide value.
+                let wrapped = vars.inspect("wrapper").unwrap();
+                prop_assert!(wrapped.masked);
+                prop_assert!(wrapped.value.is_none());
+
+                let wrapped2 = vars.inspect("wrapper2").unwrap();
+                prop_assert!(wrapped2.masked);
+                prop_assert!(wrapped2.value.is_none());
+
+                let proc_wrapped = vars.inspect("proc_wrapper").unwrap();
+                prop_assert!(proc_wrapped.masked);
+                prop_assert!(proc_wrapped.value.is_none());
+
+                // File @var with a secret-like name is NOT masked unless it references a real secret.
+                let file_sec = vars.inspect("FILE_SECRET_TOKEN").unwrap();
+                prop_assert!(!file_sec.masked);
+                prop_assert_eq!(file_sec.value.as_deref(), Some("not-secret-in-file"));
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::{
+        parse::{ProcessEnvRef, classify_process_env_ref},
+        *,
+    };
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn is_masked_var_respects_layer_rules() {
+        // Check all ASCII case permutations of "token" (5 bytes).
+        let mut bytes = *b"token";
+        for b in &mut bytes {
+            if kani::any() {
+                *b = b.to_ascii_uppercase();
+            }
+        }
+        // SAFETY: Every byte is an ASCII letter.
+        let name = unsafe { std::str::from_utf8_unchecked(&bytes) };
+
+        assert!(is_secret_name(name));
+        assert!(!is_masked_var(&VarLayer::File, name));
+        assert!(is_masked_var(&VarLayer::Script, name));
+        assert!(is_masked_var(&VarLayer::Environment(PathBuf::new()), name));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn is_valid_name_ascii_rules() {
+        let first: u8 = kani::any();
+        kani::assume(first < 128);
+        let single = [first];
+        // SAFETY: `first < 128` is valid ASCII UTF-8.
+        let name = unsafe { std::str::from_utf8_unchecked(&single) };
+
+        let valid_first = first.is_ascii_alphabetic() || first == b'_';
+        assert_eq!(is_valid_name(name), valid_first);
+        assert!(!is_valid_name(""));
+
+        let second: u8 = kani::any();
+        kani::assume(second < 128);
+        let pair = [b'a', second];
+        // SAFETY: Both bytes are `< 128` (valid ASCII UTF-8).
+        let pair_name = unsafe { std::str::from_utf8_unchecked(&pair) };
+        let valid_second = second.is_ascii_alphanumeric() || matches!(second, b'_' | b'.' | b'-');
+        assert_eq!(is_valid_name(pair_name), valid_second);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn classify_process_env_ref_handles_incomplete_and_validates_name() {
+        assert_eq!(classify_process_env_ref("$env"), ProcessEnvRef::Incomplete);
+        assert_eq!(classify_process_env_ref("$env."), ProcessEnvRef::Incomplete);
+        assert_eq!(
+            classify_process_env_ref("plain"),
+            ProcessEnvRef::NotProcessEnv
+        );
+
+        let first: u8 = kani::any();
+        kani::assume(first < 128);
+        let buf = [b'$', b'e', b'n', b'v', b'.', first];
+        // SAFETY: Every byte is `< 128` (valid ASCII UTF-8).
+        let expr = unsafe { std::str::from_utf8_unchecked(&buf) };
+
+        let valid = first.is_ascii_alphabetic() || first == b'_';
+        match classify_process_env_ref(expr) {
+            ProcessEnvRef::Valid(name) => {
+                assert!(valid);
+                assert_eq!(name.as_bytes(), &[first]);
+            }
+            ProcessEnvRef::InvalidName(name) => {
+                assert!(!valid);
+                assert_eq!(name.as_bytes(), &[first]);
+            }
+            ProcessEnvRef::Incomplete | ProcessEnvRef::NotProcessEnv => {
+                unreachable!("$env.<byte> must classify as Valid or InvalidName")
+            }
+        }
     }
 }

@@ -223,3 +223,131 @@ impl FileCardState {
         char_offset
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    #[derive(Clone, Debug)]
+    enum CardOp {
+        SyncCount(usize),
+        ToggleExpand { idx: usize, expanded: bool },
+        ShowBody(usize),
+        SetDraftAndHeights(usize),
+        SetActive(Option<usize>),
+        InsertAfter { after: usize, delta: usize },
+        Prepend(usize),
+        Remove(usize),
+        Move { from: usize, to: usize },
+    }
+
+    fn op_strategy() -> impl Strategy<Value = CardOp> {
+        prop_oneof![
+            (0usize..12).prop_map(CardOp::SyncCount),
+            (0usize..10, any::<bool>())
+                .prop_map(|(idx, expanded)| CardOp::ToggleExpand { idx, expanded }),
+            (0usize..10).prop_map(CardOp::ShowBody),
+            (0usize..10).prop_map(CardOp::SetDraftAndHeights),
+            prop::option::of(0usize..10).prop_map(CardOp::SetActive),
+            (0usize..10, 0usize..4).prop_map(|(after, delta)| CardOp::InsertAfter { after, delta }),
+            (0usize..4).prop_map(CardOp::Prepend),
+            (0usize..10).prop_map(CardOp::Remove),
+            (0usize..10, 0usize..10).prop_map(|(from, to)| CardOp::Move { from, to }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn file_card_state_block_ids_and_per_card_sets_stay_consistent(
+            ops in prop::collection::vec(op_strategy(), 1..40),
+        ) {
+            let mut state = FileCardState::default();
+
+            for op in ops {
+                match op {
+                    CardOp::SyncCount(count) => {
+                        state.sync_block_count(count);
+                        prop_assert_eq!(state.block_ids.len(), count);
+                        if count == 0 {
+                            prop_assert!(state.active_block.is_none());
+                        } else {
+                            prop_assert!(state.active_block_index().is_some());
+                        }
+                    }
+                    CardOp::ToggleExpand { idx, expanded } => {
+                        state.set_block_expanded(idx, expanded);
+                        prop_assert_eq!(state.is_block_expanded(idx), expanded);
+                    }
+                    CardOp::ShowBody(idx) => {
+                        if let Some(id) = state.block_id(idx) {
+                            state.set_id_body_shown(id);
+                            prop_assert!(state.is_id_body_shown(id));
+                        }
+                    }
+                    CardOp::SetDraftAndHeights(idx) => {
+                        if let Some(id) = state.block_id(idx) {
+                            state.drafts.insert(id, BlockEditDraft::default());
+                            state.card_heights.insert(id, 48.0);
+                            state.expanded_card_heights.insert(id, 180.0);
+                        }
+                    }
+                    CardOp::SetActive(idx) => {
+                        state.set_active_block(idx);
+                        prop_assert_eq!(state.active_block_index(), idx);
+                    }
+                    CardOp::InsertAfter { after, delta } => {
+                        let before = state.block_ids.clone();
+                        state.on_blocks_inserted(after, delta);
+                        prop_assert_eq!(state.block_ids.len(), before.len() + delta);
+                        // Every pre-existing block retains its exact BlockId.
+                        for id in &before {
+                            prop_assert!(state.index_of(*id).is_some());
+                        }
+                    }
+                    CardOp::Prepend(delta) => {
+                        let before = state.block_ids.clone();
+                        state.on_blocks_prepended(delta);
+                        prop_assert_eq!(state.block_ids.len(), before.len() + delta);
+                        prop_assert_eq!(&state.block_ids[delta..], before.as_slice());
+                    }
+                    CardOp::Remove(idx) => {
+                        let removed = state.block_id(idx);
+                        state.on_block_removed(idx);
+                        if let Some(id) = removed {
+                            prop_assert!(state.index_of(id).is_none());
+                            prop_assert!(!state.expanded_blocks.contains(&id));
+                            prop_assert!(!state.body_shown_blocks.contains(&id));
+                        }
+                    }
+                    CardOp::Move { from, to } => {
+                        let before_set: BTreeSet<BlockId> = state.block_ids.iter().copied().collect();
+                        let moved = if from < state.block_ids.len() && to < state.block_ids.len() {
+                            Some(state.block_ids[from])
+                        } else {
+                            None
+                        };
+                        state.on_block_moved(from, to);
+                        let after_set: BTreeSet<BlockId> = state.block_ids.iter().copied().collect();
+                        prop_assert_eq!(before_set, after_set);
+                        if let Some(id) = moved {
+                            prop_assert_eq!(state.block_id(to), Some(id));
+                        }
+                    }
+                }
+
+                // Global structural invariants: unique BlockIds, no dangling per-card state.
+                let live: BTreeSet<BlockId> = state.block_ids.iter().copied().collect();
+                prop_assert_eq!(live.len(), state.block_ids.len());
+                prop_assert!(state.expanded_blocks.iter().all(|id| live.contains(id)));
+                prop_assert!(state.body_shown_blocks.iter().all(|id| live.contains(id)));
+                prop_assert!(state.drafts.keys().all(|id| live.contains(id)));
+                prop_assert!(state.card_heights.keys().all(|id| live.contains(id)));
+                prop_assert!(state.expanded_card_heights.keys().all(|id| live.contains(id)));
+                if let Some(active) = state.active_block {
+                    prop_assert!(live.contains(&active));
+                }
+            }
+        }
+    }
+}

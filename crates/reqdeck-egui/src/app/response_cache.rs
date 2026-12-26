@@ -279,4 +279,136 @@ mod tests {
         cache.apply_path_mutation(PathMutation::FileDeleted(Path::new("users.http")));
         assert!(cache.is_empty());
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+        use std::path::Path;
+
+        const PATHS: &[&str] = &[
+            "auth/login.http",
+            "auth/refresh.http",
+            "users/list.http",
+            "health.http",
+        ];
+        // 4 paths * 10 names = 40 distinct keys (> MAX_CACHE_ENTRIES = 32), exercising eviction.
+        const NAMES: &[&str] = &["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"];
+        const SIGS: &[&str] = &["GET /a", "POST /b", "DELETE /c"];
+
+        #[derive(Clone, Debug)]
+        enum CacheOp {
+            Insert {
+                path_idx: usize,
+                name_idx: usize,
+                sig_idx: usize,
+                body_len: usize,
+            },
+            Take {
+                path_idx: usize,
+                name_idx: usize,
+                sig_idx: usize,
+            },
+            RenameFile,
+            RenameDir,
+            DeleteFile,
+            DeleteDir,
+            Clear,
+        }
+
+        fn op_strategy() -> impl Strategy<Value = CacheOp> {
+            prop_oneof![
+                (
+                    0usize..PATHS.len(),
+                    0usize..NAMES.len(),
+                    0usize..SIGS.len(),
+                    0usize..64
+                )
+                    .prop_map(|(path_idx, name_idx, sig_idx, body_len)| {
+                        CacheOp::Insert {
+                            path_idx,
+                            name_idx,
+                            sig_idx,
+                            body_len,
+                        }
+                    }),
+                (0usize..PATHS.len(), 0usize..NAMES.len(), 0usize..SIGS.len()).prop_map(
+                    |(path_idx, name_idx, sig_idx)| CacheOp::Take {
+                        path_idx,
+                        name_idx,
+                        sig_idx,
+                    }
+                ),
+                Just(CacheOp::RenameFile),
+                Just(CacheOp::RenameDir),
+                Just(CacheOp::DeleteFile),
+                Just(CacheOp::DeleteDir),
+                Just(CacheOp::Clear),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn panel_response_cache_invariants_hold_under_arbitrary_operations(
+                ops in prop::collection::vec(op_strategy(), 1..90),
+            ) {
+                let mut cache = PanelResponseCache::default();
+
+                for op in ops {
+                    match op {
+                        CacheOp::Insert { path_idx, name_idx, sig_idx, body_len } => {
+                            let id = identity(PATHS[path_idx], NAMES[name_idx], SIGS[sig_idx]);
+                            let body = "x".repeat(body_len);
+                            cache.insert(id, state(&body));
+                        }
+                        CacheOp::Take { path_idx, name_idx, sig_idx } => {
+                            let id = identity(PATHS[path_idx], NAMES[name_idx], SIGS[sig_idx]);
+                            let prev_sig = cache.entries.get(&id.key).map(|e| e.signature.clone());
+                            let taken = cache.take(&id);
+                            match prev_sig {
+                                Some(sig) if sig == id.signature => prop_assert!(taken.is_some()),
+                                _ => prop_assert!(taken.is_none()),
+                            }
+                            prop_assert!(!cache.entries.contains_key(&id.key));
+                        }
+                        CacheOp::RenameFile => {
+                            cache.apply_path_mutation(PathMutation::FileRenamed {
+                                old: Path::new("auth/login.http"),
+                                new: Path::new("auth/token.http"),
+                            });
+                            prop_assert!(cache.entries.keys().all(|k| k.path != Path::new("auth/login.http")));
+                        }
+                        CacheOp::RenameDir => {
+                            cache.apply_path_mutation(PathMutation::DirRenamed {
+                                old: Path::new("auth"),
+                                new: Path::new("identity"),
+                            });
+                            prop_assert!(cache.entries.keys().all(|k| !k.path.starts_with("auth")));
+                        }
+                        CacheOp::DeleteFile => {
+                            cache.apply_path_mutation(PathMutation::FileDeleted(Path::new("health.http")));
+                            prop_assert!(cache.entries.keys().all(|k| k.path != Path::new("health.http")));
+                        }
+                        CacheOp::DeleteDir => {
+                            cache.apply_path_mutation(PathMutation::DirDeleted(Path::new("auth")));
+                            prop_assert!(cache.entries.keys().all(|k| !k.path.starts_with("auth")));
+                        }
+                        CacheOp::Clear => {
+                            cache.clear();
+                            prop_assert!(cache.is_empty());
+                        }
+                    }
+
+                    // Structural & budget invariants must hold after every single operation.
+                    prop_assert_eq!(cache.entries.len(), cache.order.len());
+                    prop_assert!(cache.entries.len() <= MAX_CACHE_ENTRIES);
+                    let actual_bytes: usize = cache.entries.values().map(|e| e.bytes).sum();
+                    prop_assert_eq!(cache.total_bytes, actual_bytes);
+                    prop_assert!(cache.total_bytes <= MAX_CACHE_TOTAL_BYTES);
+                    for key in &cache.order {
+                        prop_assert!(cache.entries.contains_key(key));
+                    }
+                }
+            }
+        }
+    }
 }

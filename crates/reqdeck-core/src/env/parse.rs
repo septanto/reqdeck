@@ -76,6 +76,27 @@ pub fn is_valid_name(name: &str) -> bool {
         && chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-'))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProcessEnvRef<'a> {
+    NotProcessEnv,
+    Valid(&'a str),
+    Incomplete,
+    InvalidName(&'a str),
+}
+
+pub(super) fn classify_process_env_ref(expr: &str) -> ProcessEnvRef<'_> {
+    if expr == "$env" || expr == "$env." {
+        return ProcessEnvRef::Incomplete;
+    }
+    if let Some(name) = expr.strip_prefix("$env.") {
+        if !is_valid_name(name) {
+            return ProcessEnvRef::InvalidName(name);
+        }
+        return ProcessEnvRef::Valid(name);
+    }
+    ProcessEnvRef::NotProcessEnv
+}
+
 /// Parse an explicit process environment placeholder (`$env.<NAME>`).
 ///
 /// Returns:
@@ -83,16 +104,16 @@ pub fn is_valid_name(name: &str) -> bool {
 /// - `Ok(Some(name))` when `expr` is `$env.<valid_name>`.
 /// - `Err(_)` when `expr` is incomplete (`$env` / `$env.`) or has an invalid variable name.
 pub fn parse_process_env_ref(expr: &str) -> Result<Option<&str>> {
-    if expr == "$env" || expr == "$env." {
-        bail!("Incomplete process environment reference: expected $env.<NAME>");
-    }
-    if let Some(name) = expr.strip_prefix("$env.") {
-        if !is_valid_name(name) {
-            bail!("Invalid process environment variable name: {name}");
+    match classify_process_env_ref(expr) {
+        ProcessEnvRef::NotProcessEnv => Ok(None),
+        ProcessEnvRef::Valid(name) => Ok(Some(name)),
+        ProcessEnvRef::Incomplete => {
+            bail!("Incomplete process environment reference: expected $env.<NAME>")
         }
-        return Ok(Some(name));
+        ProcessEnvRef::InvalidName(name) => {
+            bail!("Invalid process environment variable name: {name}")
+        }
     }
-    Ok(None)
 }
 
 pub(super) fn scan_file_variables<F>(source: &str, strict: bool, mut on_entry: F) -> Result<()>

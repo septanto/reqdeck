@@ -259,4 +259,114 @@ mod tests {
             );
         }
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn line_index_invariants_and_roundtrips(
+                text in "[a-zA-Z0-9 \n\t\u{00e9}\u{4e16}\u{1f680}]{0,64}",
+                probe in 0usize..128,
+            ) {
+                let idx = LineIndex::from_text(&text);
+                prop_assert!(idx.line_count() >= 1);
+                prop_assert_eq!(idx.line_start(0), Some(0));
+                prop_assert_eq!(idx.text_len(), text.len());
+
+                let clamped = clamp_to_char_boundary(&text, probe);
+                prop_assert!(clamped <= text.len());
+                prop_assert!(text.is_char_boundary(clamped));
+
+                let line = idx.byte_to_line(clamped);
+                prop_assert!(line < idx.line_count());
+                let range = idx.line_byte_range(line);
+                prop_assert!(range.start <= clamped && clamped <= range.end);
+
+                let (l, c) = idx.byte_to_line_col(&text, clamped);
+                prop_assert_eq!(l, line);
+                // If `clamped` is within line content (not after trailing `\n`), round-trip matches.
+                let content = idx.line_content_range(&text, l);
+                if clamped <= content.end {
+                    prop_assert_eq!(idx.line_col_to_byte(&text, l, c), clamped);
+                }
+
+                let char_idx = byte_to_char_index(&text, clamped);
+                prop_assert_eq!(char_index_to_byte(&text, char_idx), clamped);
+            }
+
+            #[test]
+            fn incremental_apply_edit_always_matches_full_rebuild(
+                initial in "[a-z\n\u{00e9}\u{1f680}]{0,32}",
+                edits in prop::collection::vec(
+                    (0usize..48, 0usize..48, "[a-z\n\u{00e9}\u{1f680}]{0,16}"),
+                    1..12,
+                ),
+            ) {
+                let mut text = initial;
+                let mut idx = LineIndex::from_text(&text);
+
+                for (raw_a, raw_b, replacement) in edits {
+                    let a = clamp_to_char_boundary(&text, raw_a);
+                    let b = clamp_to_char_boundary(&text, raw_b);
+                    let (start, end) = if a <= b { (a, b) } else { (b, a) };
+
+                    text.replace_range(start..end, &replacement);
+                    idx.apply_edit(start..end, &replacement);
+                    prop_assert_eq!(&idx, &LineIndex::from_text(&text));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn char_boundary_helpers_stay_in_bounds_for_any_offset() {
+        let text = "aé世🚀";
+        let offset: usize = kani::any();
+
+        let clamped = clamp_to_char_boundary(text, offset);
+        assert!(clamped <= text.len());
+        assert!(text.is_char_boundary(clamped));
+
+        let prev = prev_char_boundary(text, offset);
+        assert!(prev <= clamped);
+        assert!(text.is_char_boundary(prev));
+
+        let next = next_char_boundary(text, offset);
+        assert!(next >= clamped && next <= text.len());
+        assert!(text.is_char_boundary(next));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn line_index_bounds_hold_for_all_3_byte_newline_patterns() {
+        let mut bytes = [b'a'; 3];
+        for slot in &mut bytes {
+            if kani::any() {
+                *slot = b'\n';
+            }
+        }
+        // SAFETY: Every byte is either `b'a'` or `b'\n'`, both valid ASCII UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(&bytes) };
+
+        let idx = LineIndex::from_text(text);
+        assert!(idx.line_count() >= 1);
+        assert_eq!(idx.line_start(0), Some(0));
+        assert_eq!(idx.text_len(), bytes.len());
+
+        let probe_byte: usize = kani::any();
+        let line = idx.byte_to_line(probe_byte);
+        assert!(line < idx.line_count());
+
+        let probe_line: usize = kani::any();
+        let range = idx.line_byte_range(probe_line);
+        assert!(range.start <= range.end && range.end <= bytes.len());
+    }
 }
