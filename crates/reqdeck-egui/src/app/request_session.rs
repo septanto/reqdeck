@@ -333,6 +333,7 @@ mod tests {
         SyncPanel(Option<(usize, usize)>),
         CancelInFlight,
         Reset { clear_last_blocks: bool },
+        RenameFile,
         RenameDir,
         DeleteDir,
         DeleteFile,
@@ -351,6 +352,7 @@ mod tests {
                 .prop_map(SessionOp::SyncPanel),
             Just(SessionOp::CancelInFlight),
             any::<bool>().prop_map(|clear_last_blocks| SessionOp::Reset { clear_last_blocks }),
+            Just(SessionOp::RenameFile),
             Just(SessionOp::RenameDir),
             Just(SessionOp::DeleteDir),
             Just(SessionOp::DeleteFile),
@@ -373,6 +375,20 @@ mod tests {
                             PathBuf::from(PATHS[path_idx]),
                             (block_idx, BLOCKS[block_idx].to_owned()),
                         );
+                        session.raw_panel_override = Some((
+                            PathBuf::from(PATHS[path_idx]),
+                            0,
+                            block_idx,
+                        ));
+                        session.send_all = Some(SendAllBatch {
+                            file_path: PathBuf::from(PATHS[path_idx]),
+                            next_index: 0,
+                            total: 2,
+                            completed: 0,
+                            scripts_allowed: false,
+                            session_generation: 0,
+                            panel_generation: session.panel_generation,
+                        });
                         active_cancel = Some(spawn_fake_worker(
                             &mut session,
                             PATHS[path_idx],
@@ -438,6 +454,25 @@ mod tests {
                             prop_assert!(flag.load(Ordering::Relaxed));
                         }
                     }
+                    SessionOp::RenameFile => {
+                        session.apply_path_mutation(PathMutation::FileRenamed {
+                            old: Path::new("auth/a.http"),
+                            new: Path::new("auth/a2.http"),
+                        });
+                        if let Some(id) = &session.response_identity {
+                            prop_assert_ne!(id.key.path.as_path(), Path::new("auth/a.http"));
+                        }
+                        if let Some(w) = &session.http_worker {
+                            prop_assert_ne!(w.file_path.as_path(), Path::new("auth/a.http"));
+                        }
+                        if let Some(batch) = &session.send_all {
+                            prop_assert_ne!(batch.file_path.as_path(), Path::new("auth/a.http"));
+                        }
+                        if let Some((path, _, _)) = &session.raw_panel_override {
+                            prop_assert_ne!(path.as_path(), Path::new("auth/a.http"));
+                        }
+                        prop_assert!(!session.last_http_block.contains_key(Path::new("auth/a.http")));
+                    }
                     SessionOp::RenameDir => {
                         session.apply_path_mutation(PathMutation::DirRenamed {
                             old: Path::new("auth"),
@@ -448,6 +483,12 @@ mod tests {
                         }
                         if let Some(w) = &session.http_worker {
                             prop_assert!(!w.file_path.starts_with("auth"));
+                        }
+                        if let Some(batch) = &session.send_all {
+                            prop_assert!(!batch.file_path.starts_with("auth"));
+                        }
+                        if let Some((path, _, _)) = &session.raw_panel_override {
+                            prop_assert!(!path.starts_with("auth"));
                         }
                         prop_assert!(session.last_http_block.keys().all(|p| !p.starts_with("auth")));
                     }
@@ -462,9 +503,17 @@ mod tests {
                             if let Some(flag) = active_cancel.take() {
                                 prop_assert!(flag.load(Ordering::Relaxed));
                             }
+                        } else if let Some(flag) = &active_cancel {
+                            prop_assert!(!flag.load(Ordering::Relaxed));
                         }
                         if let Some(id) = &session.response_identity {
                             prop_assert!(!id.key.path.starts_with("auth"));
+                        }
+                        if let Some(batch) = &session.send_all {
+                            prop_assert!(!batch.file_path.starts_with("auth"));
+                        }
+                        if let Some((path, _, _)) = &session.raw_panel_override {
+                            prop_assert!(!path.starts_with("auth"));
                         }
                         prop_assert!(session.last_http_block.keys().all(|p| !p.starts_with("auth")));
                     }
@@ -479,9 +528,17 @@ mod tests {
                             if let Some(flag) = active_cancel.take() {
                                 prop_assert!(flag.load(Ordering::Relaxed));
                             }
+                        } else if let Some(flag) = &active_cancel {
+                            prop_assert!(!flag.load(Ordering::Relaxed));
                         }
                         if let Some(id) = &session.response_identity {
                             prop_assert_ne!(id.key.path.as_path(), Path::new("api/c.http"));
+                        }
+                        if let Some(batch) = &session.send_all {
+                            prop_assert_ne!(batch.file_path.as_path(), Path::new("api/c.http"));
+                        }
+                        if let Some((path, _, _)) = &session.raw_panel_override {
+                            prop_assert_ne!(path.as_path(), Path::new("api/c.http"));
                         }
                         prop_assert!(!session.last_http_block.contains_key(Path::new("api/c.http")));
                     }

@@ -964,9 +964,12 @@ mod tests {
                     environment.insert(sec_name.clone(), secret_val.clone());
                 }
                 process.insert(sec_name.clone(), secret_val.clone());
-                // Non-secret file variable transitively referencing the secret.
+                // Non-secret file variables transitively referencing the secret (1-hop and 2-hop).
                 file.insert("wrapper".into(), format!("Bearer {{{{{sec_name}}}}}"));
+                file.insert("wrapper2".into(), "prefix-{{wrapper}}".into());
                 file.insert("proc_wrapper".into(), format!("Bearer {{{{$env.{sec_name}}}}}"));
+                // Secret-named File @var is plain text in the workspace, so NOT directly masked.
+                file.insert("FILE_SECRET_TOKEN".into(), "not-secret-in-file".into());
 
                 let vars = Variables::from_layers_with_overlay(
                     file,
@@ -986,14 +989,23 @@ mod tests {
                 prop_assert!(proc_insp.masked);
                 prop_assert!(proc_insp.value.is_none());
 
-                // Transitive wrappers via file @var also hide value.
+                // Transitive wrappers (1-hop & 2-hop) via file @var also hide value.
                 let wrapped = vars.inspect("wrapper").unwrap();
                 prop_assert!(wrapped.masked);
                 prop_assert!(wrapped.value.is_none());
 
+                let wrapped2 = vars.inspect("wrapper2").unwrap();
+                prop_assert!(wrapped2.masked);
+                prop_assert!(wrapped2.value.is_none());
+
                 let proc_wrapped = vars.inspect("proc_wrapper").unwrap();
                 prop_assert!(proc_wrapped.masked);
                 prop_assert!(proc_wrapped.value.is_none());
+
+                // File @var with a secret-like name is NOT masked unless it references a real secret.
+                let file_sec = vars.inspect("FILE_SECRET_TOKEN").unwrap();
+                prop_assert!(!file_sec.masked);
+                prop_assert_eq!(file_sec.value.as_deref(), Some("not-secret-in-file"));
             }
         }
     }
@@ -1001,7 +1013,10 @@ mod tests {
 
 #[cfg(kani)]
 mod kani_proofs {
-    use super::*;
+    use super::{
+        parse::{ProcessEnvRef, classify_process_env_ref},
+        *,
+    };
 
     #[kani::proof]
     #[kani::unwind(12)]
@@ -1045,10 +1060,14 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
-    fn parse_process_env_ref_rejects_incomplete_and_validates_name() {
-        assert!(parse_process_env_ref("$env").is_err());
-        assert!(parse_process_env_ref("$env.").is_err());
+    #[kani::unwind(8)]
+    fn classify_process_env_ref_handles_incomplete_and_validates_name() {
+        assert_eq!(classify_process_env_ref("$env"), ProcessEnvRef::Incomplete);
+        assert_eq!(classify_process_env_ref("$env."), ProcessEnvRef::Incomplete);
+        assert_eq!(
+            classify_process_env_ref("plain"),
+            ProcessEnvRef::NotProcessEnv
+        );
 
         let first: u8 = kani::any();
         kani::assume(first < 128);
@@ -1057,13 +1076,18 @@ mod kani_proofs {
         let expr = unsafe { std::str::from_utf8_unchecked(&buf) };
 
         let valid = first.is_ascii_alphabetic() || first == b'_';
-        match parse_process_env_ref(expr) {
-            Ok(Some(name)) => {
+        match classify_process_env_ref(expr) {
+            ProcessEnvRef::Valid(name) => {
                 assert!(valid);
                 assert_eq!(name.as_bytes(), &[first]);
             }
-            Ok(None) => unreachable!("$env. prefix must never return Ok(None)"),
-            Err(_) => assert!(!valid),
+            ProcessEnvRef::InvalidName(name) => {
+                assert!(!valid);
+                assert_eq!(name.as_bytes(), &[first]);
+            }
+            ProcessEnvRef::Incomplete | ProcessEnvRef::NotProcessEnv => {
+                unreachable!("$env.<byte> must classify as Valid or InvalidName")
+            }
         }
     }
 }

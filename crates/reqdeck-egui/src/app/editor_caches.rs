@@ -656,11 +656,11 @@ mod tests {
             prop_assert!(caches.pending_http_diagnostics.is_none());
             prop_assert!(clean_diags.is_empty());
 
-            // Dirty edit starts the 250ms debounce window.
+            // Dirty edit with an invalid placeholder starts the 250ms debounce window.
             workspace
                 .buffer_mut()
                 .unwrap()
-                .set_text("NOTAMETHOD https://example.test\n");
+                .set_text("GET https://example.test/{{}}\n");
             let doc2 = caches.cached_document(&workspace).unwrap();
             prop_assert!(!Arc::ptr_eq(&doc1, &doc2));
 
@@ -685,8 +685,9 @@ mod tests {
             // Advancing past the debounce window always settles pending diagnostics.
             now = start_time + DIAGNOSTICS_DEBOUNCE_SECS + 0.05;
             set_ctx_time(&ctx, now);
-            let _ = caches.http_diagnostics(&ctx, &workspace, Some(&doc2));
+            let settled = caches.http_diagnostics(&ctx, &workspace, Some(&doc2));
             prop_assert!(caches.pending_http_diagnostics.is_none());
+            prop_assert!(!settled.is_empty());
             prop_assert_eq!(
                 caches.http_diagnostics.as_ref().map(|c| c.buffer_revision),
                 Some(workspace.buffer().unwrap().revision())
@@ -697,8 +698,13 @@ mod tests {
             prop_assert!(caches.doc.is_none());
             prop_assert!(caches.known_vars.is_none());
             prop_assert!(caches.variables.is_none());
+            prop_assert!(caches.sidecar.is_none());
+            prop_assert!(caches.paired_http_meta.is_none());
+            prop_assert!(caches.script_diagnostics.is_none());
+            prop_assert!(caches.pending_script_diagnostics.is_none());
             prop_assert!(caches.http_diagnostics.is_none());
             prop_assert!(caches.pending_http_diagnostics.is_none());
+            prop_assert!(caches.workspace_files.is_none());
         }
     }
 }

@@ -107,18 +107,22 @@ pub fn canonical_safe_root(root: &Path) -> Result<PathBuf> {
     Ok(canonical_root)
 }
 
+/// Returns `true` if `name` is a portable component name (no Windows device names,
+/// trailing dots/spaces, control characters, or reserved punctuation).
+fn is_portable_component_name(name: &str) -> bool {
+    !(is_windows_device_name(name)
+        || name.ends_with(['.', ' '])
+        || name.chars().any(|ch| {
+            ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
+        }))
+}
+
 /// Validate a single workspace-relative path component for portability and safety.
 pub fn check_component_name(name: &OsStr) -> Result<()> {
     if is_reserved_name(name) {
         bail!("Git internals and .reqdeck cache cannot be modified");
     }
-    let name_text = name.to_string_lossy();
-    if is_windows_device_name(&name_text)
-        || name_text.ends_with(['.', ' '])
-        || name_text.chars().any(|ch| {
-            ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
-        })
-    {
+    if !is_portable_component_name(&name.to_string_lossy()) {
         bail!(
             "File names must be portable: no control characters, Windows device names, reserved punctuation, or trailing dots/spaces"
         );
@@ -1223,7 +1227,7 @@ mod tests {
             #[test]
             fn normalized_relative_paths_never_escape_or_touch_reserved_dirs(
                 base_dirs in prop::collection::vec(safe_segment(), 0..4),
-                reference in "[a-zA-Z0-9./\\\\_ -]{0,40}",
+                reference in "[a-zA-Z0-9./\\\\:_ \0-]{0,40}",
             ) {
                 let mut base = PathBuf::new();
                 for dir in &base_dirs {
@@ -1274,18 +1278,37 @@ mod tests {
                 let old_dir = PathBuf::from(&dir_a);
                 let new_dir = PathBuf::from(&dir_b);
                 let nested = old_dir.join(&child);
+                let sibling = PathBuf::from(format!("{dir_a}_other")).join(&child);
 
-                let rename = PathMutation::DirRenamed { old: &old_dir, new: &new_dir };
-                prop_assert_eq!(rename.is_noop(), dir_a == dir_b);
-                prop_assert!(!rename.matches_deleted(&nested));
-                prop_assert!(rename.affects(&nested));
-                prop_assert_eq!(rename.rewrite(&nested), Some(new_dir.join(&child)));
+                let dir_rename = PathMutation::DirRenamed { old: &old_dir, new: &new_dir };
+                prop_assert_eq!(dir_rename.is_noop(), dir_a == dir_b);
+                prop_assert!(!dir_rename.matches_deleted(&nested));
+                prop_assert!(dir_rename.affects(&old_dir));
+                prop_assert_eq!(dir_rename.rewrite(&old_dir), Some(new_dir.clone()));
+                prop_assert!(dir_rename.affects(&nested));
+                prop_assert_eq!(dir_rename.rewrite(&nested), Some(new_dir.join(&child)));
+                prop_assert!(!dir_rename.affects(&sibling));
+                prop_assert_eq!(dir_rename.rewrite(&sibling), None);
 
-                let delete = PathMutation::DirDeleted(&old_dir);
-                prop_assert!(!delete.is_noop());
-                prop_assert!(delete.matches_deleted(&nested));
-                prop_assert!(delete.affects(&nested));
-                prop_assert_eq!(delete.rewrite(&nested), None);
+                let dir_delete = PathMutation::DirDeleted(&old_dir);
+                prop_assert!(!dir_delete.is_noop());
+                prop_assert!(dir_delete.matches_deleted(&old_dir));
+                prop_assert!(dir_delete.matches_deleted(&nested));
+                prop_assert!(!dir_delete.matches_deleted(&sibling));
+                prop_assert_eq!(dir_delete.rewrite(&nested), None);
+
+                let file_rename = PathMutation::FileRenamed { old: &nested, new: &sibling };
+                prop_assert!(!file_rename.is_noop());
+                prop_assert!(file_rename.affects(&nested));
+                prop_assert_eq!(file_rename.rewrite(&nested), Some(sibling.clone()));
+                prop_assert!(!file_rename.affects(&old_dir));
+
+                let file_delete = PathMutation::FileDeleted(&nested);
+                prop_assert!(!file_delete.is_noop());
+                prop_assert!(file_delete.matches_deleted(&nested));
+                prop_assert!(!file_delete.matches_deleted(&old_dir));
+                prop_assert!(!file_delete.matches_deleted(&sibling));
+                prop_assert_eq!(file_delete.rewrite(&nested), None);
             }
         }
     }
@@ -1307,7 +1330,6 @@ mod kani_proofs {
         // SAFETY: Every byte is valid ASCII.
         let git_str = unsafe { std::str::from_utf8_unchecked(&git) };
         assert!(is_reserved_name(OsStr::new(git_str)));
-        assert!(check_component_name(OsStr::new(git_str)).is_err());
     }
 
     #[kani::proof]
@@ -1322,41 +1344,50 @@ mod kani_proofs {
         // SAFETY: Every byte is valid ASCII.
         let reqdeck_str = unsafe { std::str::from_utf8_unchecked(&reqdeck) };
         assert!(is_reserved_name(OsStr::new(reqdeck_str)));
-        assert!(check_component_name(OsStr::new(reqdeck_str)).is_err());
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
-    fn windows_com_device_names_rejected_in_all_cases() {
-        let mut com = *b"com1";
-        for b in &mut com[..3] {
+    #[kani::unwind(10)]
+    fn windows_serial_and_parallel_device_names_rejected_in_all_cases() {
+        let mut dev = if kani::any() { *b"com1" } else { *b"lpt1" };
+        for b in &mut dev[..3] {
             if kani::any() {
                 *b = b.to_ascii_uppercase();
             }
         }
         let digit: u8 = kani::any();
         kani::assume((b'1'..=b'9').contains(&digit));
-        com[3] = digit;
+        dev[3] = digit;
 
         // SAFETY: Every byte is valid ASCII.
-        let com_str = unsafe { std::str::from_utf8_unchecked(&com) };
-        assert!(is_windows_device_name(com_str));
-        assert!(check_component_name(OsStr::new(com_str)).is_err());
+        let dev_str = unsafe { std::str::from_utf8_unchecked(&dev) };
+        assert!(is_windows_device_name(dev_str));
+        assert!(!is_portable_component_name(dev_str));
     }
 
     #[kani::proof]
-    #[kani::unwind(8)]
-    fn windows_nul_device_name_rejected_in_all_cases() {
-        let mut nul = *b"nul";
-        for b in &mut nul {
+    #[kani::unwind(12)]
+    fn windows_fixed_device_names_rejected_with_extensions_and_spaces() {
+        let idx: u8 = kani::any();
+        kani::assume(idx < 4);
+        let base = match idx {
+            0 => *b"con",
+            1 => *b"prn",
+            2 => *b"aux",
+            _ => *b"nul",
+        };
+        let mut buf = [base[0], base[1], base[2], b' ', b'.', b't'];
+        for b in &mut buf[..3] {
             if kani::any() {
                 *b = b.to_ascii_uppercase();
             }
         }
+        let with_ext: bool = kani::any();
+        let slice = if with_ext { &buf[..] } else { &buf[..3] };
         // SAFETY: Every byte is valid ASCII.
-        let nul_str = unsafe { std::str::from_utf8_unchecked(&nul) };
-        assert!(is_windows_device_name(nul_str));
-        assert!(check_component_name(OsStr::new(nul_str)).is_err());
+        let name = unsafe { std::str::from_utf8_unchecked(slice) };
+        assert!(is_windows_device_name(name));
+        assert!(!is_portable_component_name(name));
     }
 
     #[kani::proof]
@@ -1364,19 +1395,17 @@ mod kani_proofs {
     fn control_chars_and_reserved_punctuation_always_rejected() {
         let b: u8 = kani::any();
         kani::assume(b < 128);
-        let buf = [b'a', b];
-        // SAFETY: Both bytes are `< 128` (valid ASCII UTF-8).
-        let name = unsafe { std::str::from_utf8_unchecked(&buf) };
+        let trailing_buf = [b'a', b];
+        let interior_buf = [b'a', b, b'z'];
+        // SAFETY: All bytes are `< 128` (valid ASCII UTF-8).
+        let trailing = unsafe { std::str::from_utf8_unchecked(&trailing_buf) };
+        let interior = unsafe { std::str::from_utf8_unchecked(&interior_buf) };
 
-        let forbidden = (b as char).is_control()
-            || matches!(
-                b,
-                b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*' | b'\\' | b'.' | b' '
-            );
-        if forbidden {
-            assert!(check_component_name(OsStr::new(name)).is_err());
-        } else {
-            assert!(check_component_name(OsStr::new(name)).is_ok());
-        }
+        let bad_anywhere = (b as char).is_control()
+            || matches!(b, b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*' | b'\\');
+        let bad_trailing = bad_anywhere || matches!(b, b'.' | b' ');
+
+        assert_eq!(is_portable_component_name(trailing), !bad_trailing);
+        assert_eq!(is_portable_component_name(interior), !bad_anywhere);
     }
 }

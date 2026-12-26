@@ -367,9 +367,22 @@ mod tests {
 
         #[derive(Clone, Debug)]
         enum Action {
-            Insert { pos: usize, text: String, dt: u64 },
-            DeleteBackward { pos: usize, dt: u64 },
-            DeleteForward { pos: usize, dt: u64 },
+            Insert {
+                anchor: usize,
+                head: usize,
+                text: String,
+                dt: u64,
+            },
+            DeleteBackward {
+                anchor: usize,
+                head: usize,
+                dt: u64,
+            },
+            DeleteForward {
+                anchor: usize,
+                head: usize,
+                dt: u64,
+            },
             BreakGroup,
             Undo,
             Redo,
@@ -379,14 +392,36 @@ mod tests {
             prop_oneof![
                 (
                     0usize..64,
+                    0usize..64,
                     "[a-z \n\u{00e9}]{1,6}",
                     prop_oneof![Just(50u64), Just(600u64)]
                 )
-                    .prop_map(|(pos, text, dt)| Action::Insert { pos, text, dt }),
-                (0usize..64, prop_oneof![Just(50u64), Just(600u64)])
-                    .prop_map(|(pos, dt)| Action::DeleteBackward { pos, dt }),
-                (0usize..64, prop_oneof![Just(50u64), Just(600u64)])
-                    .prop_map(|(pos, dt)| Action::DeleteForward { pos, dt }),
+                    .prop_map(|(anchor, head, text, dt)| Action::Insert {
+                        anchor,
+                        head,
+                        text,
+                        dt,
+                    }),
+                (
+                    0usize..64,
+                    0usize..64,
+                    prop_oneof![Just(50u64), Just(600u64)]
+                )
+                    .prop_map(|(anchor, head, dt)| Action::DeleteBackward {
+                        anchor,
+                        head,
+                        dt
+                    }),
+                (
+                    0usize..64,
+                    0usize..64,
+                    prop_oneof![Just(50u64), Just(600u64)]
+                )
+                    .prop_map(|(anchor, head, dt)| Action::DeleteForward {
+                        anchor,
+                        head,
+                        dt
+                    }),
                 Just(Action::BreakGroup),
                 Just(Action::Undo),
                 Just(Action::Redo),
@@ -398,35 +433,36 @@ mod tests {
             fn history_undo_redo_and_limits_hold_across_arbitrary_sequences(
                 initial in "[a-z \n\u{00e9}]{0,24}",
                 max_entries in 1usize..8,
+                max_bytes in 8usize..96,
                 actions in prop::collection::vec(action_strategy(), 1..25),
             ) {
                 let mut buf = EditorBuffer::from_str_for_test("a.http", initial);
                 let mut idx = LineIndex::from_text(buf.text());
                 let mut sel = Selection::collapsed(0);
-                let mut hist = EditHistory::with_limits(max_entries, 4096);
+                let mut hist = EditHistory::with_limits(max_entries, max_bytes);
                 let mut now = 0u64;
 
                 for action in actions {
                     match action {
-                        Action::Insert { pos, text, dt } => {
+                        Action::Insert { anchor, head, text, dt } => {
                             now += dt;
-                            sel = Selection::collapsed(pos).clamp(buf.text());
+                            sel = Selection::new(anchor, head).clamp(buf.text());
                             ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, &text, now);
-                            // Recording an edit always clears redo history.
-                            let mut snapshot_buf = EditorBuffer::from_str_for_test("a.http", buf.text());
-                            let mut snapshot_idx = idx.clone();
-                            let mut snapshot_hist = hist.clone();
-                            prop_assert_eq!(snapshot_hist.redo(&mut snapshot_buf, &mut snapshot_idx), None);
+                            prop_assert!(hist.redo_stack.is_empty());
                         }
-                        Action::DeleteBackward { pos, dt } => {
+                        Action::DeleteBackward { anchor, head, dt } => {
                             now += dt;
-                            sel = Selection::collapsed(pos).clamp(buf.text());
-                            ops::backspace(&mut buf, &mut idx, &mut sel, &mut hist, now);
+                            sel = Selection::new(anchor, head).clamp(buf.text());
+                            if ops::backspace(&mut buf, &mut idx, &mut sel, &mut hist, now) {
+                                prop_assert!(hist.redo_stack.is_empty());
+                            }
                         }
-                        Action::DeleteForward { pos, dt } => {
+                        Action::DeleteForward { anchor, head, dt } => {
                             now += dt;
-                            sel = Selection::collapsed(pos).clamp(buf.text());
-                            ops::delete_forward(&mut buf, &mut idx, &mut sel, &mut hist, now);
+                            sel = Selection::new(anchor, head).clamp(buf.text());
+                            if ops::delete_forward(&mut buf, &mut idx, &mut sel, &mut hist, now) {
+                                prop_assert!(hist.redo_stack.is_empty());
+                            }
                         }
                         Action::BreakGroup => hist.break_group(),
                         Action::Undo => {
@@ -452,6 +488,16 @@ mod tests {
                     }
 
                     prop_assert!(hist.undo_len() <= max_entries);
+                    let actual_bytes: usize = hist
+                        .undo_stack
+                        .iter()
+                        .chain(hist.redo_stack.iter())
+                        .map(EditEntry::byte_weight)
+                        .sum();
+                    prop_assert_eq!(hist.total_bytes, actual_bytes);
+                    if hist.undo_len() > 1 {
+                        prop_assert!(hist.total_bytes <= max_bytes);
+                    }
                     prop_assert_eq!(&idx, &LineIndex::from_text(buf.text()));
                     prop_assert!(sel.anchor <= buf.text().len() && sel.head <= buf.text().len());
                     prop_assert!(buf.text().is_char_boundary(sel.anchor));

@@ -554,9 +554,13 @@ mod tests {
         proptest! {
             #[test]
             fn script_vars_apply_is_always_atomic_and_within_bounds(
+                preseed in prop_oneof![Just(0usize), Just(MAX_SCRIPT_VARS_ENTRIES - 3)],
                 batches in prop::collection::vec(prop::collection::vec(op_strategy(), 1..8), 1..6),
             ) {
                 let mut vars = ScriptVars::default();
+                for i in 0..preseed {
+                    vars.set(format!("seed_{i}"), "v".into()).unwrap();
+                }
                 for batch in batches {
                     let before = vars.clone();
                     if vars.apply(&batch).is_err() {

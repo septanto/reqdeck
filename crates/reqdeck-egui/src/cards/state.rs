@@ -234,6 +234,7 @@ mod tests {
         SyncCount(usize),
         ToggleExpand { idx: usize, expanded: bool },
         ShowBody(usize),
+        SetDraftAndHeights(usize),
         SetActive(Option<usize>),
         InsertAfter { after: usize, delta: usize },
         Prepend(usize),
@@ -247,6 +248,7 @@ mod tests {
             (0usize..10, any::<bool>())
                 .prop_map(|(idx, expanded)| CardOp::ToggleExpand { idx, expanded }),
             (0usize..10).prop_map(CardOp::ShowBody),
+            (0usize..10).prop_map(CardOp::SetDraftAndHeights),
             prop::option::of(0usize..10).prop_map(CardOp::SetActive),
             (0usize..10, 0usize..4).prop_map(|(after, delta)| CardOp::InsertAfter { after, delta }),
             (0usize..4).prop_map(CardOp::Prepend),
@@ -281,6 +283,13 @@ mod tests {
                         if let Some(id) = state.block_id(idx) {
                             state.set_id_body_shown(id);
                             prop_assert!(state.is_id_body_shown(id));
+                        }
+                    }
+                    CardOp::SetDraftAndHeights(idx) => {
+                        if let Some(id) = state.block_id(idx) {
+                            state.drafts.insert(id, BlockEditDraft::default());
+                            state.card_heights.insert(id, 48.0);
+                            state.expanded_card_heights.insert(id, 180.0);
                         }
                     }
                     CardOp::SetActive(idx) => {

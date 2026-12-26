@@ -361,28 +361,28 @@ mod tests {
 
             #[test]
             fn unicode_navigation_never_panics_and_stays_on_char_boundaries(
-                text in ".{0,64}",
+                text in "(?s).{0,64}",
                 anchor in 0usize..128,
                 head in 0usize..128,
                 extend in any::<bool>(),
             ) {
                 let idx = LineIndex::from_text(&text);
                 let sel = Selection::new(anchor, head);
-                let assert_valid = |s: Selection| {
-                    assert!(s.anchor <= text.len());
-                    assert!(s.head <= text.len());
-                    assert!(text.is_char_boundary(s.anchor));
-                    assert!(text.is_char_boundary(s.head));
-                };
-
-                assert_valid(sel.clamp(&text));
-                assert_valid(move_left(&text, sel, extend));
-                assert_valid(move_right(&text, sel, extend));
-                assert_valid(move_word_left(&text, sel, extend));
-                assert_valid(move_word_right(&text, sel, extend));
-                assert_valid(move_line_start(&text, &idx, sel, extend));
-                assert_valid(move_line_end(&text, &idx, sel, extend));
-                assert_valid(select_all(&text));
+                for s in [
+                    sel.clamp(&text),
+                    move_left(&text, sel, extend),
+                    move_right(&text, sel, extend),
+                    move_word_left(&text, sel, extend),
+                    move_word_right(&text, sel, extend),
+                    move_line_start(&text, &idx, sel, extend),
+                    move_line_end(&text, &idx, sel, extend),
+                    select_all(&text),
+                ] {
+                    prop_assert!(s.anchor <= text.len());
+                    prop_assert!(s.head <= text.len());
+                    prop_assert!(text.is_char_boundary(s.anchor));
+                    prop_assert!(text.is_char_boundary(s.head));
+                }
 
                 let wr = word_range_at(&text, head);
                 prop_assert!(wr.start <= wr.end && wr.end <= text.len());

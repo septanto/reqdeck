@@ -291,7 +291,8 @@ mod tests {
             "users/list.http",
             "health.http",
         ];
-        const NAMES: &[&str] = &["r0", "r1", "r2", "r3", "r4", "r5"];
+        // 4 paths * 10 names = 40 distinct keys (> MAX_CACHE_ENTRIES = 32), exercising eviction.
+        const NAMES: &[&str] = &["r0", "r1", "r2", "r3", "r4", "r5", "r6", "r7", "r8", "r9"];
         const SIGS: &[&str] = &["GET /a", "POST /b", "DELETE /c"];
 
         #[derive(Clone, Debug)]
@@ -348,7 +349,7 @@ mod tests {
         proptest! {
             #[test]
             fn panel_response_cache_invariants_hold_under_arbitrary_operations(
-                ops in prop::collection::vec(op_strategy(), 1..60),
+                ops in prop::collection::vec(op_strategy(), 1..90),
             ) {
                 let mut cache = PanelResponseCache::default();
 
