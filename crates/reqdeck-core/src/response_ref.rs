@@ -542,9 +542,8 @@ fn parse_selector(selector: &str) -> Result<ResponseSelector> {
         let segments = parse_json_path(rest)?;
         return Ok(ResponseSelector::BodyJson(segments));
     }
-    if let Some(rest) = selector.strip_prefix("body[") {
-        let bracketed = format!("[{rest}");
-        let segments = parse_json_path(&bracketed)?;
+    if selector.starts_with("body[") {
+        let segments = parse_json_path(&selector["body".len()..])?;
         return Ok(ResponseSelector::BodyJson(segments));
     }
     bail!("Invalid response selector: {selector}");

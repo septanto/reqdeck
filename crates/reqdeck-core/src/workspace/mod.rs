@@ -19,7 +19,6 @@ use anyhow::{Context, Result, bail};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
-    sync::Arc,
 };
 
 #[derive(Default)]
@@ -32,7 +31,7 @@ pub struct Workspace {
     environments: Vec<PathBuf>,
     /// Env-file and script-overlay names. Refreshed on open, environment
     /// change, overlay updates, and Refresh. File-level names are added by the editor.
-    env_names: Arc<BTreeSet<String>>,
+    env_names: BTreeSet<String>,
     env_names_ok: bool,
     env_names_error: Option<String>,
     env_names_revision: u64,
@@ -88,7 +87,7 @@ impl Workspace {
     }
 
     pub fn env_names(&self) -> Option<&BTreeSet<String>> {
-        self.env_names_ok.then_some(self.env_names.as_ref())
+        self.env_names_ok.then_some(&self.env_names)
     }
 
     pub fn env_names_revision(&self) -> u64 {
@@ -261,7 +260,7 @@ impl Workspace {
     fn reload_env_names(&mut self) {
         self.env_names_revision = self.env_names_revision.wrapping_add(1);
         let Some(root) = &self.root else {
-            self.env_names = Arc::new(BTreeSet::new());
+            self.env_names.clear();
             self.env_names_ok = true;
             self.env_names_error = None;
             return;
@@ -273,7 +272,7 @@ impl Workspace {
             self.session.script_vars().keys(),
         ) {
             Ok(names) => {
-                self.env_names = Arc::new(names);
+                self.env_names = names;
                 self.env_names_ok = true;
                 self.env_names_error = None;
             }
@@ -453,6 +452,59 @@ impl Workspace {
         Ok(load_warning.or(self.refresh_warning("File created")))
     }
 
+    fn refresh_file_ticket_after_save(
+        &mut self,
+        root: &Path,
+        ticket: &FileTicket,
+    ) -> Result<(bool, FileTicket)> {
+        self.save()?;
+        let active = self
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.path() == ticket.path);
+        let current_ticket = if active {
+            self.buffer.as_ref().unwrap().ensure_unchanged(root)?;
+            file_ops::ticket(root, &ticket.path)?
+        } else {
+            ticket.clone()
+        };
+        Ok((active, current_ticket))
+    }
+
+    fn refresh_dir_ticket_after_save(
+        &mut self,
+        root: &Path,
+        ticket: &DirTicket,
+    ) -> Result<(bool, DirTicket)> {
+        let saved = self.save()?;
+        let buffer_in_dir = self
+            .buffer
+            .as_ref()
+            .is_some_and(|buffer| buffer.path().starts_with(&ticket.path));
+        if buffer_in_dir {
+            self.buffer.as_ref().unwrap().ensure_unchanged(root)?;
+        }
+        let current = if saved && buffer_in_dir {
+            file_ops::dir_ticket(root, &ticket.path)?
+        } else {
+            ticket.clone()
+        };
+        Ok((buffer_in_dir, current))
+    }
+
+    fn finish_path_mutation(
+        &mut self,
+        mutation: PathMutation<'_>,
+        success: &str,
+    ) -> Option<String> {
+        let env_reset = self.session.apply_path_mutation(mutation);
+        let warning = self.refresh_warning(success);
+        if warning.is_some() && env_reset {
+            self.reload_env_names();
+        }
+        warning
+    }
+
     pub fn rename_file(
         &mut self,
         ticket: &FileTicket,
@@ -461,17 +513,7 @@ impl Workspace {
         let root = self.root.clone().context("Open a workspace first")?;
         file_ops::check_rename_destination(&root, &ticket.path, destination)?;
         file_ops::check_ticket(&root, ticket)?;
-        self.save()?;
-        let active = self
-            .buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.path() == ticket.path);
-        let current_ticket = if active {
-            self.buffer.as_ref().unwrap().ensure_unchanged(&root)?;
-            file_ops::ticket(&root, &ticket.path)?
-        } else {
-            ticket.clone()
-        };
+        let (active, current_ticket) = self.refresh_file_ticket_after_save(&root, ticket)?;
         file_ops::rename(&root, &current_ticket, destination)?;
         if active {
             self.buffer
@@ -479,44 +521,25 @@ impl Workspace {
                 .unwrap()
                 .set_path(destination.to_path_buf());
         }
-        let env_reset = self.session.apply_path_mutation(PathMutation::FileRenamed {
-            old: &ticket.path,
-            new: destination,
-        });
-        let warning = self.refresh_warning("File renamed");
-        if warning.is_some() && env_reset {
-            self.reload_env_names();
-        }
-        Ok(warning)
+        Ok(self.finish_path_mutation(
+            PathMutation::FileRenamed {
+                old: &ticket.path,
+                new: destination,
+            },
+            "File renamed",
+        ))
     }
 
     pub fn delete_file(&mut self, ticket: &FileTicket) -> Result<Option<String>> {
         let root = self.root.clone().context("Open a workspace first")?;
         file_ops::check_ticket(&root, ticket)?;
-        self.save()?;
-        let active = self
-            .buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.path() == ticket.path);
-        let current_ticket = if active {
-            self.buffer.as_ref().unwrap().ensure_unchanged(&root)?;
-            file_ops::ticket(&root, &ticket.path)?
-        } else {
-            ticket.clone()
-        };
+        let (active, current_ticket) = self.refresh_file_ticket_after_save(&root, ticket)?;
         file_ops::delete(&root, &current_ticket)?;
         if active {
             self.buffer = None;
             self.cursor_index = 0;
         }
-        let env_reset = self
-            .session
-            .apply_path_mutation(PathMutation::FileDeleted(&ticket.path));
-        let warning = self.refresh_warning("File deleted");
-        if warning.is_some() && env_reset {
-            self.reload_env_names();
-        }
-        Ok(warning)
+        Ok(self.finish_path_mutation(PathMutation::FileDeleted(&ticket.path), "File deleted"))
     }
 
     pub fn prepare_dir_action(&mut self, path: &Path) -> Result<DirTicket> {
@@ -543,19 +566,7 @@ impl Workspace {
         let root = self.root.clone().context("Open a workspace first")?;
         file_ops::check_rename_destination(&root, &ticket.path, destination)?;
         file_ops::check_dir_ticket(&root, ticket)?;
-        let saved = self.save()?;
-        let buffer_in_dir = self
-            .buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.path().starts_with(&ticket.path));
-        if buffer_in_dir {
-            self.buffer.as_ref().unwrap().ensure_unchanged(&root)?;
-        }
-        let current = if saved && buffer_in_dir {
-            file_ops::dir_ticket(&root, &ticket.path)?
-        } else {
-            ticket.clone()
-        };
+        let (_, current) = self.refresh_dir_ticket_after_save(&root, ticket)?;
         file_ops::rename_dir(&root, &current, destination)?;
         if let Some(buffer) = &mut self.buffer
             && let Ok(rest) = buffer.path().strip_prefix(&ticket.path)
@@ -563,46 +574,25 @@ impl Workspace {
             let next_path = destination.join(rest);
             buffer.set_path(next_path);
         }
-        let env_reset = self.session.apply_path_mutation(PathMutation::DirRenamed {
-            old: &ticket.path,
-            new: destination,
-        });
-        let warning = self.refresh_warning("Folder renamed");
-        if warning.is_some() && env_reset {
-            self.reload_env_names();
-        }
-        Ok(warning)
+        Ok(self.finish_path_mutation(
+            PathMutation::DirRenamed {
+                old: &ticket.path,
+                new: destination,
+            },
+            "Folder renamed",
+        ))
     }
 
     pub fn delete_dir(&mut self, ticket: &DirTicket) -> Result<Option<String>> {
         let root = self.root.clone().context("Open a workspace first")?;
         file_ops::check_dir_ticket(&root, ticket)?;
-        let saved = self.save()?;
-        let buffer_in_dir = self
-            .buffer
-            .as_ref()
-            .is_some_and(|buffer| buffer.path().starts_with(&ticket.path));
-        if buffer_in_dir {
-            self.buffer.as_ref().unwrap().ensure_unchanged(&root)?;
-        }
-        let current = if saved && buffer_in_dir {
-            file_ops::dir_ticket(&root, &ticket.path)?
-        } else {
-            ticket.clone()
-        };
+        let (buffer_in_dir, current) = self.refresh_dir_ticket_after_save(&root, ticket)?;
         file_ops::delete_dir(&root, &current)?;
         if buffer_in_dir {
             self.buffer = None;
             self.cursor_index = 0;
         }
-        let env_reset = self
-            .session
-            .apply_path_mutation(PathMutation::DirDeleted(&ticket.path));
-        let warning = self.refresh_warning("Folder deleted");
-        if warning.is_some() && env_reset {
-            self.reload_env_names();
-        }
-        Ok(warning)
+        Ok(self.finish_path_mutation(PathMutation::DirDeleted(&ticket.path), "Folder deleted"))
     }
 
     /// Pre-flight check all planned import destinations against the current workspace.

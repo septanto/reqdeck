@@ -4,7 +4,7 @@ use crate::{
     theme::{self, Palette},
 };
 use eframe::egui::{self, CornerRadius, Sense, Stroke, Vec2};
-use reqdeck_core::json_tree::contains_ascii_case_insensitive;
+use reqdeck_core::contains_ascii_case_insensitive;
 
 impl ResponseView {
     pub(super) fn ensure_headers_rows(&mut self) {

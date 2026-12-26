@@ -18,5 +18,6 @@ pub use line_index::{
     LineIndex, byte_to_char_index, char_index_to_byte, clamp_to_char_boundary, next_char_boundary,
     prev_char_boundary,
 };
+pub use ops::{EditCtx, PairAction, PairPolicy};
 pub use selection::Selection;
 pub use snippet::{ExpandedSnippet, expand_snippet};

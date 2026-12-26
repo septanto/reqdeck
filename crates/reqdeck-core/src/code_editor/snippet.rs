@@ -1,5 +1,99 @@
-//! Single-placeholder snippet expansion (`$0` and `${0:default}`) shared by
-//! ReqDeck's JS and `.http` editors.
+//! Single-placeholder snippet expansion (`$0` and `${0:default}`) and edit planning
+//! shared by ReqDeck's JS and `.http` editors.
+
+use crate::code_editor::{Selection, char_index_to_byte};
+use std::ops::Range;
+
+/// Pending snippet or reference template chosen from an editor header popover.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SnippetInsertion {
+    pub template: String,
+    pub top_level: bool,
+    pub label: String,
+}
+
+/// Pure edit plan for inserting a snippet into an [`crate::editor::EditorBuffer`].
+pub struct SnippetEditPlan {
+    pub range: Range<usize>,
+    pub replacement: String,
+    pub selection: Selection,
+    pub start_char: usize,
+    #[cfg(test)]
+    pub select_end: Option<usize>,
+}
+
+/// Compute the byte range, replacement text, and resulting UTF-8 selection for `insertion`.
+pub fn plan_snippet_insertion(
+    text: &str,
+    cursor_char: usize,
+    insertion: &SnippetInsertion,
+) -> SnippetEditPlan {
+    // `EditorBuffer` normalizes line endings to `\n` internally and restores the file's
+    // original LF/CRLF endings losslessly on save.
+    let line_ending = "\n";
+    let byte_pos = char_index_to_byte(text, cursor_char);
+    let line_start = text[..byte_pos].rfind('\n').map_or(0, |idx| idx + 1);
+    let indent = if insertion.top_level {
+        ""
+    } else {
+        let leading: &str = &text[line_start..byte_pos];
+        let indent_bytes = leading
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        &leading[..indent_bytes]
+    };
+
+    let mut prefix = String::new();
+    let mut suffix = String::new();
+    if insertion.top_level {
+        let before = &text[..byte_pos];
+        if !before.is_empty() && !before.ends_with("\n\n") && !before.ends_with("\r\n\r\n") {
+            if before.ends_with('\n') {
+                prefix.push_str(line_ending);
+            } else {
+                prefix.push_str(line_ending);
+                prefix.push_str(line_ending);
+            }
+        }
+        let after = &text[byte_pos..];
+        if after.is_empty() || (!after.starts_with('\n') && !after.starts_with("\r\n")) {
+            suffix.push_str(line_ending);
+        }
+    }
+
+    let expanded = expand_snippet(&insertion.template, indent, line_ending);
+    let prefix_chars = prefix.chars().count();
+    let insert_start_char = text[..byte_pos].chars().count();
+    let replacement = format!("{prefix}{}{suffix}", expanded.text);
+
+    let rel_start_byte =
+        char_index_to_byte(&replacement, prefix_chars + expanded.cursor_char_offset);
+    let sel_start_byte = byte_pos + rel_start_byte;
+    let selection = if expanded.select_char_len > 0 {
+        let rel_end_byte = char_index_to_byte(
+            &replacement,
+            prefix_chars + expanded.cursor_char_offset + expanded.select_char_len,
+        );
+        Selection::new(sel_start_byte, byte_pos + rel_end_byte)
+    } else {
+        Selection::collapsed(sel_start_byte)
+    };
+
+    let start_char = insert_start_char + prefix_chars + expanded.cursor_char_offset;
+    #[cfg(test)]
+    let select_end =
+        (expanded.select_char_len > 0).then_some(start_char + expanded.select_char_len);
+
+    SnippetEditPlan {
+        range: byte_pos..byte_pos,
+        replacement,
+        selection,
+        start_char,
+        #[cfg(test)]
+        select_end,
+    }
+}
 
 /// Expanded snippet text with char-indexed cursor/selection offset relative to `text` start.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,5 +206,123 @@ mod tests {
         assert_eq!(expanded.text, "Authorization: Bearer {{token}}");
         let (start, len) = expanded.cursor_byte_span();
         assert_eq!(&expanded.text[start..start + len], "Bearer {{token}}");
+    }
+
+    fn apply_snippet_insertion(
+        buffer: &mut crate::editor::EditorBuffer,
+        cursor_char: usize,
+        insertion: &SnippetInsertion,
+    ) -> (usize, Option<usize>) {
+        let plan = plan_snippet_insertion(buffer.text(), cursor_char, insertion);
+        buffer.replace_byte_range(plan.range, &plan.replacement);
+        (plan.start_char, plan.select_end)
+    }
+
+    #[test]
+    fn apply_snippet_insertion_preserves_crlf_on_save_and_selects_placeholder() {
+        use crate::editor::EditorBuffer;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("users.http.js"),
+            "beforeEach((req) => {\r\n  \r\n});\r\n",
+        )
+        .unwrap();
+        let mut buf = EditorBuffer::load(dir.path(), Path::new("users.http.js")).unwrap();
+        let cursor = "beforeEach((req) => {\n  ".chars().count();
+        let (start, end) = apply_snippet_insertion(
+            &mut buf,
+            cursor,
+            &SnippetInsertion {
+                template: "req.setHeader(\"${0:X-Id}\", crypto.uuid());".into(),
+                top_level: false,
+                label: "X-Id".into(),
+            },
+        );
+        assert!(buf.is_dirty());
+        assert!(
+            buf.text()
+                .contains("  req.setHeader(\"X-Id\", crypto.uuid());\n")
+        );
+        let end = end.expect("placeholder should be selected");
+        let selected: String = buf.text().chars().skip(start).take(end - start).collect();
+        assert_eq!(selected, "X-Id");
+
+        buf.save(dir.path()).unwrap();
+        let saved = std::fs::read_to_string(dir.path().join("users.http.js")).unwrap();
+        assert!(saved.contains("  req.setHeader(\"X-Id\", crypto.uuid());\r\n"));
+    }
+
+    #[test]
+    fn apply_top_level_snippet_adds_clean_blank_line_separation() {
+        use crate::editor::EditorBuffer;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("users.http.js"), "beforeEach(() => {});\n").unwrap();
+        let mut buf = EditorBuffer::load(dir.path(), Path::new("users.http.js")).unwrap();
+        let end_cursor = buf.text().chars().count();
+        let _ = apply_snippet_insertion(
+            &mut buf,
+            end_cursor,
+            &SnippetInsertion {
+                template: "afterEach((res) => {\n  $0\n});".into(),
+                top_level: true,
+                label: "afterEach".into(),
+            },
+        );
+        assert_eq!(
+            buf.text(),
+            "beforeEach(() => {});\n\nafterEach((res) => {\n  \n});\n"
+        );
+    }
+
+    #[test]
+    fn apply_snippet_handles_empty_file_utf8_cursor_and_mid_line_insertion() {
+        use crate::editor::EditorBuffer;
+        use std::path::Path;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("empty.http.js"), "").unwrap();
+        let mut empty = EditorBuffer::load(dir.path(), Path::new("empty.http.js")).unwrap();
+        let (start, end) = apply_snippet_insertion(
+            &mut empty,
+            0,
+            &SnippetInsertion {
+                template: "// @timeout ${0:1500}".into(),
+                top_level: true,
+                label: "timeout".into(),
+            },
+        );
+        assert_eq!(empty.text(), "// @timeout 1500\n");
+        let sel: String = empty
+            .text()
+            .chars()
+            .skip(start)
+            .take(end.unwrap() - start)
+            .collect();
+        assert_eq!(sel, "1500");
+
+        std::fs::write(dir.path().join("utf8.http.js"), "// 🚀 café\nconst x = ;\n").unwrap();
+        let mut utf8 = EditorBuffer::load(dir.path(), Path::new("utf8.http.js")).unwrap();
+        let cursor = "// 🚀 café\nconst x = ".chars().count();
+        let (start, end) = apply_snippet_insertion(
+            &mut utf8,
+            cursor,
+            &SnippetInsertion {
+                template: "vars.get(\"${0:token}\")".into(),
+                top_level: false,
+                label: "vars.get".into(),
+            },
+        );
+        assert_eq!(utf8.text(), "// 🚀 café\nconst x = vars.get(\"token\");\n");
+        let sel: String = utf8
+            .text()
+            .chars()
+            .skip(start)
+            .take(end.unwrap() - start)
+            .collect();
+        assert_eq!(sel, "token");
     }
 }

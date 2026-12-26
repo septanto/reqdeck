@@ -5,10 +5,9 @@ use super::{
 use crate::theme::{self, Palette};
 use eframe::egui::{self, CornerRadius, Sense, Vec2};
 use reqdeck_core::{
-    csv_table::{CsvTable, format_record},
-    json_tree::contains_ascii_case_insensitive,
+    contains_ascii_case_insensitive,
+    csv_table::{CsvTable, format_record, single_line_cell},
 };
-use std::borrow::Cow;
 
 const CELL_HEIGHT: f32 = 22.0;
 /// Total vertical step per rendered row: 1px hairline + 6px `table_row_frame` vertical margin + cell height.
@@ -20,45 +19,8 @@ const ROW_NUMBER_CHARS: usize = 6;
 /// Combined left + right inner margin of `table_header_frame` / `table_row_frame` (`Margin::symmetric(8, _)`).
 const TABLE_ROW_MARGIN_X: f32 = 16.0;
 
-/// Flatten embedded line breaks for single-line table cell display while keeping the
-/// zero-allocation fast path for ordinary single-line cells.
-fn single_line_cell(cell: &str) -> Cow<'_, str> {
-    if !cell.contains(['\n', '\r']) {
-        return Cow::Borrowed(cell);
-    }
-    let mut flattened = String::with_capacity(cell.len());
-    let mut chars = cell.chars().peekable();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\r' => {
-                if chars.peek() == Some(&'\n') {
-                    chars.next();
-                }
-                flattened.push('↵');
-            }
-            '\n' => flattened.push('↵'),
-            other => flattened.push(other),
-        }
-    }
-    Cow::Owned(flattened)
-}
-
-/// Precompute the clamped widest character count for every column in one pass over the table.
 pub(super) fn column_max_chars(table: &CsvTable) -> Vec<usize> {
-    let mut max_chars = vec![0usize; table.column_count];
-    if table.has_header {
-        for (max_w, header) in max_chars.iter_mut().zip(&table.headers) {
-            *max_w = header.chars().count().min(MAX_COLUMN_CHARS);
-        }
-    }
-    for row in &table.rows {
-        for (max_w, cell) in max_chars.iter_mut().zip(row) {
-            if *max_w < MAX_COLUMN_CHARS {
-                *max_w = (*max_w).max(cell.chars().count()).min(MAX_COLUMN_CHARS);
-            }
-        }
-    }
-    max_chars
+    table.column_max_chars(MAX_COLUMN_CHARS)
 }
 
 /// Pixel widths derived in O(columns) from precomputed per-column character counts.
@@ -69,15 +31,8 @@ fn column_widths_from_chars(max_chars: &[usize], char_w: f32) -> Vec<f32> {
         .collect()
 }
 
-/// Column labels: the header row when present, otherwise 1-based column numbers.
 pub(super) fn column_labels(table: &CsvTable) -> Vec<String> {
-    if table.has_header {
-        table.headers.clone()
-    } else {
-        (1..=table.column_count)
-            .map(|index| index.to_string())
-            .collect()
-    }
+    table.column_labels()
 }
 
 impl ResponseView {
@@ -380,23 +335,11 @@ mod tests {
     }
 
     #[test]
-    fn column_labels_fall_back_to_numbers_without_a_header() {
-        assert_eq!(column_labels(&parse("1,2\n3,4\n")), ["1", "2"]);
-        assert_eq!(column_labels(&parse("id,name\n1,Ada\n")), ["id", "name"]);
-    }
-
-    #[test]
     fn ragged_rows_render_within_the_column_count() {
         let table = parse("a,b,c\n1\n2,3,4\n");
         let widths = column_widths(&table, 8.0);
         assert_eq!(widths.len(), table.column_count);
         assert_eq!(table.column_count, 3);
         assert_eq!(table.rows[0].len(), 3);
-    }
-
-    #[test]
-    fn single_line_cell_flattens_line_breaks_without_allocating_plain_cells() {
-        assert!(matches!(single_line_cell("plain"), Cow::Borrowed("plain")));
-        assert_eq!(single_line_cell("a\nb\r\nc\rd").as_ref(), "a↵b↵c↵d");
     }
 }

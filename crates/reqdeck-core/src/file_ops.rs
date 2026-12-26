@@ -3,7 +3,6 @@ use anyhow::{Context, Result, bail};
 use std::{
     collections::HashSet,
     fs,
-    io::Write,
     path::{Path, PathBuf},
     time::SystemTime,
 };
@@ -202,25 +201,11 @@ fn write_new_batch_with(
                 ParentMode::CreateMissingParents(&mut created_dirs),
             )?;
             before_write(relative)?;
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let mut temp = tempfile::NamedTempFile::new_in(parent)
-                .with_context(|| format!("Could not create {}", relative.display()))?;
-            temp.write_all(contents.as_bytes())
-                .with_context(|| format!("Could not write {}", relative.display()))?;
-            temp.as_file()
-                .sync_all()
-                .with_context(|| format!("Could not sync {}", relative.display()))?;
-            temp.persist_noclobber(&path)
-                .map_err(|err| err.error)
-                .with_context(|| {
-                    format!(
-                        "Could not create {} (existing files are never overwritten)",
-                        relative.display()
-                    )
-                })?;
+            fs_safe::write_atomic_noclobber(
+                &path,
+                contents.as_bytes(),
+                &relative.display().to_string(),
+            )?;
             created_files.push(path);
             Ok(())
         })();
@@ -307,8 +292,16 @@ pub fn check_ticket(root: &Path, ticket: &FileTicket) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn windows_file_id(path: &Path) -> Result<Option<(u32, u32, u32)>> {
+fn wide_null(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
+    path.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+#[cfg(windows)]
+fn windows_file_id(path: &Path) -> Result<Option<(u32, u32, u32)>> {
     #[repr(C)]
     #[allow(non_snake_case)]
     struct FileTime {
@@ -351,11 +344,7 @@ fn windows_file_id(path: &Path) -> Result<Option<(u32, u32, u32)>> {
     const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
     const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
+    let wide = wide_null(path);
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -432,6 +421,38 @@ fn is_case_only_same_identity(
     same_file_identity(source_abs, dest_abs)
 }
 
+enum RenameDestination {
+    Missing,
+    CaseOnlySameIdentity,
+}
+
+fn classify_rename_destination(
+    source_rel: &Path,
+    dest_rel: &Path,
+    source_abs: &Path,
+    dest_abs: &Path,
+) -> Result<RenameDestination> {
+    match fs::symlink_metadata(dest_abs) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                bail!("File operations do not follow symlinks");
+            }
+            if is_case_only_same_identity(source_rel, dest_rel, source_abs, dest_abs)? {
+                Ok(RenameDestination::CaseOnlySameIdentity)
+            } else {
+                bail!(
+                    "{} already exists; files are never overwritten",
+                    dest_rel.display()
+                );
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            Ok(RenameDestination::Missing)
+        }
+        Err(error) => Err(error).context("Could not inspect destination"),
+    }
+}
+
 /// Pre-flight check for a rename destination: rejects existing files/folders unless
 /// `destination` refers to the exact same OS file/folder identity as `source` (a case-only
 /// rename on a case-insensitive filesystem).
@@ -441,23 +462,8 @@ pub fn check_rename_destination(root: &Path, source: &Path, destination: &Path) 
     }
     let source_path = checked_path(root, source)?;
     let destination_path = checked_path(root, destination)?;
-    match fs::symlink_metadata(&destination_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("File operations do not follow symlinks");
-            }
-            if is_case_only_same_identity(source, destination, &source_path, &destination_path)? {
-                Ok(())
-            } else {
-                bail!(
-                    "{} already exists; files are never overwritten",
-                    destination.display()
-                );
-            }
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).context("Could not inspect destination"),
-    }
+    classify_rename_destination(source, destination, &source_path, &destination_path)?;
+    Ok(())
 }
 
 pub fn rename(root: &Path, ticket: &FileTicket, destination: &Path) -> Result<()> {
@@ -467,29 +473,14 @@ pub fn rename(root: &Path, ticket: &FileTicket, destination: &Path) -> Result<()
         return Ok(());
     }
     let destination_path = checked_path(root, destination)?;
-    match fs::symlink_metadata(&destination_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("File operations do not follow symlinks");
+    let rename_result =
+        match classify_rename_destination(&ticket.path, destination, &source, &destination_path)? {
+            RenameDestination::CaseOnlySameIdentity => {
+                fs::rename(&source, &destination_path).map_err(anyhow::Error::from)
             }
-            if is_case_only_same_identity(&ticket.path, destination, &source, &destination_path)? {
-                return fs::rename(&source, &destination_path).with_context(|| {
-                    format!(
-                        "Could not rename {} to {}",
-                        ticket.path.display(),
-                        destination.display()
-                    )
-                });
-            }
-            bail!(
-                "{} already exists; files are never overwritten",
-                destination.display()
-            );
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("Could not inspect destination"),
-    }
-    rename_noclobber(&source, &destination_path).with_context(|| {
+            RenameDestination::Missing => rename_noclobber(&source, &destination_path),
+        };
+    rename_result.with_context(|| {
         format!(
             "Could not rename {} to {}",
             ticket.path.display(),
@@ -682,29 +673,14 @@ pub fn rename_dir(root: &Path, ticket: &DirTicket, destination: &Path) -> Result
     }
     let source = checked_path(root, &ticket.path)?;
     let destination_path = checked_path(root, destination)?;
-    match fs::symlink_metadata(&destination_path) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                bail!("File operations do not follow symlinks");
+    let rename_result =
+        match classify_rename_destination(&ticket.path, destination, &source, &destination_path)? {
+            RenameDestination::CaseOnlySameIdentity => {
+                fs::rename(&source, &destination_path).map_err(anyhow::Error::from)
             }
-            if is_case_only_same_identity(&ticket.path, destination, &source, &destination_path)? {
-                return fs::rename(&source, &destination_path).with_context(|| {
-                    format!(
-                        "Could not rename {} to {}",
-                        ticket.path.display(),
-                        destination.display()
-                    )
-                });
-            }
-            bail!(
-                "{} already exists; files are never overwritten",
-                destination.display()
-            );
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("Could not inspect destination"),
-    }
-    rename_dir_noclobber(&source, &destination_path).with_context(|| {
+            RenameDestination::Missing => rename_dir_noclobber(&source, &destination_path),
+        };
+    rename_result.with_context(|| {
         format!(
             "Could not rename {} to {}",
             ticket.path.display(),
@@ -776,18 +752,11 @@ fn rename_noclobber_atomic(source: &Path, destination: &Path) -> Result<()> {
 
 #[cfg(windows)]
 fn rename_noclobber_atomic(source: &Path, destination: &Path) -> Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     unsafe extern "system" {
         fn MoveFileExW(existing: *const u16, new: *const u16, flags: u32) -> i32;
     }
-    fn wide(path: &Path) -> Vec<u16> {
-        path.as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect()
-    }
-    let existing = wide(source);
-    let new = wide(destination);
+    let existing = wide_null(source);
+    let new = wide_null(destination);
     // Flags 0: fail if the destination exists. Do not pass MOVEFILE_REPLACE_EXISTING.
     // Works for both files and folders across NTFS, FAT32, exFAT, and network shares.
     let ok = unsafe { MoveFileExW(existing.as_ptr(), new.as_ptr(), 0) };

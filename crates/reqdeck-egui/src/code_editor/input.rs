@@ -5,7 +5,7 @@ use crate::code_editor::{
 use eframe::egui::{self, Event, FontId, ImeEvent, Key};
 use reqdeck_core::{
     code_editor::{
-        Selection, next_char_boundary, ops, prev_char_boundary,
+        PairAction, PairPolicy, Selection, next_char_boundary, ops, prev_char_boundary,
         selection::{
             line_range_at, move_doc_end, move_doc_start, move_left, move_line_end, move_line_start,
             move_right, move_word_left, move_word_right, select_all, word_range_at,
@@ -154,31 +154,14 @@ pub fn handle_input(
                 }
             }
             Event::Cut => {
-                if let Some(removed) = ops::cut(
-                    buffer,
-                    &mut state.line_index,
-                    &mut state.selection,
-                    &mut state.history,
-                    now_ms,
-                ) {
+                if let Some(removed) = state.edit_ctx(buffer).cut(now_ms) {
                     ui.ctx().copy_text(removed);
-                    state.record_internal_rev(buffer);
-                    mark_edit_activity(state, now);
-                    changed = true;
+                    finish_edit(state, buffer, now, &mut changed);
                 }
             }
             Event::Paste(text) => {
-                if ops::paste(
-                    buffer,
-                    &mut state.line_index,
-                    &mut state.selection,
-                    &mut state.history,
-                    &text,
-                    now_ms,
-                ) {
-                    state.record_internal_rev(buffer);
-                    mark_edit_activity(state, now);
-                    changed = true;
+                if state.edit_ctx(buffer).paste(&text, now_ms) {
+                    finish_edit(state, buffer, now, &mut changed);
                 }
             }
             Event::Text(text) => {
@@ -193,58 +176,27 @@ pub fn handle_input(
                     continue;
                 }
                 state.ime_preedit = None;
-                if matches!(syntax, SyntaxKind::Js | SyntaxKind::Http) && text.chars().count() == 1
+                if text.chars().count() == 1
+                    && let Some(policy) = pair_policy(syntax, buffer.text(), state.selection.head)
                 {
                     let ch = text.chars().next().unwrap();
-                    let action = if syntax == SyntaxKind::Js {
-                        ops::insert_pair_or_overtype(
-                            buffer,
-                            &mut state.line_index,
-                            &mut state.selection,
-                            &mut state.history,
-                            ch,
-                            now_ms,
-                        )
-                    } else {
-                        let in_json = reqdeck_core::http_lang::is_cursor_in_json_body(
-                            buffer.text(),
-                            state.selection.head,
-                        );
-                        ops::insert_http_pair_or_overtype(
-                            buffer,
-                            &mut state.line_index,
-                            &mut state.selection,
-                            &mut state.history,
-                            ch,
-                            in_json,
-                            now_ms,
-                        )
-                    };
-                    match action {
-                        ops::PairAction::Mutated => {
-                            state.record_internal_rev(buffer);
-                            mark_edit_activity(state, now);
-                            changed = true;
+                    match state
+                        .edit_ctx(buffer)
+                        .insert_pair_or_overtype(policy, ch, now_ms)
+                    {
+                        PairAction::Mutated => {
+                            finish_edit(state, buffer, now, &mut changed);
                             continue;
                         }
-                        ops::PairAction::SkippedOver => {
+                        PairAction::SkippedOver => {
                             mark_nav_activity(state, now, true);
                             continue;
                         }
-                        ops::PairAction::NotHandled => {}
+                        PairAction::NotHandled => {}
                     }
                 }
-                if ops::insert_text(
-                    buffer,
-                    &mut state.line_index,
-                    &mut state.selection,
-                    &mut state.history,
-                    &text,
-                    now_ms,
-                ) {
-                    state.record_internal_rev(buffer);
-                    mark_edit_activity(state, now);
-                    changed = true;
+                if state.edit_ctx(buffer).insert_text(&text, now_ms) {
+                    finish_edit(state, buffer, now, &mut changed);
                 }
             }
             Event::Ime(ime_event) => match ime_event {
@@ -255,17 +207,8 @@ pub fn handle_input(
                 }
                 ImeEvent::Commit(text) => {
                     state.ime_preedit = None;
-                    if ops::insert_text(
-                        buffer,
-                        &mut state.line_index,
-                        &mut state.selection,
-                        &mut state.history,
-                        &text,
-                        now_ms,
-                    ) {
-                        state.record_internal_rev(buffer);
-                        mark_edit_activity(state, now);
-                        changed = true;
+                    if state.edit_ctx(buffer).insert_text(&text, now_ms) {
+                        finish_edit(state, buffer, now, &mut changed);
                     }
                 }
                 ImeEvent::DeleteSurrounding {
@@ -283,20 +226,14 @@ pub fn handle_input(
                         end = next_char_boundary(buffer.text(), end);
                     }
                     if start < end
-                        && ops::replace_range_with_selection(
-                            buffer,
-                            &mut state.line_index,
-                            &mut state.selection,
-                            &mut state.history,
+                        && state.edit_ctx(buffer).replace_range_with_selection(
                             start..end,
                             "",
                             Selection::collapsed(start),
                             now_ms,
                         )
                     {
-                        state.record_internal_rev(buffer);
-                        mark_edit_activity(state, now);
-                        changed = true;
+                        finish_edit(state, buffer, now, &mut changed);
                     }
                 }
                 #[allow(deprecated)]
@@ -336,17 +273,13 @@ pub fn handle_input(
                         };
                         if let Some(sel) = restored {
                             state.selection = sel;
-                            state.record_internal_rev(buffer);
-                            mark_edit_activity(state, now);
-                            changed = true;
+                            finish_edit(state, buffer, now, &mut changed);
                         }
                     }
                     Key::Y if cmd && !shift && !alt => {
                         if let Some(sel) = state.history.redo(buffer, &mut state.line_index) {
                             state.selection = sel;
-                            state.record_internal_rev(buffer);
-                            mark_edit_activity(state, now);
-                            changed = true;
+                            finish_edit(state, buffer, now, &mut changed);
                         }
                     }
                     Key::A if cmd && !shift && !alt => {
@@ -356,140 +289,53 @@ pub fn handle_input(
                         state.last_activity_time = now;
                     }
                     Key::K if cmd && shift && !alt => {
-                        if ops::delete_line(
-                            buffer,
-                            &mut state.line_index,
-                            &mut state.selection,
-                            &mut state.history,
-                            now_ms,
-                        ) {
-                            state.record_internal_rev(buffer);
-                            mark_edit_activity(state, now);
-                            changed = true;
+                        if state.edit_ctx(buffer).delete_line(now_ms) {
+                            finish_edit(state, buffer, now, &mut changed);
                         }
                     }
                     Key::Slash if cmd && !shift && !alt => {
-                        if ops::toggle_line_comment(
-                            buffer,
-                            &mut state.line_index,
-                            &mut state.selection,
-                            &mut state.history,
-                            syntax,
-                            now_ms,
-                        ) {
-                            state.record_internal_rev(buffer);
-                            mark_edit_activity(state, now);
-                            changed = true;
+                        if state.edit_ctx(buffer).toggle_line_comment(syntax, now_ms) {
+                            finish_edit(state, buffer, now, &mut changed);
                         }
                     }
                     Key::Enter if !cmd && !alt => {
-                        if ops::insert_newline_auto_indent(
-                            buffer,
-                            &mut state.line_index,
-                            &mut state.selection,
-                            &mut state.history,
-                            now_ms,
-                        ) {
-                            state.record_internal_rev(buffer);
-                            mark_edit_activity(state, now);
-                            changed = true;
+                        if state.edit_ctx(buffer).insert_newline_auto_indent(now_ms) {
+                            finish_edit(state, buffer, now, &mut changed);
                         }
                     }
                     Key::Tab if !cmd && !alt => {
+                        let mut ctx = state.edit_ctx(buffer);
                         let edited = if shift {
-                            ops::outdent_selection(
-                                buffer,
-                                &mut state.line_index,
-                                &mut state.selection,
-                                &mut state.history,
-                                now_ms,
-                            )
+                            ctx.outdent_selection(now_ms)
                         } else {
-                            ops::indent_selection(
-                                buffer,
-                                &mut state.line_index,
-                                &mut state.selection,
-                                &mut state.history,
-                                now_ms,
-                            )
+                            ctx.indent_selection(now_ms)
                         };
                         if edited {
-                            state.record_internal_rev(buffer);
-                            mark_edit_activity(state, now);
-                            changed = true;
+                            finish_edit(state, buffer, now, &mut changed);
                         }
                     }
                     Key::Backspace => {
                         let edited = if word_mod {
-                            ops::delete_word_backward(
-                                buffer,
-                                &mut state.line_index,
-                                &mut state.selection,
-                                &mut state.history,
-                                now_ms,
-                            )
+                            state.edit_ctx(buffer).delete_word_backward(now_ms)
                         } else {
-                            let paired = match syntax {
-                                SyntaxKind::Js => ops::backspace_pair(
-                                    buffer,
-                                    &mut state.line_index,
-                                    &mut state.selection,
-                                    &mut state.history,
-                                    now_ms,
-                                ),
-                                SyntaxKind::Http => {
-                                    let in_json = reqdeck_core::http_lang::is_cursor_in_json_body(
-                                        buffer.text(),
-                                        state.selection.head,
-                                    );
-                                    ops::backspace_http_pair(
-                                        buffer,
-                                        &mut state.line_index,
-                                        &mut state.selection,
-                                        &mut state.history,
-                                        in_json,
-                                        now_ms,
-                                    )
-                                }
-                                _ => false,
-                            };
-                            paired
-                                || ops::backspace(
-                                    buffer,
-                                    &mut state.line_index,
-                                    &mut state.selection,
-                                    &mut state.history,
-                                    now_ms,
-                                )
+                            let policy = pair_policy(syntax, buffer.text(), state.selection.head);
+                            let mut ctx = state.edit_ctx(buffer);
+                            policy.is_some_and(|p| ctx.backspace_pair(p, now_ms))
+                                || ctx.backspace(now_ms)
                         };
                         if edited {
-                            state.record_internal_rev(buffer);
-                            mark_edit_activity(state, now);
-                            changed = true;
+                            finish_edit(state, buffer, now, &mut changed);
                         }
                     }
                     Key::Delete => {
+                        let mut ctx = state.edit_ctx(buffer);
                         let edited = if word_mod {
-                            ops::delete_word_forward(
-                                buffer,
-                                &mut state.line_index,
-                                &mut state.selection,
-                                &mut state.history,
-                                now_ms,
-                            )
+                            ctx.delete_word_forward(now_ms)
                         } else {
-                            ops::delete_forward(
-                                buffer,
-                                &mut state.line_index,
-                                &mut state.selection,
-                                &mut state.history,
-                                now_ms,
-                            )
+                            ctx.delete_forward(now_ms)
                         };
                         if edited {
-                            state.record_internal_rev(buffer);
-                            mark_edit_activity(state, now);
-                            changed = true;
+                            finish_edit(state, buffer, now, &mut changed);
                         }
                     }
                     Key::ArrowLeft => {
@@ -590,10 +436,22 @@ fn on_pointer_selection(state: &mut CodeEditorState, now: f64) {
     state.scroll_request = Some(ScrollRequest::Minimal);
 }
 
-fn mark_edit_activity(state: &mut CodeEditorState, now: f64) {
+fn pair_policy(syntax: SyntaxKind, text: &str, cursor_byte: usize) -> Option<PairPolicy> {
+    match syntax {
+        SyntaxKind::Js => Some(PairPolicy::Js),
+        SyntaxKind::Http => Some(PairPolicy::Http {
+            in_json_body: reqdeck_core::http_lang::is_cursor_in_json_body(text, cursor_byte),
+        }),
+        _ => None,
+    }
+}
+
+fn finish_edit(state: &mut CodeEditorState, buffer: &EditorBuffer, now: f64, changed: &mut bool) {
+    state.record_internal_rev(buffer);
     state.preferred_x = None;
     state.last_activity_time = now;
     state.scroll_request = Some(ScrollRequest::Minimal);
+    *changed = true;
 }
 
 fn mark_nav_activity(state: &mut CodeEditorState, now: f64, clear_preferred_x: bool) {

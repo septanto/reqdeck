@@ -73,29 +73,19 @@ pub fn load_spec_str(source: &str, hint_stem: Option<&str>, is_json: bool) -> Re
     }
 
     let info = obj.get("info").and_then(Value::as_object);
-    let title = info
+    let raw_title = info
         .and_then(|i| i.get("title"))
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| hint_stem.map(str::to_owned))
-        .unwrap_or_else(|| "API".into());
+        .filter(|s| !s.is_empty());
+    let title = raw_title.or(hint_stem).unwrap_or("API").to_owned();
     let version = info
         .and_then(|i| i.get("version"))
         .and_then(Value::as_str)
         .map(str::trim)
         .unwrap_or("")
         .to_owned();
-
-    let slug_source = info
-        .and_then(|i| i.get("title"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(hint_stem)
-        .unwrap_or("api");
-    let default_slug = super::slugify(slug_source, "api");
+    let default_slug = super::slugify(raw_title.or(hint_stem).unwrap_or("api"), "api");
 
     Ok(OpenApiSpec {
         title,
@@ -139,23 +129,19 @@ impl<'a> Resolver<'a> {
         self.resolve_inner(value, &mut visited, context)
     }
 
-    /// Resolve a single `$ref` hop, preserving OpenAPI 3.1 sibling keywords (`default`,
-    /// `example`, `examples`, `const`, `summary`, `description`, `readOnly`, etc.).
-    /// Callers manage `visited` across chained `$ref`s and nested sub-schemas.
-    pub(crate) fn resolve_one<'b>(
+    fn resolve_ref_target(
         &mut self,
-        value: &'b Value,
+        ref_str: &str,
         visited: &[String],
+        warn_on_cycle: bool,
         context: &str,
-    ) -> Option<Cow<'b, Value>>
-    where
-        'a: 'b,
-    {
-        let obj = value.as_object()?;
-        let ref_str = obj.get("$ref").and_then(Value::as_str)?;
-
+    ) -> Option<&'a Value> {
         if !ref_str.starts_with('#') {
             self.warn(format!("Skipped external $ref '{ref_str}' in {context}"));
+            return None;
+        }
+        if warn_on_cycle && visited.iter().any(|seen| seen == ref_str) {
+            self.warn(format!("Skipped circular $ref '{ref_str}' in {context}"));
             return None;
         }
         if visited.len() >= MAX_REF_DEPTH {
@@ -170,8 +156,48 @@ impl<'a> Resolver<'a> {
             ));
             return None;
         };
+        Some(target)
+    }
 
+    /// Resolve a single `$ref` hop, preserving OpenAPI 3.1 sibling keywords (`default`,
+    /// `example`, `examples`, `const`, `summary`, `description`, `readOnly`, etc.).
+    /// Callers manage `visited` across chained `$ref`s and nested sub-schemas.
+    pub(crate) fn resolve_one<'b>(
+        &mut self,
+        value: &'b Value,
+        visited: &[String],
+        context: &str,
+    ) -> Option<Cow<'b, Value>>
+    where
+        'a: 'b,
+    {
+        let obj = value.as_object()?;
+        let ref_str = obj.get("$ref").and_then(Value::as_str)?;
+        let target = self.resolve_ref_target(ref_str, visited, false, context)?;
         Some(merge_ref_siblings(obj, Cow::Borrowed(target)))
+    }
+
+    /// If `value` is a `$ref`, guard against cycles and max depth, resolve one hop, push onto
+    /// `visited`, run `f`, and pop `visited`. Returns `None` if `value` is not a `$ref`.
+    pub(crate) fn try_follow_ref<R>(
+        &mut self,
+        value: &Value,
+        visited: &mut Vec<String>,
+        context: &str,
+        on_blocked: impl FnOnce() -> R,
+        f: impl FnOnce(&mut Self, &Value, &mut Vec<String>) -> R,
+    ) -> Option<R> {
+        let ref_str = value.get("$ref").and_then(Value::as_str)?;
+        if visited.iter().any(|seen| seen == ref_str) {
+            return Some(on_blocked());
+        }
+        let Some(resolved) = self.resolve_one(value, visited, context) else {
+            return Some(on_blocked());
+        };
+        visited.push(ref_str.to_owned());
+        let out = f(self, &resolved, visited);
+        visited.pop();
+        Some(out)
     }
 
     fn resolve_inner<'b>(
@@ -189,28 +215,7 @@ impl<'a> Resolver<'a> {
         let Some(ref_str) = obj.get("$ref").and_then(Value::as_str) else {
             return Cow::Borrowed(value);
         };
-
-        if !ref_str.starts_with('#') {
-            self.warn(format!("Skipped external $ref '{ref_str}' in {context}"));
-            return Cow::Owned(Value::Object(serde_json::Map::new()));
-        }
-
-        if visited.iter().any(|seen| seen == ref_str) {
-            self.warn(format!("Skipped circular $ref '{ref_str}' in {context}"));
-            return Cow::Owned(Value::Object(serde_json::Map::new()));
-        }
-
-        if visited.len() >= MAX_REF_DEPTH {
-            self.warn(format!(
-                "Skipped $ref '{ref_str}' in {context} (exceeded max depth {MAX_REF_DEPTH})"
-            ));
-            return Cow::Owned(Value::Object(serde_json::Map::new()));
-        }
-
-        let Some(target) = resolve_pointer(self.root, ref_str) else {
-            self.warn(format!(
-                "Could not resolve local $ref '{ref_str}' in {context}"
-            ));
+        let Some(target) = self.resolve_ref_target(ref_str, visited, true, context) else {
             return Cow::Owned(Value::Object(serde_json::Map::new()));
         };
 

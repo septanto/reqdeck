@@ -181,24 +181,6 @@ fn request_first_token_len(trimmed: &str) -> usize {
     trimmed.len()
 }
 
-pub fn is_json_content_type(value: &str) -> Option<bool> {
-    let media = crate::response_format::media_type(value);
-    if media.is_empty() || media.contains("{{") {
-        None
-    } else {
-        Some(
-            crate::response_format::content_type_format(value)
-                == Some(crate::response_format::ResponseFormat::Json),
-        )
-    }
-}
-
-/// Inspect parsed request headers to determine whether the body should be highlighted as JSON.
-/// Follows the same last-header-wins rule as `http_spans_with_responses`.
-pub fn headers_json_content_type(headers: &[(String, String)]) -> Option<bool> {
-    crate::response_format::header_content_type(headers).and_then(is_json_content_type)
-}
-
 /// Highlight a single `< path` or `<@ path` file directive line, returning `true` if matched.
 fn push_file_directive_line(
     spans: &mut Vec<Span>,
@@ -362,9 +344,8 @@ pub fn body_spans_with_multipart(
     let (offset, body) = split_leading_bom(&mut spans, text);
     if multipart_boundary.is_none() && is_json.is_none() {
         for line in body.split_inclusive('\n') {
-            let trimmed = line.trim_start();
-            if !trimmed.is_empty() {
-                is_json = Some(!trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']));
+            if let Some(sniffed) = crate::http_lang::sniff_json_body_line(line) {
+                is_json = Some(sniffed);
                 break;
             }
         }
@@ -445,7 +426,7 @@ pub fn http_spans_with_responses(
                 push_assignment(&mut spans, offset, line, known, responses);
             }
             HttpLineKind::PreambleBlank => {
-                push_variables(&mut spans, offset, line, TokenKind::Plain, known, responses);
+                push_span(&mut spans, offset, offset + line.len(), TokenKind::Plain);
             }
             HttpLineKind::RequestLine => {
                 let trimmed = line.trim_start();
@@ -503,11 +484,10 @@ pub fn http_spans_with_responses(
                 if let Some(colon) = line.find(':') {
                     if line[..colon].trim().eq_ignore_ascii_case("content-type") {
                         let header_val = &line[colon + 1..];
-                        json_content_type = is_json_content_type(header_val);
-                        multipart_boundary = crate::body::extract_multipart_boundary(&[(
-                            "Content-Type".to_owned(),
-                            header_val.trim().to_owned(),
-                        )]);
+                        json_content_type =
+                            crate::response_format::is_json_content_type(header_val);
+                        multipart_boundary =
+                            crate::body::extract_multipart_boundary_from_value(header_val.trim());
                     }
                     push_variables(
                         &mut spans,
@@ -538,12 +518,11 @@ pub fn http_spans_with_responses(
                 ));
             }
             HttpLineKind::Body => {
-                if let Some((_, is_json, boundary)) = &mut active_body {
-                    let trimmed = line.trim_start();
-                    if boundary.is_none() && is_json.is_none() && !trimmed.is_empty() {
-                        *is_json =
-                            Some(!trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']));
-                    }
+                if let Some((_, is_json, boundary)) = &mut active_body
+                    && boundary.is_none()
+                    && is_json.is_none()
+                {
+                    *is_json = crate::http_lang::sniff_json_body_line(line);
                 }
             }
         }

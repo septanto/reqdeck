@@ -66,7 +66,7 @@ where
         root,
         selected_environment,
         source,
-        &script_vars.as_values(),
+        script_vars.as_values_ref(),
     )?;
     let (resolved, prepared_body, accessed_process_vars) =
         variables.resolve_request_with_body_tracking(request, root, file_path, cached_responses)?;
@@ -80,12 +80,7 @@ where
             .iter()
             .filter_map(|b| b.request_id.clone())
             .collect::<BTreeSet<_>>();
-        let environment_label = selected_environment.map(|path| {
-            path.file_stem()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned()
-        });
+        let environment_label = selected_environment.map(env::env_label);
         ScriptExecutionContext {
             variables,
             cached_responses: cached_responses.clone(),

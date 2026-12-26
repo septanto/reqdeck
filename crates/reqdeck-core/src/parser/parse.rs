@@ -306,14 +306,7 @@ fn parse_request_line(parts: &[&str]) -> Result<(String, String, Option<String>)
     {
         bail!("Unsupported HTTP version: {version}");
     }
-    let method = if KNOWN_METHODS
-        .iter()
-        .any(|method| method.eq_ignore_ascii_case(first))
-    {
-        first.to_ascii_uppercase()
-    } else {
-        first.to_owned()
-    };
+    let method = super::normalize_method(first);
     Ok((method, parts[1].into(), version))
 }
 

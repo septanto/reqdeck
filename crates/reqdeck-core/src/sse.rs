@@ -25,7 +25,7 @@ pub struct SseEvent {
 impl SseEvent {
     /// Whether any field of this event contains `query` (ASCII case-insensitive).
     pub fn matches_query(&self, query: &str) -> bool {
-        use crate::json_tree::contains_ascii_case_insensitive;
+        use crate::contains_ascii_case_insensitive;
         contains_ascii_case_insensitive(self.data.as_str(), query)
             || self
                 .event

@@ -1,32 +1,8 @@
+use crate::contains_ascii_case_insensitive;
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
-
-/// Zero-allocation ASCII case-insensitive substring check matching
-/// `haystack.to_ascii_lowercase().contains(&needle.to_ascii_lowercase())`.
-pub fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
-    let needle_bytes = needle.as_bytes();
-    if needle_bytes.is_empty() {
-        return true;
-    }
-    let haystack_bytes = haystack.as_bytes();
-    if needle_bytes.len() > haystack_bytes.len() {
-        return false;
-    }
-    let first = needle_bytes[0].to_ascii_lowercase();
-    let last_start = haystack_bytes.len() - needle_bytes.len();
-    let mut i = 0;
-    while i <= last_start {
-        if haystack_bytes[i].to_ascii_lowercase() == first
-            && haystack_bytes[i..i + needle_bytes.len()].eq_ignore_ascii_case(needle_bytes)
-        {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsonNodeKind {
@@ -430,9 +406,7 @@ impl JsonTree {
         }
     }
 
-    /// Format the JSONPath for `node_id` compatible with `response_ref::ResponseRef`
-    /// (e.g. `$.users[0].name` or `$["content-type"]`).
-    pub fn json_path(&self, node_id: usize) -> String {
+    fn ancestor_chain(&self, node_id: usize) -> Vec<&JsonNode> {
         let mut chain = Vec::new();
         let mut cursor = Some(node_id);
         while let Some(id) = cursor {
@@ -443,9 +417,14 @@ impl JsonTree {
             cursor = node.parent;
         }
         chain.reverse();
+        chain
+    }
 
+    /// Format the JSONPath for `node_id` compatible with `response_ref::ResponseRef`
+    /// (e.g. `$.users[0].name` or `$["content-type"]`).
+    pub fn json_path(&self, node_id: usize) -> String {
         let mut path = String::from("$");
-        for node in chain.into_iter().skip(1) {
+        for node in self.ancestor_chain(node_id).into_iter().skip(1) {
             if let Some(key) = &node.key {
                 if is_bare_json_path_key(key) {
                     path.push('.');
@@ -474,19 +453,8 @@ impl JsonTree {
     /// Format a JavaScript property access expression rooted at `base` (e.g. `"res.json()"`),
     /// producing `res.json().users[0].access_token` or `res.json()["content-type"]`.
     pub fn js_property_access(&self, base: &str, node_id: usize) -> String {
-        let mut chain = Vec::new();
-        let mut cursor = Some(node_id);
-        while let Some(id) = cursor {
-            let Some(node) = self.nodes.get(id) else {
-                break;
-            };
-            chain.push(node);
-            cursor = node.parent;
-        }
-        chain.reverse();
-
         let mut expr = String::from(base);
-        for node in chain.into_iter().skip(1) {
+        for node in self.ancestor_chain(node_id).into_iter().skip(1) {
             if let Some(key) = &node.key {
                 if is_js_dot_identifier(key) {
                     expr.push('.');
@@ -891,7 +859,7 @@ pub struct JsonTextCursor {
     pub char_offset: usize,
 }
 
-fn close_token(is_object: bool, trailing_comma: bool) -> &'static str {
+pub fn close_token(is_object: bool, trailing_comma: bool) -> &'static str {
     match (is_object, trailing_comma) {
         (true, true) => "},",
         (true, false) => "}",

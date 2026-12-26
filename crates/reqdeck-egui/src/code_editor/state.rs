@@ -1,6 +1,6 @@
 use crate::code_editor::{galley_cache::LineGalleyCache, layout::LineHeightTable};
 use reqdeck_core::{
-    code_editor::{EditHistory, LineIndex, Selection, clamp_to_char_boundary, ops},
+    code_editor::{EditCtx, EditHistory, LineIndex, Selection, clamp_to_char_boundary},
     editor::EditorBuffer,
 };
 use std::{
@@ -149,6 +149,16 @@ impl CodeEditorState {
         self.scroll_request = Some(align);
     }
 
+    /// Build an [`EditCtx`] borrowing `buffer` alongside this state's index, selection, and history.
+    pub(crate) fn edit_ctx<'a>(&'a mut self, buffer: &'a mut EditorBuffer) -> EditCtx<'a> {
+        EditCtx::new(
+            buffer,
+            &mut self.line_index,
+            &mut self.selection,
+            &mut self.history,
+        )
+    }
+
     /// Replace `range` with `replacement` and set `new_selection` as a single undo group
     /// (used for snippet insertion and autocomplete commits).
     pub fn insert_snippet(
@@ -160,11 +170,7 @@ impl CodeEditorState {
         now_ms: u64,
     ) -> bool {
         self.sync_buffer(buffer);
-        let changed = ops::replace_range_with_selection(
-            buffer,
-            &mut self.line_index,
-            &mut self.selection,
-            &mut self.history,
+        let changed = self.edit_ctx(buffer).replace_range_with_selection(
             range,
             replacement,
             new_selection,

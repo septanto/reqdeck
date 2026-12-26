@@ -8,8 +8,8 @@ use crate::{
 };
 use eframe::egui;
 use reqdeck_core::{
+    contains_ascii_case_insensitive,
     http_lang::catalog::{self, HttpRefSection, HttpSnippetCategory},
-    json_tree::contains_ascii_case_insensitive,
     parser::Document,
 };
 

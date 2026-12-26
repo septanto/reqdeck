@@ -9,19 +9,11 @@ use crate::{
 };
 use eframe::egui;
 use reqdeck_core::{
-    highlight::{TokenKind, headers_json_content_type},
-    parser::{self, Request},
+    highlight::TokenKind,
+    parser::{self, Request, STANDARD_METHODS, is_write_method},
+    response_format::headers_json_content_type,
 };
 use std::collections::HashMap;
-
-const STANDARD_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
-
-fn is_write_method(method: &str) -> bool {
-    matches!(
-        method.to_ascii_uppercase().as_str(),
-        "POST" | "PUT" | "PATCH"
-    )
-}
 
 pub(super) fn validate_url_draft(raw: &str) -> Option<&'static str> {
     reqdeck_core::parser::validate_request_url(raw)

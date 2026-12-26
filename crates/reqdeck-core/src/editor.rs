@@ -211,16 +211,12 @@ impl EditorBuffer {
         self.dirty_cached = self.text != self.saved_text;
     }
 
-    pub fn is_dirty_cached(&self) -> bool {
-        self.dirty_cached
-    }
-
     pub fn syntax_kind(&self) -> SyntaxKind {
         SyntaxKind::for_path(&self.path)
     }
 
     pub fn is_dirty(&self) -> bool {
-        self.text != self.saved_text
+        self.dirty_cached
     }
 
     pub fn ensure_unchanged(&self, root: &Path) -> Result<()> {
@@ -241,7 +237,7 @@ impl EditorBuffer {
     }
 
     pub fn save(&mut self, root: &Path) -> Result<bool> {
-        if !self.is_dirty_cached() {
+        if !self.is_dirty() {
             return Ok(false);
         }
         if self.text.contains('\0') {
@@ -278,7 +274,7 @@ impl EditorBuffer {
     fn encoded_text(&self) -> Vec<u8> {
         let mut output = String::new();
         if self.bom {
-            output.push('\u{feff}');
+            output.push(crate::UTF8_BOM);
         }
         for (i, part) in self.text.split_inclusive('\n').enumerate() {
             if let Some(line) = part.strip_suffix('\n') {

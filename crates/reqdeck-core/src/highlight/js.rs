@@ -220,7 +220,11 @@ fn scan_js_regex(content: &str, start: usize, cache: &mut RegexScanCache) -> Opt
     None
 }
 
-fn is_js_ident_continue(b: u8) -> bool {
+pub(crate) fn is_js_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || matches!(b, b'_' | b'$')
+}
+
+pub(crate) fn is_js_ident_continue(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$')
 }
 

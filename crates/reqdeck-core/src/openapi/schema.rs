@@ -116,6 +116,395 @@ impl SchemaBudget {
     }
 }
 
+struct SynthCtx<'ctx, 'doc> {
+    resolver: &'ctx mut Resolver<'doc>,
+    visited: Vec<String>,
+    skip_read_only: bool,
+    context: &'ctx str,
+    budget: &'ctx mut SchemaBudget,
+}
+
+impl<'ctx, 'doc> SynthCtx<'ctx, 'doc> {
+    fn new(
+        resolver: &'ctx mut Resolver<'doc>,
+        skip_read_only: bool,
+        context: &'ctx str,
+        budget: &'ctx mut SchemaBudget,
+    ) -> Self {
+        Self {
+            resolver,
+            visited: Vec::new(),
+            skip_read_only,
+            context,
+            budget,
+        }
+    }
+
+    fn try_follow_ref<R>(
+        &mut self,
+        schema: &Value,
+        on_blocked: impl FnOnce() -> R,
+        f: impl FnOnce(&mut Self, &Value) -> R,
+    ) -> Option<R> {
+        let ref_str = schema.get("$ref").and_then(Value::as_str)?;
+        if self.visited.iter().any(|s| s == ref_str) {
+            return Some(on_blocked());
+        }
+        let Some(resolved) = self
+            .resolver
+            .resolve_one(schema, &self.visited, self.context)
+        else {
+            return Some(on_blocked());
+        };
+        self.visited.push(ref_str.to_owned());
+        let out = f(self, &resolved);
+        self.visited.pop();
+        Some(out)
+    }
+
+    fn parameter_schema_example_opt(&mut self, schema: &Value, depth: usize) -> Option<String> {
+        if depth >= MAX_SCHEMA_DEPTH || !self.budget.take_node(self.resolver, self.context) {
+            return None;
+        }
+        if let Some(val) = explicit_schema_value(schema) {
+            if !self.budget.take_value(val, self.resolver, self.context) {
+                return None;
+            }
+            return Some(scalar_to_string(val));
+        }
+        if let Some(out) = self.try_follow_ref(
+            schema,
+            || None,
+            |ctx, resolved| ctx.parameter_schema_example_opt(resolved, depth),
+        ) {
+            return out;
+        }
+
+        let obj = schema.as_object()?;
+
+        if let Some(all_of) = obj.get("allOf").and_then(Value::as_array)
+            && let Some(val) = self.parameter_all_of_example(all_of, obj, depth)
+        {
+            return Some(val);
+        }
+
+        for key in ["oneOf", "anyOf"] {
+            if let Some(branches) = obj.get(key).and_then(Value::as_array)
+                && let Some(branch) = pick_non_null_branch(self.resolver, branches, self.context)
+            {
+                return self.parameter_schema_example_opt(branch, depth + 1);
+            }
+        }
+
+        let ty = primary_type(obj);
+        let format = obj.get("format").and_then(Value::as_str);
+        self.scalar_example_for_type(obj, ty, format, depth)
+    }
+
+    fn scalar_example_for_type(
+        &mut self,
+        obj: &Map<String, Value>,
+        ty: Option<&str>,
+        format: Option<&str>,
+        depth: usize,
+    ) -> Option<String> {
+        match ty {
+            Some("integer") => Some("1".into()),
+            Some("number") => Some("1.0".into()),
+            Some("boolean") => Some("true".into()),
+            Some("string") => Some(string_for_format(format, "example").into()),
+            Some("array") => obj
+                .get("items")
+                .and_then(|items| self.parameter_schema_example_opt(items, depth + 1))
+                .or_else(|| Some("example".into())),
+            _ => format.map(|f| string_for_format(Some(f), "example").into()),
+        }
+    }
+
+    fn parameter_all_of_example(
+        &mut self,
+        branches: &[Value],
+        parent_obj: &Map<String, Value>,
+        depth: usize,
+    ) -> Option<String> {
+        if depth >= MAX_SCHEMA_DEPTH || self.budget.is_exhausted() {
+            return None;
+        }
+        let mut ty: Option<String> = primary_type(parent_obj).map(str::to_owned);
+        let mut format: Option<String> = parent_obj
+            .get("format")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let mut items_example: Option<String> = None;
+        let mut fallback_example: Option<String> = None;
+
+        for branch in branches {
+            if self.budget.is_exhausted() {
+                break;
+            }
+            let mut hints = ParamHints::default();
+            if let Some(explicit) = self.collect_param_hints(branch, depth + 1, &mut hints) {
+                return Some(explicit);
+            }
+            if ty.is_none() {
+                ty = hints.ty;
+            }
+            if format.is_none() {
+                format = hints.format;
+            }
+            if items_example.is_none() {
+                items_example = hints.items_example;
+            }
+            if fallback_example.is_none() {
+                fallback_example = hints.fallback_example;
+            }
+        }
+
+        if ty.as_deref() == Some("array")
+            && let Some(example) = items_example
+        {
+            return Some(example);
+        }
+        self.scalar_example_for_type(parent_obj, ty.as_deref(), format.as_deref(), depth)
+            .or(fallback_example)
+    }
+
+    /// Inspect a single `allOf` branch for parameter synthesis. Returns `Some(val)` immediately
+    /// if an explicit value (`example`/`examples`/`const`/`default`/`enum`) is found; otherwise
+    /// populates merged type/format/items hints on `hints`.
+    fn collect_param_hints(
+        &mut self,
+        schema: &Value,
+        depth: usize,
+        hints: &mut ParamHints,
+    ) -> Option<String> {
+        if depth >= MAX_SCHEMA_DEPTH || !self.budget.take_node(self.resolver, self.context) {
+            return None;
+        }
+        if let Some(val) = explicit_schema_value(schema) {
+            if !self.budget.take_value(val, self.resolver, self.context) {
+                return None;
+            }
+            return Some(scalar_to_string(val));
+        }
+        if let Some(out) = self.try_follow_ref(
+            schema,
+            || None,
+            |ctx, resolved| ctx.collect_param_hints(resolved, depth, hints),
+        ) {
+            return out;
+        }
+        let obj = schema.as_object()?;
+        if hints.ty.is_none() {
+            hints.ty = primary_type(obj).map(str::to_owned);
+        }
+        if hints.format.is_none() {
+            hints.format = obj.get("format").and_then(Value::as_str).map(str::to_owned);
+        }
+        if hints.items_example.is_none()
+            && let Some(items) = obj.get("items")
+        {
+            hints.items_example = self.parameter_schema_example_opt(items, depth + 1);
+        }
+        if let Some(nested_all_of) = obj.get("allOf").and_then(Value::as_array) {
+            for sub in nested_all_of {
+                if self.budget.is_exhausted() {
+                    break;
+                }
+                if let Some(explicit) = self.collect_param_hints(sub, depth + 1, hints) {
+                    return Some(explicit);
+                }
+            }
+        }
+        for key in ["oneOf", "anyOf"] {
+            if hints.fallback_example.is_none()
+                && !self.budget.is_exhausted()
+                && let Some(branches) = obj.get(key).and_then(Value::as_array)
+                && let Some(branch) = pick_non_null_branch(self.resolver, branches, self.context)
+            {
+                hints.fallback_example = self.parameter_schema_example_opt(branch, depth + 1);
+            }
+        }
+        None
+    }
+
+    fn synthesize_schema(&mut self, schema: &Value, depth: usize) -> Value {
+        if depth >= MAX_SCHEMA_DEPTH || !self.budget.take_node(self.resolver, self.context) {
+            return Value::Object(Map::new());
+        }
+
+        if let Some(val) = explicit_schema_value(schema) {
+            if !self.budget.take_value(val, self.resolver, self.context) {
+                return Value::Object(Map::new());
+            }
+            return val.clone();
+        }
+
+        if let Some(out) = self.try_follow_ref(
+            schema,
+            || Value::Object(Map::new()),
+            |ctx, resolved| ctx.synthesize_schema(resolved, depth),
+        ) {
+            return out;
+        }
+
+        let Some(obj) = schema.as_object() else {
+            return Value::Null;
+        };
+
+        if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
+            return self.synthesize_all_of(all_of, obj, depth);
+        }
+
+        for combinator in ["oneOf", "anyOf"] {
+            if let Some(branches) = obj.get(combinator).and_then(Value::as_array)
+                && let Some(branch) = pick_non_null_branch(self.resolver, branches, self.context)
+            {
+                return self.synthesize_schema(branch, depth + 1);
+            }
+        }
+
+        let ty = primary_type(obj).or_else(|| {
+            if obj.contains_key("properties") {
+                Some("object")
+            } else if obj.contains_key("items") {
+                Some("array")
+            } else {
+                None
+            }
+        });
+
+        match ty {
+            Some("object") => {
+                let mut result = Map::new();
+                self.synthesize_object_properties(obj, depth, &mut result);
+                Value::Object(result)
+            }
+            Some("array") => {
+                if depth + 1 >= MAX_SCHEMA_DEPTH || !self.budget.has_node() {
+                    if !self.budget.has_node() && !self.budget.is_exhausted() {
+                        self.budget.mark_exhausted(self.resolver, self.context);
+                    }
+                    return Value::Array(Vec::new());
+                }
+                if let Some(items) = obj.get("items") {
+                    let item = self.synthesize_schema(items, depth + 1);
+                    Value::Array(vec![item])
+                } else {
+                    Value::Array(Vec::new())
+                }
+            }
+            Some("string") => {
+                let format = obj.get("format").and_then(Value::as_str);
+                let s = string_for_format(format, "string");
+                if !self.budget.take_bytes(s.len(), self.resolver, self.context) {
+                    return Value::String(String::new());
+                }
+                Value::String(s.into())
+            }
+            Some("integer") => json!(0),
+            Some("number") => json!(0.0),
+            Some("boolean") => json!(true),
+            Some("null") => Value::Null,
+            _ => Value::Object(Map::new()),
+        }
+    }
+
+    fn synthesize_all_of(
+        &mut self,
+        all_of: &[Value],
+        parent_obj: &Map<String, Value>,
+        depth: usize,
+    ) -> Value {
+        let mut merged = Map::new();
+        let mut first_non_object = None;
+
+        for branch in all_of {
+            if self.budget.is_exhausted() {
+                break;
+            }
+            let synthesized = self.synthesize_schema(branch, depth + 1);
+            match synthesized {
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        merged.insert(k, v);
+                    }
+                }
+                other if first_non_object.is_none() => {
+                    first_non_object = Some(other);
+                }
+                _ => {}
+            }
+        }
+
+        // Also include any sibling `properties` defined directly alongside `allOf`.
+        if !self.budget.is_exhausted() {
+            self.synthesize_object_properties(parent_obj, depth, &mut merged);
+        }
+
+        if !merged.is_empty() {
+            Value::Object(merged)
+        } else if let Some(val) = first_non_object {
+            val
+        } else {
+            Value::Object(Map::new())
+        }
+    }
+
+    fn synthesize_object_properties(
+        &mut self,
+        obj: &Map<String, Value>,
+        depth: usize,
+        out: &mut Map<String, Value>,
+    ) {
+        let Some(props) = obj.get("properties").and_then(Value::as_object) else {
+            return;
+        };
+        for (name, prop_schema) in props {
+            if self.budget.is_exhausted() {
+                break;
+            }
+            if self.skip_read_only && is_read_only(self.resolver, prop_schema, self.context) {
+                if !self.budget.take_node(self.resolver, self.context) {
+                    break;
+                }
+                continue;
+            }
+            if !self.budget.has_node() {
+                self.budget.mark_exhausted(self.resolver, self.context);
+                break;
+            }
+            if !self
+                .budget
+                .take_bytes(name.len(), self.resolver, self.context)
+            {
+                break;
+            }
+            let val = self.synthesize_schema(prop_schema, depth + 1);
+            out.insert(name.clone(), val);
+        }
+    }
+}
+
+fn explicit_media_or_param_example(
+    resolver: &mut Resolver<'_>,
+    obj: &Map<String, Value>,
+    context: &str,
+) -> Option<Value> {
+    if let Some(example) = obj.get("example") {
+        return Some(example.clone());
+    }
+    if let Some(examples) = obj.get("examples").and_then(Value::as_object) {
+        for entry in examples.values() {
+            let resolved = resolver.resolve(entry, context);
+            if let Some(val) = resolved.get("value") {
+                return Some(val.clone());
+            }
+        }
+    }
+    None
+}
+
 /// Synthesize a JSON value for a request body media type object (`content["application/json"]`).
 pub fn synthesize_media_value(
     resolver: &mut Resolver<'_>,
@@ -123,16 +512,8 @@ pub fn synthesize_media_value(
     context: &str,
 ) -> Option<Value> {
     let obj = media_type.as_object()?;
-    if let Some(example) = obj.get("example") {
-        return Some(example.clone());
-    }
-    if let Some(examples) = obj.get("examples").and_then(Value::as_object) {
-        for example_entry in examples.values() {
-            let resolved = resolver.resolve(example_entry, context);
-            if let Some(val) = resolved.get("value") {
-                return Some(val.clone());
-            }
-        }
+    if let Some(example) = explicit_media_or_param_example(resolver, obj, context) {
+        return Some(example);
     }
     let schema = obj.get("schema")?;
     let mut budget = SchemaBudget::for_body();
@@ -152,218 +533,23 @@ pub(crate) fn synthesize_schema_with_budget(
     context: &str,
     budget: &mut SchemaBudget,
 ) -> Value {
-    let mut visited = Vec::new();
-    synthesize_schema_inner(
-        resolver,
-        schema,
-        0,
-        &mut visited,
-        skip_read_only,
-        context,
-        budget,
-    )
+    SynthCtx::new(resolver, skip_read_only, context, budget).synthesize_schema(schema, 0)
 }
 
 /// Synthesize a single-line string value for a path, query, header, or cookie parameter.
 pub fn parameter_example(resolver: &mut Resolver<'_>, param: &Value, context: &str) -> String {
     if let Some(obj) = param.as_object() {
-        if let Some(example) = obj.get("example") {
-            return scalar_to_string(example);
-        }
-        if let Some(examples) = obj.get("examples").and_then(Value::as_object) {
-            for entry in examples.values() {
-                let resolved = resolver.resolve(entry, context);
-                if let Some(val) = resolved.get("value") {
-                    return scalar_to_string(val);
-                }
-            }
+        if let Some(example) = explicit_media_or_param_example(resolver, obj, context) {
+            return scalar_to_string(&example);
         }
         if let Some(schema) = obj.get("schema") {
-            let mut visited = Vec::new();
             let mut budget = SchemaBudget::for_param();
-            return parameter_schema_example(
-                resolver,
-                schema,
-                0,
-                &mut visited,
-                context,
-                &mut budget,
-            );
+            return SynthCtx::new(resolver, false, context, &mut budget)
+                .parameter_schema_example_opt(schema, 0)
+                .unwrap_or_else(|| "example".into());
         }
     }
     "example".into()
-}
-
-fn parameter_schema_example(
-    resolver: &mut Resolver<'_>,
-    schema: &Value,
-    depth: usize,
-    visited: &mut Vec<String>,
-    context: &str,
-    budget: &mut SchemaBudget,
-) -> String {
-    parameter_schema_example_opt(resolver, schema, depth, visited, context, budget)
-        .unwrap_or_else(|| "example".into())
-}
-
-fn parameter_schema_example_opt(
-    resolver: &mut Resolver<'_>,
-    schema: &Value,
-    depth: usize,
-    visited: &mut Vec<String>,
-    context: &str,
-    budget: &mut SchemaBudget,
-) -> Option<String> {
-    if depth >= MAX_SCHEMA_DEPTH || !budget.take_node(resolver, context) {
-        return None;
-    }
-    if let Some(val) = explicit_schema_value(schema) {
-        if !budget.take_value(val, resolver, context) {
-            return None;
-        }
-        return Some(scalar_to_string(val));
-    }
-    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
-        if visited.iter().any(|s| s == ref_str) {
-            return None;
-        }
-        let resolved = resolver.resolve_one(schema, visited, context)?;
-        visited.push(ref_str.to_owned());
-        let out =
-            parameter_schema_example_opt(resolver, &resolved, depth, visited, context, budget);
-        visited.pop();
-        return out;
-    }
-
-    let obj = schema.as_object()?;
-
-    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array)
-        && let Some(val) =
-            parameter_all_of_example(resolver, all_of, obj, depth, visited, context, budget)
-    {
-        return Some(val);
-    }
-
-    for key in ["oneOf", "anyOf"] {
-        if let Some(branches) = obj.get(key).and_then(Value::as_array)
-            && let Some(branch) = pick_non_null_branch(resolver, branches, context)
-        {
-            return parameter_schema_example_opt(
-                resolver,
-                branch,
-                depth + 1,
-                visited,
-                context,
-                budget,
-            );
-        }
-    }
-
-    let ty = primary_type(obj);
-    let format = obj.get("format").and_then(Value::as_str);
-    scalar_example_for_type(resolver, obj, ty, format, depth, visited, context, budget)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn scalar_example_for_type(
-    resolver: &mut Resolver<'_>,
-    obj: &Map<String, Value>,
-    ty: Option<&str>,
-    format: Option<&str>,
-    depth: usize,
-    visited: &mut Vec<String>,
-    context: &str,
-    budget: &mut SchemaBudget,
-) -> Option<String> {
-    match ty {
-        Some("integer") => Some("1".into()),
-        Some("number") => Some("1.0".into()),
-        Some("boolean") => Some("true".into()),
-        Some("string") => Some(string_for_format(format, "example").into()),
-        Some("array") => obj
-            .get("items")
-            .and_then(|items| {
-                parameter_schema_example_opt(resolver, items, depth + 1, visited, context, budget)
-            })
-            .or_else(|| Some("example".into())),
-        _ => format.map(|f| string_for_format(Some(f), "example").into()),
-    }
-}
-
-fn parameter_all_of_example(
-    resolver: &mut Resolver<'_>,
-    branches: &[Value],
-    parent_obj: &Map<String, Value>,
-    depth: usize,
-    visited: &mut Vec<String>,
-    context: &str,
-    budget: &mut SchemaBudget,
-) -> Option<String> {
-    if depth >= MAX_SCHEMA_DEPTH || budget.is_exhausted() {
-        return None;
-    }
-    let mut ty: Option<String> = primary_type(parent_obj).map(str::to_owned);
-    let mut format: Option<String> = parent_obj
-        .get("format")
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let mut items_example: Option<String> = None;
-    let mut fallback_example: Option<String> = None;
-
-    for branch in branches {
-        if budget.is_exhausted() {
-            break;
-        }
-        let mut hints = ParamHints::default();
-        if let Some(explicit) = collect_param_hints(
-            resolver,
-            branch,
-            depth + 1,
-            visited,
-            context,
-            budget,
-            &mut hints,
-        ) {
-            return Some(explicit);
-        }
-        if ty.is_none() {
-            ty = hints.ty;
-        }
-        if format.is_none() {
-            format = hints.format;
-        }
-        if items_example.is_none() {
-            items_example = hints.items_example;
-        }
-        if fallback_example.is_none() {
-            fallback_example = hints.fallback_example;
-        }
-    }
-
-    match ty.as_deref() {
-        Some("integer") => Some("1".into()),
-        Some("number") => Some("1.0".into()),
-        Some("boolean") => Some("true".into()),
-        Some("string") => Some(string_for_format(format.as_deref(), "example").into()),
-        Some("array") => items_example
-            .or_else(|| {
-                parent_obj.get("items").and_then(|items| {
-                    parameter_schema_example_opt(
-                        resolver,
-                        items,
-                        depth + 1,
-                        visited,
-                        context,
-                        budget,
-                    )
-                })
-            })
-            .or_else(|| Some("example".into())),
-        _ => format
-            .as_deref()
-            .map(|f| string_for_format(Some(f), "example").into())
-            .or(fallback_example),
-    }
 }
 
 #[derive(Default)]
@@ -372,320 +558,6 @@ struct ParamHints {
     format: Option<String>,
     items_example: Option<String>,
     fallback_example: Option<String>,
-}
-
-/// Inspect a single `allOf` branch for parameter synthesis. Returns `Some(val)` immediately
-/// if an explicit value (`example`/`examples`/`const`/`default`/`enum`) is found; otherwise
-/// populates merged type/format/items hints on `hints`.
-fn collect_param_hints(
-    resolver: &mut Resolver<'_>,
-    schema: &Value,
-    depth: usize,
-    visited: &mut Vec<String>,
-    context: &str,
-    budget: &mut SchemaBudget,
-    hints: &mut ParamHints,
-) -> Option<String> {
-    if depth >= MAX_SCHEMA_DEPTH || !budget.take_node(resolver, context) {
-        return None;
-    }
-    if let Some(val) = explicit_schema_value(schema) {
-        if !budget.take_value(val, resolver, context) {
-            return None;
-        }
-        return Some(scalar_to_string(val));
-    }
-    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
-        if visited.iter().any(|s| s == ref_str) {
-            return None;
-        }
-        let resolved = resolver.resolve_one(schema, visited, context)?;
-        visited.push(ref_str.to_owned());
-        let out = collect_param_hints(resolver, &resolved, depth, visited, context, budget, hints);
-        visited.pop();
-        return out;
-    }
-    let obj = schema.as_object()?;
-    if hints.ty.is_none() {
-        hints.ty = primary_type(obj).map(str::to_owned);
-    }
-    if hints.format.is_none() {
-        hints.format = obj.get("format").and_then(Value::as_str).map(str::to_owned);
-    }
-    if hints.items_example.is_none()
-        && let Some(items) = obj.get("items")
-    {
-        hints.items_example =
-            parameter_schema_example_opt(resolver, items, depth + 1, visited, context, budget);
-    }
-    if let Some(nested_all_of) = obj.get("allOf").and_then(Value::as_array) {
-        for sub in nested_all_of {
-            if budget.is_exhausted() {
-                break;
-            }
-            if let Some(explicit) =
-                collect_param_hints(resolver, sub, depth + 1, visited, context, budget, hints)
-            {
-                return Some(explicit);
-            }
-        }
-    }
-    for key in ["oneOf", "anyOf"] {
-        if hints.fallback_example.is_none()
-            && !budget.is_exhausted()
-            && let Some(branches) = obj.get(key).and_then(Value::as_array)
-            && let Some(branch) = pick_non_null_branch(resolver, branches, context)
-        {
-            hints.fallback_example =
-                parameter_schema_example_opt(resolver, branch, depth + 1, visited, context, budget);
-        }
-    }
-    None
-}
-
-fn synthesize_schema_inner(
-    resolver: &mut Resolver<'_>,
-    schema: &Value,
-    depth: usize,
-    visited: &mut Vec<String>,
-    skip_read_only: bool,
-    context: &str,
-    budget: &mut SchemaBudget,
-) -> Value {
-    if depth >= MAX_SCHEMA_DEPTH || !budget.take_node(resolver, context) {
-        return Value::Object(Map::new());
-    }
-
-    if let Some(val) = explicit_schema_value(schema) {
-        if !budget.take_value(val, resolver, context) {
-            return Value::Object(Map::new());
-        }
-        return val.clone();
-    }
-
-    if let Some(ref_str) = schema.get("$ref").and_then(Value::as_str) {
-        if visited.iter().any(|s| s == ref_str) {
-            // Recursive schema cycle: return empty object instead of infinite recursion.
-            return Value::Object(Map::new());
-        }
-        let Some(resolved) = resolver.resolve_one(schema, visited, context) else {
-            return Value::Object(Map::new());
-        };
-        visited.push(ref_str.to_owned());
-        let out = synthesize_schema_inner(
-            resolver,
-            &resolved,
-            depth,
-            visited,
-            skip_read_only,
-            context,
-            budget,
-        );
-        visited.pop();
-        return out;
-    }
-
-    let Some(obj) = schema.as_object() else {
-        return Value::Null;
-    };
-
-    if let Some(all_of) = obj.get("allOf").and_then(Value::as_array) {
-        return synthesize_all_of(
-            resolver,
-            all_of,
-            obj,
-            depth,
-            visited,
-            skip_read_only,
-            context,
-            budget,
-        );
-    }
-
-    for combinator in ["oneOf", "anyOf"] {
-        if let Some(branches) = obj.get(combinator).and_then(Value::as_array)
-            && let Some(branch) = pick_non_null_branch(resolver, branches, context)
-        {
-            return synthesize_schema_inner(
-                resolver,
-                branch,
-                depth + 1,
-                visited,
-                skip_read_only,
-                context,
-                budget,
-            );
-        }
-    }
-
-    let ty = primary_type(obj).or_else(|| {
-        if obj.contains_key("properties") {
-            Some("object")
-        } else if obj.contains_key("items") {
-            Some("array")
-        } else {
-            None
-        }
-    });
-
-    match ty {
-        Some("object") => {
-            let mut result = Map::new();
-            synthesize_object_properties(
-                resolver,
-                obj,
-                depth,
-                visited,
-                skip_read_only,
-                context,
-                budget,
-                &mut result,
-            );
-            Value::Object(result)
-        }
-        Some("array") => {
-            if depth + 1 >= MAX_SCHEMA_DEPTH || !budget.has_node() {
-                if !budget.has_node() && !budget.is_exhausted() {
-                    budget.mark_exhausted(resolver, context);
-                }
-                return Value::Array(Vec::new());
-            }
-            if let Some(items) = obj.get("items") {
-                let item = synthesize_schema_inner(
-                    resolver,
-                    items,
-                    depth + 1,
-                    visited,
-                    skip_read_only,
-                    context,
-                    budget,
-                );
-                Value::Array(vec![item])
-            } else {
-                Value::Array(Vec::new())
-            }
-        }
-        Some("string") => {
-            let format = obj.get("format").and_then(Value::as_str);
-            let s = string_for_format(format, "string");
-            if !budget.take_bytes(s.len(), resolver, context) {
-                return Value::String(String::new());
-            }
-            Value::String(s.into())
-        }
-        Some("integer") => json!(0),
-        Some("number") => json!(0.0),
-        Some("boolean") => json!(true),
-        Some("null") => Value::Null,
-        _ => Value::Object(Map::new()),
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn synthesize_all_of(
-    resolver: &mut Resolver<'_>,
-    all_of: &[Value],
-    parent_obj: &Map<String, Value>,
-    depth: usize,
-    visited: &mut Vec<String>,
-    skip_read_only: bool,
-    context: &str,
-    budget: &mut SchemaBudget,
-) -> Value {
-    let mut merged = Map::new();
-    let mut first_non_object = None;
-
-    for branch in all_of {
-        if budget.is_exhausted() {
-            break;
-        }
-        let synthesized = synthesize_schema_inner(
-            resolver,
-            branch,
-            depth + 1,
-            visited,
-            skip_read_only,
-            context,
-            budget,
-        );
-        match synthesized {
-            Value::Object(map) => {
-                for (k, v) in map {
-                    merged.insert(k, v);
-                }
-            }
-            other if first_non_object.is_none() => {
-                first_non_object = Some(other);
-            }
-            _ => {}
-        }
-    }
-
-    // Also include any sibling `properties` defined directly alongside `allOf`.
-    if !budget.is_exhausted() {
-        synthesize_object_properties(
-            resolver,
-            parent_obj,
-            depth,
-            visited,
-            skip_read_only,
-            context,
-            budget,
-            &mut merged,
-        );
-    }
-
-    if !merged.is_empty() {
-        Value::Object(merged)
-    } else if let Some(val) = first_non_object {
-        val
-    } else {
-        Value::Object(Map::new())
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn synthesize_object_properties(
-    resolver: &mut Resolver<'_>,
-    obj: &Map<String, Value>,
-    depth: usize,
-    visited: &mut Vec<String>,
-    skip_read_only: bool,
-    context: &str,
-    budget: &mut SchemaBudget,
-    out: &mut Map<String, Value>,
-) {
-    let Some(props) = obj.get("properties").and_then(Value::as_object) else {
-        return;
-    };
-    for (name, prop_schema) in props {
-        if budget.is_exhausted() {
-            break;
-        }
-        if skip_read_only && is_read_only(resolver, prop_schema, context) {
-            if !budget.take_node(resolver, context) {
-                break;
-            }
-            continue;
-        }
-        if !budget.has_node() {
-            budget.mark_exhausted(resolver, context);
-            break;
-        }
-        if !budget.take_bytes(name.len(), resolver, context) {
-            break;
-        }
-        let val = synthesize_schema_inner(
-            resolver,
-            prop_schema,
-            depth + 1,
-            visited,
-            skip_read_only,
-            context,
-            budget,
-        );
-        out.insert(name.clone(), val);
-    }
 }
 
 fn is_read_only(resolver: &mut Resolver<'_>, schema: &Value, context: &str) -> bool {

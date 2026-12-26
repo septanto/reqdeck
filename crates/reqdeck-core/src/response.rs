@@ -299,28 +299,15 @@ pub fn prepare_json(body: &[u8]) -> (Option<String>, Option<Arc<JsonTree>>) {
 }
 
 fn prepare_json_limited(body: &[u8], max_bytes: usize) -> (Option<String>, Option<Arc<JsonTree>>) {
-    struct LimitedBuffer(Vec<u8>, usize);
-    impl std::io::Write for LimitedBuffer {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if self.0.len().saturating_add(bytes.len()) > self.1 {
-                return Err(std::io::Error::other("Pretty JSON size limit exceeded"));
-            }
-            self.0.extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(crate::strip_utf8_bom_bytes(body))
     else {
         return (None, None);
     };
-    let mut buffer = LimitedBuffer(Vec::new(), max_bytes);
+    let mut buffer = crate::LimitedBuffer::new(max_bytes, "Pretty JSON size limit exceeded");
     if serde_json::to_writer_pretty(&mut buffer, &value).is_err() {
         return (None, None);
     }
-    let Ok(pretty) = String::from_utf8(buffer.0) else {
+    let Ok(pretty) = String::from_utf8(buffer.into_bytes()) else {
         return (None, None);
     };
     let tree = Arc::new(JsonTree::from_value(value));
@@ -741,5 +728,24 @@ mod tests {
         let expected = pretty.as_ref().map_or(0, String::len) + tree.approx_bytes();
         assert_eq!(prepared.approx_bytes(), expected);
         assert!(prepared.approx_bytes() > long_val.len() * 2);
+    }
+
+    #[test]
+    fn formats_byte_sizes_concisely() {
+        assert_eq!(format_bytes(0), "0 B");
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KB");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(2 * 1024 * 1024), "2.00 MB");
+    }
+
+    #[test]
+    fn promotes_to_megabytes_before_kilobytes_round_up() {
+        // One decimal of KB must never render as the next unit (`1024.0 KB`).
+        assert_eq!(format_bytes(1024 * 1024 - 1), "1.00 MB");
+        assert_eq!(format_bytes(1024 * 1024), "1.00 MB");
+        assert_eq!(format_bytes(1024 * 1023), "1023.0 KB");
+        assert_eq!(format_bytes(1024 * 1024 - 512), "1023.5 KB");
     }
 }
