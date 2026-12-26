@@ -33,10 +33,14 @@ pub enum VarLayer {
 /// Returns `true` when `name` matches common secret variable naming patterns
 /// (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`).
 pub fn is_secret_name(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
+    let bytes = name.as_bytes();
     ["SECRET", "TOKEN", "KEY", "PASS", "AUTH", "CREDENTIAL"]
         .iter()
-        .any(|needle| upper.contains(needle))
+        .any(|needle| {
+            bytes
+                .windows(needle.len())
+                .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
+        })
 }
 
 /// Returns `true` when a variable from `layer` with `name` must be masked in UI previews:
