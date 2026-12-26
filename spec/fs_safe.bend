@@ -223,7 +223,7 @@ def validate_write_tree(tree: PathTree) -> Bool:
       l r = validate_write_tree(left) validate_write_tree(right)
       Bool.and(l, r)
 
-# --- PathMutation algebra (fs_safe.rs:15-64) --------------------------------
+# --- PathMutation algebra (`PathMutation` in fs_safe.rs) --------------------------------
 
 # Symbolic workspace-relative path represented as a list of segment IDs.
 def path_eq(a: List<&2, Nat>, b: List<&2, Nat>) -> Bool:
@@ -242,7 +242,7 @@ def maybe_is_some_path(m: Maybe<&2, List<&2, Nat>>) -> Bool:
     case None{}:
       False{}
 
-# Strip `prefix` from `path` if `path` starts with `prefix`.
+# Keep `res` only when `ok`; otherwise None.
 def guard_some_path(ok: Bool, res: Maybe<&2, List<&2, Nat>>) -> Maybe<&2, List<&2, Nat>>:
   match ok:
     case True{}:
@@ -250,6 +250,7 @@ def guard_some_path(ok: Bool, res: Maybe<&2, List<&2, Nat>>) -> Maybe<&2, List<&
     case False{}:
       None{}
 
+# Strip `prefix` from `path` if `path` starts with `prefix`.
 def strip_prefix(prefix: List<&2, Nat>, path: List<&2, Nat>) -> Maybe<&2, List<&2, Nat>>:
   match prefix path:
     case Nil{} xs:

@@ -255,7 +255,8 @@ def session_panel_id(s: ReqSession) -> Maybe<&2, Nat>:
 
 # Mirrors `RequestSession::reset_for_session_change`:
 # cancels worker, clears send_all & raw_panel_override & cache & response_identity,
-# resets panel to Empty, and strictly increments panel_generation.
+# resets panel to Empty, and increments panel_generation (Rust uses `wrapping_add`;
+# Nat here is unbounded, so wraparound at u64::MAX is not modeled).
 def reset_for_session_change(s: ReqSession) -> ReqSession:
   match s:
     case RSession{_, _, _, _, _, _, gen, _, _, _, cache, _, _}:
@@ -276,7 +277,9 @@ def reset_for_session_change(s: ReqSession) -> ReqSession:
       }
 
 # Mirrors `RequestSession::stash_displayed_response`:
-# ONLY stashes a PanelCompleted response with a known panel_id and panel_path;
+# ONLY stashes a PanelCompleted state with a known panel_id and panel_path.
+# PanelCompleted also models script-report-only states (`response.script_report`
+# without an HTTP response), which the Rust stashes too;
 # PanelEmpty and PanelPending are NEVER inserted into panel_cache.
 def stash_displayed(s: ReqSession) -> ReqSession:
   match s:
@@ -297,7 +300,7 @@ def stash_displayed(s: ReqSession) -> ReqSession:
             hro, rop
           }
 
-# Mirrors `poll_http_worker` generation check (`app/mod.rs:1193-1197`):
+# Mirrors `poll_http_worker` generation check (`poll_http_worker` in `app/mod.rs`):
 # when `outcome_gen != panel_gen`, discards the outcome (clears worker & send_all,
 # leaves panel content, panel_id, cache, and panel_gen untouched).
 def poll_worker_step(
@@ -421,7 +424,7 @@ def apply_session_delete(s: ReqSession, +del_path: Nat) -> ReqSession:
         rop
       )
 
-# --- 3. Script Trust Gate (app/mod.rs:880-893, app/modals.rs:23-114) --------
+# --- 3. Script Trust Gate (`submit_prepared_request` in app/mod.rs, `handle_trust_scripts_modal` in app/modals.rs) --------
 
 type SubmitOutcome is Data:
   LaunchDirect{with_script: Bool}

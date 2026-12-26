@@ -33,7 +33,7 @@ type Buffer is Data:
     preferred_ending: LineEnding
   }
 
-# Count LF and CRLF endings to compute `preferred_ending` (`editor.rs:113-118`).
+# Count LF and CRLF endings to compute `preferred_ending` (`EditorBuffer::load` in editor.rs).
 def count_crlf(endings: List<&2, LineEnding>) -> Nat:
   match endings:
     case Nil{}:
@@ -197,7 +197,7 @@ def roundtrip_tree(tree: FileTree) -> FileTree:
       l r = roundtrip_tree(left) roundtrip_tree(right)
       FileNode{l, r}
 
-# --- Save safety guards (editor.rs:253-286) ---------------------------------
+# --- Save safety guards (`EditorBuffer` save in editor.rs) ---------------------------------
 
 # Outcome of `EditorBuffer::save`:
 # - SaveNoOp:    buffer was clean (`!dirty`) — disk untouched, still clean
