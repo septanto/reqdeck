@@ -81,7 +81,12 @@ pub fn is_cursor_in_json_body(source: &str, byte_offset: usize) -> bool {
                             Some(!trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']));
                     }
                 }
-                if cursor >= line_start && cursor <= line_end {
+                let in_line = if line.text.ends_with('\n') {
+                    cursor >= line_start && cursor < line_end
+                } else {
+                    cursor >= line_start && cursor <= line_end
+                };
+                if in_line {
                     return body_is_json == Some(true);
                 }
             }
@@ -129,6 +134,13 @@ mod tests {
         assert!(!is_cursor_in_json_body(
             multipart,
             multipart.find("--b").unwrap()
+        ));
+
+        // Column 0 of the next `###` separator immediately after a JSON body is NOT in JSON body.
+        let next_block = "POST https://api.test/a\nContent-Type: application/json\n\n{\"a\":1}\n### Next\nGET https://api.test/b\n";
+        assert!(!is_cursor_in_json_body(
+            next_block,
+            next_block.find("### Next").unwrap()
         ));
     }
 }

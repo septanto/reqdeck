@@ -501,12 +501,10 @@ impl ReqDeckApp {
             paired_http.as_deref(),
             paired_meta.as_deref(),
         );
-        let http_showing_raw = self.workspace.buffer().is_some_and(|b| {
-            b.syntax_kind() == SyntaxKind::Http
-                && (self.prefs.editor_mode == EditorViewMode::Raw
-                    || self.cards.is_raw_fallback(b.path()))
+        let http_in_raw_mode = self.workspace.buffer().is_some_and(|b| {
+            b.syntax_kind() == SyntaxKind::Http && self.prefs.editor_mode == EditorViewMode::Raw
         });
-        let http_diagnostics = if http_showing_raw {
+        let http_diagnostics = if http_in_raw_mode {
             self.caches
                 .http_diagnostics(ctx, &self.workspace, cached_doc.as_deref())
         } else {
@@ -525,7 +523,7 @@ impl ReqDeckApp {
                     )
                 })
                 .unwrap_or_default(),
-            Some(SyntaxKind::Http) if http_showing_raw => {
+            Some(SyntaxKind::Http) if http_in_raw_mode => {
                 collect_http_line_markers(&http_diagnostics)
             }
             _ => Vec::new(),

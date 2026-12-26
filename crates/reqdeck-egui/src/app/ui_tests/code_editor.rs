@@ -555,13 +555,18 @@ fn http_raw_snippets_menu_and_syntax_reference_insert_and_undo() {
     assert!(h.query_by_label("Insert GET <url> [HTTP/1.1]").is_none());
     click(&mut h, "Insert Authorization");
 
-    assert!(
-        h.state()
-            .workspace
-            .buffer()
-            .unwrap()
-            .text()
-            .contains("Authorization: Bearer {{token}}")
+    let auth_text = h.state().workspace.buffer().unwrap().text().to_owned();
+    assert!(auth_text.contains("Authorization: Bearer {{token}}"));
+    let auth_sel = h
+        .state()
+        .code_editors
+        .get(Path::new("api.http"))
+        .unwrap()
+        .selection;
+    assert_eq!(
+        &auth_text[auth_sel.range()],
+        "Bearer {{token}}",
+        "placeholder selection must cover nested {{token}} braces completely"
     );
     key_press(&mut h, egui::Key::Z, cmd_mod());
     assert_eq!(

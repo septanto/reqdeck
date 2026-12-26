@@ -238,7 +238,7 @@ impl ResponseCache {
 
 /// Returns `true` if `prefix` (the slice before `#`) is outside any JSON bracket selector
 /// or single/double-quoted key, meaning `#` separates `<file>#<request_id>.response...`.
-fn is_cross_file_hash_prefix(prefix: &str) -> bool {
+pub(crate) fn is_cross_file_hash_prefix(prefix: &str) -> bool {
     let mut in_quote: Option<u8> = None;
     let mut escaped = false;
     let mut bracket_depth: usize = 0;

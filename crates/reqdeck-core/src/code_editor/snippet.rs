@@ -60,7 +60,7 @@ pub fn expand_snippet(body: &str, indent: &str, line_ending: &str) -> ExpandedSn
                 continue;
             }
             if let Some(rest) = body[i..].strip_prefix("${0:")
-                && let Some(close) = rest.find('}')
+                && let Some(close) = find_placeholder_close(rest)
             {
                 let placeholder = &rest[..close];
                 cursor_char_offset = Some(char_count);
@@ -80,5 +80,37 @@ pub fn expand_snippet(body: &str, indent: &str, line_ending: &str) -> ExpandedSn
         text,
         cursor_char_offset: cursor_char_offset.unwrap_or(char_count),
         select_char_len,
+    }
+}
+
+/// Find the matching closing `}` for a `${0:...}` placeholder, honoring nested `{` / `}`
+/// pairs (such as `{{token}}` inside `Authorization: ${0:Bearer {{token}}}`).
+fn find_placeholder_close(rest: &str) -> Option<usize> {
+    let mut depth = 1usize;
+    for (idx, b) in rest.bytes().enumerate() {
+        match b {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expand_snippet_handles_nested_braces_inside_placeholder() {
+        let expanded = expand_snippet("Authorization: ${0:Bearer {{token}}}", "", "\n");
+        assert_eq!(expanded.text, "Authorization: Bearer {{token}}");
+        let (start, len) = expanded.cursor_byte_span();
+        assert_eq!(&expanded.text[start..start + len], "Bearer {{token}}");
     }
 }

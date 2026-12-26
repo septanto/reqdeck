@@ -146,34 +146,18 @@ fn check_blocks(
 }
 
 fn check_placeholders(source: &str, diags: &mut Vec<HttpDiagnostic>) {
-    let mut in_binary_file_body = false;
-
     for line in scan_http_lines(source) {
         match line.kind {
             HttpLineKind::Separator
             | HttpLineKind::PreambleComment
             | HttpLineKind::HeaderComment
             | HttpLineKind::PreambleBlank
-            | HttpLineKind::BodySeparator => {
-                if line.kind == HttpLineKind::Separator {
-                    in_binary_file_body = false;
-                }
-                continue;
-            }
-            HttpLineKind::Body => {
-                if in_binary_file_body {
-                    continue;
-                }
-                if let Some(dir) = crate::body::parse_file_directive(line.text)
-                    && dir.kind == crate::body::FileDirectiveKind::Binary
-                {
-                    in_binary_file_body = true;
-                }
-            }
+            | HttpLineKind::BodySeparator => continue,
             HttpLineKind::PreambleVariable
             | HttpLineKind::RequestLine
             | HttpLineKind::QueryContinuation
-            | HttpLineKind::Header => {}
+            | HttpLineKind::Header
+            | HttpLineKind::Body => {}
         }
 
         scan_line_placeholders(line.text, line.line_number, diags);
@@ -320,6 +304,32 @@ Content-Type: application/json
         assert!(
             diags.is_empty(),
             "undefined variables, uncached refs, comments, and templated JSON must not produce diagnostics: {diags:?}"
+        );
+    }
+
+    #[test]
+    fn checks_placeholders_in_multipart_parts_after_binary_file_directive() {
+        let src = r#"### Upload
+POST https://api.test/upload
+Content-Type: multipart/form-data; boundary=b
+
+--b
+Content-Disposition: form-data; name="file"; filename="a.bin"
+
+< ./a.bin
+--b
+Content-Disposition: form-data; name="meta"
+
+{{unclosed
+--b--
+"#;
+        let doc = parse_document(src);
+        let diags = analyze(src, &doc);
+        assert!(
+            diags
+                .iter()
+                .any(|d| d.code == "http.unclosed-var" && d.line == 12),
+            "expected unclosed placeholder diagnostic in part after `< ./a.bin`, got {diags:?}"
         );
     }
 }

@@ -602,26 +602,9 @@ fn complete_placeholder(
             return finish_list(replace_range, scored);
         }
 
-        // 2d. `<target>.<res_prefix>` -> `response.`
-        let seg_start = ph.cursor - after_dot.len();
-        if let Some(score) = match_score(&matcher, "response.", after_dot) {
-            return finish_list(
-                seg_start..ph.cursor,
-                vec![(
-                    score,
-                    CompletionItem {
-                        label: "response.".to_owned(),
-                        kind: CompletionKind::Property,
-                        detail: "response reference".to_owned(),
-                        doc: format!("Access cached response from `# @name {req_id}`."),
-                        insert_text: "response.".to_owned(),
-                        cursor_byte_offset: "response.".len(),
-                        select_byte_len: 0,
-                    },
-                )],
-            );
-        }
-        return None;
+        // 2d. `<target>.<res_prefix>` (before `.response.` is complete):
+        // Fall through to section 3 so dotted variable names (e.g. `@api.url`) are offered
+        // alongside `<id>.response.` instead of being shadowed.
     }
 
     // 3. Top-level inside `{{<prefix>`: known variables, `$env.`, `# @name` refs, cached cross-file refs.
@@ -760,12 +743,15 @@ fn split_response_chain<'a>(
     prefix: &'a str,
     ctx: HttpCompletionContext<'_>,
 ) -> Option<(Option<PathBuf>, String, &'a str)> {
-    if let Some((file_part, after_hash)) = prefix.split_once('#') {
+    if let Some((file_part, after_hash)) = prefix.split_once('#')
+        && crate::response_ref::is_cross_file_hash_prefix(file_part)
+    {
         let (id, rest) = after_hash.split_once('.')?;
         if !crate::response_ref::is_valid_request_id(id) {
             return None;
         }
-        return Some((Some(PathBuf::from(file_part)), id.to_owned(), rest));
+        let decoded = fs_safe::decode_posix_relative(file_part)?;
+        return Some((Some(decoded), id.to_owned(), rest));
     }
     let (id, rest) = prefix.split_once('.')?;
     let known_local = ctx.request_ids.iter().any(|r| r == id);
@@ -937,12 +923,7 @@ fn complete_header_names(
     let matcher = SkimMatcherV2::default();
     let mut scored = Vec::new();
     for doc in catalog::all_headers() {
-        if multipart_only
-            && !matches!(
-                doc.name,
-                "Content-Disposition" | "Content-Type" | "Content-Transfer-Encoding"
-            )
-        {
+        if multipart_only && !matches!(doc.name, "Content-Disposition" | "Content-Type") {
             continue;
         }
         let Some(score) = match_score(&matcher, doc.name, prefix) else {
@@ -1155,7 +1136,7 @@ fn complete_workspace_files(
     let mut scored = Vec::new();
 
     for path in ctx.workspace_files {
-        if path.as_path() == ctx.current_file {
+        if path.as_path() == ctx.current_file || crate::env::is_env_file_path(path) {
             continue;
         }
         let rel = format_relative_posix(base_dir, path);
@@ -1375,13 +1356,32 @@ mod tests {
         assert_eq!(dir_list.items[0].label, "@name");
         assert_eq!(dir_list.items[0].insert_text, "@name request_id");
 
-        // Body `< ` workspace-relative file completion.
+        // Body `< ` workspace-relative file completion (excluding current file and `env/*.env`).
+        let files_with_env = vec![
+            PathBuf::from("api/users.http"),
+            PathBuf::from("api/payload.json"),
+            PathBuf::from("fixtures/logo.png"),
+            PathBuf::from("env/prod.env"),
+        ];
+        let env_ctx = base_ctx(None, &[], None, &files_with_env);
         let f_src = "POST https://api.test/upload\n\n< ";
         assert!(should_auto_trigger(f_src, f_src.len()));
-        let f_list = complete(f_src, f_src.len(), ctx).unwrap();
+        let f_list = complete(f_src, f_src.len(), env_ctx).unwrap();
         let f_labels: Vec<&str> = f_list.items.iter().map(|i| i.label.as_str()).collect();
         assert!(f_labels.contains(&"./payload.json"));
         assert!(f_labels.contains(&"../fixtures/logo.png"));
         assert!(!f_labels.contains(&"./users.http"));
+        assert!(!f_labels.iter().any(|l| l.contains("prod.env")));
+
+        // Dotted variable `@api.url` is not shadowed by `# @name api`.
+        let dotted_vars: BTreeSet<String> = ["api.url".into()].into_iter().collect();
+        let api_ids = vec!["api".into()];
+        let dotted_ctx = base_ctx(Some(&dotted_vars), &api_ids, None, &[]);
+        let dotted_src = "GET {{api.}}";
+        let dotted_cur = dotted_src.find("}}").unwrap();
+        let dotted_list = complete(dotted_src, dotted_cur, dotted_ctx).unwrap();
+        let dotted_labels: Vec<&str> = dotted_list.items.iter().map(|i| i.label.as_str()).collect();
+        assert!(dotted_labels.contains(&"api.url"));
+        assert!(dotted_labels.contains(&"api.response."));
     }
 }

@@ -521,9 +521,7 @@ impl EditorCaches {
         {
             return Arc::clone(&cached.files);
         }
-        let mut files = Vec::new();
-        collect_regular_files(workspace.tree(), &mut files);
-        let arc = Arc::new(files);
+        let arc = Arc::new(explorer::file_paths(workspace.tree()));
         self.workspace_files = Some(CachedWorkspaceFiles {
             tree_revision: tree_rev,
             files: Arc::clone(&arc),
@@ -613,15 +611,5 @@ impl EditorCaches {
             diagnostics: Arc::clone(&diags),
         });
         diags
-    }
-}
-
-fn collect_regular_files(entries: &[explorer::Entry], out: &mut Vec<PathBuf>) {
-    for entry in entries {
-        if entry.is_directory {
-            collect_regular_files(&entry.children, out);
-        } else {
-            out.push(entry.path.clone());
-        }
     }
 }
