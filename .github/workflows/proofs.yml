@@ -7,6 +7,10 @@ on:
   push:
     branches:
       - main
+    paths:
+      - '**/*.bend'
+      - 'spec/**'
+      - '.github/workflows/proofs.yml'
   workflow_dispatch:
 
 concurrency:
@@ -15,6 +19,7 @@ concurrency:
 
 permissions:
   contents: read
+  pull-requests: read
 
 env:
   BEND_VERSION: "2.0.41"
@@ -27,9 +32,23 @@ jobs:
     name: Bend Proofs (--verdict)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - name: Detect Bend/spec changes
+        if: github.event_name == 'pull_request'
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            bend:
+              - '**/*.bend'
+              - 'spec/**'
+              - '.github/workflows/proofs.yml'
+
+      - name: Checkout repository
+        if: github.event_name != 'pull_request' || steps.filter.outputs.bend == 'true'
+        uses: actions/checkout@v4
 
       - name: Install Bend ${{ env.BEND_VERSION }}
+        if: github.event_name != 'pull_request' || steps.filter.outputs.bend == 'true'
         run: |
           curl -fsSL "https://github.com/bendlang/bend/releases/download/v${BEND_VERSION}/bend-${BEND_VERSION}-linux-x64.tar.gz" -o /tmp/bend.tar.gz
           echo "${BEND_SHA256}  /tmp/bend.tar.gz" | sha256sum -c -
@@ -38,6 +57,7 @@ jobs:
           echo "/tmp/bend/bin" >> "$GITHUB_PATH"
 
       - name: Cache compiled BendTT kernel
+        if: github.event_name != 'pull_request' || steps.filter.outputs.bend == 'true'
         id: cache-bendtt
         uses: actions/cache@v4
         with:
@@ -45,7 +65,7 @@ jobs:
           key: bendtt-linux-x64-bend-${{ env.BEND_VERSION }}-lean-${{ env.LEAN_VERSION }}
 
       - name: Install Lean ${{ env.LEAN_VERSION }} (on kernel cache miss)
-        if: steps.cache-bendtt.outputs.cache-hit != 'true'
+        if: (github.event_name != 'pull_request' || steps.filter.outputs.bend == 'true') && steps.cache-bendtt.outputs.cache-hit != 'true'
         run: |
           command -v zstd >/dev/null || (sudo apt-get update && sudo apt-get install -y zstd)
           curl -fsSL "https://github.com/leanprover/lean4/releases/download/v${LEAN_VERSION}/lean-${LEAN_VERSION}-linux.tar.zst" -o /tmp/lean.tar.zst
@@ -55,6 +75,7 @@ jobs:
           echo "/tmp/lean/bin" >> "$GITHUB_PATH"
 
       - name: Verify Bend proofs with BendTT kernel
+        if: github.event_name != 'pull_request' || steps.filter.outputs.bend == 'true'
         run: |
           bend version
           bend PROOF.bend --verdict
