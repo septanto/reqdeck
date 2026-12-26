@@ -574,10 +574,12 @@ impl ReqDeckApp {
                             send_all_progress,
                         },
                         buffer,
-                        &mut self.cards,
-                        &mut self.prefs,
-                        &mut self.js_api_ref_filter,
-                        &mut self.http_syntax_ref_filter,
+                        EditorHeaderState {
+                            cards: &mut self.cards,
+                            prefs: &mut self.prefs,
+                            js_api_ref_filter: &mut self.js_api_ref_filter,
+                            http_syntax_ref_filter: &mut self.http_syntax_ref_filter,
+                        },
                         p,
                     );
                     header_action = header_out.action;
@@ -751,18 +753,20 @@ impl ReqDeckApp {
                                     ui,
                                     buffer,
                                     editor_state,
-                                    id,
-                                    editor::EditorHighlightContext {
-                                        known: known_vars.as_deref(),
-                                        known_rev: Some(known_rev),
-                                        cached_responses: Some(&cached_keys),
-                                        responses_rev: Some(responses_rev),
-                                        word_wrap: self.prefs.editor_word_wrap,
+                                    crate::code_editor::CodeEditorOptions {
+                                        id,
+                                        highlight: editor::EditorHighlightContext {
+                                            known: known_vars.as_deref(),
+                                            known_rev: Some(known_rev),
+                                            cached_responses: Some(&cached_keys),
+                                            responses_rev: Some(responses_rev),
+                                            word_wrap: self.prefs.editor_word_wrap,
+                                        },
+                                        variables: variable_inspector,
+                                        line_markers: &line_markers,
+                                        gutter_actions: &gutter_actions,
+                                        suppress_completion_keys,
                                     },
-                                    variable_inspector,
-                                    &line_markers,
-                                    &gutter_actions,
-                                    suppress_completion_keys,
                                 );
                                 if let Some(index) = output.clicked_gutter_action {
                                     card_send_index = Some(index);
@@ -1110,15 +1114,12 @@ fn truncate_to_width(ui: &egui::Ui, text: &str, font: &egui::FontId, max_width: 
     }
     let ellipsis_w = measure("…");
     let budget = (max_width - ellipsis_w).max(0.0);
-    let mut best_end = 0usize;
-    for (idx, ch) in text.char_indices() {
-        let end = idx + ch.len_utf8();
-        if measure(&text[..end]) <= budget {
-            best_end = end;
-        } else {
-            break;
-        }
-    }
+    let ends: Vec<usize> = text
+        .char_indices()
+        .map(|(idx, ch)| idx + ch.len_utf8())
+        .collect();
+    let fit_count = ends.partition_point(|&end| measure(&text[..end]) <= budget);
+    let best_end = fit_count.checked_sub(1).map_or(0, |i| ends[i]);
     let mut out = text[..best_end].trim_end().to_owned();
     out.push('…');
     out
@@ -1192,17 +1193,26 @@ struct SidecarPill {
     action: EditorHeaderAction,
 }
 
-#[allow(clippy::too_many_arguments)]
+struct EditorHeaderState<'a> {
+    cards: &'a mut CardViewState,
+    prefs: &'a mut UiPreferences,
+    js_api_ref_filter: &'a mut String,
+    http_syntax_ref_filter: &'a mut String,
+}
+
 fn show_editor_header(
     ui: &mut egui::Ui,
     ctx: EditorHeaderCtx<'_>,
     buffer: &mut EditorBuffer,
-    cards: &mut CardViewState,
-    prefs: &mut UiPreferences,
-    js_api_ref_filter: &mut String,
-    http_syntax_ref_filter: &mut String,
+    state: EditorHeaderState<'_>,
     p: &Palette,
 ) -> EditorHeaderOutput {
+    let EditorHeaderState {
+        cards,
+        prefs,
+        js_api_ref_filter,
+        http_syntax_ref_filter,
+    } = state;
     let EditorHeaderCtx {
         is_http,
         is_js,

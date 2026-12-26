@@ -1,8 +1,8 @@
 use super::{
     ResponseView,
     virtual_list::{
-        HeightMeasure, VirtualizedList, WrappedHeightCache, mono_char_width,
-        show_filtered_empty_state,
+        HeightMeasure, VirtualizedList, WrappedHeightCache, build_prefix_y, mono_char_width,
+        show_filtered_empty_state, show_response_viewport,
     },
 };
 use crate::{
@@ -199,11 +199,6 @@ impl ResponseView {
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
         let line_h = ui.ctx().fonts_mut(|f| f.row_height(&mono_font)).max(16.0);
         let char_w = mono_char_width(ui, &mono_font);
-        let scroll_area = if word_wrap {
-            egui::ScrollArea::vertical()
-        } else {
-            egui::ScrollArea::both()
-        };
 
         let visible = &sse.visible;
         let total = visible.len();
@@ -212,144 +207,133 @@ impl ResponseView {
         let events_data_spans = &mut sse.data_spans;
 
         theme::response_card_frame(p).show(ui, |ui| {
-            scroll_area
-                .id_salt(scroll_id)
-                .auto_shrink([false, false])
-                .show_viewport(ui, |ui, viewport| {
-                    let scroll_origin_y = ui.cursor().top();
-                    theme::response_content_frame().show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            theme::pill(
-                                ui,
-                                if total == 1 {
-                                    "1 event".to_owned()
-                                } else {
-                                    format!("{total} events")
-                                },
-                                p.weak,
-                                p.subtle_pill_bg(),
-                            );
-                            if stream.truncated {
-                                theme::pill(
-                                    ui,
-                                    "Event limit reached",
-                                    p.warning,
-                                    p.pill_bg(p.warning),
-                                );
-                            }
-                        });
-                        ui.add_space(6.0);
-
-                        if total == 0 {
-                            if show_filtered_empty_state(
-                                ui,
-                                "No matching events",
-                                Some("Try a different event query."),
-                                p,
-                            ) {
-                                clear_filter_clicked = true;
-                            }
-                            return;
-                        }
-
-                        let panel_width = ui.available_width().max(120.0);
-                        let text_width = (panel_width - 12.0).max(60.0);
-                        let ctx = EventCtx {
-                            p,
-                            mono_font: &mono_font,
-                            line_h,
-                            text_width,
-                            word_wrap,
-                        };
-
-                        let font_bits = mono_font.size.to_bits();
-                        let width_px = if word_wrap {
-                            panel_width.round() as u32
-                        } else {
-                            0
-                        };
-                        let prefix_y = WrappedHeightCache::ensure(
-                            events_heights,
+            show_response_viewport(
+                ui,
+                scroll_id,
+                !word_wrap,
+                |ui, viewport, scroll_origin_y| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        theme::pill(
                             ui,
-                            total,
-                            width_px,
-                            font_bits,
-                            |mode| {
-                                let mut prefix_y = Vec::with_capacity(total + 1);
-                                prefix_y.push(0.0);
-                                let mut y = 0.0_f32;
-                                let mut max_content_w = 0.0_f32;
-                                for &index in visible {
-                                    let Some(event) = stream.events.get(index) else {
-                                        continue;
-                                    };
-                                    let (event_h, event_w) = match mode {
-                                        HeightMeasure::FastEstimate => {
-                                            estimate_event(event, &ctx, char_w)
-                                        }
-                                        HeightMeasure::Exact => {
-                                            let spans =
-                                                cached_data_spans(events_data_spans, index, event);
-                                            measure_event(ui, event, spans, &ctx)
-                                        }
-                                    };
-                                    y += event_h;
-                                    max_content_w = max_content_w.max(event_w);
-                                    prefix_y.push(y);
-                                }
-                                *events_content_width = max_content_w;
-                                prefix_y
+                            if total == 1 {
+                                "1 event".to_owned()
+                            } else {
+                                format!("{total} events")
                             },
+                            p.weak,
+                            p.subtle_pill_bg(),
                         );
-                        if prefix_y.len() != total + 1 {
-                            return;
+                        if stream.truncated {
+                            theme::pill(ui, "Event limit reached", p.warning, p.pill_bg(p.warning));
                         }
-                        let row_width = if word_wrap {
-                            panel_width
-                        } else {
-                            panel_width.max(*events_content_width)
-                        };
-                        ui.spacing_mut().item_spacing.y = 0.0;
-                        VirtualizedList::new(viewport, scroll_origin_y, row_width).show_variable(
+                    });
+                    ui.add_space(6.0);
+
+                    if total == 0 {
+                        if show_filtered_empty_state(
                             ui,
-                            prefix_y,
-                            |ui, visible_index, row_h, _| {
-                                let Some(&index) = visible.get(visible_index) else {
-                                    return;
+                            "No matching events",
+                            Some("Try a different event query."),
+                            p,
+                        ) {
+                            clear_filter_clicked = true;
+                        }
+                        return;
+                    }
+
+                    let panel_width = ui.available_width().max(120.0);
+                    let text_width = (panel_width - 12.0).max(60.0);
+                    let ctx = EventCtx {
+                        p,
+                        mono_font: &mono_font,
+                        line_h,
+                        text_width,
+                        word_wrap,
+                    };
+
+                    let font_bits = mono_font.size.to_bits();
+                    let width_px = if word_wrap {
+                        panel_width.round() as u32
+                    } else {
+                        0
+                    };
+                    let prefix_y = WrappedHeightCache::ensure(
+                        events_heights,
+                        ui,
+                        total,
+                        width_px,
+                        font_bits,
+                        |mode| {
+                            let mut max_content_w = 0.0_f32;
+                            let prefix = build_prefix_y(total, |vis_idx| {
+                                let Some(&index) = visible.get(vis_idx) else {
+                                    return 0.0;
                                 };
                                 let Some(event) = stream.events.get(index) else {
-                                    return;
+                                    return 0.0;
                                 };
-                                let height = row_h.max(HEADER_HEIGHT);
-                                let (rect, _) = ui.allocate_exact_size(
-                                    Vec2::new(row_width, height),
-                                    Sense::hover(),
-                                );
-                                // Use `new_child` instead of `scope_builder` so a shorter inner
-                                // `min_rect` cannot rewind the parent cursor into `EVENT_GAP`
-                                // and overlap the divider line.
-                                let mut child_ui = ui.new_child(
-                                    egui::UiBuilder::new()
-                                        .id_salt(("response_event", index))
-                                        .max_rect(rect),
-                                );
-                                let spans = cached_data_spans(events_data_spans, index, event);
-                                if let Some(text) =
-                                    show_event(&mut child_ui, index, event, spans, &ctx)
-                                {
-                                    copy_text = Some(text);
-                                }
-                                let line_y = rect.bottom() - EVENT_GAP / 2.0;
-                                ui.painter().hline(
-                                    rect.x_range(),
-                                    line_y,
-                                    egui::Stroke::new(1.0, p.border),
-                                );
-                            },
-                        );
-                    });
-                });
+                                let (event_h, event_w) = match mode {
+                                    HeightMeasure::FastEstimate => {
+                                        estimate_event(event, &ctx, char_w)
+                                    }
+                                    HeightMeasure::Exact => {
+                                        let spans =
+                                            cached_data_spans(events_data_spans, index, event);
+                                        measure_event(ui, event, spans, &ctx)
+                                    }
+                                };
+                                max_content_w = max_content_w.max(event_w);
+                                event_h
+                            });
+                            *events_content_width = max_content_w;
+                            prefix
+                        },
+                    );
+                    if prefix_y.len() != total + 1 {
+                        return;
+                    }
+                    let row_width = if word_wrap {
+                        panel_width
+                    } else {
+                        panel_width.max(*events_content_width)
+                    };
+                    VirtualizedList::new(viewport, scroll_origin_y, row_width).show_variable(
+                        ui,
+                        prefix_y,
+                        |ui, visible_index, row_h, _| {
+                            let Some(&index) = visible.get(visible_index) else {
+                                return;
+                            };
+                            let Some(event) = stream.events.get(index) else {
+                                return;
+                            };
+                            let height = row_h.max(HEADER_HEIGHT);
+                            let (rect, _) = ui
+                                .allocate_exact_size(Vec2::new(row_width, height), Sense::hover());
+                            // Use `new_child` instead of `scope_builder` so a shorter inner
+                            // `min_rect` cannot rewind the parent cursor into `EVENT_GAP`
+                            // and overlap the divider line.
+                            let mut child_ui = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("response_event", index))
+                                    .max_rect(rect),
+                            );
+                            let spans = cached_data_spans(events_data_spans, index, event);
+                            if let Some(text) = show_event(&mut child_ui, index, event, spans, &ctx)
+                            {
+                                copy_text = Some(text);
+                            }
+                            let line_y = rect.bottom() - EVENT_GAP / 2.0;
+                            ui.painter().hline(
+                                rect.x_range(),
+                                line_y,
+                                egui::Stroke::new(1.0, p.border),
+                            );
+                        },
+                    );
+                },
+            );
         });
 
         if let Some(text) = copy_text {

@@ -588,28 +588,20 @@ fn show_variables_popover(
             egui::Frame::new()
                 .inner_margin(egui::Margin::symmetric(6, 2))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let clear_reserve = if query.is_empty() { 0.0 } else { 24.0 };
-                        let input_w = (ui.available_width() - clear_reserve).max(120.0);
-                        ui.add(
-                            egui::TextEdit::singleline(&mut query)
-                                .hint_text("Filter variables…")
-                                .desired_width(input_w),
-                        );
-                        if !query.is_empty()
-                            && theme::danger_icon_button(
-                                ui,
-                                icons::X,
-                                "Clear filter",
-                                egui::Vec2::splat(20.0),
-                                p,
-                            )
-                            .on_hover_text("Clear filter")
-                            .clicked()
-                        {
-                            query.clear();
-                        }
-                    });
+                    theme::inline_filter_bar(
+                        ui,
+                        &mut query,
+                        theme::FilterBarConfig {
+                            id: filter_id.with("input"),
+                            hint: "Filter variables…",
+                            badge: None,
+                            clear_label: "Clear filter",
+                            request_focus: false,
+                            dismissible: false,
+                            width: None,
+                        },
+                        p,
+                    );
                     ui.add_space(2.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
@@ -817,45 +809,30 @@ fn show_variable_inspector_row(
                 });
             });
 
-            ui.horizontal(|ui| match entry.value.as_deref() {
-                None => {
-                    ui.label(
-                        egui::RichText::new("••••••  masked")
-                            .monospace()
-                            .small()
-                            .color(p.weak),
-                    );
-                }
-                Some("") => {
-                    ui.label(
-                        egui::RichText::new("⟨empty⟩")
-                            .monospace()
-                            .small()
-                            .color(p.weak),
-                    );
-                }
-                Some(val) => {
-                    let preview = variable_tooltip::value_preview(val);
-                    let show_hover = preview != val || val.len() > 40;
+            ui.horizontal(|ui| {
+                let show_raw_pill =
+                    entry.value.as_deref().is_some_and(|v| !v.is_empty()) && !entry.expanded;
+                if show_raw_pill {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if !entry.expanded {
-                            theme::pill(ui, "raw", p.warning, p.pill_bg(p.warning));
-                        }
+                        theme::pill(ui, "raw", p.warning, p.pill_bg(p.warning));
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            let resp = ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(&preview)
-                                        .monospace()
-                                        .small()
-                                        .color(p.weak),
-                                )
-                                .truncate(),
+                            variable_tooltip::show_value_preview(
+                                ui,
+                                entry.value.as_deref(),
+                                p.weak,
+                                true,
+                                p,
                             );
-                            if show_hover {
-                                resp.on_hover_text(&preview);
-                            }
                         });
                     });
+                } else {
+                    variable_tooltip::show_value_preview(
+                        ui,
+                        entry.value.as_deref(),
+                        p.weak,
+                        true,
+                        p,
+                    );
                 }
             });
 

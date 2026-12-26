@@ -29,6 +29,18 @@ pub(super) fn show_filtered_empty_state(
     )
 }
 
+/// Build a cumulative vertical offset table (`prefix_y[i]` = Y offset of row `i`, length `count + 1`).
+pub(super) fn build_prefix_y(count: usize, mut row_height: impl FnMut(usize) -> f32) -> Vec<f32> {
+    let mut prefix = Vec::with_capacity(count + 1);
+    prefix.push(0.0);
+    let mut y = 0.0_f32;
+    for idx in 0..count {
+        y += row_height(idx);
+        prefix.push(y);
+    }
+    prefix
+}
+
 /// Shared response scroll-viewport container with standard content padding and zero vertical row
 /// spacing, invoking `content(ui, viewport, scroll_origin_y)` inside `response_content_frame`.
 pub(super) fn show_response_viewport(

@@ -242,15 +242,7 @@ pub fn paint_editor(
     for line in args.visible_lines.clone() {
         let content = args.line_index.line_content_range(args.text, line);
         let line_top = args.metrics.line_top(line, height_table.as_deref_mut());
-        let cached = cache.get_or_shape(
-            ui,
-            args.text,
-            content.clone(),
-            args.font,
-            dark,
-            args.metrics.wrap_width,
-            args.syntax,
-        );
+        let cached = cache.get_or_shape(ui, args.text, content.clone(), query.shape_style());
         max_visible_line_width = max_visible_line_width.max(cached.width);
 
         if args.metrics.wrap_width.is_some()

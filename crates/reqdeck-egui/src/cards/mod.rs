@@ -465,6 +465,13 @@ impl CardViewState {
                         now,
                     };
                     for &index in &matching {
+                        let mut list_ui = CardListUiState {
+                            frame: &mut frame_state,
+                            pending_scroll_block: &mut self.pending_scroll_block,
+                            renaming: &mut self.renaming,
+                            last_title_click: &mut self.last_title_click,
+                            out: &mut frame_out,
+                        };
                         show_card_item(
                             ui,
                             &p,
@@ -472,11 +479,7 @@ impl CardViewState {
                             &list_ctx,
                             index,
                             &doc.blocks[index],
-                            &mut frame_state,
-                            &mut self.pending_scroll_block,
-                            &mut self.renaming,
-                            &mut self.last_title_click,
-                            &mut frame_out,
+                            &mut list_ui,
                         );
                     }
                 }
@@ -494,11 +497,13 @@ impl CardViewState {
             buffer,
             doc,
             file_state,
-            pending_edits,
-            &mut self.renaming,
-            &mut self.pending_focus_block,
-            cursor_index,
-            &frame_out,
+            FrameEditsState {
+                pending_edits,
+                renaming: &mut self.renaming,
+                pending_focus_block: &mut self.pending_focus_block,
+                cursor_index,
+                frame_out: &frame_out,
+            },
         );
 
         CardShowOutput {
@@ -665,18 +670,7 @@ fn show_raw_fallback(
         file_state.raw_fallback = false;
         let new_id = file_state.ensure_id(new_idx);
         file_state.set_id_expanded(new_id, true);
-        let fresh = parser::parse_document(ctx.buffer.text());
-        let byte_start = fresh
-            .blocks
-            .get(new_idx)
-            .map_or(ctx.buffer.text().len(), |block| block.bytes.start);
-        file_state.activate_block(
-            ctx.cursor_index,
-            ctx.buffer.revision(),
-            ctx.buffer.text(),
-            new_id,
-            byte_start,
-        );
+        activate_appended_block(file_state, ctx.buffer, ctx.cursor_index, new_idx, new_id);
         *pending_focus_block = Some(new_id);
         ui.ctx().request_repaint();
     }
@@ -703,7 +697,35 @@ struct CardListOutcome {
     cancel_rename: bool,
 }
 
-#[allow(clippy::too_many_arguments)]
+fn activate_appended_block(
+    file_state: &mut FileCardState,
+    buffer: &EditorBuffer,
+    cursor_index: &mut usize,
+    new_idx: usize,
+    new_id: BlockId,
+) {
+    let fresh = parser::parse_document(buffer.text());
+    let byte_start = fresh
+        .blocks
+        .get(new_idx)
+        .map_or(buffer.text().len(), |block| block.bytes.start);
+    file_state.activate_block(
+        cursor_index,
+        buffer.revision(),
+        buffer.text(),
+        new_id,
+        byte_start,
+    );
+}
+
+struct CardListUiState<'a, 'b> {
+    frame: &'a mut CardFrameState<'b>,
+    pending_scroll_block: &'a mut Option<BlockId>,
+    renaming: &'a mut Option<RenameState>,
+    last_title_click: &'a mut Option<(PathBuf, BlockId, f64, egui::Pos2)>,
+    out: &'a mut CardListOutcome,
+}
+
 fn show_card_item(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -711,12 +733,13 @@ fn show_card_item(
     list: &CardListRenderCtx<'_>,
     index: usize,
     block: &RequestBlock,
-    state: &mut CardFrameState<'_>,
-    pending_scroll_block: &mut Option<BlockId>,
-    renaming: &mut Option<RenameState>,
-    last_title_click: &mut Option<(PathBuf, BlockId, f64, egui::Pos2)>,
-    out: &mut CardListOutcome,
+    ui_state: &mut CardListUiState<'_, '_>,
 ) {
+    let state = &mut *ui_state.frame;
+    let pending_scroll_block = &mut *ui_state.pending_scroll_block;
+    let renaming = &mut *ui_state.renaming;
+    let last_title_click = &mut *ui_state.last_title_click;
+    let out = &mut *ui_state.out;
     let block_id = state.file_state.ensure_id(index);
     let is_expanded = state.file_state.is_id_expanded(block_id);
     let is_active = state.file_state.active_block == Some(block_id);
@@ -868,18 +891,28 @@ fn show_card_item(
     ui.add_space(5.0);
 }
 
-#[allow(clippy::too_many_arguments)]
+struct FrameEditsState<'a> {
+    pending_edits: Vec<PendingEdit>,
+    renaming: &'a mut Option<RenameState>,
+    pending_focus_block: &'a mut Option<BlockId>,
+    cursor_index: &'a mut usize,
+    frame_out: &'a CardListOutcome,
+}
+
 fn apply_frame_edits(
     ctx: &egui::Context,
     buffer: &mut EditorBuffer,
     doc: &Document,
     file_state: &mut FileCardState,
-    pending_edits: Vec<PendingEdit>,
-    renaming: &mut Option<RenameState>,
-    pending_focus_block: &mut Option<BlockId>,
-    cursor_index: &mut usize,
-    frame_out: &CardListOutcome,
+    state: FrameEditsState<'_>,
 ) -> Vec<BlockMutation> {
+    let FrameEditsState {
+        pending_edits,
+        renaming,
+        pending_focus_block,
+        cursor_index,
+        frame_out,
+    } = state;
     let mut committed_rename = None;
     if frame_out.cancel_rename {
         *renaming = None;
@@ -911,18 +944,7 @@ fn apply_frame_edits(
     let buffer_mutated = edit_outcome.buffer_mutated;
 
     if let Some((new_idx, new_id)) = edit_outcome.appended_block {
-        let fresh = parser::parse_document(buffer.text());
-        let byte_start = fresh
-            .blocks
-            .get(new_idx)
-            .map_or(buffer.text().len(), |block| block.bytes.start);
-        file_state.activate_block(
-            cursor_index,
-            buffer.revision(),
-            buffer.text(),
-            new_id,
-            byte_start,
-        );
+        activate_appended_block(file_state, buffer, cursor_index, new_idx, new_id);
     }
 
     if let Some(block_id) = frame_out.start_rename

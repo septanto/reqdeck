@@ -1,23 +1,23 @@
 //! Retained-mode, virtualized code editor widget built on `egui::Painter`
 //! and a per-line `Arc<egui::Galley>` cache.
 
-pub mod galley_cache;
-pub mod input;
-pub mod layout;
-pub mod paint;
+mod galley_cache;
+mod input;
+mod layout;
+mod paint;
 pub mod state;
 
 use eframe::egui::{self, FontId};
-use galley_cache::LexRequest;
-#[cfg(test)]
-use galley_cache::LineGalleyCache;
-#[cfg(test)]
-use layout::LineHeightTable;
-use layout::{EditorMetrics, LayoutQuery, hovered_byte_at_pos};
+use galley_cache::{LexRequest, LineGalleyCache};
+use input::InputContext;
+use layout::{
+    EditorMetrics, EditorMetricsInput, LayoutQuery, LineHeightTable, hovered_byte_at_pos,
+};
 pub use paint::{EditorGutterAction, EditorLineMarker, MarkerSeverity};
 use paint::{ImePreedit, PaintArgs, paint_editor};
+use reqdeck_core::code_editor::LineIndex;
 #[cfg(test)]
-use reqdeck_core::code_editor::{LineIndex, Selection};
+use reqdeck_core::code_editor::Selection;
 use reqdeck_core::{
     editor::{EditorBuffer, SyntaxKind},
     highlight::ResponseHighlightContext,
@@ -56,6 +56,71 @@ pub struct CodeEditorOutput {
     hovered_marker_line: Option<(usize, bool)>,
 }
 
+struct SyncMetricsArgs<'a> {
+    text: &'a str,
+    buffer_rev: u64,
+    line_index: &'a LineIndex,
+    font: &'a FontId,
+    dark: bool,
+    available_width: f32,
+    max_unwrapped_width: f32,
+    config: &'a CodeEditorConfig<'a>,
+    sync_style: bool,
+}
+
+fn sync_and_compute_metrics(
+    ui: &egui::Ui,
+    args: &SyncMetricsArgs<'_>,
+    cache: &mut LineGalleyCache,
+    height_table: Option<&mut LineHeightTable>,
+) -> EditorMetrics {
+    cache.sync_lex(LexRequest {
+        text: args.text,
+        buffer_rev: args.buffer_rev,
+        syntax: args.config.syntax,
+        known: args.config.known,
+        known_rev: args.config.known_rev,
+        responses: args.config.responses,
+        responses_rev: args.config.responses_rev,
+    });
+
+    let metrics_input = EditorMetricsInput {
+        font: args.font,
+        line_count: args.line_index.line_count(),
+        first_line_number: args.config.first_line_number,
+        min_gutter_digits: args.config.min_gutter_digits,
+        show_line_numbers: args.config.show_line_numbers,
+        has_gutter_actions: !args.config.gutter_actions.is_empty(),
+        word_wrap: args.config.word_wrap,
+        available_width: args.available_width,
+        max_unwrapped_width: args.max_unwrapped_width,
+    };
+    let prelim = EditorMetrics::compute(ui, &metrics_input, None);
+    if args.sync_style {
+        cache.sync_style(
+            ui.ctx(),
+            args.font,
+            args.dark,
+            prelim.wrap_width,
+            args.config.syntax,
+        );
+    }
+
+    if let (Some(wrap_w), Some(table)) = (prelim.wrap_width, height_table) {
+        table.sync(
+            args.text,
+            args.line_index,
+            args.buffer_rev,
+            wrap_w,
+            prelim.row_height,
+            prelim.char_width,
+        );
+        EditorMetrics::compute(ui, &metrics_input, Some(table))
+    } else {
+        prelim
+    }
+}
+
 /// Render the interactive retained code editor over `buffer` and `state`.
 pub fn show(
     ui: &mut egui::Ui,
@@ -70,60 +135,20 @@ pub fn show(
     let available = ui.available_size();
 
     state.cache.begin_frame();
-    state.cache.sync_lex(LexRequest {
-        text: buffer.text(),
-        buffer_rev: buffer.revision(),
-        syntax: config.syntax,
-        known: config.known,
-        known_rev: config.known_rev,
-        responses: config.responses,
-        responses_rev: config.responses_rev,
-    });
-
-    let has_gutter_actions = !config.gutter_actions.is_empty();
-    let prelim_metrics = EditorMetrics::compute(
+    let mut metrics = sync_and_compute_metrics(
         ui,
-        &font,
-        state.line_index.line_count(),
-        config.first_line_number,
-        config.min_gutter_digits,
-        config.show_line_numbers,
-        has_gutter_actions,
-        config.word_wrap,
-        available.x,
-        state.max_unwrapped_width,
-        None,
-    );
-    state.cache.sync_style(
-        ui.ctx(),
-        &font,
-        dark,
-        prelim_metrics.wrap_width,
-        config.syntax,
-    );
-
-    if let Some(wrap_w) = prelim_metrics.wrap_width {
-        state.height_table.sync(
-            buffer.text(),
-            &state.line_index,
-            buffer.revision(),
-            wrap_w,
-            prelim_metrics.row_height,
-            prelim_metrics.char_width,
-        );
-    }
-
-    let mut metrics = EditorMetrics::compute(
-        ui,
-        &font,
-        state.line_index.line_count(),
-        config.first_line_number,
-        config.min_gutter_digits,
-        config.show_line_numbers,
-        has_gutter_actions,
-        config.word_wrap,
-        available.x,
-        state.max_unwrapped_width,
+        &SyncMetricsArgs {
+            text: buffer.text(),
+            buffer_rev: buffer.revision(),
+            line_index: &state.line_index,
+            font: &font,
+            dark,
+            available_width: available.x,
+            max_unwrapped_width: state.max_unwrapped_width,
+            config,
+            sync_style: true,
+        },
+        &mut state.cache,
         config.word_wrap.then_some(&mut state.height_table),
     );
 
@@ -144,19 +169,16 @@ pub fn show(
     let viewport_rect = rect.intersect(ui.clip_rect());
 
     // Process pointer, keyboard, clipboard, and IME events.
-    let input_result = input::handle_input(
-        ui,
-        &response,
-        buffer,
-        state,
-        &font,
+    let input_ctx = InputContext {
+        font: &font,
         dark,
-        config.syntax,
-        &metrics,
-        rect.min,
+        syntax: config.syntax,
+        metrics: &metrics,
+        content_origin: rect.min,
         viewport_rect,
-        config.suppress_completion_keys,
-    );
+        suppress_completion_keys: config.suppress_completion_keys,
+    };
+    let input_result = input::handle_input(ui, &response, buffer, state, &input_ctx);
 
     if just_requested_focus || ui.memory(|m| m.has_focus(response.id)) {
         ui.memory_mut(|mem| {
@@ -175,36 +197,20 @@ pub fn show(
     // If the buffer changed this frame, re-sync lex/height-table immediately so painting has zero lag.
     if input_result.changed {
         response.mark_changed();
-        state.cache.sync_lex(LexRequest {
-            text: buffer.text(),
-            buffer_rev: buffer.revision(),
-            syntax: config.syntax,
-            known: config.known,
-            known_rev: config.known_rev,
-            responses: config.responses,
-            responses_rev: config.responses_rev,
-        });
-        if let Some(wrap_w) = metrics.wrap_width {
-            state.height_table.sync(
-                buffer.text(),
-                &state.line_index,
-                buffer.revision(),
-                wrap_w,
-                metrics.row_height,
-                metrics.char_width,
-            );
-        }
-        metrics = EditorMetrics::compute(
+        metrics = sync_and_compute_metrics(
             ui,
-            &font,
-            state.line_index.line_count(),
-            config.first_line_number,
-            config.min_gutter_digits,
-            config.show_line_numbers,
-            has_gutter_actions,
-            config.word_wrap,
-            available.x,
-            state.max_unwrapped_width,
+            &SyncMetricsArgs {
+                text: buffer.text(),
+                buffer_rev: buffer.revision(),
+                line_index: &state.line_index,
+                font: &font,
+                dark,
+                available_width: available.x,
+                max_unwrapped_width: state.max_unwrapped_width,
+                config,
+                sync_style: false,
+            },
+            &mut state.cache,
             config.word_wrap.then_some(&mut state.height_table),
         );
     }
@@ -399,6 +405,16 @@ pub fn show(
     }
 }
 
+/// Options for rendering the retained code editor with tooltips, markers, and gutter actions.
+pub struct CodeEditorOptions<'a> {
+    pub id: egui::Id,
+    pub highlight: crate::editor::EditorHighlightContext<'a>,
+    pub variables: Option<&'a crate::variable_tooltip::LazyVariables>,
+    pub line_markers: &'a [EditorLineMarker],
+    pub gutter_actions: &'a [EditorGutterAction],
+    pub suppress_completion_keys: bool,
+}
+
 /// Render the retained code editor with JS API / `.http` / `{{variable}}` hover tooltips
 /// (used by Cards raw-fallback in `cards/mod.rs`).
 pub fn show_with_tooltip(
@@ -409,24 +425,38 @@ pub fn show_with_tooltip(
     highlight: crate::editor::EditorHighlightContext<'_>,
     variables: Option<&crate::variable_tooltip::LazyVariables>,
 ) -> CodeEditorOutput {
-    show_with_options(ui, buffer, state, id, highlight, variables, &[], &[], false)
+    show_with_options(
+        ui,
+        buffer,
+        state,
+        CodeEditorOptions {
+            id,
+            highlight,
+            variables,
+            line_markers: &[],
+            gutter_actions: &[],
+            suppress_completion_keys: false,
+        },
+    )
 }
 
 /// Render the retained code editor with hover tooltips, optional diagnostic/runtime line
 /// markers, optional gutter action buttons, and optional key suppression while a floating
 /// completion popup is open.
-#[allow(clippy::too_many_arguments)]
 pub fn show_with_options(
     ui: &mut egui::Ui,
     buffer: &mut EditorBuffer,
     state: &mut CodeEditorState,
-    id: egui::Id,
-    highlight: crate::editor::EditorHighlightContext<'_>,
-    variables: Option<&crate::variable_tooltip::LazyVariables>,
-    line_markers: &[EditorLineMarker],
-    gutter_actions: &[EditorGutterAction],
-    suppress_completion_keys: bool,
+    options: CodeEditorOptions<'_>,
 ) -> CodeEditorOutput {
+    let CodeEditorOptions {
+        id,
+        highlight,
+        variables,
+        line_markers,
+        gutter_actions,
+        suppress_completion_keys,
+    } = options;
     let syntax = buffer.syntax_kind();
     let current_file = buffer.path().to_path_buf();
     let responses = highlight
@@ -532,15 +562,13 @@ pub struct CodeEditorViewOutput {
 
 /// Render a read-only virtualized viewport of `text` using `egui::Painter` + per-line `Galley` cache.
 #[cfg(test)]
-#[allow(clippy::too_many_arguments)]
-pub fn show_readonly(
+fn show_readonly(
     ui: &mut egui::Ui,
     text: &str,
     line_index: &LineIndex,
     selection: Selection,
     cache: &mut LineGalleyCache,
     mut height_table: Option<&mut LineHeightTable>,
-    max_unwrapped_width: f32,
     config: &CodeEditorConfig<'_>,
 ) -> CodeEditorViewOutput {
     let font: FontId = egui::TextStyle::Monospace.resolve(ui.style());
@@ -548,60 +576,20 @@ pub fn show_readonly(
     let available = ui.available_size();
 
     cache.begin_frame();
-    cache.sync_lex(LexRequest {
-        text,
-        buffer_rev: config.buffer_rev,
-        syntax: config.syntax,
-        known: config.known,
-        known_rev: config.known_rev,
-        responses: config.responses,
-        responses_rev: config.responses_rev,
-    });
-
-    // Compute preliminary metrics to obtain wrap_width, then sync wrapped height table if needed.
-    let prelim_metrics = EditorMetrics::compute(
+    let metrics = sync_and_compute_metrics(
         ui,
-        &font,
-        line_index.line_count(),
-        config.first_line_number,
-        config.min_gutter_digits,
-        config.show_line_numbers,
-        !config.gutter_actions.is_empty(),
-        config.word_wrap,
-        available.x,
-        max_unwrapped_width,
-        None,
-    );
-    cache.sync_style(
-        ui.ctx(),
-        &font,
-        dark,
-        prelim_metrics.wrap_width,
-        config.syntax,
-    );
-
-    if let (Some(wrap_w), Some(table)) = (prelim_metrics.wrap_width, height_table.as_deref_mut()) {
-        table.sync(
+        &SyncMetricsArgs {
             text,
+            buffer_rev: config.buffer_rev,
             line_index,
-            config.buffer_rev,
-            wrap_w,
-            prelim_metrics.row_height,
-            prelim_metrics.char_width,
-        );
-    }
-
-    let metrics = EditorMetrics::compute(
-        ui,
-        &font,
-        line_index.line_count(),
-        config.first_line_number,
-        config.min_gutter_digits,
-        config.show_line_numbers,
-        !config.gutter_actions.is_empty(),
-        config.word_wrap,
-        available.x,
-        max_unwrapped_width,
+            font: &font,
+            dark,
+            available_width: available.x,
+            max_unwrapped_width: 0.0,
+            config,
+            sync_style: true,
+        },
+        cache,
         height_table.as_deref_mut(),
     );
 
@@ -698,7 +686,6 @@ mod tests {
                             Selection::collapsed(0),
                             &mut cache,
                             None,
-                            0.0,
                             &config,
                         );
                         visible_frame1 = out.visible_lines;
@@ -729,7 +716,6 @@ mod tests {
                             Selection::collapsed(0),
                             &mut cache,
                             None,
-                            0.0,
                             &config,
                         );
                     });
@@ -756,7 +742,6 @@ mod tests {
                             Selection::collapsed(0),
                             &mut cache,
                             None,
-                            0.0,
                             &config,
                         );
                         visible_scrolled = out.visible_lines;
@@ -816,7 +801,6 @@ mod tests {
                     Selection::collapsed(0),
                     &mut cache,
                     Some(&mut height_table),
-                    0.0,
                     &config,
                 );
             });
@@ -842,7 +826,6 @@ mod tests {
                     Selection::collapsed(0),
                     &mut cache,
                     Some(&mut height_table),
-                    0.0,
                     &config,
                 );
             });
@@ -889,15 +872,17 @@ mod tests {
 
                 let metrics = EditorMetrics::compute(
                     ui,
-                    &font,
-                    line_index.line_count(),
-                    1,
-                    2,
-                    true,
-                    false,
-                    false,
-                    400.0,
-                    0.0,
+                    &EditorMetricsInput {
+                        font: &font,
+                        line_count: line_index.line_count(),
+                        first_line_number: 1,
+                        min_gutter_digits: 2,
+                        show_line_numbers: true,
+                        has_gutter_actions: false,
+                        word_wrap: false,
+                        available_width: 400.0,
+                        max_unwrapped_width: 0.0,
+                    },
                     None,
                 );
                 let origin = egui::pos2(0.0, 0.0);

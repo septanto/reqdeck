@@ -65,6 +65,27 @@ fn adjust_header_index(
     Some(shifted)
 }
 
+fn reparse_and_track_split(
+    text: &str,
+    old_count: usize,
+    after_index: Option<usize>,
+    file_state: &mut FileCardState,
+    mutations: &mut Vec<BlockMutation>,
+    renaming: &mut Option<RenameState>,
+) -> Document {
+    let parsed = parser::parse_document(text);
+    if parsed.blocks.len() > old_count {
+        let delta = parsed.blocks.len() - old_count;
+        match after_index {
+            None => file_state.on_blocks_prepended(delta),
+            Some(index) => file_state.on_blocks_inserted(index, delta),
+        }
+        mutations.push(BlockMutation::Inserted { after_index, delta });
+        *renaming = None;
+    }
+    parsed
+}
+
 pub(super) fn apply_pending_edits(
     text: &mut String,
     doc: &Document,
@@ -89,17 +110,14 @@ pub(super) fn apply_pending_edits(
                 if let Some(preamble) = &active_doc.preamble {
                     let old_count = active_doc.blocks.len();
                     parser::replace_preamble(text, preamble, &new_preamble);
-                    let parsed = parser::parse_document(text);
-                    if parsed.blocks.len() > old_count {
-                        let delta = parsed.blocks.len() - old_count;
-                        file_state.on_blocks_prepended(delta);
-                        mutations.push(BlockMutation::Inserted {
-                            after_index: None,
-                            delta,
-                        });
-                        *renaming = None;
-                    }
-                    current_doc = Some(parsed);
+                    current_doc = Some(reparse_and_track_split(
+                        text,
+                        old_count,
+                        None,
+                        file_state,
+                        &mut mutations,
+                        renaming,
+                    ));
                     buffer_mutated = true;
                     continue;
                 }
@@ -110,17 +128,14 @@ pub(super) fn apply_pending_edits(
                 {
                     let old_count = active_doc.blocks.len();
                     parser::replace_block_body(text, block, &new_body);
-                    let parsed = parser::parse_document(text);
-                    if parsed.blocks.len() > old_count {
-                        let delta = parsed.blocks.len() - old_count;
-                        file_state.on_blocks_inserted(index, delta);
-                        mutations.push(BlockMutation::Inserted {
-                            after_index: Some(index),
-                            delta,
-                        });
-                        *renaming = None;
-                    }
-                    current_doc = Some(parsed);
+                    current_doc = Some(reparse_and_track_split(
+                        text,
+                        old_count,
+                        Some(index),
+                        file_state,
+                        &mut mutations,
+                        renaming,
+                    ));
                     buffer_mutated = true;
                     continue;
                 }
@@ -188,17 +203,14 @@ pub(super) fn apply_pending_edits(
                 {
                     let old_count = active_doc.blocks.len();
                     if parser::set_request_body(text, block, &new_body) {
-                        let parsed = parser::parse_document(text);
-                        if parsed.blocks.len() > old_count {
-                            let delta = parsed.blocks.len() - old_count;
-                            file_state.on_blocks_inserted(index, delta);
-                            mutations.push(BlockMutation::Inserted {
-                                after_index: Some(index),
-                                delta,
-                            });
-                            *renaming = None;
-                        }
-                        current_doc = Some(parsed);
+                        current_doc = Some(reparse_and_track_split(
+                            text,
+                            old_count,
+                            Some(index),
+                            file_state,
+                            &mut mutations,
+                            renaming,
+                        ));
                         buffer_mutated = true;
                         continue;
                     }

@@ -1,4 +1,4 @@
-use crate::code_editor::galley_cache::{LineGalleyCache, quantize_wrap_width};
+use crate::code_editor::galley_cache::{LineGalleyCache, LineShapeStyle, quantize_wrap_width};
 use eframe::egui::{self, FontId};
 use reqdeck_core::{
     code_editor::{LineIndex, Selection, byte_to_char_index, char_index_to_byte},
@@ -158,6 +158,20 @@ impl LineHeightTable {
     }
 }
 
+/// Inputs for computing per-frame [`EditorMetrics`].
+#[derive(Clone, Copy)]
+pub struct EditorMetricsInput<'a> {
+    pub font: &'a FontId,
+    pub line_count: usize,
+    pub first_line_number: usize,
+    pub min_gutter_digits: usize,
+    pub show_line_numbers: bool,
+    pub has_gutter_actions: bool,
+    pub word_wrap: bool,
+    pub available_width: f32,
+    pub max_unwrapped_width: f32,
+}
+
 /// Geometry metrics for a single frame of the retained code editor.
 #[derive(Clone, Copy, Debug)]
 pub struct EditorMetrics {
@@ -174,20 +188,22 @@ pub struct EditorMetrics {
 }
 
 impl EditorMetrics {
-    #[allow(clippy::too_many_arguments)]
     pub fn compute(
         ui: &egui::Ui,
-        font: &FontId,
-        line_count: usize,
-        first_line_number: usize,
-        min_gutter_digits: usize,
-        show_line_numbers: bool,
-        has_gutter_actions: bool,
-        word_wrap: bool,
-        available_width: f32,
-        max_unwrapped_width: f32,
+        input: &EditorMetricsInput<'_>,
         height_table: Option<&mut LineHeightTable>,
     ) -> Self {
+        let &EditorMetricsInput {
+            font,
+            line_count,
+            first_line_number,
+            min_gutter_digits,
+            show_line_numbers,
+            has_gutter_actions,
+            word_wrap,
+            available_width,
+            max_unwrapped_width,
+        } = input;
         let (row_height, char_width) = ui.fonts_mut(|fonts| {
             (
                 fonts.row_height(font).max(14.0),
@@ -304,6 +320,17 @@ pub struct LayoutQuery<'a> {
     pub origin: egui::Pos2,
 }
 
+impl<'a> LayoutQuery<'a> {
+    pub(crate) fn shape_style(&self) -> LineShapeStyle<'a> {
+        LineShapeStyle {
+            font: self.font,
+            dark: self.dark,
+            wrap_width: self.metrics.wrap_width,
+            syntax: self.syntax,
+        }
+    }
+}
+
 /// Map a screen-space pointer position to the nearest valid UTF-8 byte offset in `text`.
 /// Only shapes/queries the single logical line under `pos.y`.
 pub fn pos_to_byte(
@@ -326,15 +353,7 @@ pub fn pos_to_byte(
         return content.start;
     }
 
-    let cached = cache.get_or_shape(
-        ui,
-        query.text,
-        content.clone(),
-        query.font,
-        query.dark,
-        query.metrics.wrap_width,
-        query.syntax,
-    );
+    let cached = cache.get_or_shape(ui, query.text, content.clone(), query.shape_style());
     let local_pos = egui::vec2(
         (pos.x - (query.origin.x + query.metrics.text_x_offset)).max(0.0),
         (local_y - line_top).max(0.0),
@@ -370,15 +389,7 @@ pub fn hovered_byte_at_pos(
         return None;
     }
 
-    let cached = cache.get_or_shape(
-        ui,
-        query.text,
-        content.clone(),
-        query.font,
-        query.dark,
-        query.metrics.wrap_width,
-        query.syntax,
-    );
+    let cached = cache.get_or_shape(ui, query.text, content.clone(), query.shape_style());
     let local_x = pos.x - text_x;
     let rel_y = local_y - line_top;
     if rel_y < 0.0
@@ -425,15 +436,7 @@ pub fn byte_to_rect(
         );
     }
 
-    let cached = cache.get_or_shape(
-        ui,
-        query.text,
-        content.clone(),
-        query.font,
-        query.dark,
-        query.metrics.wrap_width,
-        query.syntax,
-    );
+    let cached = cache.get_or_shape(ui, query.text, content.clone(), query.shape_style());
     let rel_byte = byte.saturating_sub(content.start).min(content.len());
     let char_col = byte_to_char_index(&query.text[content], rel_byte);
     let local_rect = cached
@@ -498,15 +501,7 @@ pub fn selection_rects(
             continue;
         }
 
-        let cached = cache.get_or_shape(
-            ui,
-            query.text,
-            content.clone(),
-            query.font,
-            query.dark,
-            query.metrics.wrap_width,
-            query.syntax,
-        );
+        let cached = cache.get_or_shape(ui, query.text, content.clone(), query.shape_style());
         let line_str = &query.text[content];
         let start_col = byte_to_char_index(line_str, local_start_byte);
         let end_col = byte_to_char_index(line_str, local_end_byte);

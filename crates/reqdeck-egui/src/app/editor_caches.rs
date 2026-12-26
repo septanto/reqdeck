@@ -73,30 +73,86 @@ struct CachedPairedHttpMeta {
 
 const DIAGNOSTICS_DEBOUNCE_SECS: f64 = 0.25;
 
-struct CachedScriptDiagnostics {
-    path: PathBuf,
-    buffer_revision: u64,
-    tree_revision: u64,
-    diagnostics: Arc<Vec<ScriptDiagnostic>>,
+struct DebouncedCache<K, T> {
+    cached: Option<(PathBuf, K, Arc<T>)>,
+    pending: Option<(PathBuf, K, f64)>,
 }
 
-struct PendingScriptDiagnostics {
-    path: PathBuf,
-    buffer_revision: u64,
-    tree_revision: u64,
-    first_seen_time: f64,
+impl<K, T> Default for DebouncedCache<K, T> {
+    fn default() -> Self {
+        Self {
+            cached: None,
+            pending: None,
+        }
+    }
 }
 
-struct CachedHttpDiagnostics {
-    path: PathBuf,
-    buffer_revision: u64,
-    diagnostics: Arc<Vec<HttpDiagnostic>>,
-}
+impl<K: Copy + PartialEq, T: Default> DebouncedCache<K, T> {
+    fn clear(&mut self) {
+        self.cached = None;
+        self.pending = None;
+    }
 
-struct PendingHttpDiagnostics {
-    path: PathBuf,
-    buffer_revision: u64,
-    first_seen_time: f64,
+    fn get_or_compute(
+        &mut self,
+        ctx: &egui::Context,
+        path: &Path,
+        key: K,
+        is_dirty: bool,
+        compute: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        if let Some((cached_path, cached_key, value)) = &self.cached
+            && cached_path.as_path() == path
+            && cached_key == &key
+        {
+            self.pending = None;
+            return Arc::clone(value);
+        }
+
+        let now = ctx.input(|i| i.time);
+        let is_new_file = self
+            .cached
+            .as_ref()
+            .is_none_or(|(cached_path, ..)| cached_path.as_path() != path);
+        let run_now = if is_new_file || !is_dirty {
+            true
+        } else {
+            match &self.pending {
+                Some((pending_path, pending_key, first_seen_time))
+                    if pending_path.as_path() == path && pending_key == &key =>
+                {
+                    let elapsed = (now - first_seen_time).max(0.0);
+                    if elapsed >= DIAGNOSTICS_DEBOUNCE_SECS {
+                        true
+                    } else {
+                        ctx.request_repaint_after(Duration::from_secs_f64(
+                            (DIAGNOSTICS_DEBOUNCE_SECS - elapsed).max(0.01),
+                        ));
+                        false
+                    }
+                }
+                _ => {
+                    self.pending = Some((path.to_path_buf(), key, now));
+                    ctx.request_repaint_after(Duration::from_secs_f64(DIAGNOSTICS_DEBOUNCE_SECS));
+                    false
+                }
+            }
+        };
+
+        if !run_now {
+            return self
+                .cached
+                .as_ref()
+                .filter(|(cached_path, ..)| cached_path.as_path() == path)
+                .map(|(_, _, value)| Arc::clone(value))
+                .unwrap_or_else(|| Arc::new(T::default()));
+        }
+
+        self.pending = None;
+        let value = Arc::new(compute());
+        self.cached = Some((path.to_path_buf(), key, Arc::clone(&value)));
+        value
+    }
 }
 
 struct CachedWorkspaceFiles {
@@ -122,10 +178,8 @@ pub(super) struct EditorCaches {
     variables: Option<CachedVariables>,
     sidecar: Option<CachedSidecarStatus>,
     paired_http_meta: Option<CachedPairedHttpMeta>,
-    script_diagnostics: Option<CachedScriptDiagnostics>,
-    pending_script_diagnostics: Option<PendingScriptDiagnostics>,
-    http_diagnostics: Option<CachedHttpDiagnostics>,
-    pending_http_diagnostics: Option<PendingHttpDiagnostics>,
+    script_diagnostics: DebouncedCache<(u64, u64), Vec<ScriptDiagnostic>>,
+    http_diagnostics: DebouncedCache<u64, Vec<HttpDiagnostic>>,
     workspace_files: Option<CachedWorkspaceFiles>,
 }
 
@@ -136,10 +190,8 @@ impl EditorCaches {
         self.variables = None;
         self.sidecar = None;
         self.paired_http_meta = None;
-        self.script_diagnostics = None;
-        self.pending_script_diagnostics = None;
-        self.http_diagnostics = None;
-        self.pending_http_diagnostics = None;
+        self.script_diagnostics.clear();
+        self.http_diagnostics.clear();
         self.workspace_files = None;
     }
 
@@ -147,8 +199,7 @@ impl EditorCaches {
     /// added `# @name` blocks or `@var` declarations are picked up immediately.
     pub(super) fn invalidate_paired_http_meta(&mut self) {
         self.paired_http_meta = None;
-        self.script_diagnostics = None;
-        self.pending_script_diagnostics = None;
+        self.script_diagnostics.clear();
     }
 
     pub(super) fn cached_document(
@@ -430,82 +481,20 @@ impl EditorCaches {
         }
 
         let path = buffer.path();
-        let rev = buffer.revision();
-        let tree_rev = workspace.tree_revision();
-
-        if let Some(cached) = &self.script_diagnostics
-            && cached.path.as_path() == path
-            && cached.buffer_revision == rev
-            && cached.tree_revision == tree_rev
-        {
-            self.pending_script_diagnostics = None;
-            return Arc::clone(&cached.diagnostics);
-        }
-
-        let now = ctx.input(|i| i.time);
-        let is_new_file = self
-            .script_diagnostics
-            .as_ref()
-            .is_none_or(|c| c.path.as_path() != path);
-        let run_now = if is_new_file || !buffer.is_dirty() {
-            true
-        } else {
-            match &self.pending_script_diagnostics {
-                Some(pending)
-                    if pending.path.as_path() == path
-                        && pending.buffer_revision == rev
-                        && pending.tree_revision == tree_rev =>
-                {
-                    let elapsed = (now - pending.first_seen_time).max(0.0);
-                    if elapsed >= DIAGNOSTICS_DEBOUNCE_SECS {
-                        true
-                    } else {
-                        ctx.request_repaint_after(Duration::from_secs_f64(
-                            (DIAGNOSTICS_DEBOUNCE_SECS - elapsed).max(0.01),
-                        ));
-                        false
-                    }
-                }
-                _ => {
-                    self.pending_script_diagnostics = Some(PendingScriptDiagnostics {
-                        path: path.to_path_buf(),
-                        buffer_revision: rev,
-                        tree_revision: tree_rev,
-                        first_seen_time: now,
-                    });
-                    ctx.request_repaint_after(Duration::from_secs_f64(DIAGNOSTICS_DEBOUNCE_SECS));
-                    false
-                }
-            }
-        };
-
-        if !run_now {
-            return self
-                .script_diagnostics
-                .as_ref()
-                .filter(|c| c.path.as_path() == path)
-                .map(|c| Arc::clone(&c.diagnostics))
-                .unwrap_or_else(|| Arc::new(Vec::new()));
-        }
-
-        self.pending_script_diagnostics = None;
-        let script_posix = fs_safe::format_posix_path(path);
-        let paired_name = paired_http.map(fs_safe::format_posix_path);
-        let diags = Arc::new(diagnostics::analyze(
-            buffer.text(),
-            DiagnosticsContext {
-                script_path: &script_posix,
-                paired_http_name: paired_name.as_deref(),
-                paired_request_ids: paired_meta.map(|m| m.request_ids.as_slice()),
-            },
-        ));
-        self.script_diagnostics = Some(CachedScriptDiagnostics {
-            path: path.to_path_buf(),
-            buffer_revision: rev,
-            tree_revision: tree_rev,
-            diagnostics: Arc::clone(&diags),
-        });
-        diags
+        let key = (buffer.revision(), workspace.tree_revision());
+        self.script_diagnostics
+            .get_or_compute(ctx, path, key, buffer.is_dirty(), || {
+                let script_posix = fs_safe::format_posix_path(path);
+                let paired_name = paired_http.map(fs_safe::format_posix_path);
+                diagnostics::analyze(
+                    buffer.text(),
+                    DiagnosticsContext {
+                        script_path: &script_posix,
+                        paired_http_name: paired_name.as_deref(),
+                        paired_request_ids: paired_meta.map(|m| m.request_ids.as_slice()),
+                    },
+                )
+            })
     }
 
     /// Cached flat list of regular workspace files (rebuilt only when `workspace.tree_revision()`
@@ -546,67 +535,13 @@ impl EditorCaches {
         };
 
         let path = buffer.path();
-        let rev = buffer.revision();
-
-        if let Some(cached) = &self.http_diagnostics
-            && cached.path.as_path() == path
-            && cached.buffer_revision == rev
-        {
-            self.pending_http_diagnostics = None;
-            return Arc::clone(&cached.diagnostics);
-        }
-
-        let now = ctx.input(|i| i.time);
-        let is_new_file = self
-            .http_diagnostics
-            .as_ref()
-            .is_none_or(|c| c.path.as_path() != path);
-        let run_now = if is_new_file || !buffer.is_dirty() {
-            true
-        } else {
-            match &self.pending_http_diagnostics {
-                Some(pending)
-                    if pending.path.as_path() == path && pending.buffer_revision == rev =>
-                {
-                    let elapsed = (now - pending.first_seen_time).max(0.0);
-                    if elapsed >= DIAGNOSTICS_DEBOUNCE_SECS {
-                        true
-                    } else {
-                        ctx.request_repaint_after(Duration::from_secs_f64(
-                            (DIAGNOSTICS_DEBOUNCE_SECS - elapsed).max(0.01),
-                        ));
-                        false
-                    }
-                }
-                _ => {
-                    self.pending_http_diagnostics = Some(PendingHttpDiagnostics {
-                        path: path.to_path_buf(),
-                        buffer_revision: rev,
-                        first_seen_time: now,
-                    });
-                    ctx.request_repaint_after(Duration::from_secs_f64(DIAGNOSTICS_DEBOUNCE_SECS));
-                    false
-                }
-            }
-        };
-
-        if !run_now {
-            return self
-                .http_diagnostics
-                .as_ref()
-                .filter(|c| c.path.as_path() == path)
-                .map(|c| Arc::clone(&c.diagnostics))
-                .unwrap_or_else(|| Arc::new(Vec::new()));
-        }
-
-        self.pending_http_diagnostics = None;
-        let diags = Arc::new(http_diagnostics::analyze(buffer.text(), doc));
-        self.http_diagnostics = Some(CachedHttpDiagnostics {
-            path: path.to_path_buf(),
-            buffer_revision: rev,
-            diagnostics: Arc::clone(&diags),
-        });
-        diags
+        self.http_diagnostics.get_or_compute(
+            ctx,
+            path,
+            buffer.revision(),
+            buffer.is_dirty(),
+            || http_diagnostics::analyze(buffer.text(), doc),
+        )
     }
 }
 
@@ -649,7 +584,7 @@ mod tests {
             prop_assert!(Arc::ptr_eq(&doc1, &doc1_hit));
 
             let clean_diags = caches.http_diagnostics(&ctx, &workspace, Some(&doc1));
-            prop_assert!(caches.pending_http_diagnostics.is_none());
+            prop_assert!(caches.http_diagnostics.pending.is_none());
             prop_assert!(clean_diags.is_empty());
 
             // Dirty edit with an invalid placeholder starts the 250ms debounce window.
@@ -664,16 +599,16 @@ mod tests {
             let start_time = now;
             set_ctx_time(&ctx, now);
             let _ = caches.http_diagnostics(&ctx, &workspace, Some(&doc2));
-            prop_assert!(caches.pending_http_diagnostics.is_some());
+            prop_assert!(caches.http_diagnostics.pending.is_some());
 
             for dt in dt_steps {
                 now += dt;
                 set_ctx_time(&ctx, now);
                 let _ = caches.http_diagnostics(&ctx, &workspace, Some(&doc2));
                 if now - start_time < DIAGNOSTICS_DEBOUNCE_SECS {
-                    prop_assert!(caches.pending_http_diagnostics.is_some());
+                    prop_assert!(caches.http_diagnostics.pending.is_some());
                 } else {
-                    prop_assert!(caches.pending_http_diagnostics.is_none());
+                    prop_assert!(caches.http_diagnostics.pending.is_none());
                     break;
                 }
             }
@@ -682,10 +617,10 @@ mod tests {
             now = start_time + DIAGNOSTICS_DEBOUNCE_SECS + 0.05;
             set_ctx_time(&ctx, now);
             let settled = caches.http_diagnostics(&ctx, &workspace, Some(&doc2));
-            prop_assert!(caches.pending_http_diagnostics.is_none());
+            prop_assert!(caches.http_diagnostics.pending.is_none());
             prop_assert!(!settled.is_empty());
             prop_assert_eq!(
-                caches.http_diagnostics.as_ref().map(|c| c.buffer_revision),
+                caches.http_diagnostics.cached.as_ref().map(|(_, rev, _)| *rev),
                 Some(workspace.buffer().unwrap().revision())
             );
 
@@ -696,10 +631,10 @@ mod tests {
             prop_assert!(caches.variables.is_none());
             prop_assert!(caches.sidecar.is_none());
             prop_assert!(caches.paired_http_meta.is_none());
-            prop_assert!(caches.script_diagnostics.is_none());
-            prop_assert!(caches.pending_script_diagnostics.is_none());
-            prop_assert!(caches.http_diagnostics.is_none());
-            prop_assert!(caches.pending_http_diagnostics.is_none());
+            prop_assert!(caches.script_diagnostics.cached.is_none());
+            prop_assert!(caches.script_diagnostics.pending.is_none());
+            prop_assert!(caches.http_diagnostics.cached.is_none());
+            prop_assert!(caches.http_diagnostics.pending.is_none());
             prop_assert!(caches.workspace_files.is_none());
         }
     }
