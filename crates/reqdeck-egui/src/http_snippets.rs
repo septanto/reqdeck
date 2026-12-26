@@ -30,46 +30,47 @@ pub fn show_snippets_button(
     doc: Option<&Document>,
     p: &Palette,
 ) -> Option<SnippetInsertion> {
-    let named_items = doc
-        .map(catalog::named_request_ids)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|id| NamedSnippetItem {
-            label: format!("{{{{{id}.response.body.…}}}}"),
-            badge: "ref",
-            hover: format!("Insert response body reference for `# @name {id}`"),
-            template: catalog::response_ref_template(&id),
-            top_level: false,
-        })
-        .collect();
-
-    let groups = HttpSnippetCategory::ALL
-        .iter()
-        .map(|category| SnippetCategoryGroup {
-            label: category.label(),
-            items: catalog::all_snippets()
-                .iter()
-                .filter(|s| s.category == *category)
-                .map(|s| SnippetMenuEntry {
-                    label: s.label,
-                    description: s.description,
-                    template: s.body,
-                    top_level: s.top_level,
-                })
-                .collect(),
-        })
-        .collect();
-
     show_snippets_popover(
         ui,
         SnippetsPopoverConfig {
             popup_id: snippets_popup_id(),
             button_hover: "Insert an HTTP request, header, or directive snippet at the cursor",
             named_section_title: "Chain from # @name",
-            named_items,
-            groups,
         },
         p,
+        || {
+            let named_items = doc
+                .map(catalog::named_request_ids)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|id| NamedSnippetItem {
+                    label: format!("{{{{{id}.response.body.…}}}}"),
+                    badge: "ref",
+                    hover: format!("Insert response body reference for `# @name {id}`"),
+                    template: catalog::response_ref_template(&id),
+                    top_level: false,
+                })
+                .collect();
+
+            let groups = HttpSnippetCategory::ALL
+                .iter()
+                .map(|category| SnippetCategoryGroup {
+                    label: category.label(),
+                    items: catalog::all_snippets()
+                        .iter()
+                        .filter(|s| s.category == *category)
+                        .map(|s| SnippetMenuEntry {
+                            label: s.label,
+                            description: s.description,
+                            template: s.body,
+                            top_level: s.top_level,
+                        })
+                        .collect(),
+                })
+                .collect();
+
+            (named_items, groups)
+        },
     )
 }
 

@@ -37,16 +37,15 @@ pub struct SnippetsPopoverConfig<'a> {
     pub popup_id: egui::Id,
     pub button_hover: &'a str,
     pub named_section_title: &'a str,
-    pub named_items: Vec<NamedSnippetItem>,
-    pub groups: Vec<SnippetCategoryGroup<'a>>,
 }
 
 /// Render a `Snippets` header dropdown with an optional `# @name` section and categorized
-/// static snippets with hover previews.
-pub fn show_snippets_popover(
+/// static snippets with hover previews. `build_items` is only invoked while the popover is open.
+pub fn show_snippets_popover<'a>(
     ui: &mut egui::Ui,
     config: SnippetsPopoverConfig<'_>,
     p: &Palette,
+    build_items: impl FnOnce() -> (Vec<NamedSnippetItem>, Vec<SnippetCategoryGroup<'a>>),
 ) -> Option<SnippetInsertion> {
     let open = egui::Popup::is_id_open(ui.ctx(), config.popup_id);
     let btn = theme::labeled_icon_button(ui, icons::PLUS, "Snippets", open, true, p)
@@ -60,14 +59,15 @@ pub fn show_snippets_popover(
         .width(280.0)
         .frame(theme::dropdown_frame(p))
         .show(|ui| {
+            let (named_items, groups) = build_items();
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
             egui::ScrollArea::vertical()
                 .max_height(380.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    if !config.named_items.is_empty() {
+                    if !named_items.is_empty() {
                         theme::dropdown_section(ui, config.named_section_title, p);
-                        for item in config.named_items {
+                        for item in named_items {
                             let resp = theme::dropdown_item(
                                 ui,
                                 icons::SEND,
@@ -90,7 +90,7 @@ pub fn show_snippets_popover(
                         theme::dropdown_divider(ui, p);
                     }
 
-                    for (cat_idx, group) in config.groups.into_iter().enumerate() {
+                    for (cat_idx, group) in groups.into_iter().enumerate() {
                         if cat_idx > 0 {
                             theme::dropdown_divider(ui, p);
                         }

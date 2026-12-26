@@ -30,44 +30,45 @@ pub fn show_snippets_button(
     paired_request_ids: &[String],
     p: &Palette,
 ) -> Option<SnippetInsertion> {
-    let named_items = catalog::unhooked_request_ids(source, paired_request_ids)
-        .into_iter()
-        .map(|id| NamedSnippetItem {
-            label: format!("request(\"{id}\")"),
-            badge: "stub",
-            hover: format!("Insert per-request hook stub for `# @name {id}`"),
-            template: catalog::request_hook_template(&id),
-            top_level: true,
-        })
-        .collect();
-
-    let groups = SnippetCategory::ALL
-        .iter()
-        .map(|category| SnippetCategoryGroup {
-            label: category.label(),
-            items: catalog::all_snippets()
-                .iter()
-                .filter(|s| s.category == *category)
-                .map(|s| SnippetMenuEntry {
-                    label: s.label,
-                    description: s.description,
-                    template: s.body,
-                    top_level: s.top_level,
-                })
-                .collect(),
-        })
-        .collect();
-
     show_snippets_popover(
         ui,
         SnippetsPopoverConfig {
             popup_id: snippets_popup_id(),
             button_hover: "Insert a ReqDeck script snippet at the cursor",
             named_section_title: "Add hook for # @name",
-            named_items,
-            groups,
         },
         p,
+        || {
+            let named_items = catalog::unhooked_request_ids(source, paired_request_ids)
+                .into_iter()
+                .map(|id| NamedSnippetItem {
+                    label: format!("request(\"{id}\")"),
+                    badge: "stub",
+                    hover: format!("Insert per-request hook stub for `# @name {id}`"),
+                    template: catalog::request_hook_template(&id),
+                    top_level: true,
+                })
+                .collect();
+
+            let groups = SnippetCategory::ALL
+                .iter()
+                .map(|category| SnippetCategoryGroup {
+                    label: category.label(),
+                    items: catalog::all_snippets()
+                        .iter()
+                        .filter(|s| s.category == *category)
+                        .map(|s| SnippetMenuEntry {
+                            label: s.label,
+                            description: s.description,
+                            template: s.body,
+                            top_level: s.top_level,
+                        })
+                        .collect(),
+                })
+                .collect();
+
+            (named_items, groups)
+        },
     )
 }
 

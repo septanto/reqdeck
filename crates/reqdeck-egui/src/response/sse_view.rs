@@ -207,38 +207,49 @@ impl ResponseView {
         let events_data_spans = &mut sse.data_spans;
 
         theme::response_card_frame(p).show(ui, |ui| {
+            let default_item_spacing_y = ui.spacing().item_spacing.y;
             show_response_viewport(
                 ui,
                 scroll_id,
                 !word_wrap,
                 |ui, viewport, scroll_origin_y| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        theme::pill(
-                            ui,
-                            if total == 1 {
-                                "1 event".to_owned()
-                            } else {
-                                format!("{total} events")
-                            },
-                            p.weak,
-                            p.subtle_pill_bg(),
-                        );
-                        if stream.truncated {
-                            theme::pill(ui, "Event limit reached", p.warning, p.pill_bg(p.warning));
-                        }
-                    });
-                    ui.add_space(6.0);
+                    ui.scope(|ui| {
+                        ui.spacing_mut().item_spacing.y = default_item_spacing_y;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            theme::pill(
+                                ui,
+                                if total == 1 {
+                                    "1 event".to_owned()
+                                } else {
+                                    format!("{total} events")
+                                },
+                                p.weak,
+                                p.subtle_pill_bg(),
+                            );
+                            if stream.truncated {
+                                theme::pill(
+                                    ui,
+                                    "Event limit reached",
+                                    p.warning,
+                                    p.pill_bg(p.warning),
+                                );
+                            }
+                        });
+                        ui.add_space(6.0);
 
-                    if total == 0 {
-                        if show_filtered_empty_state(
-                            ui,
-                            "No matching events",
-                            Some("Try a different event query."),
-                            p,
-                        ) {
+                        if total == 0
+                            && show_filtered_empty_state(
+                                ui,
+                                "No matching events",
+                                Some("Try a different event query."),
+                                p,
+                            )
+                        {
                             clear_filter_clicked = true;
                         }
+                    });
+                    if total == 0 {
                         return;
                     }
 

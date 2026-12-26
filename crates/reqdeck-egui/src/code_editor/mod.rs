@@ -65,7 +65,6 @@ struct SyncMetricsArgs<'a> {
     available_width: f32,
     max_unwrapped_width: f32,
     config: &'a CodeEditorConfig<'a>,
-    sync_style: bool,
 }
 
 fn sync_and_compute_metrics(
@@ -96,15 +95,13 @@ fn sync_and_compute_metrics(
         max_unwrapped_width: args.max_unwrapped_width,
     };
     let prelim = EditorMetrics::compute(ui, &metrics_input, None);
-    if args.sync_style {
-        cache.sync_style(
-            ui.ctx(),
-            args.font,
-            args.dark,
-            prelim.wrap_width,
-            args.config.syntax,
-        );
-    }
+    cache.sync_style(
+        ui.ctx(),
+        args.font,
+        args.dark,
+        prelim.wrap_width,
+        args.config.syntax,
+    );
 
     if let (Some(wrap_w), Some(table)) = (prelim.wrap_width, height_table) {
         table.sync(
@@ -146,7 +143,6 @@ pub fn show(
             available_width: available.x,
             max_unwrapped_width: state.max_unwrapped_width,
             config,
-            sync_style: true,
         },
         &mut state.cache,
         config.word_wrap.then_some(&mut state.height_table),
@@ -208,7 +204,6 @@ pub fn show(
                 available_width: available.x,
                 max_unwrapped_width: state.max_unwrapped_width,
                 config,
-                sync_style: false,
             },
             &mut state.cache,
             config.word_wrap.then_some(&mut state.height_table),
@@ -587,7 +582,6 @@ fn show_readonly(
             available_width: available.x,
             max_unwrapped_width: 0.0,
             config,
-            sync_style: true,
         },
         cache,
         height_table.as_deref_mut(),
