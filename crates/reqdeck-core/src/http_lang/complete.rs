@@ -750,8 +750,9 @@ fn split_response_chain<'a>(
     }
 }
 
-/// Inspect a cached JSON response body and return child object `(key, is_nested_object)` pairs
-/// at `parent_path` (e.g. `""`, `"$"`, `"data"`, `"$.data.user"`). Never exposes JSON values.
+/// Inspect a cached JSON (including UTF-8 BOM-prefixed) or YAML response body and return child
+/// object `(key, is_nested_object)` pairs at `parent_path` (e.g. `""`, `"$"`, `"data"`,
+/// `"$.data.user"`). Never exposes response values.
 fn cached_json_object_keys(
     cache: Option<&ResponseCache>,
     target_file: &Path,
@@ -1274,6 +1275,47 @@ mod tests {
             .items
             .iter()
             .all(|i| !i.doc.contains("SUPER_SECRET") && !i.insert_text.contains("SUPER_SECRET")));
+
+        // Cached YAML and BOM-prefixed JSON responses expose nested keys without leaking values.
+        let mut structured_cache = ResponseCache::default();
+        structured_cache.insert(
+            PathBuf::from("api/users.http"),
+            "yaml_login".into(),
+            CachedResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/yaml".into())],
+                body: b"user:\n  token: YAML_SECRET\n  id: 7\n".to_vec(),
+            },
+        );
+        structured_cache.insert(
+            PathBuf::from("api/users.http"),
+            "bom_login".into(),
+            CachedResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: "\u{feff}{\"user\":{\"token\":\"BOM_SECRET\",\"id\":8}}"
+                    .as_bytes()
+                    .to_vec(),
+            },
+        );
+        let structured_ids = vec!["yaml_login".into(), "bom_login".into()];
+        let structured_ctx = base_ctx(None, &structured_ids, Some(&structured_cache), &[]);
+        for (expr, secret) in [
+            ("GET {{yaml_login.response.body.user.}}", "YAML_SECRET"),
+            ("GET {{bom_login.response.body.user.}}", "BOM_SECRET"),
+        ] {
+            let c = expr.find("}}").unwrap();
+            let list = complete(expr, c, structured_ctx).unwrap();
+            let labels: Vec<&str> = list.items.iter().map(|i| i.label.as_str()).collect();
+            assert!(labels.contains(&"token"), "{expr}: {labels:?}");
+            assert!(labels.contains(&"id"), "{expr}: {labels:?}");
+            assert!(
+                list.items
+                    .iter()
+                    .all(|i| !i.doc.contains(secret) && !i.insert_text.contains(secret)),
+                "{expr} leaked secret"
+            );
+        }
 
         // `{{login.response.headers.|}}` prioritizes cached response header names.
         let src_hdr = "X-Trace: {{login.response.headers.}}";

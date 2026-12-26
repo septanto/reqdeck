@@ -272,7 +272,10 @@ mod tests {
 
                 let (l, c) = idx.byte_to_line_col(&text, clamped);
                 prop_assert_eq!(l, line);
-                prop_assert!(c <= text[range.start..clamped].len());
+                prop_assert_eq!(c, text[range.start..clamped].chars().count());
+                let slice = &text[range.start..range.end];
+                let roundtrip = slice.char_indices().nth(c).map_or(slice.len(), |(i, _)| i);
+                prop_assert_eq!(range.start + roundtrip, clamped);
 
                 let char_idx = byte_to_char_index(&text, clamped);
                 prop_assert_eq!(char_index_to_byte(&text, char_idx), clamped);

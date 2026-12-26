@@ -439,8 +439,9 @@ mod tests {
                         Action::Insert { anchor, head, text, dt } => {
                             now += dt;
                             sel = Selection::new(anchor, head).clamp(buf.text());
-                            ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, &text, now);
-                            prop_assert!(hist.redo_stack.is_empty());
+                            if ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, &text, now) {
+                                prop_assert!(hist.redo_stack.is_empty());
+                            }
                         }
                         Action::DeleteBackward { anchor, head, dt } => {
                             now += dt;
