@@ -58,8 +58,8 @@ fn is_yaml_word_byte(byte: u8) -> bool {
 }
 
 /// Lex a YAML scalar value (quoted strings, numbers, keywords, anchors, aliases,
-/// and tags) starting at `start`, returning the end offset.
-fn push_yaml_value(spans: &mut Vec<Span>, offset: usize, text: &str, start: usize) -> usize {
+/// and tags) starting at `start`.
+fn push_yaml_value(spans: &mut Vec<Span>, offset: usize, text: &str, start: usize) {
     let bytes = text.as_bytes();
     let len = bytes.len();
     let mut i = start;
@@ -67,7 +67,7 @@ fn push_yaml_value(spans: &mut Vec<Span>, offset: usize, text: &str, start: usiz
         let byte = bytes[i];
         if byte == b'#' && (i == start || bytes[i - 1].is_ascii_whitespace()) {
             push_span(spans, offset + i, offset + len, TokenKind::Comment);
-            return len;
+            return;
         }
         if byte == b'"' || byte == b'\'' {
             let quote = byte;
@@ -125,7 +125,6 @@ fn push_yaml_value(spans: &mut Vec<Span>, offset: usize, text: &str, start: usiz
         push_span(spans, offset + i, offset + i + ch_len, TokenKind::Plain);
         i += ch_len;
     }
-    i
 }
 
 /// Whether a YAML value is a block scalar header (`|`, `>`, with optional
@@ -242,10 +241,8 @@ pub fn yaml_spans(text: &str) -> Vec<Span> {
                 let value_start = cursor + colon + 1;
                 if yaml_block_scalar_header(&body[value_start..]) {
                     block_indent = Some(indent + 1);
-                    push_yaml_value(&mut spans, line_offset + trimmed_start, body, value_start);
-                } else {
-                    push_yaml_value(&mut spans, line_offset + trimmed_start, body, value_start);
                 }
+                push_yaml_value(&mut spans, line_offset + trimmed_start, body, value_start);
             } else {
                 push_yaml_value(&mut spans, line_offset + trimmed_start, body, cursor);
             }

@@ -349,7 +349,6 @@ fn pin_jump_miss_cleans_up_pending_jump_and_workspace_switch_clears_highlight_ca
     h.state_mut().pending_raw_jump = Some(super::super::RawJump {
         path: PathBuf::from("a.http"),
         char_index: 0,
-        select_end: None,
     });
     click_leftmost(&mut h, "B");
     assert!(

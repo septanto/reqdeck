@@ -207,10 +207,6 @@ impl ResponseState {
         self.error = None;
     }
 
-    pub fn finish(&mut self, result: anyhow::Result<HttpResponse>) {
-        self.finish_with_script(result, None);
-    }
-
     pub fn finish_with_script(
         &mut self,
         result: anyhow::Result<HttpResponse>,
@@ -296,12 +292,6 @@ impl ResponseState {
     }
 }
 
-/// Preserve member ordering and arbitrary-precision numbers. A bounded writer
-/// avoids huge allocations from indentation; invalid/deep/oversized JSON stays raw.
-pub fn pretty_json(body: &[u8]) -> Option<String> {
-    prepare_json_limited(body, 32 * 1024 * 1024).0
-}
-
 /// Parse JSON once on the HTTP worker to produce both pretty-printed text (for copy)
 /// and the foldable [`JsonTree`] (moving the owned `serde_json::Value` directly).
 pub fn prepare_json(body: &[u8]) -> (Option<String>, Option<Arc<JsonTree>>) {
@@ -342,10 +332,16 @@ fn pretty_json_limited(body: &[u8], max_bytes: usize) -> Option<String> {
     prepare_json_limited(body, max_bytes).0
 }
 
+/// Maximum number of bytes rendered in [`hex_preview`].
+pub const HEX_PREVIEW_MAX_BYTES: usize = 4096;
+
 pub fn hex_preview(bytes: &[u8]) -> String {
     use std::fmt::Write;
     let mut text = String::new();
-    for (row, chunk) in bytes[..bytes.len().min(4096)].chunks(16).enumerate() {
+    for (row, chunk) in bytes[..bytes.len().min(HEX_PREVIEW_MAX_BYTES)]
+        .chunks(16)
+        .enumerate()
+    {
         let _ = write!(text, "{:08x}  ", row * 16);
         for byte in chunk {
             let _ = write!(text, "{byte:02x} ");
@@ -475,7 +471,7 @@ mod tests {
         );
         let mut state = ResponseState::default();
         state.begin("test".into());
-        state.finish(Ok(xml));
+        state.finish_with_script(Ok(xml), None);
         assert_eq!(state.format, ResponseFormat::Xml);
         assert_eq!(
             state.copy_text().as_deref(),
@@ -509,18 +505,21 @@ mod tests {
         for body in [vec![0, 255, 1], Vec::new()] {
             let mut state = ResponseState::default();
             state.begin("workspace / request.http · test".into());
-            state.finish(Ok(HttpResponse {
-                status: 200,
-                reason: "OK".into(),
-                url: "http://localhost".into(),
-                elapsed: std::time::Duration::ZERO,
-                headers: Vec::new(),
-                body: body.clone(),
-                pretty_json: None,
-                json_tree: None,
-                format: crate::response_format::ResponseFormat::Plain,
-                prepared: None,
-            }));
+            state.finish_with_script(
+                Ok(HttpResponse {
+                    status: 200,
+                    reason: "OK".into(),
+                    url: "http://localhost".into(),
+                    elapsed: std::time::Duration::ZERO,
+                    headers: Vec::new(),
+                    body: body.clone(),
+                    pretty_json: None,
+                    json_tree: None,
+                    format: crate::response_format::ResponseFormat::Plain,
+                    prepared: None,
+                }),
+                None,
+            );
             assert!(!state.pending);
             assert_eq!(state.response.as_ref().unwrap().body, body);
             assert_eq!(state.binary, !body.is_empty());
@@ -532,12 +531,12 @@ mod tests {
     fn new_send_clears_previous_response_and_keeps_request_origin() {
         let mut state = ResponseState::default();
         state.begin("old request".into());
-        state.finish(Err(anyhow::anyhow!("old error")));
+        state.finish_with_script(Err(anyhow::anyhow!("old error")), None);
         state.begin("new request".into());
         assert!(state.error.is_none());
         assert!(state.response.is_none());
         assert!(state.pending);
-        state.finish(Err(anyhow::anyhow!("connection refused")));
+        state.finish_with_script(Err(anyhow::anyhow!("connection refused")), None);
         assert!(!state.pending);
         assert_eq!(state.origin, "new request");
         assert_eq!(state.error.as_deref(), Some("connection refused"));
@@ -554,15 +553,15 @@ mod tests {
     #[test]
     fn pretty_json_preserves_member_order_and_large_numbers() {
         let body = br#"{"z":9007199254740993123456789,"a":{"flag":true},"list":[1,2]}"#;
-        let pretty = pretty_json(body).unwrap();
+        let pretty = prepare_json(body).0.unwrap();
         assert!(pretty.starts_with("{\n  \"z\": 9007199254740993123456789,\n  \"a\": {"));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
             serde_json::from_slice::<serde_json::Value>(body).unwrap()
         );
-        assert_eq!(pretty_json(b"42").as_deref(), Some("42"));
+        assert_eq!(prepare_json(b"42").0.as_deref(), Some("42"));
         for invalid in [b"not json".as_slice(), b"{broken", b"", &[255, 0]] {
-            assert!(pretty_json(invalid).is_none());
+            assert!(prepare_json(invalid).0.is_none());
         }
     }
 
@@ -571,18 +570,21 @@ mod tests {
         let body = br#"{"a":1,"b":2}"#.to_vec();
         let mut state = ResponseState::default();
         state.begin("test".into());
-        state.finish(Ok(HttpResponse {
-            status: 200,
-            reason: "OK".into(),
-            url: "http://localhost".into(),
-            elapsed: std::time::Duration::ZERO,
-            headers: Vec::new(),
-            pretty_json: pretty_json(&body),
-            json_tree: None,
-            format: crate::response_format::ResponseFormat::Plain,
-            prepared: None,
-            body: body.clone(),
-        }));
+        state.finish_with_script(
+            Ok(HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                url: "http://localhost".into(),
+                elapsed: std::time::Duration::ZERO,
+                headers: Vec::new(),
+                pretty_json: prepare_json(&body).0,
+                json_tree: None,
+                format: crate::response_format::ResponseFormat::Plain,
+                prepared: None,
+                body: body.clone(),
+            }),
+            None,
+        );
         assert_eq!(state.body_text.as_bytes(), body);
         assert_eq!(state.response.as_ref().unwrap().body.len(), body.len());
         assert!(
@@ -602,25 +604,28 @@ mod tests {
     fn large_pretty_output_and_excessive_json_depth_fall_back_to_raw() {
         assert!(pretty_json_limited(br#"{"a":[1,2,3]}"#, 10).is_none());
         let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
-        assert!(pretty_json(deep.as_bytes()).is_none());
+        assert!(prepare_json(deep.as_bytes()).0.is_none());
     }
 
     #[test]
     fn begin_preserves_tab_and_raw_and_pre_send_error_keeps_previous_response() {
         let mut state = ResponseState::default();
         state.begin("first".into());
-        state.finish(Ok(HttpResponse {
-            status: 200,
-            reason: "OK".into(),
-            url: "http://localhost/ok".into(),
-            elapsed: std::time::Duration::ZERO,
-            headers: vec![("x-ok".into(), "1".into())],
-            body: br#"{"ok":true}"#.to_vec(),
-            pretty_json: pretty_json(br#"{"ok":true}"#),
-            json_tree: None,
-            format: crate::response_format::ResponseFormat::Plain,
-            prepared: None,
-        }));
+        state.finish_with_script(
+            Ok(HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                url: "http://localhost/ok".into(),
+                elapsed: std::time::Duration::ZERO,
+                headers: vec![("x-ok".into(), "1".into())],
+                body: br#"{"ok":true}"#.to_vec(),
+                pretty_json: prepare_json(br#"{"ok":true}"#).0,
+                json_tree: None,
+                format: crate::response_format::ResponseFormat::Plain,
+                prepared: None,
+            }),
+            None,
+        );
         state.tab = ResponseTab::Headers;
         state.raw = true;
 
@@ -706,7 +711,7 @@ mod tests {
         assert!(!state.can_copy());
 
         // HTTP response only (no script report): Body and Headers can copy, Scripts cannot.
-        state.finish(Ok(response(vec![], br#"{"ok":true}"#)));
+        state.finish_with_script(Ok(response(vec![], br#"{"ok":true}"#)), None);
         for tab in [
             ResponseTab::Body,
             ResponseTab::Headers,

@@ -60,10 +60,6 @@ impl ResponseCache {
         Arc::clone(&self.keys_snapshot)
     }
 
-    pub fn keys_ref(&self) -> &BTreeSet<(PathBuf, String)> {
-        &self.keys_snapshot
-    }
-
     fn remove_entry(&mut self, file: &Path, request_id: &str) -> Option<CachedResponse> {
         let by_id = self.entries.get_mut(file)?;
         let removed = by_id.remove(request_id)?;
@@ -212,28 +208,6 @@ impl ResponseCache {
         }
         self.sync_snapshot();
     }
-
-    pub fn rename_file(&mut self, old_path: &Path, new_path: &Path) {
-        self.apply_path_mutation(PathMutation::FileRenamed {
-            old: old_path,
-            new: new_path,
-        });
-    }
-
-    pub fn remove_file(&mut self, path: &Path) {
-        self.apply_path_mutation(PathMutation::FileDeleted(path));
-    }
-
-    pub fn rename_dir(&mut self, old_dir: &Path, new_dir: &Path) {
-        self.apply_path_mutation(PathMutation::DirRenamed {
-            old: old_dir,
-            new: new_dir,
-        });
-    }
-
-    pub fn remove_dir(&mut self, dir: &Path) {
-        self.apply_path_mutation(PathMutation::DirDeleted(dir));
-    }
 }
 
 /// Returns `true` if `prefix` (the slice before `#`) is outside any JSON bracket selector
@@ -372,14 +346,6 @@ impl ResponseRef {
         )
     }
 
-    pub fn extract(&self, response: &CachedResponse) -> Result<String> {
-        let mut parsed = None;
-        self.extract_inner(response, |resp| {
-            let root = self.parse_structured_body(resp)?;
-            Ok(parsed.insert(root))
-        })
-    }
-
     pub(crate) fn extract_with_json_cache(
         &self,
         response: &CachedResponse,
@@ -397,24 +363,33 @@ impl ResponseRef {
     }
 
     fn parse_structured_body(&self, resp: &CachedResponse) -> Result<Value> {
-        if crate::response_format::header_format(&resp.headers)
-            == Some(crate::response_format::ResponseFormat::Yaml)
-        {
-            return crate::yaml::parse_yaml_to_json(&resp.body).with_context(|| {
-                format!(
-                    "Response body for '{}' (HTTP {}) is not valid YAML",
-                    self.request_id, resp.status
-                )
-            });
-        }
-        serde_json::from_slice(crate::strip_utf8_bom_bytes(&resp.body)).with_context(|| {
-            format!(
-                "Response body for '{}' (HTTP {}) is not valid JSON",
-                self.request_id, resp.status
-            )
-        })
+        parse_cached_structured_body(resp, &self.request_id)
     }
+}
 
+pub(crate) fn parse_cached_structured_body(
+    resp: &CachedResponse,
+    request_id: &str,
+) -> Result<Value> {
+    if crate::response_format::header_format(&resp.headers)
+        == Some(crate::response_format::ResponseFormat::Yaml)
+    {
+        return crate::yaml::parse_yaml_to_json(&resp.body).with_context(|| {
+            format!(
+                "Response body for '{}' (HTTP {}) is not valid YAML",
+                request_id, resp.status
+            )
+        });
+    }
+    serde_json::from_slice(crate::strip_utf8_bom_bytes(&resp.body)).with_context(|| {
+        format!(
+            "Response body for '{}' (HTTP {}) is not valid JSON",
+            request_id, resp.status
+        )
+    })
+}
+
+impl ResponseRef {
     fn extract_inner<'a, F>(&self, response: &'a CachedResponse, parse_json: F) -> Result<String>
     where
         F: FnOnce(&'a CachedResponse) -> Result<&'a Value>,
@@ -808,13 +783,19 @@ mod tests {
         }
     }
 
+    fn extract_uncached(reference: &ResponseRef, response: &CachedResponse) -> Result<String> {
+        let mut json_cache = HashMap::new();
+        reference.extract_with_json_cache(response, Path::new("test.http"), &mut json_cache)
+    }
+
     #[test]
     fn extracts_json_headers_body_and_status_safely() {
         let resp = json_response(
             200,
             r#"{"access_token":"jwt-secret","count":42,"ok":true,"empty":null,"nested":{"items":[{"access-token":"nested-val"}]}}"#,
         );
-        let extract = |expr: &str| ResponseRef::parse(expr).unwrap().unwrap().extract(&resp);
+        let extract =
+            |expr: &str| extract_uncached(&ResponseRef::parse(expr).unwrap().unwrap(), &resp);
         assert_eq!(
             extract("r.response.body.access_token").unwrap(),
             "jwt-secret"
@@ -853,11 +834,11 @@ mod tests {
             body: vec![0xff, 0x00, 0x01],
         };
         assert!(
-            ResponseRef::parse("r.response.body")
-                .unwrap()
-                .unwrap()
-                .extract(&binary)
-                .is_err()
+            extract_uncached(
+                &ResponseRef::parse("r.response.body").unwrap().unwrap(),
+                &binary
+            )
+            .is_err()
         );
     }
 
@@ -876,18 +857,24 @@ mod tests {
         );
         assert_eq!(cache.len(), 2);
 
-        cache.rename_file(Path::new("auth/login.http"), Path::new("auth/token.http"));
+        cache.apply_path_mutation(PathMutation::FileRenamed {
+            old: Path::new("auth/login.http"),
+            new: Path::new("auth/token.http"),
+        });
         assert!(!cache.contains(Path::new("auth/login.http"), "getToken"));
         assert!(cache.contains(Path::new("auth/token.http"), "getToken"));
 
-        cache.rename_dir(Path::new("auth"), Path::new("identity"));
+        cache.apply_path_mutation(PathMutation::DirRenamed {
+            old: Path::new("auth"),
+            new: Path::new("identity"),
+        });
         assert!(cache.contains(Path::new("identity/token.http"), "getToken"));
         assert!(cache.contains(Path::new("identity/other.http"), "other"));
 
-        cache.remove_file(Path::new("identity/other.http"));
+        cache.apply_path_mutation(PathMutation::FileDeleted(Path::new("identity/other.http")));
         assert_eq!(cache.len(), 1);
 
-        cache.remove_dir(Path::new("identity"));
+        cache.apply_path_mutation(PathMutation::DirDeleted(Path::new("identity")));
         assert!(cache.is_empty());
 
         // Entry count cap evicts oldest entries.
@@ -951,12 +938,15 @@ mod tests {
             .unwrap()
             .unwrap();
         let resp = json_response(200, r#"{"$id":"abc"}"#);
-        assert_eq!(root_ref.extract(&resp).unwrap(), r#"{"$id":"abc"}"#);
+        assert_eq!(
+            extract_uncached(&root_ref, &resp).unwrap(),
+            r#"{"$id":"abc"}"#
+        );
 
         let dollar_key = ResponseRef::parse("getToken.response.body.$id")
             .unwrap()
             .unwrap();
-        assert_eq!(dollar_key.extract(&resp).unwrap(), "abc");
+        assert_eq!(extract_uncached(&dollar_key, &resp).unwrap(), "abc");
     }
 
     #[test]
@@ -974,7 +964,10 @@ mod tests {
         );
         assert_eq!(cache.total_bytes, 15);
 
-        cache.rename_file(Path::new("a.http"), Path::new("b.http"));
+        cache.apply_path_mutation(PathMutation::FileRenamed {
+            old: Path::new("a.http"),
+            new: Path::new("b.http"),
+        });
         assert_eq!(cache.len(), 1);
         assert_eq!(cache.total_bytes, 5);
         assert_eq!(cache.order.len(), 1);
@@ -999,13 +992,19 @@ mod tests {
         assert!(r1 > r0);
         assert!(
             cache
-                .keys_ref()
+                .keys_arc()
                 .contains(&(PathBuf::from("a.http"), "login".into()))
         );
 
-        cache.rename_file(Path::new("other.http"), Path::new("other2.http"));
+        cache.apply_path_mutation(PathMutation::FileRenamed {
+            old: Path::new("other.http"),
+            new: Path::new("other2.http"),
+        });
         assert_eq!(cache.revision(), r1);
-        cache.rename_file(Path::new("a.http"), Path::new("b.http"));
+        cache.apply_path_mutation(PathMutation::FileRenamed {
+            old: Path::new("a.http"),
+            new: Path::new("b.http"),
+        });
         assert!(cache.revision() > r1);
     }
 
@@ -1020,12 +1019,8 @@ mod tests {
             body: b"user:\n  id: 42\n  handle: ada\nalias_user: &u\n  role: admin\ncopy: *u\n"
                 .to_vec(),
         };
-        let extract = |expr: &str| {
-            ResponseRef::parse(expr)
-                .unwrap()
-                .unwrap()
-                .extract(&yaml_resp)
-        };
+        let extract =
+            |expr: &str| extract_uncached(&ResponseRef::parse(expr).unwrap().unwrap(), &yaml_resp);
         assert_eq!(extract("profile.response.body.$.user.id").unwrap(), "42");
         assert_eq!(extract("profile.response.body.user.handle").unwrap(), "ada");
         assert_eq!(extract("profile.response.body.copy.role").unwrap(), "admin");
@@ -1050,14 +1045,14 @@ mod tests {
         let second = ResponseRef::parse("stream.response.body.$[1].id")
             .unwrap()
             .unwrap();
-        assert_eq!(second.extract(&multi_doc).unwrap(), "second");
+        assert_eq!(extract_uncached(&second, &multi_doc).unwrap(), "second");
 
         let broken_yaml = CachedResponse {
             status: 200,
             headers: vec![("Content-Type".into(), "application/yaml".into())],
             body: b"key: [unclosed".to_vec(),
         };
-        let err = format!("{:#}", second.extract(&broken_yaml).unwrap_err());
+        let err = format!("{:#}", extract_uncached(&second, &broken_yaml).unwrap_err());
         assert!(err.contains("not valid YAML"), "err={err}");
     }
 }

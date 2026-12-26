@@ -172,15 +172,6 @@ impl StateStore {
         Ok(())
     }
 
-    /// Flush pending workspace state and clear the active workspace selection.
-    pub fn clear_workspace(&mut self) -> Result<()> {
-        self.flush()?;
-        self.workspace_root = None;
-        self.pins.clear();
-        self.pins_dirty = false;
-        Ok(())
-    }
-
     /// Persist pending changes atomically, preserving other workspaces in `state.json`.
     pub fn flush(&mut self) -> Result<()> {
         if !self.ui_dirty && !self.pins_dirty && self.pending_trust_changes.is_empty() {
@@ -228,6 +219,7 @@ impl StateStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs_safe::PathMutation;
     use crate::parser;
     use crate::parser::Document;
     use serde_json::json;
@@ -449,16 +441,22 @@ mod tests {
         assert!(store.move_up(1));
         assert_eq!(store.pins()[0].path, Path::new("auth/login.http"));
 
-        store.on_dir_renamed(Path::new("auth"), Path::new("security"));
+        store.apply_path_mutation(PathMutation::DirRenamed {
+            old: Path::new("auth"),
+            new: Path::new("security"),
+        });
         assert_eq!(store.pins()[0].path, Path::new("security/login.http"));
 
-        store.on_file_renamed(Path::new("users.http"), Path::new("people.http"));
+        store.apply_path_mutation(PathMutation::FileRenamed {
+            old: Path::new("users.http"),
+            new: Path::new("people.http"),
+        });
         assert_eq!(store.pins()[1].path, Path::new("people.http"));
 
-        store.on_file_deleted(Path::new("people.http"));
+        store.apply_path_mutation(PathMutation::FileDeleted(Path::new("people.http")));
         assert_eq!(store.pins().len(), 1);
 
-        store.on_dir_deleted(Path::new("security"));
+        store.apply_path_mutation(PathMutation::DirDeleted(Path::new("security")));
         assert!(store.pins().is_empty());
     }
 
@@ -566,9 +564,15 @@ mod tests {
         store.flush().unwrap();
 
         // No-op file/dir renames do not mark pins dirty.
-        store.on_file_renamed(path, path);
+        store.apply_path_mutation(PathMutation::FileRenamed {
+            old: path,
+            new: path,
+        });
         assert!(!store.pins_dirty);
-        store.on_dir_renamed(Path::new("api"), Path::new("api"));
+        store.apply_path_mutation(PathMutation::DirRenamed {
+            old: Path::new("api"),
+            new: Path::new("api"),
+        });
         assert!(!store.pins_dirty);
 
         // Deleting Alpha shifts Beta onto index 0. Alpha must NOT stay on index 0 and collide.
@@ -746,7 +750,7 @@ mod tests {
     }
 
     #[test]
-    fn open_and_clear_workspace_preserve_state_when_flush_fails() {
+    fn open_workspace_preserves_state_when_flush_fails() {
         let dir = tempfile::tempdir().unwrap();
         // Point storage_path at a directory so reading/writing state.json fails cleanly.
         let bad_storage = dir.path().join("state_dir");
@@ -769,11 +773,6 @@ mod tests {
             store.workspace_root.as_deref(),
             Some(fs::canonicalize(&ws_a).unwrap().as_path())
         );
-        assert_eq!(store.pins().len(), 1);
-        assert!(store.pins_dirty);
-
-        // clear_workspace must also propagate flush error without dropping dirty pins.
-        assert!(store.clear_workspace().is_err());
         assert_eq!(store.pins().len(), 1);
         assert!(store.pins_dirty);
     }

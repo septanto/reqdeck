@@ -89,7 +89,6 @@ impl HttpSnippetCategory {
 /// Reusable `.http` snippet with a single cursor marker (`$0`) or selected placeholder (`${0:default}`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HttpSnippetTemplate {
-    pub id: &'static str,
     pub label: &'static str,
     pub trigger: &'static str,
     pub category: HttpSnippetCategory,
@@ -538,7 +537,6 @@ const HEADER_DOCS: &[HttpHeaderDoc] = &[
 const SNIPPETS: &[HttpSnippetTemplate] = &[
     // ── Requests ──────────────────────────────────────────────────────────────
     HttpSnippetTemplate {
-        id: "req_get",
         label: "GET request",
         trigger: "get",
         category: HttpSnippetCategory::Requests,
@@ -547,7 +545,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: true,
     },
     HttpSnippetTemplate {
-        id: "req_post_json",
         label: "POST JSON request",
         trigger: "postJson",
         category: HttpSnippetCategory::Requests,
@@ -556,7 +553,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: true,
     },
     HttpSnippetTemplate {
-        id: "req_put_json",
         label: "PUT JSON request",
         trigger: "putJson",
         category: HttpSnippetCategory::Requests,
@@ -565,7 +561,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: true,
     },
     HttpSnippetTemplate {
-        id: "req_patch_json",
         label: "PATCH JSON request",
         trigger: "patchJson",
         category: HttpSnippetCategory::Requests,
@@ -574,7 +569,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: true,
     },
     HttpSnippetTemplate {
-        id: "req_delete",
         label: "DELETE request",
         trigger: "delete",
         category: HttpSnippetCategory::Requests,
@@ -583,7 +577,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: true,
     },
     HttpSnippetTemplate {
-        id: "req_form_urlencoded",
         label: "POST Form URL-encoded",
         trigger: "postForm",
         category: HttpSnippetCategory::Requests,
@@ -592,7 +585,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: true,
     },
     HttpSnippetTemplate {
-        id: "req_multipart",
         label: "POST Multipart file upload",
         trigger: "multipart",
         category: HttpSnippetCategory::Requests,
@@ -601,7 +593,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: true,
     },
     HttpSnippetTemplate {
-        id: "req_graphql",
         label: "POST GraphQL query",
         trigger: "graphql",
         category: HttpSnippetCategory::Requests,
@@ -611,7 +602,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
     },
     // ── Headers & Auth ────────────────────────────────────────────────────────
     HttpSnippetTemplate {
-        id: "hdr_bearer",
         label: "Authorization: Bearer {{token}}",
         trigger: "bearer",
         category: HttpSnippetCategory::HeadersAndAuth,
@@ -620,7 +610,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: false,
     },
     HttpSnippetTemplate {
-        id: "hdr_basic",
         label: "Authorization: Basic",
         trigger: "basicAuth",
         category: HttpSnippetCategory::HeadersAndAuth,
@@ -629,7 +618,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: false,
     },
     HttpSnippetTemplate {
-        id: "hdr_api_key",
         label: "X-Api-Key header",
         trigger: "apiKey",
         category: HttpSnippetCategory::HeadersAndAuth,
@@ -638,7 +626,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: false,
     },
     HttpSnippetTemplate {
-        id: "hdr_json",
         label: "JSON Content-Type & Accept",
         trigger: "jsonHeaders",
         category: HttpSnippetCategory::HeadersAndAuth,
@@ -647,7 +634,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: false,
     },
     HttpSnippetTemplate {
-        id: "hdr_no_cache",
         label: "Cache-Control: no-cache",
         trigger: "noCache",
         category: HttpSnippetCategory::HeadersAndAuth,
@@ -657,7 +643,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
     },
     // ── Variables & Chaining ──────────────────────────────────────────────────
     HttpSnippetTemplate {
-        id: "var_file",
         label: "File @variable declaration",
         trigger: "@var",
         category: HttpSnippetCategory::VariablesAndChaining,
@@ -666,7 +651,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: true,
     },
     HttpSnippetTemplate {
-        id: "var_os_env",
         label: "OS env placeholder ({{$env.NAME}})",
         trigger: "$env",
         category: HttpSnippetCategory::VariablesAndChaining,
@@ -675,7 +659,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: false,
     },
     HttpSnippetTemplate {
-        id: "dir_name",
         label: "# @name directive",
         trigger: "@name",
         category: HttpSnippetCategory::VariablesAndChaining,
@@ -684,7 +667,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: false,
     },
     HttpSnippetTemplate {
-        id: "ref_response_body",
         label: "Response body reference",
         trigger: "resBody",
         category: HttpSnippetCategory::VariablesAndChaining,
@@ -693,7 +675,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: false,
     },
     HttpSnippetTemplate {
-        id: "ref_response_header",
         label: "Response header reference",
         trigger: "resHeader",
         category: HttpSnippetCategory::VariablesAndChaining,
@@ -703,7 +684,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
     },
     // ── Body & Files ──────────────────────────────────────────────────────────
     HttpSnippetTemplate {
-        id: "body_binary_file",
         label: "Binary file include (< path)",
         trigger: "fileBin",
         category: HttpSnippetCategory::BodyAndFiles,
@@ -712,7 +692,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: false,
     },
     HttpSnippetTemplate {
-        id: "body_template_file",
         label: "Template file include (<@ path)",
         trigger: "fileTemplate",
         category: HttpSnippetCategory::BodyAndFiles,
@@ -721,7 +700,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: false,
     },
     HttpSnippetTemplate {
-        id: "body_multipart_part",
         label: "Multipart form part",
         trigger: "part",
         category: HttpSnippetCategory::BodyAndFiles,
@@ -730,7 +708,6 @@ const SNIPPETS: &[HttpSnippetTemplate] = &[
         top_level: false,
     },
     HttpSnippetTemplate {
-        id: "query_params",
         label: "Multi-line query parameters",
         trigger: "query",
         category: HttpSnippetCategory::BodyAndFiles,

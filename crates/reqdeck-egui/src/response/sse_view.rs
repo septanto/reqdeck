@@ -310,6 +310,7 @@ impl ResponseView {
                         } else {
                             panel_width.max(*events_content_width)
                         };
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         VirtualizedList::new(viewport, scroll_origin_y, row_width).show_variable(
                             ui,
                             prefix_y,

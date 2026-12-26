@@ -28,15 +28,6 @@ impl CsvDelimiter {
             CsvDelimiter::Pipe => b'|',
         }
     }
-
-    pub const fn label(self) -> &'static str {
-        match self {
-            CsvDelimiter::Comma => "comma",
-            CsvDelimiter::Semicolon => "semicolon",
-            CsvDelimiter::Tab => "tab",
-            CsvDelimiter::Pipe => "pipe",
-        }
-    }
 }
 
 /// A parsed delimited table.

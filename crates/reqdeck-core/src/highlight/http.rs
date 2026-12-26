@@ -349,18 +349,6 @@ fn push_body_slice(
     }
 }
 
-/// Highlight a standalone request body (JSON when indicated by `Content-Type` or sniffed from
-/// the first non-empty line, otherwise plain text), including `{{variable}}` and response-ref
-/// placeholders.
-pub fn body_spans_with_responses(
-    text: &str,
-    is_json: Option<bool>,
-    known: Option<&BTreeSet<String>>,
-    responses: Option<ResponseHighlightContext<'_>>,
-) -> Vec<Span> {
-    body_spans_with_multipart(text, is_json, None, known, responses)
-}
-
 /// Highlight a standalone request body with optional multipart boundary context, `< path` /
 /// `<@ path` file directives, JSON syntax, and `{{variable}}` placeholders.
 pub fn body_spans_with_multipart(
@@ -404,10 +392,6 @@ pub fn variable_spans_with_responses(
     let mut spans = Vec::new();
     push_variables(&mut spans, 0, text, base_kind, known, responses);
     spans
-}
-
-pub fn http_spans(text: &str, known: Option<&BTreeSet<String>>) -> Vec<Span> {
-    http_spans_with_responses(text, known, None)
 }
 
 pub fn http_spans_with_responses(

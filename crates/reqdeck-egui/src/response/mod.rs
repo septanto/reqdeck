@@ -362,13 +362,7 @@ impl ResponseView {
             return;
         };
 
-        if let Some(tree) = response.json_tree.clone().or_else(|| {
-            response
-                .pretty_json
-                .as_deref()
-                .and_then(JsonTree::parse)
-                .map(Arc::new)
-        }) {
+        if let Some(tree) = response.json_tree.clone() {
             self.body_view = BodyViewState::Json(Box::new(JsonViewState::new(tree)));
             return;
         }
@@ -598,14 +592,13 @@ impl ResponseView {
         let renderer = self.active_body_renderer();
         let has_formatted = self.has_formatted_view();
         let filter_target = match self.state.tab {
-            ResponseTab::Body if !self.state.raw => match renderer {
+            ResponseTab::Body => match renderer {
                 BodyRenderer::JsonTree => Some(toolbar::FilterTarget::JsonTree),
                 BodyRenderer::HighlightedCode => Some(toolbar::FilterTarget::Code),
                 BodyRenderer::Table => Some(toolbar::FilterTarget::Table),
                 BodyRenderer::Sse => Some(toolbar::FilterTarget::Events),
                 BodyRenderer::Image | BodyRenderer::Hex | BodyRenderer::Plain => None,
             },
-            ResponseTab::Body => None,
             ResponseTab::Headers
                 if self
                     .state
@@ -755,7 +748,14 @@ impl ResponseView {
                                         .strong()
                                         .color(p.text),
                                 );
-                                ui.label(egui::RichText::new("30 s timeout").small().color(p.weak));
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} s timeout",
+                                        reqdeck_core::http::REQUEST_TIMEOUT.as_secs()
+                                    ))
+                                    .small()
+                                    .color(p.weak),
+                                );
                                 ui.add_space(10.0);
                                 if ui.add(theme::danger(p, "Cancel")).clicked() {
                                     cancel_clicked = true;
@@ -876,18 +876,21 @@ mod tests {
         let prepared = prepare_body(format, body, header_content_type(&headers));
         let mut state = ResponseState::default();
         state.begin("test".into());
-        state.finish(Ok(HttpResponse {
-            status: 200,
-            reason: "OK".into(),
-            url: "http://localhost".into(),
-            elapsed: Duration::ZERO,
-            headers,
-            body: body.to_vec(),
-            pretty_json,
-            json_tree,
-            format,
-            prepared,
-        }));
+        state.finish_with_script(
+            Ok(HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                url: "http://localhost".into(),
+                elapsed: Duration::ZERO,
+                headers,
+                body: body.to_vec(),
+                pretty_json,
+                json_tree,
+                format,
+                prepared,
+            }),
+            None,
+        );
         let mut view = ResponseView::default();
         view.load_state(state);
         view

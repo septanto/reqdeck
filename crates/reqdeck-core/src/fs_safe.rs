@@ -257,27 +257,6 @@ pub fn normalize_relative_file_in_workspace(base_file: &Path, reference: &str) -
     Ok(stack.iter().collect())
 }
 
-/// Normalize a file reference (such as `./avatar.png` or `../fixtures/data.bin`) relative to
-/// `base_file`'s parent directory inside `root`, then resolve it as an existing regular file
-/// without following any symlinks.
-///
-/// Returns `(resolved_absolute_path, workspace_relative_path)`.
-pub fn resolve_relative_file_in_workspace(
-    root: &Path,
-    base_file: &Path,
-    reference: &str,
-) -> Result<(PathBuf, PathBuf)> {
-    check_root_safe(root)?;
-    let relative = normalize_relative_file_in_workspace(base_file, reference)?;
-    let abs = resolve_existing_in_workspace(root, &relative)?;
-    let metadata = fs::symlink_metadata(&abs)
-        .with_context(|| format!("Could not inspect {}", format_posix_path(&relative)))?;
-    if !metadata.is_file() {
-        bail!("{} is not a regular file", format_posix_path(&relative));
-    }
-    Ok((abs, relative))
-}
-
 #[cfg(target_os = "linux")]
 fn open_regular_no_follow(path: &Path, display_name: &str) -> Result<fs::File> {
     let fd = rustix::fs::open(
@@ -523,20 +502,6 @@ pub fn read_bytes_bounded_optional(
         Err(error) => return Err(error).with_context(|| format!("Could not open {display_name}")),
     };
     read_file_bytes_bounded(file, max_bytes, display_name, limit_desc).map(Some)
-}
-
-/// Read up to `max_bytes` raw bytes from a regular file (follows symlinks; intended for
-/// user-local files outside workspaces).
-pub fn read_bytes_bounded(
-    path: &Path,
-    max_bytes: u64,
-    display_name: &str,
-    limit_desc: &str,
-) -> Result<Vec<u8>> {
-    read_bytes_bounded_optional(path, max_bytes, display_name, limit_desc)?.ok_or_else(|| {
-        anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
-            .context(format!("Could not read {display_name}"))
-    })
 }
 
 /// Read up to `max_bytes` raw bytes from a regular file without following a symlink at `path`.
@@ -974,13 +939,22 @@ mod tests {
         let base = Path::new("api/users/upload.http");
 
         // Sibling relative path.
-        let (_, rel) = resolve_relative_file_in_workspace(root, base, "./avatar.png").unwrap();
-        assert_eq!(rel, PathBuf::from("api/users/avatar.png"));
+        assert_eq!(
+            normalize_relative_file_in_workspace(base, "./avatar.png").unwrap(),
+            PathBuf::from("api/users/avatar.png")
+        );
+        let bytes = read_relative_bytes_bounded(root, base, "./avatar.png", 1024, "1 KiB").unwrap();
+        assert_eq!(bytes, b"\x89PNG");
 
         // Parent traversal staying inside the workspace.
-        let (_, rel) =
-            resolve_relative_file_in_workspace(root, base, "../../fixtures/payload.bin").unwrap();
-        assert_eq!(rel, PathBuf::from("fixtures/payload.bin"));
+        assert_eq!(
+            normalize_relative_file_in_workspace(base, "../../fixtures/payload.bin").unwrap(),
+            PathBuf::from("fixtures/payload.bin")
+        );
+        let bytes =
+            read_relative_bytes_bounded(root, base, "../../fixtures/payload.bin", 1024, "1 KiB")
+                .unwrap();
+        assert_eq!(bytes, b"\x00\x01\x02");
 
         // Escaping workspace, absolute paths, drive prefixes, directories, .git, and empty.
         for bad in [
@@ -998,7 +972,7 @@ mod tests {
             "missing.bin",
         ] {
             assert!(
-                resolve_relative_file_in_workspace(root, base, bad).is_err(),
+                read_relative_bytes_bounded(root, base, bad, 1024, "1 KiB").is_err(),
                 "expected rejection for {bad:?}"
             );
         }
@@ -1010,7 +984,7 @@ mod tests {
                 root.join("api/users/link.bin"),
             )
             .unwrap();
-            assert!(resolve_relative_file_in_workspace(root, base, "./link.bin").is_err());
+            assert!(read_relative_bytes_bounded(root, base, "./link.bin", 1024, "1 KiB").is_err());
         }
     }
 
@@ -1197,7 +1171,9 @@ mod tests {
         let file = dir.path().join("sample.txt");
         fs::write(&file, b"hello bounded").unwrap();
 
-        let bytes = read_bytes_bounded(&file, u64::MAX, "sample.txt", "max limit").unwrap();
+        let bytes = read_bytes_bounded_optional(&file, u64::MAX, "sample.txt", "max limit")
+            .unwrap()
+            .unwrap();
         assert_eq!(bytes, b"hello bounded");
     }
 

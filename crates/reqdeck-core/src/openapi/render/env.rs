@@ -139,7 +139,7 @@ fn resolve_server_url(
         if warn_on_relative {
             resolver.warn(format!(
                 "Server URL '{raw_url}' is relative; prefixed with http://localhost:8080 in {}",
-                env_path.display()
+                crate::fs_safe::format_posix_path(env_path)
             ));
         }
         (normalized, extra_vars)

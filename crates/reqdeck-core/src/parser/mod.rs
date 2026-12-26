@@ -39,20 +39,14 @@ pub struct BlockLayout {
     pub method_range: Option<Range<usize>>,
     pub url_range: Range<usize>,
     pub query_continuations: Vec<Range<usize>>,
-    /// Commented optional query lines (`# ?param=value` or `# &param=value`).
-    pub commented_query_params: Vec<Range<usize>>,
     pub headers: Vec<HeaderSpan>,
     pub header_insert_offset: usize,
     pub body_separator: Option<Range<usize>>,
     pub body_bytes: Option<Range<usize>>,
-    /// `@var = value` declaration lines inside this block's preamble.
-    pub variable_declarations: Vec<Range<usize>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Preamble {
-    /// Zero-based line range of leading comments / `@var` lines before the first block.
-    pub lines: Range<usize>,
     /// Byte range into the source string.
     pub bytes: Range<usize>,
     /// Variable names declared in the preamble (in appearance order, deduplicated).
@@ -257,7 +251,6 @@ mod tests {
         let text = "# Users API\n@id = 1\n@token = abc\n@id = 2\n\n### List users\nGET {{baseUrl}}/users\n\n### Get user\nGET {{baseUrl}}/users/{{id}}";
         let doc = parse_document(text);
         let preamble = doc.preamble.as_ref().expect("preamble should be captured");
-        assert_eq!(preamble.lines, 0..5);
         assert_eq!(
             &text[preamble.bytes.clone()],
             "# Users API\n@id = 1\n@token = abc\n@id = 2\n\n"
@@ -786,27 +779,17 @@ mod tests {
     }
 
     #[test]
-    fn block_layout_records_spans_commented_queries_and_var_declarations() {
+    fn block_layout_records_spans_and_query_continuations() {
         let source = "### Search\n@limit = 20\nGET https://api.test/items\n  ?q=rust\n  # &limit={{limit}}\nAccept: application/json\n\n{\"ok\":true}\n";
         let doc = parse_document(source);
         let block = &doc.blocks[0];
         let layout = block.layout.as_ref().expect("valid layout");
         assert_eq!(&source[layout.method_range.clone().unwrap()], "GET");
         assert_eq!(&source[layout.url_range.clone()], "https://api.test/items");
-        assert_eq!(layout.variable_declarations.len(), 1);
-        assert_eq!(
-            &source[layout.variable_declarations[0].clone()],
-            "@limit = 20\n"
-        );
         assert_eq!(layout.query_continuations.len(), 1);
         assert_eq!(
             &source[layout.query_continuations[0].clone()],
             "  ?q=rust\n"
-        );
-        assert_eq!(layout.commented_query_params.len(), 1);
-        assert_eq!(
-            &source[layout.commented_query_params[0].clone()],
-            "  # &limit={{limit}}\n"
         );
         assert_eq!(layout.headers.len(), 1);
         assert_eq!(

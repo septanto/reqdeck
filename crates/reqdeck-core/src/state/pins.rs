@@ -340,22 +340,6 @@ impl StateStore {
             self.pins_dirty = true;
         }
     }
-
-    pub fn on_file_renamed(&mut self, old: &Path, new: &Path) {
-        self.apply_path_mutation(PathMutation::FileRenamed { old, new });
-    }
-
-    pub fn on_dir_renamed(&mut self, old: &Path, new: &Path) {
-        self.apply_path_mutation(PathMutation::DirRenamed { old, new });
-    }
-
-    pub fn on_file_deleted(&mut self, path: &Path) {
-        self.apply_path_mutation(PathMutation::FileDeleted(path));
-    }
-
-    pub fn on_dir_deleted(&mut self, path: &Path) {
-        self.apply_path_mutation(PathMutation::DirDeleted(path));
-    }
 }
 
 fn find_exact_block(

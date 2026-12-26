@@ -310,7 +310,9 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
     // 3. Fix the script right inside the open `.http.js` buffer and press Ctrl+Enter directly!
     {
         let buf = h.state_mut().workspace.buffer_mut().unwrap();
-        buf.set_text("afterEach((res) => {\n  test('ok', () => { expect(res.status).toBe(200); });\n  vars.set('token', res.json().token);\n  vars.set('last_id', res.json().id);\n});\n");
+        buf.edit_text(|t| {
+            *t = "afterEach((res) => {\n  test('ok', () => { expect(res.status).toBe(200); });\n  vars.set('token', res.json().token);\n  vars.set('last_id', res.json().id);\n});\n".into();
+        });
     }
     h.run_steps(2);
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
@@ -325,11 +327,21 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
         200
     );
     assert_eq!(
-        h.state().workspace.script_vars().get("token"),
+        h.state()
+            .workspace
+            .script_vars()
+            .as_values_ref()
+            .get("token")
+            .map(String::as_str),
         Some("sec_1234")
     );
     assert_eq!(
-        h.state().workspace.script_vars().get("last_id"),
+        h.state()
+            .workspace
+            .script_vars()
+            .as_values_ref()
+            .get("last_id")
+            .map(String::as_str),
         Some("u_9")
     );
     assert!(h.query_by_label("Session (3)").is_some());

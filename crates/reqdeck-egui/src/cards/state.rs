@@ -184,28 +184,6 @@ impl FileCardState {
         self.block_ids.splice(0..0, new_ids);
     }
 
-    /// Remove the block at `index` and prune its associated per-card UI state.
-    #[cfg(test)]
-    pub(super) fn on_block_removed(&mut self, index: usize) {
-        if index < self.block_ids.len() {
-            let removed = self.block_ids.remove(index);
-            self.prune_id(removed);
-            if self.active_block.is_none() && !self.block_ids.is_empty() {
-                let next_idx = index.min(self.block_ids.len() - 1);
-                self.active_block = Some(self.block_ids[next_idx]);
-            }
-        }
-    }
-
-    /// Reorder a block from `from` to `to`, keeping all per-card state attached to its [`BlockId`].
-    #[cfg(test)]
-    pub(super) fn on_block_moved(&mut self, from: usize, to: usize) {
-        if from < self.block_ids.len() && to < self.block_ids.len() && from != to {
-            let id = self.block_ids.remove(from);
-            self.block_ids.insert(to, id);
-        }
-    }
-
     pub(super) fn char_offset_for(
         &mut self,
         buffer_rev: u64,
@@ -238,8 +216,6 @@ mod tests {
         SetActive(Option<usize>),
         InsertAfter { after: usize, delta: usize },
         Prepend(usize),
-        Remove(usize),
-        Move { from: usize, to: usize },
     }
 
     fn op_strategy() -> impl Strategy<Value = CardOp> {
@@ -252,8 +228,6 @@ mod tests {
             prop::option::of(0usize..10).prop_map(CardOp::SetActive),
             (0usize..10, 0usize..4).prop_map(|(after, delta)| CardOp::InsertAfter { after, delta }),
             (0usize..4).prop_map(CardOp::Prepend),
-            (0usize..10).prop_map(CardOp::Remove),
-            (0usize..10, 0usize..10).prop_map(|(from, to)| CardOp::Move { from, to }),
         ]
     }
 
@@ -310,29 +284,6 @@ mod tests {
                         state.on_blocks_prepended(delta);
                         prop_assert_eq!(state.block_ids.len(), before.len() + delta);
                         prop_assert_eq!(&state.block_ids[delta..], before.as_slice());
-                    }
-                    CardOp::Remove(idx) => {
-                        let removed = state.block_id(idx);
-                        state.on_block_removed(idx);
-                        if let Some(id) = removed {
-                            prop_assert!(state.index_of(id).is_none());
-                            prop_assert!(!state.expanded_blocks.contains(&id));
-                            prop_assert!(!state.body_shown_blocks.contains(&id));
-                        }
-                    }
-                    CardOp::Move { from, to } => {
-                        let before_set: BTreeSet<BlockId> = state.block_ids.iter().copied().collect();
-                        let moved = if from < state.block_ids.len() && to < state.block_ids.len() {
-                            Some(state.block_ids[from])
-                        } else {
-                            None
-                        };
-                        state.on_block_moved(from, to);
-                        let after_set: BTreeSet<BlockId> = state.block_ids.iter().copied().collect();
-                        prop_assert_eq!(before_set, after_set);
-                        if let Some(id) = moved {
-                            prop_assert_eq!(state.block_id(to), Some(id));
-                        }
                     }
                 }
 

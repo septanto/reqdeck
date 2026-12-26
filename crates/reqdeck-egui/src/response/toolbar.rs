@@ -94,7 +94,10 @@ impl ResponseView {
                                 )
                                 .truncate(),
                             )
-                            .on_hover_text("Sending request… (30 s timeout)");
+                            .on_hover_text(format!(
+                                "Sending request… ({} s timeout)",
+                                reqdeck_core::http::REQUEST_TIMEOUT.as_secs()
+                            ));
                         } else if let Some(response) = &self.state.response {
                             let color = theme::status_color(response.status, p);
                             theme::pill(
@@ -191,8 +194,8 @@ impl ResponseView {
         let mut copy_text = None;
         let header_count = self.state.response.as_ref().map_or(0, |r| r.headers.len());
         let renderer = self.active_body_renderer();
-        let showing_json_tree = renderer == BodyRenderer::JsonTree && !self.state.raw;
-        let showing_code = renderer == BodyRenderer::HighlightedCode && !self.state.raw;
+        let showing_json_tree = renderer == BodyRenderer::JsonTree;
+        let showing_code = renderer == BodyRenderer::HighlightedCode;
         let wrap_supported = !matches!(renderer, BodyRenderer::Table | BodyRenderer::Image);
 
         let (has_foldables, can_collapse, can_expand) = if showing_json_tree {
@@ -415,13 +418,13 @@ impl ResponseView {
                     .clicked()
                     {
                         match &mut view.body_view {
-                            super::BodyViewState::Code(code) if showing_code => {
+                            super::BodyViewState::Code(code) => {
                                 for &open in &code.collapse_targets {
                                     code.collapsed.insert(open);
                                 }
                                 code.rows_dirty = true;
                             }
-                            super::BodyViewState::Json(json) if !showing_code => {
+                            super::BodyViewState::Json(json) => {
                                 for id in json.tree.collapse_all_targets() {
                                     json.collapsed.insert(id);
                                 }
@@ -443,11 +446,11 @@ impl ResponseView {
                     .clicked()
                     {
                         match &mut view.body_view {
-                            super::BodyViewState::Code(code) if showing_code => {
+                            super::BodyViewState::Code(code) => {
                                 code.collapsed.clear();
                                 code.rows_dirty = true;
                             }
-                            super::BodyViewState::Json(json) if !showing_code => {
+                            super::BodyViewState::Json(json) => {
                                 json.collapsed.clear();
                                 json.rows_dirty = true;
                             }
@@ -464,7 +467,7 @@ impl ResponseView {
                         icons::SEARCH,
                         "Filter response",
                         filter_active,
-                        can_filter,
+                        true,
                         p,
                     )
                     .on_hover_text(match renderer {
@@ -482,16 +485,9 @@ impl ResponseView {
                 theme::vertical_hairline(ui, 14.0, p);
                 let filter_active =
                     view.headers_filter_open || !view.headers_filter_query.trim().is_empty();
-                if theme::icon_button(
-                    ui,
-                    icons::SEARCH,
-                    "Filter response",
-                    filter_active,
-                    can_filter,
-                    p,
-                )
-                .on_hover_text("Filter response headers")
-                .clicked()
+                if theme::icon_button(ui, icons::SEARCH, "Filter response", filter_active, true, p)
+                    .on_hover_text("Filter response headers")
+                    .clicked()
                 {
                     view.toggle_filter();
                 }

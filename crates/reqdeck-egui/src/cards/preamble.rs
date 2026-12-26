@@ -8,7 +8,7 @@ use crate::{
     theme::{self, Palette},
 };
 use eframe::egui;
-use reqdeck_core::{editor::SyntaxKind, parser::Preamble};
+use reqdeck_core::parser::Preamble;
 
 pub(super) fn show_preamble_card(
     ui: &mut egui::Ui,
@@ -145,9 +145,8 @@ pub(super) fn show_preamble_card(
                                 env.root,
                                 env.buffer_path,
                             )),
-                            syntax: SliceSyntax::File(SyntaxKind::Http),
+                            syntax: SliceSyntax::Http,
                             initial: initial_slice,
-                            first_line_number: 1,
                             min_rows: 2,
                             hint_text: None,
                             env,

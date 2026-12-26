@@ -91,18 +91,14 @@ impl LineHeightTable {
         self.ensure_prefix();
     }
 
-    /// Update a line's exact measured height, returning `exact_height - previous_height`.
-    pub fn update_measured(&mut self, line: usize, exact_height: f32) -> f32 {
+    /// Update a line's exact measured height, marking the prefix table dirty if it changed.
+    pub fn update_measured(&mut self, line: usize, exact_height: f32) {
         let Some(slot) = self.heights.get_mut(line) else {
-            return 0.0;
+            return;
         };
-        let delta = exact_height - *slot;
-        if delta.abs() > 0.05 {
+        if (exact_height - *slot).abs() > 0.05 {
             *slot = exact_height;
             self.prefix_dirty = true;
-            delta
-        } else {
-            0.0
         }
     }
 

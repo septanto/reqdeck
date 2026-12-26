@@ -142,16 +142,6 @@ impl EditorBuffer {
         &self.text
     }
 
-    /// Replace the buffer contents, advancing `revision` and refreshing `dirty_cached`
-    /// when the text changes.
-    pub fn set_text(&mut self, text: impl Into<String>) {
-        let next = text.into();
-        if self.text != next {
-            self.text = next;
-            self.mark_modified();
-        }
-    }
-
     /// Mutate the buffer text in place and record the modification.
     pub fn edit_text<R>(&mut self, f: impl FnOnce(&mut String) -> R) -> R {
         let result = f(&mut self.text);
@@ -325,7 +315,7 @@ mod tests {
             assert!(!buffer.is_dirty());
             assert!(!buffer.save(dir.path()).unwrap());
             let replaced = buffer.text().replace("old", "new");
-            buffer.set_text(replaced);
+            buffer.edit_text(|t| *t = replaced);
             assert!(buffer.save(dir.path()).unwrap());
             assert_eq!(
                 fs::read_to_string(dir.path().join("test.http")).unwrap(),
@@ -354,7 +344,7 @@ mod tests {
         let path = dir.path().join("test.http");
         fs::write(&path, "GET /old").unwrap();
         let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
-        buffer.set_text("GET /mine");
+        buffer.edit_text(|t| *t = "GET /mine".into());
         fs::write(&path, "GET /external").unwrap();
         assert!(buffer.save(dir.path()).is_err());
         assert!(buffer.is_dirty());
@@ -376,14 +366,14 @@ mod tests {
         fs::write(&path, "GET /\r\r\nHeader: old\r\n").unwrap();
         let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
         let replaced = buffer.text().replace("old", "new");
-        buffer.set_text(replaced);
+        buffer.edit_text(|t| *t = replaced);
         assert!(buffer.save(dir.path()).unwrap());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
             "GET /\r\r\nHeader: new\r\n"
         );
 
-        buffer.set_text("GET /\0bad");
+        buffer.edit_text(|t| *t = "GET /\0bad".into());
         assert!(buffer.save(dir.path()).is_err());
         assert_eq!(
             fs::read_to_string(&path).unwrap(),
@@ -400,7 +390,7 @@ mod tests {
         fs::write(&path, "GET /old\n").unwrap();
         fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
         let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
-        buffer.set_text("GET /new\n");
+        buffer.edit_text(|t| *t = "GET /new\n".into());
         buffer.save(dir.path()).unwrap();
         assert_eq!(
             fs::metadata(path).unwrap().permissions().mode() & 0o777,
@@ -470,7 +460,7 @@ mod tests {
 
         let mut buffer = EditorBuffer::load(dir.path(), Path::new("big.http")).unwrap();
         // Exact 8 MiB in memory becomes >8 MiB once the UTF-8 BOM (3 bytes) is encoded.
-        buffer.set_text("a".repeat(fs_safe::MAX_TEXT_FILE_BYTES as usize));
+        buffer.edit_text(|t| *t = "a".repeat(fs_safe::MAX_TEXT_FILE_BYTES as usize));
 
         let err = buffer.save(dir.path()).unwrap_err();
         assert!(
@@ -482,7 +472,7 @@ mod tests {
         buffer.ensure_unchanged(dir.path()).unwrap();
 
         // Trimming back below the limit allows saving cleanly without lockout.
-        buffer.set_text("GET /trimmed\n");
+        buffer.edit_text(|t| *t = "GET /trimmed\n".into());
         assert!(buffer.save(dir.path()).unwrap());
         assert!(!buffer.is_dirty());
         assert_eq!(

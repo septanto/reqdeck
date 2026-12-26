@@ -399,8 +399,8 @@ pub fn show(
     }
 }
 
-/// Render the retained code editor with JS API / `{{variable}}` hover tooltips
-/// (shared by Raw view in `app/panels.rs` and Cards raw-fallback in `cards/mod.rs`).
+/// Render the retained code editor with JS API / `.http` / `{{variable}}` hover tooltips
+/// (used by Cards raw-fallback in `cards/mod.rs`).
 pub fn show_with_tooltip(
     ui: &mut egui::Ui,
     buffer: &mut EditorBuffer,
@@ -1222,7 +1222,7 @@ mod tests {
         run_editor_frame(&ctx, &mut buffer, &mut state, id, vec![], 1.0, true);
 
         // External mutation shrinks the buffer dramatically.
-        buffer.set_text("short");
+        buffer.edit_text(|t| *t = "short".into());
         run_editor_frame(&ctx, &mut buffer, &mut state, id, vec![], 1.1, false);
         assert_eq!(state.line_index.line_count(), 1);
         assert_eq!(state.selection, Selection::collapsed(5));

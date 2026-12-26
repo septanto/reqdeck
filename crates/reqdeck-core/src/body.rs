@@ -746,7 +746,7 @@ Content-Type: image/png
         ws.open(root).unwrap();
         ws.select(Path::new("api/test.http")).unwrap();
 
-        let prepared = ws.prepare_request_by_index(0).unwrap();
+        let prepared = ws.prepare_request_by_index_with_scripts(0, true).unwrap();
         assert_eq!(prepared.request.body, None);
         let outcome = crate::script::spawn(prepared, Arc::new(AtomicBool::new(false)), || {})
             .unwrap()
@@ -757,7 +757,7 @@ Content-Type: image/png
 
         // 2. Template file `<@` expands `{{who}}` into Request.body.
         let (url2, server2) = capture_raw_body_server();
-        let mut prepared2 = ws.prepare_request_by_index(1).unwrap();
+        let mut prepared2 = ws.prepare_request_by_index_with_scripts(1, true).unwrap();
         prepared2.request.url = url2;
         assert_eq!(prepared2.request.body.as_deref(), Some(r#"{"user":"Ada"}"#));
         let outcome2 = crate::script::spawn(prepared2, Arc::new(AtomicBool::new(false)), || {})
@@ -769,7 +769,7 @@ Content-Type: image/png
 
         // 3. Variable holding `< ../fixtures/data.bin` is sent literally, never read as a file.
         let (url3, server3) = capture_raw_body_server();
-        let mut prepared3 = ws.prepare_request_by_index(2).unwrap();
+        let mut prepared3 = ws.prepare_request_by_index_with_scripts(2, true).unwrap();
         prepared3.request.url = url3;
         assert_eq!(prepared3.prepared_body, PreparedBody::Inline);
         let outcome3 = crate::script::spawn(prepared3, Arc::new(AtomicBool::new(false)), || {})
@@ -799,7 +799,7 @@ Content-Type: image/png
         )
         .unwrap();
         ws.select(Path::new("api/multi.http")).unwrap();
-        let prepared4 = ws.prepare_request_by_index(0).unwrap();
+        let prepared4 = ws.prepare_request_by_index_with_scripts(0, true).unwrap();
         assert_eq!(prepared4.request.body, None);
         let outcome4 = crate::script::spawn(prepared4, Arc::new(AtomicBool::new(false)), || {})
             .unwrap()
@@ -827,7 +827,7 @@ Content-Type: image/png
         )
         .unwrap();
         ws.select(Path::new("api/multi_tpl_var.http")).unwrap();
-        let prepared5 = ws.prepare_request_by_index(0).unwrap();
+        let prepared5 = ws.prepare_request_by_index_with_scripts(0, true).unwrap();
         let outcome5 = crate::script::spawn(prepared5, Arc::new(AtomicBool::new(false)), || {})
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(5))

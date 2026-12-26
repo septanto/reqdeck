@@ -1,5 +1,5 @@
 use super::{
-    ProcessEnvInspection, ResolvedVar, Values, VarEntrySummary, VarInspection, VarLayer, Variables,
+    ProcessEnvInspection, Values, VarEntrySummary, VarInspection, VarLayer, Variables,
     is_masked_var, is_secret_name,
     parse::{is_valid_name, parse_process_env_ref},
 };
@@ -73,14 +73,6 @@ impl Variables {
         overrides
     }
 
-    pub fn get(&self, name: &str) -> Option<ResolvedVar> {
-        self.resolve_raw_layer(name, None)
-            .map(|(value, layer)| ResolvedVar {
-                value: value.to_owned(),
-                layer,
-            })
-    }
-
     /// Look up an OS process environment variable explicitly (`{{$env.NAME}}` / `vars.env(NAME)`).
     pub fn get_process_env(&self, name: &str) -> Option<&str> {
         self.process_env.get(name).map(String::as_str)
@@ -128,12 +120,14 @@ impl Variables {
         list
     }
 
-    pub fn interpolate(&self, text: &str) -> Result<String> {
+    #[cfg(test)]
+    pub(super) fn interpolate(&self, text: &str) -> Result<String> {
         let mut state = ExpandState::default();
         self.expand(text, &mut state)
     }
 
-    pub fn interpolate_with_responses(
+    #[cfg(test)]
+    pub(super) fn interpolate_with_responses(
         &self,
         text: &str,
         current_file: &Path,
@@ -373,22 +367,9 @@ impl Variables {
         current_file: &Path,
         responses: &ResponseCache,
     ) -> Result<(Request, PreparedBody, BTreeSet<String>)> {
-        self.resolve_request_core(
-            request,
-            Some((current_file, responses)),
-            Some(workspace_root),
-        )
-    }
-
-    fn resolve_request_core(
-        &self,
-        request: Request,
-        response_ctx: Option<(&Path, &ResponseCache)>,
-        body_workspace_root: Option<&Path>,
-    ) -> Result<(Request, PreparedBody, BTreeSet<String>)> {
         let mut accessed_process = BTreeSet::new();
         let mut state = ExpandState {
-            response_ctx,
+            response_ctx: Some((current_file, responses)),
             accessed_process: Some(&mut accessed_process),
             ..ExpandState::default()
         };
@@ -405,9 +386,8 @@ impl Variables {
             headers.push((resolved_name, resolved_value));
         }
 
-        let body_ctx = body_workspace_root.zip(response_ctx.map(|(file, _)| file));
-        let (body, prepared_body) = if let Some((workspace_root, current_file)) = body_ctx
-            && let Some(boundary) = body::extract_multipart_boundary(&headers)
+        let (body, prepared_body) = if let Some(boundary) =
+            body::extract_multipart_boundary(&headers)
             && let Some(raw_body) = request.body.as_deref()
         {
             resolve_multipart_body(
@@ -418,8 +398,7 @@ impl Variables {
                 boundary,
                 &mut interpolate,
             )?
-        } else if let Some((workspace_root, current_file)) = body_ctx
-            && let Some(raw_body) = request.body.as_deref()
+        } else if let Some(raw_body) = request.body.as_deref()
             && let Some(directive) = body::parse_whole_body_file_directive(raw_body)
         {
             let resolved_path =

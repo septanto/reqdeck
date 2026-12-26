@@ -38,7 +38,6 @@ use std::{
 struct RawJump {
     path: PathBuf,
     char_index: usize,
-    select_end: Option<usize>,
 }
 
 pub struct ReqDeckApp {
@@ -203,7 +202,6 @@ impl ReqDeckApp {
         self.pending_raw_jump = Some(RawJump {
             path: target_path,
             char_index,
-            select_end: None,
         });
         self.focus_editor = true;
         // Keep the paired `.http` response / Scripts report visible while fixing the error.
@@ -613,11 +611,7 @@ impl ReqDeckApp {
             self.pending_raw_jump = None;
             self.focus_editor = false;
         } else {
-            self.pending_raw_jump = Some(RawJump {
-                path,
-                char_index,
-                select_end: None,
-            });
+            self.pending_raw_jump = Some(RawJump { path, char_index });
             self.focus_editor = true;
         }
         block_name
@@ -953,7 +947,6 @@ impl ReqDeckApp {
             file_path: buffer_path,
             next_index: 0,
             total,
-            completed: 0,
             scripts_allowed: self.scripts_enabled,
             session_generation: self.workspace.session_generation(),
             panel_generation: self.session.panel_generation,
@@ -1306,7 +1299,6 @@ impl ReqDeckApp {
                 ctx.request_repaint();
             } else {
                 let finished_all = if let Some(batch) = &mut self.session.send_all {
-                    batch.completed += 1;
                     batch.next_index += 1;
                     if batch.next_index >= batch.total {
                         Some(batch.total)
@@ -1402,7 +1394,7 @@ impl ReqDeckApp {
             ctx.request_repaint();
         }
 
-        // Consume Ctrl+Enter before TextEdit, but send after rendering so the cursor
+        // Consume Ctrl+Enter before the editors, but send after rendering so the cursor
         // and buffer are current. A toolbar click uses the editor's remembered cursor
         // or the active request card in Cards view.
         if let Some(index) = card_send_index {
@@ -1519,7 +1511,7 @@ mod tests {
         workspace
             .buffer_mut()
             .unwrap()
-            .set_text("GET http://127.0.0.1:1/never");
+            .edit_text(|t| *t = "GET http://127.0.0.1:1/never".into());
         fs::write(dir.path().join("a.http"), "external edit").unwrap();
         let mut app = ReqDeckApp::new(None);
         app.workspace = workspace;
@@ -1538,7 +1530,7 @@ mod tests {
         app.workspace
             .buffer_mut()
             .unwrap()
-            .set_text("POST /saved-by-finder\n");
+            .edit_text(|t| *t = "POST /saved-by-finder\n".into());
         app.toggle_finder();
         app.finder_mut().unwrap().set_query("b.http".into());
         let ctx = egui::Context::default();
@@ -1568,7 +1560,7 @@ mod tests {
         app.workspace
             .buffer_mut()
             .unwrap()
-            .set_text("POST /unsaved\n");
+            .edit_text(|t| *t = "POST /unsaved\n".into());
         app.toggle_finder();
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -1595,7 +1587,10 @@ mod tests {
         let (dir, workspace) = workspace();
         let mut app = ReqDeckApp::new(None);
         app.workspace = workspace;
-        app.workspace.buffer_mut().unwrap().set_text("POST /mine\n");
+        app.workspace
+            .buffer_mut()
+            .unwrap()
+            .edit_text(|t| *t = "POST /mine\n".into());
         fs::write(dir.path().join("a.http"), "external").unwrap();
         app.toggle_finder();
         app.finder_mut().unwrap().set_query("b.http".into());
@@ -1636,7 +1631,7 @@ mod tests {
         app.workspace = workspace;
         app.toggle_finder();
         app.finder_mut().unwrap().set_query("ignored".into());
-        assert!(app.finder().unwrap().selected_path().is_none());
+        assert!(app.finder().unwrap().selected_item().is_none());
         let ctx = egui::Context::default();
         ctx.run_ui(egui::RawInput::default(), |ui| {
             app.show_active_modal(ui.ctx())
@@ -1666,7 +1661,7 @@ mod tests {
         app.workspace
             .buffer_mut()
             .unwrap()
-            .set_text("POST /saved-before-confirm\n");
+            .edit_text(|t| *t = "POST /saved-before-confirm\n".into());
         app.explorer_action(explorer_ui::Action::Delete(PathBuf::from("a.http")));
         assert!(app.file_dialog().is_some());
         let ctx = egui::Context::default();
@@ -1713,7 +1708,10 @@ mod tests {
         let (dir, workspace) = workspace();
         let mut app = ReqDeckApp::new(None);
         app.workspace = workspace;
-        app.workspace.buffer_mut().unwrap().set_text("POST /mine");
+        app.workspace
+            .buffer_mut()
+            .unwrap()
+            .edit_text(|t| *t = "POST /mine".into());
         fs::write(dir.path().join("a.http"), "external").unwrap();
         app.explorer_action(explorer_ui::Action::Delete(PathBuf::from("b.http")));
         assert!(app.file_dialog().is_none());
@@ -1773,7 +1771,6 @@ mod tests {
         app.pending_raw_jump = Some(RawJump {
             path: PathBuf::from("a.http"),
             char_index: 5,
-            select_end: None,
         });
 
         app.sync_file_operation_state(&FileOperation::Rename(ticket.clone()), Path::new("c.http"));
@@ -1830,7 +1827,10 @@ mod tests {
         };
         ctx.run_ui(input, |ui| app.show(ui)).textures_delta.clear();
         assert_eq!(
-            app.finder().unwrap().selected_path(),
+            app.finder()
+                .unwrap()
+                .selected_item()
+                .map(reqdeck_core::finder::FinderItem::path),
             Some(Path::new("b.http"))
         );
         ctx.run_ui(key_input(egui::Key::Enter), |ui| app.show(ui))

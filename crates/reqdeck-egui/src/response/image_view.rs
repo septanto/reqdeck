@@ -473,22 +473,25 @@ mod tests {
         let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="40" height="20"><rect width="40" height="20" fill="#ff0000"/></svg>"##;
         let mut state = reqdeck_core::response::ResponseState::default();
         state.begin("test".into());
-        state.finish(Ok(reqdeck_core::http::HttpResponse {
-            status: 200,
-            reason: "OK".into(),
-            url: "http://localhost/vector.svg".into(),
-            elapsed: std::time::Duration::from_millis(1),
-            headers: vec![("content-type".into(), "image/svg+xml".into())],
-            body: svg.to_vec(),
-            pretty_json: None,
-            json_tree: None,
-            format: ResponseFormat::Image(ImageFormat::Svg),
-            prepared: reqdeck_core::response::prepare_body(
-                ResponseFormat::Image(ImageFormat::Svg),
-                svg,
-                Some("image/svg+xml"),
-            ),
-        }));
+        state.finish_with_script(
+            Ok(reqdeck_core::http::HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                url: "http://localhost/vector.svg".into(),
+                elapsed: std::time::Duration::from_millis(1),
+                headers: vec![("content-type".into(), "image/svg+xml".into())],
+                body: svg.to_vec(),
+                pretty_json: None,
+                json_tree: None,
+                format: ResponseFormat::Image(ImageFormat::Svg),
+                prepared: reqdeck_core::response::prepare_body(
+                    ResponseFormat::Image(ImageFormat::Svg),
+                    svg,
+                    Some("image/svg+xml"),
+                ),
+            }),
+            None,
+        );
         let mut view = ResponseView::default();
         view.load_state(state);
 

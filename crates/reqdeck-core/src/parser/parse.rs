@@ -53,7 +53,7 @@ enum ScanSection {
     Body,
 }
 
-/// Shared line-by-line structural scanner for `.http` files, used by `parser`, `env`, and `highlight`.
+/// Shared line-by-line structural scanner for `.http` files, used by `env`, `highlight`, and `http_lang`.
 pub(crate) struct HttpLineIter<'a> {
     lines: std::str::SplitInclusive<'a, char>,
     offset: usize,
@@ -155,7 +155,6 @@ pub fn parse_document(source: &str) -> Document {
             let bytes = offsets[range.start]..offsets[range.end];
             if !source[bytes.clone()].trim().is_empty() {
                 preamble = Some(Preamble {
-                    lines: range.clone(),
                     bytes,
                     variable_names: extract_preamble_variables(&lines[range]),
                 });
@@ -318,17 +317,6 @@ fn parse_request_line(parts: &[&str]) -> Result<(String, String, Option<String>)
     Ok((method, parts[1].into(), version))
 }
 
-fn is_commented_query_param(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    let Some(after) = trimmed
-        .strip_prefix('#')
-        .or_else(|| trimmed.strip_prefix("//"))
-    else {
-        return false;
-    };
-    after.trim_start().starts_with(['?', '&'])
-}
-
 fn parse_request(
     source: &str,
     lines: &[&str],
@@ -342,12 +330,6 @@ fn parse_request(
             block_start_line + 1
         ));
     };
-    let mut variable_declarations = Vec::new();
-    for i in range.start..first {
-        if lines[i].trim_start().starts_with('@') {
-            variable_declarations.push(offsets[i]..offsets[i + 1]);
-        }
-    }
     let first_line_no_nl = lines[first].trim_end_matches(['\r', '\n']);
     let tokens = token_ranges(first_line_no_nl, offsets[first]);
     let parts: Vec<&str> = tokens.iter().map(|(_, text)| *text).collect();
@@ -362,7 +344,6 @@ fn parse_request(
 
     let block_end = offsets[range.end];
     let mut query_continuations = Vec::new();
-    let mut commented_query_params = Vec::new();
     let mut headers = Vec::new();
     let mut header_spans = Vec::new();
     let mut body_separator = None;
@@ -386,9 +367,6 @@ fn parse_request(
             break;
         }
         if comment(line) {
-            if is_commented_query_param(line) {
-                commented_query_params.push(line_start..line_end);
-            }
             continue;
         }
         // Continuations are checked before the header split so `?a=b:c` is not a header.
@@ -419,12 +397,10 @@ fn parse_request(
         method_range,
         url_range,
         query_continuations,
-        commented_query_params,
         headers: header_spans,
         header_insert_offset,
         body_separator,
         body_bytes,
-        variable_declarations,
     };
 
     Ok((

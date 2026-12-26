@@ -1,8 +1,8 @@
 use crate::theme::SyntaxPalette;
 use eframe::egui::{Color32, FontId, Stroke, TextFormat, text::LayoutJob};
 use reqdeck_core::highlight::{
-    ResponseHighlightContext, Span, TokenKind, body_spans_with_multipart, env_spans,
-    http_spans_with_responses, js_spans, variable_spans_with_responses,
+    ResponseHighlightContext, Span, TokenKind, body_spans_with_multipart,
+    http_spans_with_responses, variable_spans_with_responses,
 };
 use std::collections::BTreeSet;
 
@@ -117,32 +117,6 @@ pub fn http_layout_with_spans(
     (job, spans)
 }
 
-pub fn plain_layout(text: &str, font: FontId, dark: bool) -> LayoutJob {
-    LayoutJob::simple(
-        text.into(),
-        font,
-        SyntaxPalette::new(dark).plain,
-        f32::INFINITY,
-    )
-}
-
-pub fn env_layout_with_spans(
-    text: &str,
-    font: FontId,
-    dark: bool,
-    known: Option<&BTreeSet<String>>,
-) -> (LayoutJob, Vec<Span>) {
-    let spans = env_spans(text, known);
-    let job = spans_to_layout(text, &spans, &font, dark, false);
-    (job, spans)
-}
-
-pub fn js_layout_with_spans(text: &str, font: FontId, dark: bool) -> (LayoutJob, Vec<Span>) {
-    let spans = js_spans(text);
-    let job = spans_to_layout(text, &spans, &font, dark, true);
-    (job, spans)
-}
-
 #[derive(Clone, Copy)]
 pub struct JsonColors {
     pub key: Color32,
@@ -216,7 +190,8 @@ mod tests {
         dark: bool,
         known: Option<&BTreeSet<String>>,
     ) -> LayoutJob {
-        env_layout_with_spans(text, font, dark, known).0
+        let spans = reqdeck_core::highlight::env_spans(text, known);
+        spans_to_layout(text, &spans, &font, dark, false)
     }
 
     fn json_layout(text: &str, font: FontId, dark: bool) -> LayoutJob {

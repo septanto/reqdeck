@@ -268,10 +268,14 @@ impl ResponseView {
                             }
                             if report.logs_truncated {
                                 ui.label(
-                                    egui::RichText::new("… logs truncated at 256 lines / 64 KiB")
-                                        .small()
-                                        .italics()
-                                        .color(p.weak),
+                                    egui::RichText::new(format!(
+                                        "… logs truncated at {} lines / {} KiB",
+                                        reqdeck_core::script::MAX_LOG_ENTRIES,
+                                        reqdeck_core::script::MAX_LOG_BYTES / 1024,
+                                    ))
+                                    .small()
+                                    .italics()
+                                    .color(p.weak),
                                 );
                             }
                         }

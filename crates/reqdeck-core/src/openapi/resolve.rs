@@ -11,7 +11,6 @@ pub const MAX_REF_DEPTH: usize = 32;
 pub struct OpenApiSpec {
     pub title: String,
     pub version: String,
-    pub openapi_version: String,
     pub default_slug: String,
     pub root: Value,
 }
@@ -101,7 +100,6 @@ pub fn load_spec_str(source: &str, hint_stem: Option<&str>, is_json: bool) -> Re
     Ok(OpenApiSpec {
         title,
         version,
-        openapi_version: openapi_version.to_owned(),
         default_slug,
         root,
     })
@@ -131,8 +129,8 @@ impl<'a> Resolver<'a> {
     }
 
     /// Resolve a value that may be a `$ref` object, returning the target value.
-    /// OpenAPI 3.1 `summary` / `description` siblings on a `$ref` object override
-    /// those fields on the resolved target object.
+    /// OpenAPI 3.1 sibling keywords on a `$ref` object override matching fields on the
+    /// resolved target object.
     pub fn resolve<'b>(&mut self, value: &'b Value, context: &str) -> Cow<'b, Value>
     where
         'a: 'b,
@@ -288,13 +286,11 @@ mod tests {
         let loaded = load_spec_str(json_spec, Some("petstore"), true).unwrap();
         assert_eq!(loaded.title, "Pet Store");
         assert_eq!(loaded.version, "1.0.0");
-        assert_eq!(loaded.openapi_version, "3.0.3");
         assert_eq!(loaded.default_slug, "pet-store");
 
         let yaml_spec = "\u{feff}openapi: 3.1.0\ninfo:\n  title: Orders API\n  version: 2.1.0\n";
         let loaded = load_spec_str(yaml_spec, None, false).unwrap();
         assert_eq!(loaded.title, "Orders API");
-        assert_eq!(loaded.openapi_version, "3.1.0");
         assert_eq!(loaded.default_slug, "orders-api");
     }
 

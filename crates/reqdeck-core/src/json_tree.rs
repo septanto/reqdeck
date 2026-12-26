@@ -40,7 +40,6 @@ pub enum JsonNodeKind {
 
 #[derive(Clone, Debug)]
 pub struct JsonNode {
-    pub id: usize,
     pub parent: Option<usize>,
     pub key: Option<String>,
     pub index_in_parent: Option<usize>,
@@ -206,10 +205,6 @@ impl JsonTree {
 
     pub fn has_foldable_nodes(&self) -> bool {
         !self.foldable_ids.is_empty()
-    }
-
-    pub fn foldable_ids(&self) -> &[usize] {
-        &self.foldable_ids
     }
 
     /// Nodes targeted by the toolbar "Collapse all" action:
@@ -791,7 +786,6 @@ impl TreeBuilder {
     fn push_node(&mut self, slot: NodeSlot, open_line: usize, kind: JsonNodeKind) -> usize {
         let id = self.nodes.len();
         self.nodes.push(JsonNode {
-            id,
             parent: slot.parent,
             key: slot.key,
             index_in_parent: slot.index_in_parent,
@@ -1082,7 +1076,7 @@ mod tests {
         assert_eq!(tree.total_lines(), 14);
         assert!(tree.has_foldable_nodes());
         // Foldable: root (0), "user" (2), "tags" (5)
-        assert_eq!(tree.foldable_ids().len(), 3);
+        assert_eq!(tree.foldable_ids.len(), 3);
 
         let empty_collapsed = HashSet::new();
         let all_rows = tree.visible_rows(&empty_collapsed, "");
@@ -1147,7 +1141,7 @@ mod tests {
   ]
 }"#;
         let tree = JsonTree::parse(json).unwrap();
-        let all_collapsed: HashSet<usize> = tree.foldable_ids().iter().copied().collect();
+        let all_collapsed: HashSet<usize> = tree.foldable_ids.iter().copied().collect();
 
         // Filter for "grace" even when everything is collapsed:
         // must auto-expand root -> users -> [1] -> name: "Grace", hiding meta and Ada.

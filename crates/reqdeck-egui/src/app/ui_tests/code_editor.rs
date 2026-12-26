@@ -366,7 +366,7 @@ fn external_cards_edit_clears_stale_raw_undo_history_without_corruption_or_panic
         .workspace
         .buffer_mut()
         .unwrap()
-        .set_text("### Req\nGET /x\nX: 1\n");
+        .edit_text(|t| *t = "### Req\nGET /x\nX: 1\n".into());
     h.run_steps(2);
 
     // Pressing Ctrl+Z back in Raw must NOT panic or delete unrelated bytes from `X: 1`.
