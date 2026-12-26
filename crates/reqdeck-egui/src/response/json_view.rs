@@ -5,7 +5,7 @@ use super::{
     },
     virtual_list::{
         GutterMetrics, GutterRow, HeightMeasure, VirtualizedList, WrappedHeightCache,
-        mono_char_width, show_filtered_empty_state, show_response_viewport,
+        build_prefix_y, mono_char_width, show_filtered_empty_state, show_response_viewport,
     },
 };
 use crate::{
@@ -282,12 +282,10 @@ fn estimate_wrapped_prefix_y(
     row_width: f32,
     char_w: f32,
 ) -> Vec<f32> {
-    let mut prefix = Vec::with_capacity(rows.len() + 1);
-    prefix.push(0.0);
-    let mut y = 0.0_f32;
-    for row in rows {
+    build_prefix_y(rows.len(), |i| {
+        let row = &rows[i];
         let max_text_w = (row_width - gutter_w - (row.depth as f32) * JSON_INDENT - 6.0).max(40.0);
-        let row_h = match row.kind {
+        match row.kind {
             JsonRowKind::ContainerClose => JSON_ROW_HEIGHT,
             _ => {
                 let est_chars = tree.row_fast_ascii_len(row).unwrap_or(64);
@@ -299,11 +297,8 @@ fn estimate_wrapped_prefix_y(
                     (wrapped * (JSON_ROW_HEIGHT - 2.0) + 4.0).max(JSON_ROW_HEIGHT)
                 }
             }
-        };
-        y += row_h;
-        prefix.push(y);
-    }
-    prefix
+        }
+    })
 }
 
 fn build_row_job(
@@ -357,16 +352,12 @@ fn compute_wrapped_prefix_y(
     ctx: &JsonRowRenderCtx<'_>,
     char_w: f32,
 ) -> Vec<f32> {
-    let mut prefix = Vec::with_capacity(rows.len() + 1);
-    prefix.push(0.0);
-    let mut y = 0.0_f32;
-    let badge_font = FontId::proportional(10.5);
-
-    for row in rows {
+    build_prefix_y(rows.len(), |i| {
+        let row = &rows[i];
         let max_text_w =
             (ctx.row_width - ctx.gutter.gutter_w - (row.depth as f32) * JSON_INDENT - 6.0)
                 .max(40.0);
-        let row_h = match ctx.tree.node(row.node_id) {
+        match ctx.tree.node(row.node_id) {
             None => JSON_ROW_HEIGHT,
             Some(_) if matches!(row.kind, JsonRowKind::ContainerClose) => JSON_ROW_HEIGHT,
             Some(node) => {
@@ -374,36 +365,12 @@ fn compute_wrapped_prefix_y(
                     && (ascii_len as f32) * char_w + 24.0 <= max_text_w
                 {
                     JSON_ROW_HEIGHT
-                } else if matches!(row.kind, JsonRowKind::ContainerOpen { collapsed: true }) {
-                    let prefix_job =
-                        build_row_job(node, row.kind, ctx.mono_font, ctx.colors, max_text_w);
-                    let prefix_galley = ui.ctx().fonts_mut(|f| f.layout_job(prefix_job));
-                    let summary_text =
-                        format!("… {}", node.collapsed_summary().unwrap_or_default());
-                    let badge_size = ui.ctx().fonts_mut(|f| {
-                        f.layout_no_wrap(summary_text, badge_font.clone(), ctx.colors.plain)
-                            .size()
-                    }) + Vec2::new(10.0, 3.0);
-                    let close_w = char_w * 2.0;
-                    let fits_inline = prefix_galley.rows.len() <= 1
-                        && prefix_galley.size().x + 5.0 + badge_size.x + 5.0 + close_w
-                            <= max_text_w;
-                    if fits_inline {
-                        JSON_ROW_HEIGHT
-                    } else {
-                        (prefix_galley.size().y + 2.0 + badge_size.y + 4.0).max(JSON_ROW_HEIGHT)
-                    }
                 } else {
-                    let job = build_row_job(node, row.kind, ctx.mono_font, ctx.colors, max_text_w);
-                    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
-                    (galley.size().y + 4.0).max(JSON_ROW_HEIGHT)
+                    layout_json_row(ui, node, row.kind, ctx, max_text_w).1
                 }
             }
-        };
-        y += row_h;
-        prefix.push(y);
-    }
-    prefix
+        }
+    })
 }
 
 struct RowTextLayout {
@@ -574,21 +541,31 @@ fn layout_json_row(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct JsonRowFrame<'a> {
+    row: &'a JsonRow,
+    row_idx: usize,
+    visible: std::ops::Range<usize>,
+    rect: egui::Rect,
+    first_cy: f32,
+    content_x: f32,
+    text_x: f32,
+    is_container_open: bool,
+}
+
 fn update_row_selection(
     ui: &egui::Ui,
     response: &egui::Response,
-    row_idx: usize,
-    visible: &std::ops::Range<usize>,
-    rect: egui::Rect,
-    pointer_pos: Option<egui::Pos2>,
+    frame: &JsonRowFrame<'_>,
     pre_laid: &PreLaidRow,
     layout: &RowTextLayout,
     selection: &mut JsonSelection,
     any_row_pressed: &mut bool,
 ) {
-    let is_first_visible = row_idx == visible.start;
-    let is_last_visible = row_idx + 1 == visible.end;
+    let row_idx = frame.row_idx;
+    let rect = frame.rect;
+    let pointer_pos = ui.ctx().pointer_interact_pos();
+    let is_first_visible = row_idx == frame.visible.start;
+    let is_last_visible = row_idx + 1 == frame.visible.end;
     let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
     let primary_down = ui.input(|i| i.pointer.primary_down());
     let shift_down = ui.input(|i| i.modifiers.shift);
@@ -658,22 +635,25 @@ fn update_row_selection(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_json_row(
     ui: &egui::Ui,
-    row: &JsonRow,
-    rect: egui::Rect,
-    first_cy: f32,
-    content_x: f32,
-    text_x: f32,
-    hovered: bool,
-    is_container_open: bool,
+    frame: &JsonRowFrame<'_>,
     response: &egui::Response,
     pre_laid: PreLaidRow,
     layout: &RowTextLayout,
     row_sel: Option<(usize, usize)>,
     ctx: &JsonRowRenderCtx<'_>,
 ) {
+    let &JsonRowFrame {
+        row,
+        rect,
+        first_cy,
+        content_x,
+        text_x,
+        is_container_open,
+        ..
+    } = frame;
+    let hovered = response.hovered();
     let p = ctx.p;
     let painter = ui.painter();
 
@@ -908,13 +888,20 @@ fn show_json_row(
     }
 
     let layout = RowTextLayout::compute(&pre_laid, rect, text_x, first_cy);
+    let frame = JsonRowFrame {
+        row,
+        row_idx,
+        visible,
+        rect,
+        first_cy,
+        content_x,
+        text_x,
+        is_container_open,
+    };
     update_row_selection(
         ui,
         &response,
-        row_idx,
-        &visible,
-        rect,
-        pointer_pos,
+        &frame,
         &pre_laid,
         &layout,
         selection,
@@ -922,21 +909,7 @@ fn show_json_row(
     );
 
     let row_sel = layout.selection_range(selection, row_idx);
-    paint_json_row(
-        ui,
-        row,
-        rect,
-        first_cy,
-        content_x,
-        text_x,
-        hovered,
-        is_container_open,
-        &response,
-        pre_laid,
-        &layout,
-        row_sel,
-        ctx,
-    );
+    paint_json_row(ui, &frame, &response, pre_laid, &layout, row_sel, ctx);
 
     response.widget_info(|| {
         let row_label = ctx.tree.row_display_text(row);

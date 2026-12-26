@@ -2,14 +2,11 @@
 //!
 //! Delegates token-to-doc resolution to `reqdeck_core::script::hover`.
 
-use crate::theme::Palette;
+use crate::editor_snippets::{DocTooltipCard, show_doc_tooltip};
 use eframe::egui;
 use reqdeck_core::{
     highlight::Span,
-    script::{
-        catalog::{ApiDoc, DirectiveDoc},
-        hover::{JsHoverDoc, resolve_hover_doc},
-    },
+    script::hover::{JsHoverDoc, resolve_hover_doc},
 };
 
 /// Show a ReqDeck JS API or directive tooltip for a precomputed hovered byte offset
@@ -29,57 +26,30 @@ pub fn show_for_byte(
     let Some(doc) = resolve_hover_doc(text, spans, byte_offset) else {
         return false;
     };
-    let _ = response.clone().on_hover_ui_at_pointer(|ui| {
-        ui.set_max_width(360.0);
-        match doc {
-            JsHoverDoc::Api(api) => render_api_tooltip(ui, api),
-            JsHoverDoc::Directive(dir) => render_directive_tooltip(ui, dir),
-        }
-    });
-    true
-}
-
-fn render_api_tooltip(ui: &mut egui::Ui, doc: &ApiDoc) {
-    let p = Palette::of(ui.ctx());
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 6.0;
-        ui.label(
-            egui::RichText::new(doc.signature)
-                .monospace()
-                .strong()
-                .color(p.accent),
-        );
-        if let Some(ret) = doc.return_type {
-            ui.label(
-                egui::RichText::new(format!("-> {ret}"))
-                    .monospace()
-                    .small()
-                    .color(p.weak),
+    match doc {
+        JsHoverDoc::Api(api) => show_doc_tooltip(
+            response,
+            DocTooltipCard {
+                title: api.signature,
+                return_type: api.return_type,
+                summary: api.summary,
+                footer: api.note,
+                footer_monospace: false,
+            },
+        ),
+        JsHoverDoc::Directive(dir) => {
+            let range = format!("Allowed range: {}", dir.range);
+            show_doc_tooltip(
+                response,
+                DocTooltipCard {
+                    title: dir.signature,
+                    return_type: None,
+                    summary: dir.summary,
+                    footer: Some(&range),
+                    footer_monospace: false,
+                },
             );
         }
-    });
-    ui.add_space(3.0);
-    ui.label(egui::RichText::new(doc.summary).small().color(p.text));
-    if let Some(note) = doc.note {
-        ui.add_space(2.0);
-        ui.label(egui::RichText::new(note).small().color(p.weak));
     }
-}
-
-fn render_directive_tooltip(ui: &mut egui::Ui, doc: &DirectiveDoc) {
-    let p = Palette::of(ui.ctx());
-    ui.label(
-        egui::RichText::new(doc.signature)
-            .monospace()
-            .strong()
-            .color(p.accent),
-    );
-    ui.add_space(3.0);
-    ui.label(egui::RichText::new(doc.summary).small().color(p.text));
-    ui.add_space(2.0);
-    ui.label(
-        egui::RichText::new(format!("Allowed range: {}", doc.range))
-            .small()
-            .color(p.weak),
-    );
+    true
 }

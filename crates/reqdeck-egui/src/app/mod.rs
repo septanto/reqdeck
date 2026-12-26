@@ -510,9 +510,10 @@ impl ReqDeckApp {
 
     /// Keep the response panel in step with the active request: stash the state of the
     /// request being left and restore whatever was cached for the request being entered.
-    fn sync_response_panel(&mut self) {
+    fn sync_response_panel(&mut self) -> Option<RequestIdentity> {
         let active = self.active_request_identity();
-        self.session.sync_panel(active);
+        self.session.sync_panel(active.clone());
+        active
     }
 
     fn open_workspace(&mut self, path: &Path) -> Result<()> {
@@ -557,42 +558,53 @@ impl ReqDeckApp {
                 let Some(pin) = self.state.pins().get(index).cloned() else {
                     return;
                 };
-                self.reconcile_active_buffer();
-                if let Err(error) = self.workspace.select(&pin.path) {
-                    self.error = Some(format!("{error:#}"));
-                    return;
+                match self.open_and_jump_to_block(
+                    &pin.path,
+                    |state, doc| state.resolve_for_jump(index, doc),
+                    || {
+                        format!(
+                            "Pinned request \"{}\" no longer exists in {}",
+                            pin.name,
+                            pin.path.display()
+                        )
+                    },
+                ) {
+                    Ok(()) => self.flush_state(),
+                    Err(error) => self.error = Some(format!("{error:#}")),
                 }
-                let Some(buffer) = self.workspace.buffer() else {
-                    return;
-                };
-                let path = buffer.path().to_path_buf();
-                let is_http = buffer.syntax_kind() == SyntaxKind::Http;
-                let doc = parser::parse_document(buffer.text());
-                self.cards.on_file_opened(&path);
-                let Some(block_index) = self.state.resolve_for_jump(index, &doc) else {
-                    self.pending_raw_jump = None;
-                    self.focus_editor = false;
-                    self.error = Some(format!(
-                        "Pinned request \"{}\" no longer exists in {}",
-                        pin.name,
-                        pin.path.display()
-                    ));
-                    return;
-                };
-                let block = &doc.blocks[block_index];
-                let char_index = buffer.text()[..block.bytes.start].chars().count();
-                let block_name = self.activate_block_in_open_buffer(
-                    path,
-                    is_http,
-                    char_index,
-                    block_index,
-                    block,
-                );
-                self.error = None;
-                self.status = format!("Jumped to {block_name}");
-                self.flush_state();
             }
         }
+    }
+
+    fn open_and_jump_to_block(
+        &mut self,
+        path: &Path,
+        resolve_index: impl FnOnce(&mut StateStore, &parser::Document) -> Option<usize>,
+        missing_message: impl FnOnce() -> String,
+    ) -> Result<()> {
+        self.reconcile_active_buffer();
+        self.workspace.select(path)?;
+        let Some(buffer) = self.workspace.buffer() else {
+            anyhow::bail!("Could not open {}", path.display());
+        };
+        let open_path = buffer.path().to_path_buf();
+        let is_http = buffer.syntax_kind() == SyntaxKind::Http;
+        let doc = parser::parse_document(buffer.text());
+        self.cards.on_file_opened(&open_path);
+
+        let Some(block_index) = resolve_index(&mut self.state, &doc) else {
+            self.pending_raw_jump = None;
+            self.focus_editor = false;
+            anyhow::bail!("{}", missing_message());
+        };
+
+        let block = &doc.blocks[block_index];
+        let char_index = buffer.text()[..block.bytes.start].chars().count();
+        let block_name =
+            self.activate_block_in_open_buffer(open_path, is_http, char_index, block_index, block);
+        self.error = None;
+        self.status = format!("Jumped to {block_name}");
+        Ok(())
     }
 
     fn activate_block_in_open_buffer(
@@ -623,34 +635,17 @@ impl ReqDeckApp {
         &mut self,
         target: &reqdeck_core::finder::RequestTarget,
     ) -> Result<()> {
-        self.reconcile_active_buffer();
-        self.workspace.select(&target.path)?;
-        let Some(buffer) = self.workspace.buffer() else {
-            anyhow::bail!("Could not open {}", target.path.display());
-        };
-        let open_path = buffer.path().to_path_buf();
-        let is_http = buffer.syntax_kind() == SyntaxKind::Http;
-        let doc = parser::parse_document(buffer.text());
-        self.cards.on_file_opened(&open_path);
-
-        let Some(target_index) = reqdeck_core::finder::resolve_request_block(&doc.blocks, target)
-        else {
-            self.pending_raw_jump = None;
-            self.focus_editor = false;
-            anyhow::bail!(
-                "Request \"{}\" no longer exists in {}",
-                target.name,
-                reqdeck_core::fs_safe::format_posix_path(&target.path)
-            );
-        };
-
-        let block = &doc.blocks[target_index];
-        let char_index = buffer.text()[..block.bytes.start].chars().count();
-        let block_name =
-            self.activate_block_in_open_buffer(open_path, is_http, char_index, target_index, block);
-        self.error = None;
-        self.status = format!("Jumped to {block_name}");
-        Ok(())
+        self.open_and_jump_to_block(
+            &target.path,
+            |_, doc| reqdeck_core::finder::resolve_request_block(&doc.blocks, target),
+            || {
+                format!(
+                    "Request \"{}\" no longer exists in {}",
+                    target.name,
+                    reqdeck_core::fs_safe::format_posix_path(&target.path)
+                )
+            },
+        )
     }
 
     fn toggle_finder(&mut self) {
@@ -1379,15 +1374,13 @@ impl ReqDeckApp {
         self.show_toolbar(ui, &ctx, modal_open, buffer_dirty, &p);
         self.show_status_bar(ui, buffer_dirty, &p);
         self.show_sidebar(ui, &ctx, modal_open, buffer_dirty, &p);
-        self.sync_response_panel();
+        let active_before = self.sync_response_panel();
         self.show_response_panel(ui, modal_open, &p);
         let cursor_before = self.workspace.cursor_index();
-        let active_before = self.active_request_identity();
         let card_send_index = self.show_editor_panel(ui, &ctx, modal_open, &p);
-        if self.workspace.cursor_index() != cursor_before
-            || self.active_request_identity() != active_before
-        {
-            self.sync_response_panel();
+        let active_after = self.active_request_identity();
+        if self.workspace.cursor_index() != cursor_before || active_after != active_before {
+            self.session.sync_panel(active_after);
             ctx.request_repaint();
         }
 

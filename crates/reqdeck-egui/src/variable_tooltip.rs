@@ -109,6 +109,49 @@ pub(crate) fn value_preview(value: &str) -> String {
     env::value_preview(value, MAX_VALUE_CHARS)
 }
 
+/// Render a variable value cell as `••••••  masked`, `⟨empty⟩`, or a truncated monospace preview.
+pub(crate) fn show_value_preview(
+    ui: &mut egui::Ui,
+    value: Option<&str>,
+    text_color: egui::Color32,
+    hover_long: bool,
+    p: &Palette,
+) {
+    match value {
+        None => {
+            ui.label(
+                egui::RichText::new("••••••  masked")
+                    .monospace()
+                    .small()
+                    .color(p.weak),
+            );
+        }
+        Some("") => {
+            ui.label(
+                egui::RichText::new("⟨empty⟩")
+                    .monospace()
+                    .small()
+                    .color(p.weak),
+            );
+        }
+        Some(val) => {
+            let preview = value_preview(val);
+            let resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&preview)
+                        .monospace()
+                        .small()
+                        .color(text_color),
+                )
+                .truncate(),
+            );
+            if hover_long && (preview != val || val.len() > 40) {
+                resp.on_hover_text(&preview);
+            }
+        }
+    }
+}
+
 /// Return the byte offset under `pointer`, but only when it is over an actual glyph.
 pub(crate) fn byte_offset_at_pointer(
     galley: &egui::Galley,
@@ -303,16 +346,11 @@ fn show_process_env(ui: &mut egui::Ui, expr: &str, env_name: &str, variables: &V
             .strong()
             .color(p.text),
     );
-    let Some(value) = info.value.as_deref() else {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Value").small().color(p.weak));
-            ui.label(
-                egui::RichText::new("••••••  masked")
-                    .monospace()
-                    .small()
-                    .color(p.weak),
-            );
-        });
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Value").small().color(p.weak));
+        show_value_preview(ui, info.value.as_deref(), p.text, false, &p);
+    });
+    if info.value.is_none() {
         ui.label(
             egui::RichText::new(
                 "Secret-named process environment values are never shown in hover previews.",
@@ -320,30 +358,7 @@ fn show_process_env(ui: &mut egui::Ui, expr: &str, env_name: &str, variables: &V
             .small()
             .color(p.weak),
         );
-        return;
-    };
-
-    let preview = value_preview(value);
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Value").small().color(p.weak));
-        if value.is_empty() {
-            ui.label(
-                egui::RichText::new("⟨empty⟩")
-                    .monospace()
-                    .small()
-                    .color(p.weak),
-            );
-        } else {
-            let label = egui::Label::new(
-                egui::RichText::new(&preview)
-                    .monospace()
-                    .small()
-                    .color(p.text),
-            )
-            .truncate();
-            ui.add(label);
-        }
-    });
+    }
 }
 
 fn show_variable(ui: &mut egui::Ui, name: &str, variables: &Variables) {
@@ -385,45 +400,18 @@ fn show_variable(ui: &mut egui::Ui, name: &str, variables: &Variables) {
                 .color(p.weak),
         );
     }
-    let Some(value) = info.value.as_deref() else {
-        ui.horizontal(|ui| {
-            ui.label(egui::RichText::new("Value").small().color(p.weak));
-            ui.label(
-                egui::RichText::new("••••••  masked")
-                    .monospace()
-                    .small()
-                    .color(p.weak),
-            );
-        });
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Value").small().color(p.weak));
+        show_value_preview(ui, info.value.as_deref(), p.text, false, &p);
+    });
+    if info.value.is_none() {
         ui.label(
             egui::RichText::new(masked_caption(&info.layer, name))
                 .small()
                 .color(p.weak),
         );
         return;
-    };
-
-    let preview = value_preview(value);
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Value").small().color(p.weak));
-        if value.is_empty() {
-            ui.label(
-                egui::RichText::new("⟨empty⟩")
-                    .monospace()
-                    .small()
-                    .color(p.weak),
-            );
-        } else {
-            let label = egui::Label::new(
-                egui::RichText::new(&preview)
-                    .monospace()
-                    .small()
-                    .color(p.text),
-            )
-            .truncate();
-            ui.add(label);
-        }
-    });
+    }
     if !info.expanded {
         ui.label(
             egui::RichText::new(

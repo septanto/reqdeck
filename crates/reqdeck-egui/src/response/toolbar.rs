@@ -8,34 +8,66 @@ use reqdeck_core::response::ResponseTab;
 
 impl ResponseView {
     pub(super) fn toggle_filter(&mut self) {
-        match self.state.tab {
-            ResponseTab::Body => {
-                if self.body_filter_open {
-                    self.body_filter_open = false;
-                    if !self.body_filter_query.is_empty() {
-                        self.body_filter_query.clear();
-                        self.mark_body_filter_dirty();
-                    }
-                    self.focus_filter = false;
+        let is_body = match self.state.tab {
+            ResponseTab::Body => true,
+            ResponseTab::Headers => false,
+            ResponseTab::Scripts => return,
+        };
+        let (open, query) = if is_body {
+            (&mut self.body_filter_open, &mut self.body_filter_query)
+        } else {
+            (
+                &mut self.headers_filter_open,
+                &mut self.headers_filter_query,
+            )
+        };
+        if *open {
+            *open = false;
+            let had_query = !query.is_empty();
+            query.clear();
+            if had_query {
+                if is_body {
+                    self.mark_body_filter_dirty();
                 } else {
-                    self.body_filter_open = true;
-                    self.focus_filter = true;
+                    self.headers_rows_dirty = true;
                 }
             }
-            ResponseTab::Headers => {
-                if self.headers_filter_open {
-                    self.headers_filter_open = false;
-                    if !self.headers_filter_query.is_empty() {
-                        self.headers_filter_query.clear();
-                        self.headers_rows_dirty = true;
-                    }
-                    self.focus_filter = false;
-                } else {
-                    self.headers_filter_open = true;
-                    self.focus_filter = true;
+            self.focus_filter = false;
+        } else {
+            *open = true;
+            self.focus_filter = true;
+        }
+    }
+
+    fn collapse_all_body_folds(&mut self) {
+        match &mut self.body_view {
+            super::BodyViewState::Code(code) => {
+                for &open in &code.collapse_targets {
+                    code.collapsed.insert(open);
                 }
+                code.rows_dirty = true;
             }
-            ResponseTab::Scripts => {}
+            super::BodyViewState::Json(json) => {
+                for id in json.tree.collapse_all_targets() {
+                    json.collapsed.insert(id);
+                }
+                json.rows_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    fn expand_all_body_folds(&mut self) {
+        match &mut self.body_view {
+            super::BodyViewState::Code(code) => {
+                code.collapsed.clear();
+                code.rows_dirty = true;
+            }
+            super::BodyViewState::Json(json) => {
+                json.collapsed.clear();
+                json.rows_dirty = true;
+            }
+            _ => {}
         }
     }
 
@@ -417,21 +449,7 @@ impl ResponseView {
                     .on_hover_text(collapse_tip)
                     .clicked()
                     {
-                        match &mut view.body_view {
-                            super::BodyViewState::Code(code) => {
-                                for &open in &code.collapse_targets {
-                                    code.collapsed.insert(open);
-                                }
-                                code.rows_dirty = true;
-                            }
-                            super::BodyViewState::Json(json) => {
-                                for id in json.tree.collapse_all_targets() {
-                                    json.collapsed.insert(id);
-                                }
-                                json.rows_dirty = true;
-                            }
-                            _ => {}
-                        }
+                        view.collapse_all_body_folds();
                     }
 
                     if theme::icon_button(
@@ -445,17 +463,7 @@ impl ResponseView {
                     .on_hover_text(expand_tip)
                     .clicked()
                     {
-                        match &mut view.body_view {
-                            super::BodyViewState::Code(code) => {
-                                code.collapsed.clear();
-                                code.rows_dirty = true;
-                            }
-                            super::BodyViewState::Json(json) => {
-                                json.collapsed.clear();
-                                json.rows_dirty = true;
-                            }
-                            _ => {}
-                        }
+                        view.expand_all_body_folds();
                     }
                 }
 

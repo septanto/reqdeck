@@ -817,28 +817,41 @@ fn allocate_dropdown_row(
     (rect, response)
 }
 
-/// Full-width modern dropdown menu row with leading Lucide icon, label, optional
-/// status dot, and optional right-aligned keyboard shortcut hint.
-pub fn dropdown_item(
-    ui: &mut egui::Ui,
-    icon: &str,
-    label: &str,
-    shortcut: Option<&str>,
+struct DropdownItemSpec<'a> {
+    icon: &'a str,
+    label: &'a str,
+    shortcut: Option<&'a str>,
     enabled: bool,
     dot: Option<Color32>,
+    override_color: Option<Color32>,
+}
+
+fn dropdown_item_with_spec(
+    ui: &mut egui::Ui,
+    spec: &DropdownItemSpec<'_>,
     p: &Palette,
 ) -> egui::Response {
+    let DropdownItemSpec {
+        icon,
+        label,
+        shortcut,
+        enabled,
+        dot,
+        override_color,
+    } = *spec;
     let (rect, response) = allocate_dropdown_row(ui, 180.0, enabled, false, p);
     let painter = ui.painter();
     let cy = rect.center().y;
 
-    let icon_color = if !enabled {
-        p.tint(p.weak, 95)
-    } else if response.hovered() {
-        p.accent
-    } else {
-        p.weak
-    };
+    let icon_color = override_color.unwrap_or_else(|| {
+        if !enabled {
+            p.tint(p.weak, 95)
+        } else if response.hovered() {
+            p.accent
+        } else {
+            p.weak
+        }
+    });
     let icon_font = crate::icons::font(ui.ctx(), 13.5);
     let icon_galley = galley(ui, icon, &icon_font, icon_color);
     let icon_slot_center_x = rect.left() + 16.0;
@@ -871,7 +884,8 @@ pub fn dropdown_item(
     let dot_reserve = if enabled && dot.is_some() { 14.0 } else { 0.0 };
     let label_max_w = (right_limit - dot_reserve - label_x).max(16.0);
 
-    let text_color = if enabled { p.text } else { p.tint(p.weak, 105) };
+    let text_color =
+        override_color.unwrap_or_else(|| if enabled { p.text } else { p.tint(p.weak, 105) });
     let label_font = FontId::proportional(12.5);
     let label_galley = galley_truncated(ui, label, label_max_w, &label_font, text_color);
     let label_w = label_galley.size().x;
@@ -896,6 +910,31 @@ pub fn dropdown_item(
 
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     response
+}
+
+/// Full-width modern dropdown menu row with leading Lucide icon, label, optional
+/// status dot, and optional right-aligned keyboard shortcut hint.
+pub fn dropdown_item(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    shortcut: Option<&str>,
+    enabled: bool,
+    dot: Option<Color32>,
+    p: &Palette,
+) -> egui::Response {
+    dropdown_item_with_spec(
+        ui,
+        &DropdownItemSpec {
+            icon,
+            label,
+            shortcut,
+            enabled,
+            dot,
+            override_color: None,
+        },
+        p,
+    )
 }
 
 /// Full-width selectable dropdown menu row with optional icon and trailing checkmark when selected.
@@ -966,32 +1005,16 @@ pub fn dropdown_warning_item(
     label: &str,
     p: &Palette,
 ) -> egui::Response {
-    let (rect, response) = allocate_dropdown_row(ui, 180.0, true, false, p);
-    let painter = ui.painter();
-    let cy = rect.center().y;
-
-    let icon_font = crate::icons::font(ui.ctx(), 13.5);
-    let icon_galley = galley(ui, icon, &icon_font, p.warning);
-    let icon_slot_center_x = rect.left() + 16.0;
-    painter.galley(
-        egui::pos2(
-            icon_slot_center_x - icon_galley.size().x / 2.0,
-            cy - icon_galley.size().y / 2.0,
-        ),
-        icon_galley,
-        p.warning,
-    );
-
-    let label_x = rect.left() + 32.0;
-    let label_max_w = (rect.right() - 8.0 - label_x).max(16.0);
-    let label_font = FontId::proportional(12.5);
-    let label_galley = galley_truncated(ui, label, label_max_w, &label_font, p.warning);
-    painter.galley(
-        egui::pos2(label_x, cy - label_galley.size().y / 2.0),
-        label_galley,
-        p.warning,
-    );
-
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    response
+    dropdown_item_with_spec(
+        ui,
+        &DropdownItemSpec {
+            icon,
+            label,
+            shortcut: None,
+            enabled: true,
+            dot: None,
+            override_color: Some(p.warning),
+        },
+        p,
+    )
 }

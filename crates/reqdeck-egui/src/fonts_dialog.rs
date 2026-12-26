@@ -222,7 +222,7 @@ impl FontsDialog {
         }
 
         ui.add_space(4.0);
-        paint_hline(ui, p.border);
+        theme::hairline(ui, p);
         ui.add_space(8.0);
 
         // 2. Editor font (system monospace picker)
@@ -445,27 +445,21 @@ fn show_mono_list_row(
     let fg = p.text;
     let check_reserve = if selected { 20.0 } else { 6.0 };
     let max_text_w = (rect.width() - 16.0 - check_reserve).max(40.0);
-    let mut job = LayoutJob::single_section(
-        label.to_owned(),
-        TextFormat {
-            font_id: FontId::monospace(12.0),
-            color: fg,
-            ..Default::default()
-        },
-    );
-    job.wrap = egui::epaint::text::TextWrapping::truncate_at_width(max_text_w);
-    let galley = painter.layout_job(job);
+    let galley = theme::galley_truncated(ui, label, max_text_w, &FontId::monospace(12.0), fg);
     let text_y = rect.center().y - galley.size().y * 0.5;
-    painter.galley(egui::pos2(rect.left() + 8.0, text_y), galley, fg);
+    ui.painter()
+        .galley(egui::pos2(rect.left() + 8.0, text_y), galley, fg);
 
     if selected {
         let icon_font = icons::font(ui.ctx(), 11.5);
-        let check_galley = painter.layout_no_wrap(icons::CHECK.to_owned(), icon_font, p.accent);
+        let check_galley =
+            ui.painter()
+                .layout_no_wrap(icons::CHECK.to_owned(), icon_font, p.accent);
         let check_pos = egui::pos2(
             rect.right() - 8.0 - check_galley.size().x,
             rect.center().y - check_galley.size().y * 0.5,
         );
-        painter.galley(check_pos, check_galley, p.accent);
+        ui.painter().galley(check_pos, check_galley, p.accent);
     }
 
     response.widget_info(|| {
@@ -672,7 +666,7 @@ fn show_live_workbench_preview(
                     });
                 });
 
-            paint_hline(ui, p.border);
+            theme::hairline(ui, p);
 
             // 2. Mini tab strip (UI font)
             let mut active_tab_rect = egui::Rect::NOTHING;
@@ -701,7 +695,7 @@ fn show_live_workbench_preview(
                 Stroke::new(2.0, p.accent),
             );
 
-            paint_hline(ui, p.border);
+            theme::hairline(ui, p);
 
             // Estimate response footer height so the middle `.http` pane stretches
             // smoothly down to match the left column height.
@@ -724,7 +718,7 @@ fn show_live_workbench_preview(
                     ui.label(job);
                 });
 
-            paint_hline(ui, p.border);
+            theme::hairline(ui, p);
 
             // 4. Mini JSON response footer (UI caption + Monospace JSON)
             egui::Frame::new()
@@ -820,13 +814,6 @@ fn build_json_preview_job(
     append(&mut job, "true", syn.number);
     append(&mut job, " }", syn.plain);
     job
-}
-
-fn paint_hline(ui: &mut egui::Ui, color: Color32) {
-    let width = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 1.0), Sense::hover());
-    ui.painter()
-        .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, color));
 }
 
 fn paint_vline(ui: &mut egui::Ui, height: f32, color: Color32) {

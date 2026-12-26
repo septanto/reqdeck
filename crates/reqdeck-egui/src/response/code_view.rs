@@ -2,7 +2,7 @@ use super::{
     ResponseView,
     virtual_list::{
         GutterMetrics, GutterRow, HeightMeasure, VirtualizedList, WrappedHeightCache,
-        mono_char_width, show_filtered_empty_state, show_response_viewport,
+        build_prefix_y, mono_char_width, show_filtered_empty_state, show_response_viewport,
     },
 };
 use crate::{
@@ -281,11 +281,9 @@ fn estimate_wrapped_prefix_y(
     rows: &[CodeRow],
     lines: &[Range<usize>],
 ) -> Vec<f32> {
-    let mut prefix = Vec::with_capacity(rows.len() + 1);
-    prefix.push(0.0);
-    let mut y = 0.0_f32;
-    for row in rows {
-        let height = match lines.get(row.line) {
+    build_prefix_y(rows.len(), |i| {
+        let row = &rows[i];
+        match lines.get(row.line) {
             None => CODE_ROW_HEIGHT,
             Some(range) => {
                 let (indent, content) = row_content_range(ctx.text, range);
@@ -299,11 +297,8 @@ fn estimate_wrapped_prefix_y(
                     (wrapped * (CODE_ROW_HEIGHT - 2.0) + 4.0).max(CODE_ROW_HEIGHT)
                 }
             }
-        };
-        y += height;
-        prefix.push(y);
-    }
-    prefix
+        }
+    })
 }
 
 fn compute_wrapped_prefix_y(
@@ -312,11 +307,9 @@ fn compute_wrapped_prefix_y(
     rows: &[CodeRow],
     lines: &[Range<usize>],
 ) -> Vec<f32> {
-    let mut prefix = Vec::with_capacity(rows.len() + 1);
-    prefix.push(0.0);
-    let mut y = 0.0_f32;
-    for row in rows {
-        let height = match lines.get(row.line) {
+    build_prefix_y(rows.len(), |i| {
+        let row = &rows[i];
+        match lines.get(row.line) {
             None => CODE_ROW_HEIGHT,
             Some(range) => {
                 let (indent, content) = row_content_range(ctx.text, range);
@@ -328,11 +321,8 @@ fn compute_wrapped_prefix_y(
                 let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
                 (galley.size().y + 4.0).max(CODE_ROW_HEIGHT)
             }
-        };
-        y += height;
-        prefix.push(y);
-    }
-    prefix
+        }
+    })
 }
 
 fn fold_badge(hidden: usize) -> String {

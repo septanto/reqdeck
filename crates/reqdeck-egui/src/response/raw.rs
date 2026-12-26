@@ -1,7 +1,8 @@
 use super::{
     ResponseView,
     virtual_list::{
-        HeightMeasure, VirtualizedList, WrappedHeightCache, mono_char_width, show_response_viewport,
+        HeightMeasure, VirtualizedList, WrappedHeightCache, build_prefix_y, mono_char_width,
+        show_response_viewport,
     },
 };
 use crate::theme::{self, Palette};
@@ -177,26 +178,18 @@ fn paint_binary_banner(ui: &mut egui::Ui, p: &Palette) {
 }
 
 fn estimate_raw_wrapped_prefix_y(ctx: &RawMeasureCtx<'_>) -> Vec<f32> {
-    let mut prefix = Vec::with_capacity(ctx.lines.len() + 1);
-    prefix.push(0.0);
-    let mut y = 0.0_f32;
     let chars_per_line = (ctx.row_width / ctx.char_w).floor().max(1.0);
-    for range in ctx.lines {
-        let len = ctx.text[range.clone()].len().max(1) as f32;
+    build_prefix_y(ctx.lines.len(), |i| {
+        let len = ctx.text[ctx.lines[i].clone()].len().max(1) as f32;
         let wrapped_lines = (len / chars_per_line).ceil().max(1.0);
-        y += wrapped_lines * ctx.line_h;
-        prefix.push(y);
-    }
-    prefix
+        wrapped_lines * ctx.line_h
+    })
 }
 
 fn compute_raw_wrapped_prefix_y(ui: &egui::Ui, ctx: &RawMeasureCtx<'_>) -> Vec<f32> {
-    let mut prefix = Vec::with_capacity(ctx.lines.len() + 1);
-    prefix.push(0.0);
-    let mut y = 0.0_f32;
-    for range in ctx.lines {
-        let line = &ctx.text[range.clone()];
-        let h = if line.is_empty()
+    build_prefix_y(ctx.lines.len(), |i| {
+        let line = &ctx.text[ctx.lines[i].clone()];
+        if line.is_empty()
             || (line.is_ascii() && (line.len() as f32) * ctx.char_w + 8.0 <= ctx.row_width)
         {
             ctx.line_h
@@ -210,9 +203,6 @@ fn compute_raw_wrapped_prefix_y(ui: &egui::Ui, ctx: &RawMeasureCtx<'_>) -> Vec<f
             job.wrap = TextWrapping::wrap_at_width(ctx.row_width);
             let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
             galley.size().y.max(ctx.line_h)
-        };
-        y += h;
-        prefix.push(y);
-    }
-    prefix
+        }
+    })
 }

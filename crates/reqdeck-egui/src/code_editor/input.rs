@@ -2,7 +2,7 @@ use crate::code_editor::{
     layout::{EditorMetrics, LayoutQuery, byte_to_rect, pos_to_byte},
     state::{CodeEditorState, DragMode, ScrollRequest},
 };
-use eframe::egui::{self, Event, FontId, ImeEvent, Key};
+use eframe::egui::{self, Event, FontId, ImeEvent, Key, Modifiers};
 use reqdeck_core::{
     code_editor::{
         PairAction, PairPolicy, Selection, next_char_boundary, ops, prev_char_boundary,
@@ -20,120 +20,60 @@ pub struct InputResult {
     pub changed: bool,
 }
 
+/// Geometry, style, and behavior context for processing a frame of editor input.
+pub(crate) struct InputContext<'a> {
+    pub font: &'a FontId,
+    pub dark: bool,
+    pub syntax: SyntaxKind,
+    pub metrics: &'a EditorMetrics,
+    pub content_origin: egui::Pos2,
+    pub viewport_rect: egui::Rect,
+    pub suppress_completion_keys: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FrameTime {
+    now: f64,
+    now_ms: u64,
+}
+
+impl<'a> InputContext<'a> {
+    fn layout_query<'b>(
+        &self,
+        text: &'b str,
+        line_index: &'b reqdeck_core::code_editor::LineIndex,
+    ) -> LayoutQuery<'b>
+    where
+        'a: 'b,
+    {
+        LayoutQuery {
+            text,
+            line_index,
+            font: self.font,
+            dark: self.dark,
+            syntax: self.syntax,
+            metrics: self.metrics,
+            origin: self.content_origin,
+        }
+    }
+}
+
 /// Process pointer clicks/drags, focus lock, keyboard shortcuts, clipboard, and IME events.
-#[allow(clippy::too_many_arguments)]
-pub fn handle_input(
+pub(crate) fn handle_input(
     ui: &egui::Ui,
     response: &egui::Response,
     buffer: &mut EditorBuffer,
     state: &mut CodeEditorState,
-    font: &FontId,
-    dark: bool,
-    syntax: SyntaxKind,
-    metrics: &EditorMetrics,
-    content_origin: egui::Pos2,
-    viewport_rect: egui::Rect,
-    suppress_completion_keys: bool,
+    ctx: &InputContext<'_>,
 ) -> InputResult {
     let mut changed = false;
     let now = ui.input(|i| i.time);
-    let now_ms = (now.max(0.0) * 1000.0) as u64;
-    let shift_held = ui.input(|i| i.modifiers.shift);
+    let time = FrameTime {
+        now,
+        now_ms: (now.max(0.0) * 1000.0) as u64,
+    };
 
-    // 1. Hover cursor icon (I-beam over text area, default arrow in gutter).
-    if let Some(hover_pos) = response.hover_pos()
-        && hover_pos.x >= content_origin.x + metrics.text_x_offset
-    {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
-    }
-
-    // 2. Pointer clicks & drags.
-    let pointer_pos = response
-        .interact_pointer_pos()
-        .or_else(|| ui.input(|i| i.pointer.interact_pos()));
-
-    if let Some(pos) = pointer_pos {
-        if response.triple_clicked() {
-            response.request_focus();
-            let byte = pos_to_byte_from_state(
-                ui,
-                buffer.text(),
-                state,
-                font,
-                dark,
-                syntax,
-                metrics,
-                content_origin,
-                pos,
-            );
-            let range = line_range_at(&state.line_index, byte);
-            state.selection = Selection::new(range.start, range.end);
-            state.drag_mode = DragMode::Line(range);
-            on_pointer_selection(state, now);
-        } else if response.double_clicked() {
-            response.request_focus();
-            let byte = pos_to_byte_from_state(
-                ui,
-                buffer.text(),
-                state,
-                font,
-                dark,
-                syntax,
-                metrics,
-                content_origin,
-                pos,
-            );
-            let range = word_range_at(buffer.text(), byte);
-            state.selection = Selection::new(range.start, range.end);
-            state.drag_mode = DragMode::Word(range);
-            on_pointer_selection(state, now);
-        } else if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed())
-        {
-            response.request_focus();
-            let byte = pos_to_byte_from_state(
-                ui,
-                buffer.text(),
-                state,
-                font,
-                dark,
-                syntax,
-                metrics,
-                content_origin,
-                pos,
-            );
-            state.selection = state.selection.move_to(byte, shift_held);
-            state.drag_mode = DragMode::Char;
-            on_pointer_selection(state, now);
-        } else if response.dragged_by(egui::PointerButton::Primary) {
-            let byte = pos_to_byte_from_state(
-                ui,
-                buffer.text(),
-                state,
-                font,
-                dark,
-                syntax,
-                metrics,
-                content_origin,
-                pos,
-            );
-            match state.drag_mode.clone() {
-                DragMode::Char => {
-                    state.selection.head = byte;
-                }
-                DragMode::Word(anchor_range) => {
-                    let word = word_range_at(buffer.text(), byte);
-                    state.selection = union_drag_range(&anchor_range, &word);
-                }
-                DragMode::Line(anchor_range) => {
-                    let line = line_range_at(&state.line_index, byte);
-                    state.selection = union_drag_range(&anchor_range, &line);
-                }
-            }
-            state.preferred_x = None;
-            state.last_activity_time = now;
-            state.scroll_request = Some(ScrollRequest::Minimal);
-        }
-    }
+    handle_pointer_input(ui, response, buffer.text(), state, ctx, time.now);
 
     if !ui.memory(|m| m.has_focus(response.id)) {
         if state.ime_preedit.is_some() {
@@ -143,7 +83,6 @@ pub fn handle_input(
         return InputResult { changed };
     }
 
-    // 3. Keyboard, clipboard, and IME events.
     let events = ui.input(|i| i.events.clone());
     for event in events {
         match event {
@@ -154,275 +93,358 @@ pub fn handle_input(
                 }
             }
             Event::Cut => {
-                if let Some(removed) = state.edit_ctx(buffer).cut(now_ms) {
+                if let Some(removed) = state.edit_ctx(buffer).cut(time.now_ms) {
                     ui.ctx().copy_text(removed);
-                    finish_edit(state, buffer, now, &mut changed);
+                    finish_edit(state, buffer, time.now, &mut changed);
                 }
             }
             Event::Paste(text) => {
-                if state.edit_ctx(buffer).paste(&text, now_ms) {
-                    finish_edit(state, buffer, now, &mut changed);
+                if state.edit_ctx(buffer).paste(&text, time.now_ms) {
+                    finish_edit(state, buffer, time.now, &mut changed);
                 }
             }
             Event::Text(text) => {
-                if text.is_empty() || text.chars().all(|c| c.is_control()) {
-                    continue;
-                }
-                // Don't insert a literal space when Ctrl+Space triggers manual completion.
-                if matches!(syntax, SyntaxKind::Js | SyntaxKind::Http)
-                    && text == " "
-                    && ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt)
-                {
-                    continue;
-                }
-                state.ime_preedit = None;
-                if text.chars().count() == 1
-                    && let Some(policy) = pair_policy(syntax, buffer.text(), state.selection.head)
-                {
-                    let ch = text.chars().next().unwrap();
-                    match state
-                        .edit_ctx(buffer)
-                        .insert_pair_or_overtype(policy, ch, now_ms)
-                    {
-                        PairAction::Mutated => {
-                            finish_edit(state, buffer, now, &mut changed);
-                            continue;
-                        }
-                        PairAction::SkippedOver => {
-                            mark_nav_activity(state, now, true);
-                            continue;
-                        }
-                        PairAction::NotHandled => {}
-                    }
-                }
-                if state.edit_ctx(buffer).insert_text(&text, now_ms) {
-                    finish_edit(state, buffer, now, &mut changed);
-                }
+                handle_text_event(ui, buffer, state, ctx, &text, time, &mut changed);
             }
-            Event::Ime(ime_event) => match ime_event {
-                ImeEvent::Preedit { text, .. } => {
-                    state.ime_preedit = (!text.is_empty()).then_some(text);
-                    state.last_activity_time = now;
-                    state.scroll_request = Some(ScrollRequest::Minimal);
-                }
-                ImeEvent::Commit(text) => {
-                    state.ime_preedit = None;
-                    if state.edit_ctx(buffer).insert_text(&text, now_ms) {
-                        finish_edit(state, buffer, now, &mut changed);
-                    }
-                }
-                ImeEvent::DeleteSurrounding {
-                    before_chars,
-                    after_chars,
-                } => {
-                    state.ime_preedit = None;
-                    let head = state.selection.clamp(buffer.text()).head;
-                    let mut start = head;
-                    for _ in 0..before_chars {
-                        start = prev_char_boundary(buffer.text(), start);
-                    }
-                    let mut end = head;
-                    for _ in 0..after_chars {
-                        end = next_char_boundary(buffer.text(), end);
-                    }
-                    if start < end
-                        && state.edit_ctx(buffer).replace_range_with_selection(
-                            start..end,
-                            "",
-                            Selection::collapsed(start),
-                            now_ms,
-                        )
-                    {
-                        finish_edit(state, buffer, now, &mut changed);
-                    }
-                }
-                #[allow(deprecated)]
-                ImeEvent::Enabled => {}
-                #[allow(deprecated)]
-                ImeEvent::Disabled => {
-                    state.ime_preedit = None;
-                }
-            },
+            Event::Ime(ime_event) => {
+                handle_ime_event(buffer, state, ime_event, time, &mut changed);
+            }
             Event::Key {
                 key,
                 pressed: true,
                 modifiers,
                 ..
             } => {
-                if suppress_completion_keys
-                    && matches!(
-                        key,
-                        Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Tab | Key::Escape
-                    )
-                    && !modifiers.command
-                    && !modifiers.alt
-                {
-                    continue;
-                }
-                let cmd = modifiers.command;
-                let shift = modifiers.shift;
-                let alt = modifiers.alt;
-                let word_mod = modifiers.ctrl || alt;
-
-                match key {
-                    Key::Z if cmd && !alt => {
-                        let restored = if shift {
-                            state.history.redo(buffer, &mut state.line_index)
-                        } else {
-                            state.history.undo(buffer, &mut state.line_index)
-                        };
-                        if let Some(sel) = restored {
-                            state.selection = sel;
-                            finish_edit(state, buffer, now, &mut changed);
-                        }
-                    }
-                    Key::Y if cmd && !shift && !alt => {
-                        if let Some(sel) = state.history.redo(buffer, &mut state.line_index) {
-                            state.selection = sel;
-                            finish_edit(state, buffer, now, &mut changed);
-                        }
-                    }
-                    Key::A if cmd && !shift && !alt => {
-                        state.selection = select_all(buffer.text());
-                        state.history.break_group();
-                        state.preferred_x = None;
-                        state.last_activity_time = now;
-                    }
-                    Key::K if cmd && shift && !alt => {
-                        if state.edit_ctx(buffer).delete_line(now_ms) {
-                            finish_edit(state, buffer, now, &mut changed);
-                        }
-                    }
-                    Key::Slash if cmd && !shift && !alt => {
-                        if state.edit_ctx(buffer).toggle_line_comment(syntax, now_ms) {
-                            finish_edit(state, buffer, now, &mut changed);
-                        }
-                    }
-                    Key::Enter if !cmd && !alt => {
-                        if state.edit_ctx(buffer).insert_newline_auto_indent(now_ms) {
-                            finish_edit(state, buffer, now, &mut changed);
-                        }
-                    }
-                    Key::Tab if !cmd && !alt => {
-                        let mut ctx = state.edit_ctx(buffer);
-                        let edited = if shift {
-                            ctx.outdent_selection(now_ms)
-                        } else {
-                            ctx.indent_selection(now_ms)
-                        };
-                        if edited {
-                            finish_edit(state, buffer, now, &mut changed);
-                        }
-                    }
-                    Key::Backspace => {
-                        let edited = if word_mod {
-                            state.edit_ctx(buffer).delete_word_backward(now_ms)
-                        } else {
-                            let policy = pair_policy(syntax, buffer.text(), state.selection.head);
-                            let mut ctx = state.edit_ctx(buffer);
-                            policy.is_some_and(|p| ctx.backspace_pair(p, now_ms))
-                                || ctx.backspace(now_ms)
-                        };
-                        if edited {
-                            finish_edit(state, buffer, now, &mut changed);
-                        }
-                    }
-                    Key::Delete => {
-                        let mut ctx = state.edit_ctx(buffer);
-                        let edited = if word_mod {
-                            ctx.delete_word_forward(now_ms)
-                        } else {
-                            ctx.delete_forward(now_ms)
-                        };
-                        if edited {
-                            finish_edit(state, buffer, now, &mut changed);
-                        }
-                    }
-                    Key::ArrowLeft => {
-                        state.selection = if modifiers.mac_cmd {
-                            move_line_start(
-                                buffer.text(),
-                                &state.line_index,
-                                state.selection,
-                                shift,
-                            )
-                        } else if word_mod {
-                            move_word_left(buffer.text(), state.selection, shift)
-                        } else {
-                            move_left(buffer.text(), state.selection, shift)
-                        };
-                        mark_nav_activity(state, now, true);
-                    }
-                    Key::ArrowRight => {
-                        state.selection = if modifiers.mac_cmd {
-                            move_line_end(buffer.text(), &state.line_index, state.selection, shift)
-                        } else if word_mod {
-                            move_word_right(buffer.text(), state.selection, shift)
-                        } else {
-                            move_right(buffer.text(), state.selection, shift)
-                        };
-                        mark_nav_activity(state, now, true);
-                    }
-                    Key::Home => {
-                        state.selection = if cmd {
-                            move_doc_start(state.selection, shift)
-                        } else {
-                            move_line_start(
-                                buffer.text(),
-                                &state.line_index,
-                                state.selection,
-                                shift,
-                            )
-                        };
-                        mark_nav_activity(state, now, true);
-                    }
-                    Key::End => {
-                        state.selection = if cmd {
-                            move_doc_end(buffer.text(), state.selection, shift)
-                        } else {
-                            move_line_end(buffer.text(), &state.line_index, state.selection, shift)
-                        };
-                        mark_nav_activity(state, now, true);
-                    }
-                    Key::ArrowUp if cmd => {
-                        state.selection = move_doc_start(state.selection, shift);
-                        mark_nav_activity(state, now, true);
-                    }
-                    Key::ArrowDown if cmd => {
-                        state.selection = move_doc_end(buffer.text(), state.selection, shift);
-                        mark_nav_activity(state, now, true);
-                    }
-                    Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown => {
-                        let page_delta = (viewport_rect.height() * 0.9).max(metrics.row_height);
-                        let delta_y = match key {
-                            Key::ArrowUp => -metrics.row_height,
-                            Key::ArrowDown => metrics.row_height,
-                            Key::PageUp => -page_delta,
-                            Key::PageDown => page_delta,
-                            _ => 0.0,
-                        };
-                        move_vertical(
-                            ui,
-                            buffer.text(),
-                            state,
-                            font,
-                            dark,
-                            syntax,
-                            metrics,
-                            content_origin,
-                            delta_y,
-                            shift,
-                        );
-                        mark_nav_activity(state, now, false);
-                    }
-                    _ => {}
-                }
+                handle_key_event(ui, buffer, state, ctx, (key, modifiers), time, &mut changed);
             }
             _ => {}
         }
     }
 
     InputResult { changed }
+}
+
+fn handle_pointer_input(
+    ui: &egui::Ui,
+    response: &egui::Response,
+    text: &str,
+    state: &mut CodeEditorState,
+    ctx: &InputContext<'_>,
+    now: f64,
+) {
+    // 1. Hover cursor icon (I-beam over text area, default arrow in gutter).
+    if let Some(hover_pos) = response.hover_pos()
+        && hover_pos.x >= ctx.content_origin.x + ctx.metrics.text_x_offset
+    {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+    }
+
+    // 2. Pointer clicks & drags.
+    let pointer_pos = response
+        .interact_pointer_pos()
+        .or_else(|| ui.input(|i| i.pointer.interact_pos()));
+    let Some(pos) = pointer_pos else {
+        return;
+    };
+    let shift_held = ui.input(|i| i.modifiers.shift);
+
+    if response.triple_clicked() {
+        response.request_focus();
+        let byte = pos_to_byte_from_state(ui, text, state, ctx, pos);
+        let range = line_range_at(&state.line_index, byte);
+        state.selection = Selection::new(range.start, range.end);
+        state.drag_mode = DragMode::Line(range);
+        on_pointer_selection(state, now);
+    } else if response.double_clicked() {
+        response.request_focus();
+        let byte = pos_to_byte_from_state(ui, text, state, ctx, pos);
+        let range = word_range_at(text, byte);
+        state.selection = Selection::new(range.start, range.end);
+        state.drag_mode = DragMode::Word(range);
+        on_pointer_selection(state, now);
+    } else if response.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_pressed()) {
+        response.request_focus();
+        let byte = pos_to_byte_from_state(ui, text, state, ctx, pos);
+        state.selection = state.selection.move_to(byte, shift_held);
+        state.drag_mode = DragMode::Char;
+        on_pointer_selection(state, now);
+    } else if response.dragged_by(egui::PointerButton::Primary) {
+        let byte = pos_to_byte_from_state(ui, text, state, ctx, pos);
+        match state.drag_mode.clone() {
+            DragMode::Char => {
+                state.selection.head = byte;
+            }
+            DragMode::Word(anchor_range) => {
+                let word = word_range_at(text, byte);
+                state.selection = union_drag_range(&anchor_range, &word);
+            }
+            DragMode::Line(anchor_range) => {
+                let line = line_range_at(&state.line_index, byte);
+                state.selection = union_drag_range(&anchor_range, &line);
+            }
+        }
+        state.preferred_x = None;
+        state.last_activity_time = now;
+        state.scroll_request = Some(ScrollRequest::Minimal);
+    }
+}
+
+fn handle_text_event(
+    ui: &egui::Ui,
+    buffer: &mut EditorBuffer,
+    state: &mut CodeEditorState,
+    ctx: &InputContext<'_>,
+    text: &str,
+    time: FrameTime,
+    changed: &mut bool,
+) {
+    if text.is_empty() || text.chars().all(|c| c.is_control()) {
+        return;
+    }
+    // Don't insert a literal space when Ctrl+Space triggers manual completion.
+    if matches!(ctx.syntax, SyntaxKind::Js | SyntaxKind::Http)
+        && text == " "
+        && ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt)
+    {
+        return;
+    }
+    state.ime_preedit = None;
+    if text.chars().count() == 1
+        && let Some(policy) = pair_policy(ctx.syntax, buffer.text(), state.selection.head)
+    {
+        let ch = text.chars().next().unwrap();
+        match state
+            .edit_ctx(buffer)
+            .insert_pair_or_overtype(policy, ch, time.now_ms)
+        {
+            PairAction::Mutated => {
+                finish_edit(state, buffer, time.now, changed);
+                return;
+            }
+            PairAction::SkippedOver => {
+                mark_nav_activity(state, time.now, true);
+                return;
+            }
+            PairAction::NotHandled => {}
+        }
+    }
+    if state.edit_ctx(buffer).insert_text(text, time.now_ms) {
+        finish_edit(state, buffer, time.now, changed);
+    }
+}
+
+fn handle_ime_event(
+    buffer: &mut EditorBuffer,
+    state: &mut CodeEditorState,
+    ime_event: ImeEvent,
+    time: FrameTime,
+    changed: &mut bool,
+) {
+    match ime_event {
+        ImeEvent::Preedit { text, .. } => {
+            state.ime_preedit = (!text.is_empty()).then_some(text);
+            state.last_activity_time = time.now;
+            state.scroll_request = Some(ScrollRequest::Minimal);
+        }
+        ImeEvent::Commit(text) => {
+            state.ime_preedit = None;
+            if state.edit_ctx(buffer).insert_text(&text, time.now_ms) {
+                finish_edit(state, buffer, time.now, changed);
+            }
+        }
+        ImeEvent::DeleteSurrounding {
+            before_chars,
+            after_chars,
+        } => {
+            state.ime_preedit = None;
+            let head = state.selection.clamp(buffer.text()).head;
+            let mut start = head;
+            for _ in 0..before_chars {
+                start = prev_char_boundary(buffer.text(), start);
+            }
+            let mut end = head;
+            for _ in 0..after_chars {
+                end = next_char_boundary(buffer.text(), end);
+            }
+            if start < end
+                && state.edit_ctx(buffer).replace_range_with_selection(
+                    start..end,
+                    "",
+                    Selection::collapsed(start),
+                    time.now_ms,
+                )
+            {
+                finish_edit(state, buffer, time.now, changed);
+            }
+        }
+        #[allow(deprecated)]
+        ImeEvent::Enabled => {}
+        #[allow(deprecated)]
+        ImeEvent::Disabled => {
+            state.ime_preedit = None;
+        }
+    }
+}
+
+fn handle_key_event(
+    ui: &egui::Ui,
+    buffer: &mut EditorBuffer,
+    state: &mut CodeEditorState,
+    ctx: &InputContext<'_>,
+    (key, modifiers): (Key, Modifiers),
+    time: FrameTime,
+    changed: &mut bool,
+) {
+    let FrameTime { now, now_ms } = time;
+    if ctx.suppress_completion_keys
+        && matches!(
+            key,
+            Key::ArrowUp | Key::ArrowDown | Key::Enter | Key::Tab | Key::Escape
+        )
+        && !modifiers.command
+        && !modifiers.alt
+    {
+        return;
+    }
+    let cmd = modifiers.command;
+    let shift = modifiers.shift;
+    let alt = modifiers.alt;
+    let word_mod = modifiers.ctrl || alt;
+
+    match key {
+        Key::Z if cmd && !alt => {
+            let restored = if shift {
+                state.history.redo(buffer, &mut state.line_index)
+            } else {
+                state.history.undo(buffer, &mut state.line_index)
+            };
+            if let Some(sel) = restored {
+                state.selection = sel;
+                finish_edit(state, buffer, now, changed);
+            }
+        }
+        Key::Y if cmd && !shift && !alt => {
+            if let Some(sel) = state.history.redo(buffer, &mut state.line_index) {
+                state.selection = sel;
+                finish_edit(state, buffer, now, changed);
+            }
+        }
+        Key::A if cmd && !shift && !alt => {
+            state.selection = select_all(buffer.text());
+            state.history.break_group();
+            state.preferred_x = None;
+            state.last_activity_time = now;
+        }
+        Key::K if cmd && shift && !alt => {
+            if state.edit_ctx(buffer).delete_line(now_ms) {
+                finish_edit(state, buffer, now, changed);
+            }
+        }
+        Key::Slash if cmd && !shift && !alt => {
+            if state
+                .edit_ctx(buffer)
+                .toggle_line_comment(ctx.syntax, now_ms)
+            {
+                finish_edit(state, buffer, now, changed);
+            }
+        }
+        Key::Enter if !cmd && !alt => {
+            if state.edit_ctx(buffer).insert_newline_auto_indent(now_ms) {
+                finish_edit(state, buffer, now, changed);
+            }
+        }
+        Key::Tab if !cmd && !alt => {
+            let mut edit = state.edit_ctx(buffer);
+            let edited = if shift {
+                edit.outdent_selection(now_ms)
+            } else {
+                edit.indent_selection(now_ms)
+            };
+            if edited {
+                finish_edit(state, buffer, now, changed);
+            }
+        }
+        Key::Backspace => {
+            let edited = if word_mod {
+                state.edit_ctx(buffer).delete_word_backward(now_ms)
+            } else {
+                let policy = pair_policy(ctx.syntax, buffer.text(), state.selection.head);
+                let mut edit = state.edit_ctx(buffer);
+                policy.is_some_and(|p| edit.backspace_pair(p, now_ms)) || edit.backspace(now_ms)
+            };
+            if edited {
+                finish_edit(state, buffer, now, changed);
+            }
+        }
+        Key::Delete => {
+            let mut edit = state.edit_ctx(buffer);
+            let edited = if word_mod {
+                edit.delete_word_forward(now_ms)
+            } else {
+                edit.delete_forward(now_ms)
+            };
+            if edited {
+                finish_edit(state, buffer, now, changed);
+            }
+        }
+        Key::ArrowLeft => {
+            state.selection = if modifiers.mac_cmd {
+                move_line_start(buffer.text(), &state.line_index, state.selection, shift)
+            } else if word_mod {
+                move_word_left(buffer.text(), state.selection, shift)
+            } else {
+                move_left(buffer.text(), state.selection, shift)
+            };
+            mark_nav_activity(state, now, true);
+        }
+        Key::ArrowRight => {
+            state.selection = if modifiers.mac_cmd {
+                move_line_end(buffer.text(), &state.line_index, state.selection, shift)
+            } else if word_mod {
+                move_word_right(buffer.text(), state.selection, shift)
+            } else {
+                move_right(buffer.text(), state.selection, shift)
+            };
+            mark_nav_activity(state, now, true);
+        }
+        Key::Home => {
+            state.selection = if cmd {
+                move_doc_start(state.selection, shift)
+            } else {
+                move_line_start(buffer.text(), &state.line_index, state.selection, shift)
+            };
+            mark_nav_activity(state, now, true);
+        }
+        Key::End => {
+            state.selection = if cmd {
+                move_doc_end(buffer.text(), state.selection, shift)
+            } else {
+                move_line_end(buffer.text(), &state.line_index, state.selection, shift)
+            };
+            mark_nav_activity(state, now, true);
+        }
+        Key::ArrowUp if cmd => {
+            state.selection = move_doc_start(state.selection, shift);
+            mark_nav_activity(state, now, true);
+        }
+        Key::ArrowDown if cmd => {
+            state.selection = move_doc_end(buffer.text(), state.selection, shift);
+            mark_nav_activity(state, now, true);
+        }
+        Key::ArrowUp | Key::ArrowDown | Key::PageUp | Key::PageDown => {
+            let page_delta = (ctx.viewport_rect.height() * 0.9).max(ctx.metrics.row_height);
+            let delta_y = match key {
+                Key::ArrowUp => -ctx.metrics.row_height,
+                Key::ArrowDown => ctx.metrics.row_height,
+                Key::PageUp => -page_delta,
+                Key::PageDown => page_delta,
+                _ => 0.0,
+            };
+            move_vertical(ui, buffer.text(), state, ctx, delta_y, shift);
+            mark_nav_activity(state, now, false);
+        }
+        _ => {}
+    }
 }
 
 fn on_pointer_selection(state: &mut CodeEditorState, now: f64) {
@@ -471,77 +493,41 @@ fn union_drag_range(anchor_range: &Range<usize>, current_range: &Range<usize>) -
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn pos_to_byte_from_state(
     ui: &egui::Ui,
     text: &str,
     state: &mut CodeEditorState,
-    font: &FontId,
-    dark: bool,
-    syntax: SyntaxKind,
-    metrics: &EditorMetrics,
-    content_origin: egui::Pos2,
+    ctx: &InputContext<'_>,
     pos: egui::Pos2,
 ) -> usize {
-    let query = LayoutQuery {
-        text,
-        line_index: &state.line_index,
-        font,
-        dark,
-        syntax,
-        metrics,
-        origin: content_origin,
-    };
-    let table = metrics.wrap_width.map(|_| &mut state.height_table);
+    let query = ctx.layout_query(text, &state.line_index);
+    let table = ctx.metrics.wrap_width.map(|_| &mut state.height_table);
     pos_to_byte(ui, &query, &mut state.cache, table, pos)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn move_vertical(
     ui: &egui::Ui,
     text: &str,
     state: &mut CodeEditorState,
-    font: &FontId,
-    dark: bool,
-    syntax: SyntaxKind,
-    metrics: &EditorMetrics,
-    content_origin: egui::Pos2,
+    ctx: &InputContext<'_>,
     delta_y: f32,
     extend: bool,
 ) {
     let caret_rect = {
-        let query = LayoutQuery {
-            text,
-            line_index: &state.line_index,
-            font,
-            dark,
-            syntax,
-            metrics,
-            origin: content_origin,
-        };
-        let table = metrics.wrap_width.map(|_| &mut state.height_table);
+        let query = ctx.layout_query(text, &state.line_index);
+        let table = ctx.metrics.wrap_width.map(|_| &mut state.height_table);
         byte_to_rect(ui, &query, &mut state.cache, table, state.selection.head)
     };
 
     let target_x = *state.preferred_x.get_or_insert(caret_rect.left());
     let target_y = caret_rect.center().y + delta_y;
 
-    let next_byte = if target_y < content_origin.y {
+    let next_byte = if target_y < ctx.content_origin.y {
         0
-    } else if target_y >= content_origin.y + metrics.total_height {
+    } else if target_y >= ctx.content_origin.y + ctx.metrics.total_height {
         text.len()
     } else {
-        pos_to_byte_from_state(
-            ui,
-            text,
-            state,
-            font,
-            dark,
-            syntax,
-            metrics,
-            content_origin,
-            egui::pos2(target_x, target_y),
-        )
+        pos_to_byte_from_state(ui, text, state, ctx, egui::pos2(target_x, target_y))
     };
     state.selection = state.selection.move_to(next_byte, extend);
 }

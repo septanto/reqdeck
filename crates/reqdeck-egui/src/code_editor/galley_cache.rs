@@ -37,6 +37,15 @@ pub struct LexRequest<'a> {
     pub responses_rev: Option<u64>,
 }
 
+/// Style parameters passed to [`LineGalleyCache::get_or_shape`].
+#[derive(Clone, Copy)]
+pub struct LineShapeStyle<'a> {
+    pub font: &'a FontId,
+    pub dark: bool,
+    pub wrap_width: Option<f32>,
+    pub syntax: SyntaxKind,
+}
+
 /// Style/rendering parameters that govern per-line `Galley` shaping.
 #[derive(Clone, PartialEq)]
 struct ShapeKey {
@@ -204,17 +213,19 @@ impl LineGalleyCache {
     }
 
     /// Fetch or shape the cached [`CachedLineGalley`] for `line_range` (excluding trailing `\n`).
-    #[allow(clippy::too_many_arguments)]
     pub fn get_or_shape(
         &mut self,
         ui: &egui::Ui,
         text: &str,
         line_range: Range<usize>,
-        font: &FontId,
-        dark: bool,
-        wrap_width: Option<f32>,
-        syntax: SyntaxKind,
+        style: LineShapeStyle<'_>,
     ) -> CachedLineGalley {
+        let LineShapeStyle {
+            font,
+            dark,
+            wrap_width,
+            syntax,
+        } = style;
         let key = hash_line_key(text, &self.spans, line_range.clone());
         let frame = self.frame_counter;
         if let Some(entry) = self.lines.get_mut(&key) {
