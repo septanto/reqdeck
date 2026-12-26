@@ -274,7 +274,22 @@ pub fn pill(
     fg: Color32,
     bg: Color32,
 ) -> egui::Response {
-    pill_with_sense(ui, text, fg, bg, Sense::hover())
+    let text: WidgetText = text.into();
+    let label = text.text();
+    pill_with_sense(ui, label, label, fg, bg, Sense::hover())
+}
+
+/// A small non-interactive rounded badge with a distinct accessible label (useful when
+/// narrow headers display a shortened text like `@token` while keeping `Cached as @token`).
+pub fn pill_accessible(
+    ui: &mut egui::Ui,
+    text: impl Into<WidgetText>,
+    accessible_label: &str,
+    fg: Color32,
+    bg: Color32,
+) -> egui::Response {
+    let text: WidgetText = text.into();
+    pill_with_sense(ui, text.text(), accessible_label, fg, bg, Sense::hover())
 }
 
 /// A small clickable rounded badge used inside clickable card headers.
@@ -284,26 +299,40 @@ pub fn clickable_pill(
     fg: Color32,
     bg: Color32,
 ) -> egui::Response {
-    pill_with_sense(ui, text, fg, bg, Sense::click())
+    let text: WidgetText = text.into();
+    let label = text.text();
+    pill_with_sense(ui, label, label, fg, bg, Sense::click())
+}
+
+/// A small clickable rounded badge with a distinct accessible label (useful when
+/// narrow headers display a shortened text like `JS` while keeping `get-token.http.js`).
+pub fn clickable_pill_accessible(
+    ui: &mut egui::Ui,
+    text: impl Into<WidgetText>,
+    accessible_label: &str,
+    fg: Color32,
+    bg: Color32,
+) -> egui::Response {
+    let text: WidgetText = text.into();
+    pill_with_sense(ui, text.text(), accessible_label, fg, bg, Sense::click())
 }
 
 /// Measure the rendered size of [`pill`] for a given string without allocating space.
-fn pill_size(ui: &egui::Ui, text: &str) -> Vec2 {
+pub fn pill_size(ui: &egui::Ui, text: &str) -> Vec2 {
     let font = FontId::proportional(11.0);
     text_size(ui, text, &font) + Vec2::new(16.0, 7.0)
 }
 
 fn pill_with_sense(
     ui: &mut egui::Ui,
-    text: impl Into<WidgetText>,
+    label: &str,
+    accessible_label: &str,
     fg: Color32,
     bg: Color32,
     sense: Sense,
 ) -> egui::Response {
-    let text: WidgetText = text.into();
-    let label = text.text().to_owned();
     let font = FontId::proportional(11.0);
-    let job = LayoutJob::simple(label.clone(), font, fg, f32::INFINITY);
+    let job = LayoutJob::simple(label.to_owned(), font, fg, f32::INFINITY);
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let size = galley.size() + Vec2::new(16.0, 7.0);
     let (rect, response) = ui.allocate_exact_size(size, sense);
@@ -319,7 +348,8 @@ fn pill_with_sense(
     } else {
         egui::Role::Label
     };
-    response.widget_info(|| egui::WidgetInfo::labeled(widget_type, ui.is_enabled(), &label));
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(widget_type, ui.is_enabled(), accessible_label));
     response
 }
 
@@ -487,6 +517,26 @@ pub fn accent_labeled_icon_button(
     )
 }
 
+/// Accent-tinted variant of [`labeled_icon_button_accessible`] for truncated primary action labels.
+pub fn accent_labeled_icon_button_accessible(
+    ui: &mut egui::Ui,
+    icon: &str,
+    display_text: &str,
+    accessible_label: &str,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    labeled_icon_button_impl(
+        ui,
+        icon,
+        display_text,
+        accessible_label,
+        LabeledButtonTone::Accent,
+        enabled,
+        p,
+    )
+}
+
 fn labeled_icon_button_impl(
     ui: &mut egui::Ui,
     icon: &str,
@@ -628,6 +678,47 @@ pub fn ghost_action_button(
     response
 }
 
+const SEGMENTED_PAD: Vec2 = Vec2::new(7.0, 2.0);
+const SEGMENTED_CONTENT_GAP: f32 = 4.0;
+const SEGMENTED_INNER_PAD: f32 = 2.0;
+const SEGMENTED_TRACK_GAP: f32 = 2.0;
+
+struct SegmentLayout {
+    icon: std::sync::Arc<egui::Galley>,
+    text: std::sync::Arc<egui::Galley>,
+    size: Vec2,
+}
+
+fn segmented_toggle_layout(
+    ui: &egui::Ui,
+    first: (&str, &str),
+    second: (&str, &str),
+) -> (SegmentLayout, SegmentLayout, Vec2) {
+    let icon_font = crate::icons::font(ui.ctx(), 11.5);
+    let text_font = FontId::proportional(11.5);
+    let layout_seg = |icon: &str, label: &str| {
+        let icon = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
+        let text = galley(ui, label, &text_font, Color32::PLACEHOLDER);
+        let size = Vec2::new(
+            SEGMENTED_PAD.x * 2.0 + icon.size().x + SEGMENTED_CONTENT_GAP + text.size().x,
+            icon.size().y.max(text.size().y) + SEGMENTED_PAD.y * 2.0,
+        );
+        SegmentLayout { icon, text, size }
+    };
+    let seg1 = layout_seg(first.0, first.1);
+    let seg2 = layout_seg(second.0, second.1);
+    let total = Vec2::new(
+        seg1.size.x + seg2.size.x + SEGMENTED_TRACK_GAP + SEGMENTED_INNER_PAD * 2.0,
+        seg1.size.y.max(seg2.size.y) + SEGMENTED_INNER_PAD * 2.0,
+    );
+    (seg1, seg2, total)
+}
+
+/// Measure the rendered footprint of [`segmented_toggle`] without allocating space.
+pub fn segmented_toggle_size(ui: &egui::Ui, first: (&str, &str), second: (&str, &str)) -> Vec2 {
+    segmented_toggle_layout(ui, first, second).2
+}
+
 /// Compact two-option segmented pill toggle (e.g. `Cards | Raw`) that allocates its exact
 /// intrinsic width so it aligns cleanly inside `right_to_left` panel headers.
 pub fn segmented_toggle(
@@ -636,28 +727,7 @@ pub fn segmented_toggle(
     second: (&str, &str, bool),
     p: &Palette,
 ) -> (egui::Response, egui::Response) {
-    let icon_font = crate::icons::font(ui.ctx(), 11.5);
-    let text_font = FontId::proportional(11.5);
-    let pad = Vec2::new(7.0, 2.0);
-    let seg_gap = 4.0;
-
-    let layout_seg = |icon: &str, label: &str| {
-        let icon_galley = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
-        let text_galley = galley(ui, label, &text_font, Color32::PLACEHOLDER);
-        let size = Vec2::new(
-            pad.x * 2.0 + icon_galley.size().x + seg_gap + text_galley.size().x,
-            icon_galley.size().y.max(text_galley.size().y) + pad.y * 2.0,
-        );
-        (icon_galley, text_galley, size)
-    };
-    let (icon1, text1, s1) = layout_seg(first.0, first.1);
-    let (icon2, text2, s2) = layout_seg(second.0, second.1);
-    let inner_pad = 2.0;
-    let gap = 2.0;
-    let total = Vec2::new(
-        s1.x + s2.x + gap + inner_pad * 2.0,
-        s1.y.max(s2.y) + inner_pad * 2.0,
-    );
+    let (seg1, seg2, total) = segmented_toggle_layout(ui, (first.0, first.1), (second.0, second.1));
 
     let (track_rect, _) = ui.allocate_exact_size(total, Sense::hover());
     ui.painter().rect(
@@ -669,15 +739,15 @@ pub fn segmented_toggle(
     );
 
     let r1_rect = egui::Rect::from_min_size(
-        track_rect.left_top() + Vec2::splat(inner_pad),
-        Vec2::new(s1.x, total.y - inner_pad * 2.0),
+        track_rect.left_top() + Vec2::splat(SEGMENTED_INNER_PAD),
+        Vec2::new(seg1.size.x, total.y - SEGMENTED_INNER_PAD * 2.0),
     );
     let r2_rect = egui::Rect::from_min_size(
-        egui::pos2(r1_rect.right() + gap, r1_rect.top()),
-        Vec2::new(s2.x, total.y - inner_pad * 2.0),
+        egui::pos2(r1_rect.right() + SEGMENTED_TRACK_GAP, r1_rect.top()),
+        Vec2::new(seg2.size.x, total.y - SEGMENTED_INNER_PAD * 2.0),
     );
-    let resp1 = paint_segment(ui, r1_rect, icon1, text1, first.1, first.2, p);
-    let resp2 = paint_segment(ui, r2_rect, icon2, text2, second.1, second.2, p);
+    let resp1 = paint_segment(ui, r1_rect, seg1.icon, seg1.text, first.1, first.2, p);
+    let resp2 = paint_segment(ui, r2_rect, seg2.icon, seg2.text, second.1, second.2, p);
     (resp1, resp2)
 }
 

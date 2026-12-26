@@ -1083,7 +1083,6 @@ fn show_diagnostic_pill(
     if err_count == 0 && warn_count == 0 {
         return false;
     }
-    ui.add_space(4.0);
     let label = match (err_count, warn_count) {
         (e, 0) => format!("{e} {}", if e == 1 { "error" } else { "errors" }),
         (0, w) => format!("{w} {}", if w == 1 { "warning" } else { "warnings" }),
@@ -1104,6 +1103,103 @@ fn show_diagnostic_pill(
     .stroke(egui::Stroke::new(1.0, p.adaptive_tint(pill_color, 95, 80)))
     .corner_radius(10.0);
     ui.add(pill).on_hover_text(hover_text).clicked()
+}
+
+/// Truncate `text` with a trailing `…` so its rendered width in `font` stays within `max_width`.
+fn truncate_to_width(ui: &egui::Ui, text: &str, font: &egui::FontId, max_width: f32) -> String {
+    let measure = |s: &str| {
+        ui.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
+                .size()
+                .x
+        })
+    };
+    if measure(text) <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis_w = measure("…");
+    let budget = (max_width - ellipsis_w).max(0.0);
+    let mut best_end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let end = idx + ch.len_utf8();
+        if measure(&text[..end]) <= budget {
+            best_end = end;
+        } else {
+            break;
+        }
+    }
+    let mut out = text[..best_end].trim_end().to_owned();
+    out.push('…');
+    out
+}
+
+/// Build the editor header file path [`LayoutJob`], collapsing the parent directory to `…/`
+/// when the full path would overflow `max_width` so the filename remains readable.
+fn build_editor_path_job(
+    ui: &egui::Ui,
+    posix_path: &str,
+    max_width: f32,
+    p: &Palette,
+) -> (egui::text::LayoutJob, f32) {
+    let body_font = egui::TextStyle::Body.resolve(ui.style());
+    let parent_and_name = posix_path
+        .rsplit_once('/')
+        .filter(|(parent, _)| !parent.is_empty());
+
+    let mut full_job = egui::text::LayoutJob::default();
+    if let Some((parent, file_name)) = parent_and_name {
+        full_job.append(
+            &format!("{parent}/"),
+            0.0,
+            egui::TextFormat::simple(body_font.clone(), p.weak),
+        );
+        full_job.append(
+            file_name,
+            0.0,
+            egui::TextFormat::simple(body_font.clone(), p.text),
+        );
+    } else {
+        full_job.append(
+            posix_path,
+            0.0,
+            egui::TextFormat::simple(body_font.clone(), p.text),
+        );
+    }
+
+    let full_w = ui
+        .fonts_mut(|fonts| fonts.layout_job(full_job.clone()))
+        .size()
+        .x;
+    if full_w <= max_width {
+        return (full_job, full_w);
+    }
+
+    if let Some((_, file_name)) = parent_and_name {
+        let mut collapsed_job = egui::text::LayoutJob::default();
+        collapsed_job.append(
+            "…/",
+            0.0,
+            egui::TextFormat::simple(body_font.clone(), p.weak),
+        );
+        collapsed_job.append(file_name, 0.0, egui::TextFormat::simple(body_font, p.text));
+        let collapsed_w = ui
+            .fonts_mut(|fonts| fonts.layout_job(collapsed_job.clone()))
+            .size()
+            .x;
+        return (collapsed_job, collapsed_w);
+    }
+
+    (full_job, full_w)
+}
+
+struct SidecarPill {
+    label: String,
+    compact_label: String,
+    fg: egui::Color32,
+    bg: egui::Color32,
+    tip: String,
+    action: EditorHeaderAction,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1140,8 +1236,21 @@ fn show_editor_header(
     let prefs_changed = &mut out.prefs_changed;
     let mutations = &mut out.mutations;
     let mut header_action = None;
+
+    let line_label = format!(
+        "line {}",
+        parser::cursor_line(buffer.text(), cursor_index) + 1
+    );
+    let mut has_action_row = is_js;
+
+    // Row 1: File identity (icon, smart path, Modified & sidecar pills) + Cards|Raw toggle
+    // (or compact line/wrap controls for plain/.env files that do not need Row 2).
     ui.horizontal(|ui| {
+        ui.set_min_height(24.0);
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let row1_width = ui.available_width();
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
             if is_http {
                 let prev_mode = prefs.editor_mode;
                 let (cards_resp, raw_resp) = theme::segmented_toggle(
@@ -1183,311 +1292,407 @@ fn show_editor_header(
                     }
                     ui.ctx().request_repaint();
                 }
+
                 let showing_raw = prefs.editor_mode == EditorViewMode::Raw
                     || cards.is_raw_fallback(buffer.path());
-                if showing_raw {
-                    ui.add_space(4.0);
-                    let request_count = cached_doc.map_or(0, |doc| doc.blocks.len());
-                    if let Some((current, total)) = send_all_progress {
-                        if theme::accent_labeled_icon_button(
-                            ui,
-                            crate::icons::X,
-                            &format!("Cancel ({current}/{total})"),
-                            true,
-                            p,
-                        )
-                        .on_hover_text("Cancel Send All")
-                        .clicked()
-                        {
-                            header_action = Some(EditorHeaderAction::CancelSend);
-                        }
-                    } else if request_count > 1 {
-                        if theme::accent_labeled_icon_button(
-                            ui,
-                            crate::icons::SEND,
-                            "Send All",
-                            !any_sending,
-                            p,
-                        )
-                        .on_hover_text(format!(
-                            "Send all {request_count} requests sequentially · saves first (use {} for request under cursor)",
-                            theme::shortcut_label("Enter")
-                        ))
-                        .clicked()
-                        {
-                            header_action = Some(EditorHeaderAction::SendAll);
-                        }
-                    } else if theme::accent_labeled_icon_button(
-                        ui,
-                        crate::icons::SEND,
-                        "Send",
-                        !any_sending,
-                        p,
-                    )
-                    .on_hover_text(format!(
-                        "Send request · {} · saves first",
-                        theme::shortcut_label("Enter")
-                    ))
-                    .clicked()
-                    {
-                        header_action = Some(EditorHeaderAction::SendAll);
-                    }
-                    ui.add_space(4.0);
-                    if let Some(insertion) = http_snippets::show_syntax_reference_button(
-                        ui,
-                        http_syntax_ref_filter,
-                        p,
-                    ) {
-                        header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
-                    }
-                    ui.add_space(2.0);
-                    if let Some(insertion) =
-                        http_snippets::show_snippets_button(ui, cached_doc, p)
-                    {
-                        header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
-                    }
-                    if show_diagnostic_pill(
-                        ui,
-                        diagnostic_counts,
-                        "Click to jump to next HTTP diagnostic",
-                        p,
-                    ) {
-                        header_action = Some(EditorHeaderAction::JumpNextDiagnostic);
-                    }
-                    ui.add_space(4.0);
-                    if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
-                        prefs.editor_word_wrap = !prefs.editor_word_wrap;
-                        *prefs_changed = true;
-                    }
-                }
-                ui.add_space(4.0);
-                let summary = (!showing_raw)
-                    .then(|| cached_doc.and_then(|doc| cards.header_summary(buffer.path(), doc)))
-                    .flatten();
-                if let Some(summary) = summary {
+                has_action_row = showing_raw;
+                if !showing_raw
+                    && let Some(summary) =
+                        cached_doc.and_then(|doc| cards.header_summary(buffer.path(), doc))
+                {
                     ui.label(egui::RichText::new(summary).small().color(p.weak));
-                } else {
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "line {}",
-                            parser::cursor_line(buffer.text(), cursor_index) + 1
-                        ))
-                        .small()
-                        .color(p.weak),
-                    );
                 }
-            } else {
-                if let (Some(http_path), Some(rerun_name)) = (paired_http, paired_rerun_label) {
-                    if paired_blocks.len() > 1 {
-                        let picker_id = egui::Id::unique("reqdeck_rerun_request_picker");
-                        let picker_open = egui::Popup::is_id_open(ui.ctx(), picker_id);
-                        let picker_btn = theme::icon_button(
-                            ui,
-                            crate::icons::CHEVRON_DOWN,
-                            "Choose request to re-run",
-                            picker_open,
-                            !any_sending,
-                            p,
-                        )
-                        .on_hover_text("Choose which request in the paired .http file to run");
-                        egui::Popup::menu(&picker_btn)
-                            .id(picker_id)
-                            .align(egui::RectAlign::BOTTOM_END)
-                            .gap(6.0)
-                            .width(260.0)
-                            .frame(theme::dropdown_frame(p))
-                            .show(|ui| {
-                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                                theme::dropdown_section(ui, "Run request from paired .http", p);
-                                egui::ScrollArea::vertical()
-                                    .max_height(300.0)
-                                    .auto_shrink([false, true])
-                                    .show(ui, |ui| {
-                                        for block in paired_blocks {
-                                            let selected = paired_rerun_index == Some(block.index);
-                                            let label = match (&block.method, &block.request_id) {
-                                                (Some(m), Some(id)) => {
-                                                    format!("{m} {} (#{id})", block.name)
-                                                }
-                                                (Some(m), None) => format!("{m} {}", block.name),
-                                                (None, Some(id)) => {
-                                                    format!("{} (#{id})", block.name)
-                                                }
-                                                (None, None) => block.name.clone(),
-                                            };
-                                            if theme::dropdown_check_item(
-                                                ui,
-                                                Some(crate::icons::SEND),
-                                                None,
-                                                &label,
-                                                selected,
-                                                p,
-                                            )
-                                            .clicked()
-                                            {
-                                                header_action =
-                                                    Some(EditorHeaderAction::SendPairedBlock(
-                                                        http_path.to_path_buf(),
-                                                        block.index,
-                                                    ));
-                                                ui.close();
-                                            }
-                                        }
-                                    });
-                            });
-                        ui.add_space(2.0);
-                    }
-                    let label = format!("Re-run {rerun_name}");
-                    if theme::accent_labeled_icon_button(
-                        ui,
-                        crate::icons::SEND,
-                        &label,
-                        !any_sending,
-                        p,
-                    )
-                    .on_hover_text(format!(
-                        "Save script & re-run request ({})",
-                        theme::shortcut_label("Enter")
-                    ))
-                    .clicked()
-                    {
-                        header_action = Some(EditorHeaderAction::SendCurrent);
-                    }
-                    ui.add_space(4.0);
-                }
-                if is_js {
-                    if let Some(insertion) =
-                        js_snippets::show_api_reference_button(ui, js_api_ref_filter, p)
-                    {
-                        header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
-                    }
-                    ui.add_space(2.0);
-                    if let Some(insertion) =
-                        js_snippets::show_snippets_button(ui, buffer.text(), paired_request_ids, p)
-                    {
-                        header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
-                    }
-                    if show_diagnostic_pill(
-                        ui,
-                        diagnostic_counts,
-                        "Click to jump to next script diagnostic",
-                        p,
-                    ) {
-                        header_action = Some(EditorHeaderAction::JumpNextDiagnostic);
-                    }
-                    ui.add_space(4.0);
-                }
+            } else if !is_js {
                 if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
                     prefs.editor_word_wrap = !prefs.editor_word_wrap;
                     *prefs_changed = true;
                 }
-                ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new(format!(
-                        "line {}",
-                        parser::cursor_line(buffer.text(), cursor_index) + 1
-                    ))
-                    .small()
-                    .color(p.weak),
-                );
+                if row1_width >= 240.0 {
+                    ui.label(egui::RichText::new(&line_label).small().color(p.weak));
+                }
             }
 
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let (file_glyph, file_color) = theme::file_icon(buffer.path(), is_active_env, p);
-                ui.label(
-                    crate::icons::rich(ui.ctx(), file_glyph)
-                        .size(14.0)
-                        .color(file_color),
-                );
-                let full_display = buffer.path().display().to_string();
-                let mut path_job = egui::text::LayoutJob::default();
-                let body_font = egui::TextStyle::Body.resolve(ui.style());
-                if let Some(parent) = buffer
-                    .path()
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    && let Some(file_name) = buffer.path().file_name()
-                {
-                    path_job.append(
-                        &format!("{}/", parent.display()),
-                        0.0,
-                        egui::TextFormat::simple(body_font.clone(), p.weak),
-                    );
-                    path_job.append(
-                        &file_name.to_string_lossy(),
-                        0.0,
-                        egui::TextFormat::simple(body_font, p.text),
-                    );
+            let sidecar_pill = if is_http {
+                if has_sidecar {
+                    let sidecar = discover::sidecar_path(buffer.path());
+                    let pill_name = sidecar
+                        .file_name()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned();
+                    let (fg, tip) = if !scripts_enabled {
+                        (
+                            p.weak,
+                            format!("Open {pill_name} (scripts currently disabled)"),
+                        )
+                    } else if workspace_trusted {
+                        (p.accent, format!("Open paired script {pill_name}"))
+                    } else {
+                        (
+                            p.warning,
+                            format!("Open paired script {pill_name} (not yet trusted)"),
+                        )
+                    };
+                    Some(SidecarPill {
+                        label: pill_name,
+                        compact_label: "JS".to_owned(),
+                        fg,
+                        bg: p.pill_bg(fg),
+                        tip,
+                        action: EditorHeaderAction::OpenFile(sidecar),
+                    })
                 } else {
-                    path_job.append(
-                        &full_display,
-                        0.0,
-                        egui::TextFormat::simple(body_font, p.text),
-                    );
-                }
-                ui.add(egui::Label::new(path_job).truncate())
-                    .on_hover_text(&full_display);
-                if buffer_dirty {
-                    theme::pill(ui, "Modified", p.warning, p.pill_bg(p.warning))
-                        .on_hover_text("Saves when switching files or closing the window");
-                }
-                // 1-click `.http` <-> `.http.js` sidecar switch pill (cached per tree_revision),
-                // or `+ Script` to create a starter sidecar pre-populated with `# @name` ids.
-                if is_http {
-                    if has_sidecar {
-                        let sidecar = discover::sidecar_path(buffer.path());
-                        let pill_name = sidecar
-                            .file_name()
-                            .unwrap_or_default()
-                            .to_string_lossy()
-                            .into_owned();
-                        let (fg, tip) = if !scripts_enabled {
-                            (
-                                p.weak,
-                                format!("Open {pill_name} (scripts currently disabled)"),
-                            )
-                        } else if workspace_trusted {
-                            (p.accent, format!("Open paired script {pill_name}"))
-                        } else {
-                            (
-                                p.warning,
-                                format!("Open paired script {pill_name} (not yet trusted)"),
-                            )
-                        };
-                        if theme::clickable_pill(ui, &pill_name, fg, p.pill_bg(fg))
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            header_action = Some(EditorHeaderAction::OpenFile(sidecar));
-                        }
-                    } else if theme::clickable_pill(ui, "+ Script", p.weak, p.surface_hover())
-                        .on_hover_text(format!(
+                    Some(SidecarPill {
+                        label: "+ Script".to_owned(),
+                        compact_label: "+ JS".to_owned(),
+                        fg: p.weak,
+                        bg: p.surface_hover(),
+                        tip: format!(
                             "Create paired script {}",
-                            discover::sidecar_path(buffer.path()).display()
-                        ))
-                        .clicked()
-                    {
-                        header_action = Some(EditorHeaderAction::CreateSidecar(
-                            buffer.path().to_path_buf(),
-                        ));
-                    }
-                } else if let Some(http_path) = paired_http {
+                            reqdeck_core::fs_safe::format_posix_path(&discover::sidecar_path(
+                                buffer.path()
+                            ))
+                        ),
+                        action: EditorHeaderAction::CreateSidecar(buffer.path().to_path_buf()),
+                    })
+                }
+            } else {
+                paired_http.map(|http_path| {
                     let http_name = http_path
                         .file_name()
                         .unwrap_or_default()
                         .to_string_lossy()
                         .into_owned();
-                    let pill_label = format!("← {http_name}");
-                    if theme::clickable_pill(ui, &pill_label, p.accent, p.pill_bg(p.accent))
-                        .on_hover_text(format!("Switch back to {}", http_path.display()))
-                        .clicked()
-                    {
-                        header_action = Some(EditorHeaderAction::OpenFile(http_path.to_path_buf()));
+                    SidecarPill {
+                        label: format!("← {http_name}"),
+                        compact_label: "← .http".to_owned(),
+                        fg: p.accent,
+                        bg: p.pill_bg(p.accent),
+                        tip: format!(
+                            "Switch back to {}",
+                            reqdeck_core::fs_safe::format_posix_path(http_path)
+                        ),
+                        action: EditorHeaderAction::OpenFile(http_path.to_path_buf()),
                     }
-                }
-            });
+                })
+            };
+
+            let left_rect = ui.available_rect_before_wrap();
+            ui.allocate_ui_with_layout(
+                egui::vec2(left_rect.width().max(1.0), left_rect.height().max(24.0)),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let item_gap = ui.spacing().item_spacing.x;
+
+                    let (file_glyph, file_color) =
+                        theme::file_icon(buffer.path(), is_active_env, p);
+                    ui.label(
+                        crate::icons::rich(ui.ctx(), file_glyph)
+                            .size(14.0)
+                            .color(file_color),
+                    );
+
+                    // Reserve space for trailing badges so the file path collapses/truncates
+                    // before pills can spill over right-aligned controls. When narrow, switch
+                    // the sidecar pill to its compact display text while preserving its full
+                    // accessible label and tooltip.
+                    let avail_after_icon = ui.available_width();
+                    let modified_w = if buffer_dirty {
+                        item_gap + theme::pill_size(ui, "Modified").x
+                    } else {
+                        0.0
+                    };
+                    let (use_compact_sidecar, sidecar_w) = if let Some(pill) = &sidecar_pill {
+                        let full_w = item_gap + theme::pill_size(ui, &pill.label).x;
+                        if avail_after_icon - modified_w - full_w >= 64.0 {
+                            (false, full_w)
+                        } else {
+                            let compact_w = item_gap + theme::pill_size(ui, &pill.compact_label).x;
+                            (true, compact_w)
+                        }
+                    } else {
+                        (false, 0.0)
+                    };
+
+                    let trailing_w = modified_w + sidecar_w;
+                    let path_max_w = (avail_after_icon - trailing_w).max(0.0);
+                    let posix_path = reqdeck_core::fs_safe::format_posix_path(buffer.path());
+                    if path_max_w >= 24.0 {
+                        let (path_job, path_w) =
+                            build_editor_path_job(ui, &posix_path, path_max_w, p);
+                        let label_w = (path_w + 1.0).min(path_max_w).max(1.0);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(label_w, ui.available_height()),
+                            egui::Layout::left_to_right(egui::Align::Center),
+                            |ui| {
+                                ui.add(egui::Label::new(path_job).truncate())
+                                    .on_hover_text(&posix_path);
+                            },
+                        );
+                    }
+
+                    if buffer_dirty {
+                        theme::pill(ui, "Modified", p.warning, p.pill_bg(p.warning))
+                            .on_hover_text("Saves when switching files or closing the window");
+                    }
+                    if let Some(pill) = sidecar_pill {
+                        let display_text = if use_compact_sidecar {
+                            pill.compact_label.as_str()
+                        } else {
+                            pill.label.as_str()
+                        };
+                        if theme::clickable_pill_accessible(
+                            ui,
+                            display_text,
+                            &pill.label,
+                            pill.fg,
+                            pill.bg,
+                        )
+                        .on_hover_text(&pill.tip)
+                        .clicked()
+                        {
+                            header_action = Some(pill.action);
+                        }
+                    }
+                },
+            );
         });
     });
+
+    // Row 2: Editor actions & tools for `.http` Raw mode and `.http.js` scripts.
+    // Left actions wrap cleanly onto a second sub-row on very narrow panes so no button
+    // or diagnostic pill is ever clipped out of reach.
+    if has_action_row {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.set_min_height(26.0);
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let show_line_label = ui.available_width() >= 340.0;
+
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                // Anchor right-side controls vertically centered in a 26px strip at the top-right
+                // so they stay aligned with the first row of actions even if left actions wrap.
+                ui.horizontal(|ui| {
+                    ui.set_min_height(26.0);
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
+                        prefs.editor_word_wrap = !prefs.editor_word_wrap;
+                        *prefs_changed = true;
+                    }
+                    if show_line_label {
+                        ui.label(egui::RichText::new(&line_label).small().color(p.weak));
+                    }
+                });
+
+                let left_rect = ui.available_rect_before_wrap();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(left_rect.width().max(1.0), 26.0),
+                    egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
+                    |ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        if is_http {
+                            let request_count = cached_doc.map_or(0, |doc| doc.blocks.len());
+                            if let Some((current, total)) = send_all_progress {
+                                if theme::accent_labeled_icon_button(
+                                    ui,
+                                    crate::icons::X,
+                                    &format!("Cancel ({current}/{total})"),
+                                    true,
+                                    p,
+                                )
+                                .on_hover_text("Cancel Send All")
+                                .clicked()
+                                {
+                                    header_action = Some(EditorHeaderAction::CancelSend);
+                                }
+                            } else if request_count > 1 {
+                                if theme::accent_labeled_icon_button(
+                                    ui,
+                                    crate::icons::SEND,
+                                    "Send All",
+                                    !any_sending,
+                                    p,
+                                )
+                                .on_hover_text(format!(
+                                    "Send all {request_count} requests sequentially · saves first (use {} for request under cursor)",
+                                    theme::shortcut_label("Enter")
+                                ))
+                                .clicked()
+                                {
+                                    header_action = Some(EditorHeaderAction::SendAll);
+                                }
+                            } else if theme::accent_labeled_icon_button(
+                                ui,
+                                crate::icons::SEND,
+                                "Send",
+                                !any_sending,
+                                p,
+                            )
+                            .on_hover_text(format!(
+                                "Send request · {} · saves first",
+                                theme::shortcut_label("Enter")
+                            ))
+                            .clicked()
+                            {
+                                header_action = Some(EditorHeaderAction::SendAll);
+                            }
+
+                            if let Some(insertion) =
+                                http_snippets::show_snippets_button(ui, cached_doc, p)
+                            {
+                                header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
+                            }
+                            if let Some(insertion) = http_snippets::show_syntax_reference_button(
+                                ui,
+                                http_syntax_ref_filter,
+                                p,
+                            ) {
+                                header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
+                            }
+                            if show_diagnostic_pill(
+                                ui,
+                                diagnostic_counts,
+                                "Click to jump to next HTTP diagnostic",
+                                p,
+                            ) {
+                                header_action = Some(EditorHeaderAction::JumpNextDiagnostic);
+                            }
+                        } else {
+                            if let (Some(http_path), Some(rerun_name)) =
+                                (paired_http, paired_rerun_label)
+                            {
+                                let accessible_label = format!("Re-run {rerun_name}");
+                                let btn_font = egui::FontId::proportional(12.0);
+                                let short_name = truncate_to_width(ui, rerun_name, &btn_font, 110.0);
+                                let display_label = format!("Re-run {short_name}");
+                                if theme::accent_labeled_icon_button_accessible(
+                                    ui,
+                                    crate::icons::SEND,
+                                    &display_label,
+                                    &accessible_label,
+                                    !any_sending,
+                                    p,
+                                )
+                                .on_hover_text(format!(
+                                    "Save script & re-run `{rerun_name}` ({})",
+                                    theme::shortcut_label("Enter")
+                                ))
+                                .clicked()
+                                {
+                                    header_action = Some(EditorHeaderAction::SendCurrent);
+                                }
+
+                                if paired_blocks.len() > 1 {
+                                    let picker_id =
+                                        egui::Id::unique("reqdeck_rerun_request_picker");
+                                    let picker_open = egui::Popup::is_id_open(ui.ctx(), picker_id);
+                                    let picker_btn = theme::icon_button(
+                                        ui,
+                                        crate::icons::CHEVRON_DOWN,
+                                        "Choose request to re-run",
+                                        picker_open,
+                                        !any_sending,
+                                        p,
+                                    )
+                                    .on_hover_text(
+                                        "Choose which request in the paired .http file to run",
+                                    );
+                                    egui::Popup::menu(&picker_btn)
+                                        .id(picker_id)
+                                        .align(egui::RectAlign::BOTTOM_START)
+                                        .gap(6.0)
+                                        .width(260.0)
+                                        .frame(theme::dropdown_frame(p))
+                                        .show(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                                            theme::dropdown_section(
+                                                ui,
+                                                "Run request from paired .http",
+                                                p,
+                                            );
+                                            egui::ScrollArea::vertical()
+                                                .max_height(300.0)
+                                                .auto_shrink([false, true])
+                                                .show(ui, |ui| {
+                                                    for block in paired_blocks {
+                                                        let selected =
+                                                            paired_rerun_index == Some(block.index);
+                                                        let label = match (
+                                                            &block.method,
+                                                            &block.request_id,
+                                                        ) {
+                                                            (Some(m), Some(id)) => {
+                                                                format!("{m} {} (#{id})", block.name)
+                                                            }
+                                                            (Some(m), None) => {
+                                                                format!("{m} {}", block.name)
+                                                            }
+                                                            (None, Some(id)) => {
+                                                                format!("{} (#{id})", block.name)
+                                                            }
+                                                            (None, None) => block.name.clone(),
+                                                        };
+                                                        if theme::dropdown_check_item(
+                                                            ui,
+                                                            Some(crate::icons::SEND),
+                                                            None,
+                                                            &label,
+                                                            selected,
+                                                            p,
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            header_action = Some(
+                                                                EditorHeaderAction::SendPairedBlock(
+                                                                    http_path.to_path_buf(),
+                                                                    block.index,
+                                                                ),
+                                                            );
+                                                            ui.close();
+                                                        }
+                                                    }
+                                                });
+                                        });
+                                }
+                            }
+
+                            if is_js {
+                                if let Some(insertion) = js_snippets::show_snippets_button(
+                                    ui,
+                                    buffer.text(),
+                                    paired_request_ids,
+                                    p,
+                                ) {
+                                    header_action =
+                                        Some(EditorHeaderAction::InsertSnippet(insertion));
+                                }
+                                if let Some(insertion) = js_snippets::show_api_reference_button(
+                                    ui,
+                                    js_api_ref_filter,
+                                    p,
+                                ) {
+                                    header_action =
+                                        Some(EditorHeaderAction::InsertSnippet(insertion));
+                                }
+                                if show_diagnostic_pill(
+                                    ui,
+                                    diagnostic_counts,
+                                    "Click to jump to next script diagnostic",
+                                    p,
+                                ) {
+                                    header_action = Some(EditorHeaderAction::JumpNextDiagnostic);
+                                }
+                            }
+                        }
+                    },
+                );
+            });
+        });
+    }
+
     out.action = header_action;
     out
 }

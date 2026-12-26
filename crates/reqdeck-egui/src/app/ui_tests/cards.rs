@@ -984,14 +984,15 @@ fn raw_mode_shows_contextual_send_button_in_editor_header() {
         "Cards view should only show per-card Send below the editor header: cards={cards_rect:?}, send={card_send_rect:?}"
     );
 
-    // Switching to Raw view shows a contextual Send button aligned in the editor header.
+    // Switching to Raw view shows a contextual Send button on Row 2 of the editor header,
+    // cleanly below Row 1 (`Cards | Raw`) and above the editor body.
     click(&mut h, "Raw");
     let raw_rect = h.get_by_label("Raw").rect();
     let raw_send_rect = h.get_by_label("Send").rect();
+    let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
     assert!(
-        (raw_send_rect.center().y - raw_rect.center().y).abs() <= 4.0
-            && raw_send_rect.max.x < raw_rect.min.x,
-        "Raw view Send button should sit inside the editor header left of Cards|Raw: raw={raw_rect:?}, send={raw_send_rect:?}"
+        raw_send_rect.min.y >= raw_rect.max.y && raw_send_rect.max.y <= editor_rect.min.y,
+        "Raw view Send button should sit on editor header Row 2 between Cards|Raw and the editor body: raw={raw_rect:?}, send={raw_send_rect:?}, editor={editor_rect:?}"
     );
 
     click(&mut h, "Send");
@@ -1320,5 +1321,156 @@ fn raw_mode_send_all_stops_on_pre_send_error() {
     assert_eq!(
         h.state().status,
         "Send All stopped at 2/3 · request not sent"
+    );
+}
+
+#[test]
+fn vertical_split_two_row_editor_header_never_overlaps_for_http_raw_or_js_sidecar() {
+    let dir = workspace(&[
+        (
+            "auth0-management-api/get-token.http",
+            "\n### Get token Management API WWWWWWWWWWWWWWWW\n# @name get_token\nPOST https://example.test/oauth/token\nContent-Type: application/json\n\n{\"grant\":\"client_credentials\"}\n\n### Refresh token Management API WWWWWWWWWWWWWWWW\n# @name get_token\nPOST https://example.test/oauth/refresh\n",
+        ),
+        (
+            "auth0-management-api/get-token.http.js",
+            "afterEach((res) => {\n  expect(res.status).toBe(200);\n});\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "get-token.http");
+    click(&mut h, "Vertical");
+
+    // 0. Toggling Cards -> Raw -> Cards updates Row 1 summary and Row 2 actions on the SAME frame
+    //    (zero 1-frame desync).
+    assert!(h.query_by_label("2 requests").is_some());
+    assert!(h.query_by_label("Send All").is_none());
+    h.get_by_label("Raw").click();
+    h.step();
+    assert!(
+        h.query_by_label("2 requests").is_none() && h.query_by_label("Send All").is_some(),
+        "Switching Cards -> Raw must show Row 2 and hide card summary on the click frame"
+    );
+    h.get_by_label("Cards").click();
+    h.step();
+    assert!(
+        h.query_by_label("2 requests").is_some() && h.query_by_label("Send All").is_none(),
+        "Switching Raw -> Cards must hide Row 2 and restore card summary on the click frame"
+    );
+    click(&mut h, "Raw");
+
+    // 1. Default sidebar-open 1000x700 vertical split (~268 px inner editor width):
+    //    Row 1 compacts the sidecar pill so Modified + clickable sidecar pill stay visible & inside
+    //    the pane left of Cards|Raw; Row 2 wraps left actions so Syntax & diagnostics stay reachable.
+    type_into_focused_editor(&mut h, " ");
+    let cards_rect = h.get_by_label("Cards").rect();
+    let modified_rect = h.get_by_label("Modified").rect();
+    // Pick the editor header sidecar pill (rightmost match, since Explorer also lists it).
+    let sidecar_pill_rect = h
+        .get_all_by_label("get-token.http.js")
+        .map(|node| node.rect())
+        .max_by(|a, b| a.min.x.total_cmp(&b.min.x))
+        .expect("editor header sidecar pill");
+    assert!(
+        modified_rect.max.x <= sidecar_pill_rect.min.x
+            && sidecar_pill_rect.max.x <= cards_rect.min.x
+            && sidecar_pill_rect.width() < 60.0,
+        "Narrow sidebar-open Row 1 must compact sidecar pill and keep Modified + sidecar pill left of Cards: modified={modified_rect:?}, pill={sidecar_pill_rect:?}, cards={cards_rect:?}"
+    );
+
+    let send_rect = h.get_by_label("Send All").rect();
+    let snippets_rect = h.get_by_label("Snippets").rect();
+    let syntax_rect = h.get_by_label("Syntax").rect();
+    let diag_rect = h.get_by_label("1 warning").rect();
+    let wrap_rect = h.get_by_label("Editor word wrap").rect();
+    let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    let row2_left = [
+        ("Send All", send_rect),
+        ("Snippets", snippets_rect),
+        ("Syntax", syntax_rect),
+        ("1 warning", diag_rect),
+    ];
+    for (name, rect) in &row2_left {
+        assert!(
+            rect.min.y >= cards_rect.max.y
+                && rect.max.y <= editor_rect.min.y
+                && rect.max.x <= wrap_rect.min.x
+                && !rect.intersects(wrap_rect),
+            "Narrow sidebar-open Row 2 `{name}` must stay reachable between Row 1 and editor without overlapping wrap: rect={rect:?}, wrap={wrap_rect:?}, cards={cards_rect:?}, editor={editor_rect:?}"
+        );
+    }
+    for i in 0..row2_left.len() {
+        for j in (i + 1)..row2_left.len() {
+            assert!(
+                !row2_left[i].1.intersects(row2_left[j].1),
+                "Narrow sidebar-open Row 2 `{}` ({:?}) must not overlap `{}` ({:?})",
+                row2_left[i].0,
+                row2_left[i].1,
+                row2_left[j].0,
+                row2_left[j].1
+            );
+        }
+    }
+    assert!(
+        syntax_rect.min.y >= send_rect.max.y || diag_rect.min.y >= send_rect.max.y,
+        "Narrow sidebar-open Row 2 should wrap overflow actions onto a second sub-row: send={send_rect:?}, syntax={syntax_rect:?}, diag={diag_rect:?}"
+    );
+
+    // 2. Hide sidebar (~540 px editor pane): Row 1 expands full sidecar pill while collapsing
+    //    the long parent folder to `…/get-token.http`; Row 2 fits cleanly on one line.
+    click(&mut h, "Toggle sidebar");
+    let collapsed_path_rect = h.get_by_label("…/get-token.http").rect();
+    let modified_rect = h.get_by_label("Modified").rect();
+    let sidecar_pill_rect = h.get_by_label("get-token.http.js").rect();
+    let cards_rect = h.get_by_label("Cards").rect();
+    let raw_rect = h.get_by_label("Raw").rect();
+    assert!(
+        (sidecar_pill_rect.center().y - cards_rect.center().y).abs() <= 4.0
+            && collapsed_path_rect.max.x <= modified_rect.min.x
+            && modified_rect.max.x <= sidecar_pill_rect.min.x
+            && sidecar_pill_rect.max.x <= cards_rect.min.x
+            && cards_rect.max.x <= raw_rect.min.x,
+        "Row 1 dirty state must collapse parent dir and keep Modified + sidecar pill left of Cards: path={collapsed_path_rect:?}, modified={modified_rect:?}, pill={sidecar_pill_rect:?}, cards={cards_rect:?}"
+    );
+
+    let send_rect = h.get_by_label("Send All").rect();
+    let snippets_rect = h.get_by_label("Snippets").rect();
+    let syntax_rect = h.get_by_label("Syntax").rect();
+    let line_rect = h.get_by_label("line 12").rect();
+    let wrap_rect = h.get_by_label("Editor word wrap").rect();
+    let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
+    assert!(
+        send_rect.min.y >= cards_rect.max.y
+            && send_rect.max.y <= editor_rect.min.y
+            && send_rect.max.x <= snippets_rect.min.x
+            && snippets_rect.max.x <= syntax_rect.min.x
+            && syntax_rect.max.x <= line_rect.min.x
+            && line_rect.max.x <= wrap_rect.min.x
+            && (wrap_rect.max.x - (raw_rect.max.x + 2.0)).abs() <= 1.0,
+        "Row 2 controls must sit cleanly below Row 1 with zero overlap: send={send_rect:?}, snippets={snippets_rect:?}, syntax={syntax_rect:?}, line={line_rect:?}, wrap={wrap_rect:?}, cards={cards_rect:?}, raw={raw_rect:?}"
+    );
+
+    // 3. Switch to paired `.http.js` via the 1-click pill: Row 2 caps wide-glyph Re-run by
+    //    rendered pixel width so Re-run + picker + Snippets + API sit cleanly left of line 1 & wrap.
+    click(&mut h, "get-token.http.js");
+    let back_pill_rect = h.get_by_label("← get-token.http").rect();
+    let rerun_rect = h
+        .query_by_label("Re-run Get token Management API WWWWWWWWWWWWWWWW")
+        .or_else(|| h.query_by_label("Re-run Refresh token Management API WWWWWWWWWWWWWWWW"))
+        .expect("Re-run button should expose full accessible label")
+        .rect();
+    let picker_rect = h.get_by_label("Choose request to re-run").rect();
+    let js_snippets_rect = h.get_by_label("Snippets").rect();
+    let api_rect = h.get_by_label("API").rect();
+    let js_line_rect = h.get_by_label("line 1").rect();
+    let js_wrap_rect = h.get_by_label("Editor word wrap").rect();
+    assert!(
+        rerun_rect.width() < 200.0
+            && rerun_rect.min.y >= back_pill_rect.max.y
+            && rerun_rect.max.x <= picker_rect.min.x
+            && picker_rect.max.x <= js_snippets_rect.min.x
+            && js_snippets_rect.max.x <= api_rect.min.x
+            && api_rect.max.x <= js_line_rect.min.x
+            && js_line_rect.max.x <= js_wrap_rect.min.x,
+        "JS Row 2 controls must cap Re-run by pixel width and never overlap line/wrap: back={back_pill_rect:?}, rerun={rerun_rect:?}, picker={picker_rect:?}, snippets={js_snippets_rect:?}, api={api_rect:?}, line={js_line_rect:?}, wrap={js_wrap_rect:?}"
     );
 }
