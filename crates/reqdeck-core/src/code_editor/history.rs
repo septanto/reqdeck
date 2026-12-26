@@ -360,4 +360,104 @@ mod tests {
         assert_eq!(buf.text(), "GET /longer\nX: 1\n");
         assert!(!hist.can_undo());
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        #[derive(Clone, Debug)]
+        enum Action {
+            Insert { pos: usize, text: String, dt: u64 },
+            DeleteBackward { pos: usize, dt: u64 },
+            DeleteForward { pos: usize, dt: u64 },
+            BreakGroup,
+            Undo,
+            Redo,
+        }
+
+        fn action_strategy() -> impl Strategy<Value = Action> {
+            prop_oneof![
+                (
+                    0usize..64,
+                    "[a-z \n\u{00e9}]{1,6}",
+                    prop_oneof![Just(50u64), Just(600u64)]
+                )
+                    .prop_map(|(pos, text, dt)| Action::Insert { pos, text, dt }),
+                (0usize..64, prop_oneof![Just(50u64), Just(600u64)])
+                    .prop_map(|(pos, dt)| Action::DeleteBackward { pos, dt }),
+                (0usize..64, prop_oneof![Just(50u64), Just(600u64)])
+                    .prop_map(|(pos, dt)| Action::DeleteForward { pos, dt }),
+                Just(Action::BreakGroup),
+                Just(Action::Undo),
+                Just(Action::Redo),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn history_undo_redo_and_limits_hold_across_arbitrary_sequences(
+                initial in "[a-z \n\u{00e9}]{0,24}",
+                max_entries in 1usize..8,
+                actions in prop::collection::vec(action_strategy(), 1..25),
+            ) {
+                let mut buf = EditorBuffer::from_str_for_test("a.http", initial);
+                let mut idx = LineIndex::from_text(buf.text());
+                let mut sel = Selection::collapsed(0);
+                let mut hist = EditHistory::with_limits(max_entries, 4096);
+                let mut now = 0u64;
+
+                for action in actions {
+                    match action {
+                        Action::Insert { pos, text, dt } => {
+                            now += dt;
+                            sel = Selection::collapsed(pos).clamp(buf.text());
+                            ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, &text, now);
+                            // Recording an edit always clears redo history.
+                            let mut snapshot_buf = EditorBuffer::from_str_for_test("a.http", buf.text());
+                            let mut snapshot_idx = idx.clone();
+                            let mut snapshot_hist = hist.clone();
+                            prop_assert_eq!(snapshot_hist.redo(&mut snapshot_buf, &mut snapshot_idx), None);
+                        }
+                        Action::DeleteBackward { pos, dt } => {
+                            now += dt;
+                            sel = Selection::collapsed(pos).clamp(buf.text());
+                            ops::backspace(&mut buf, &mut idx, &mut sel, &mut hist, now);
+                        }
+                        Action::DeleteForward { pos, dt } => {
+                            now += dt;
+                            sel = Selection::collapsed(pos).clamp(buf.text());
+                            ops::delete_forward(&mut buf, &mut idx, &mut sel, &mut hist, now);
+                        }
+                        Action::BreakGroup => hist.break_group(),
+                        Action::Undo => {
+                            let before_text = buf.text().to_owned();
+                            if let Some(restored) = hist.undo(&mut buf, &mut idx) {
+                                sel = restored;
+                                // Immediately redoing must restore the exact text before undo.
+                                let after_undo = buf.text().to_owned();
+                                let redone = hist.redo(&mut buf, &mut idx);
+                                prop_assert!(redone.is_some());
+                                prop_assert_eq!(buf.text(), before_text.as_str());
+                                // Undo again to leave state at the post-undo point.
+                                let undone = hist.undo(&mut buf, &mut idx);
+                                prop_assert!(undone.is_some());
+                                prop_assert_eq!(buf.text(), after_undo.as_str());
+                            }
+                        }
+                        Action::Redo => {
+                            if let Some(restored) = hist.redo(&mut buf, &mut idx) {
+                                sel = restored;
+                            }
+                        }
+                    }
+
+                    prop_assert!(hist.undo_len() <= max_entries);
+                    prop_assert_eq!(&idx, &LineIndex::from_text(buf.text()));
+                    prop_assert!(sel.anchor <= buf.text().len() && sel.head <= buf.text().len());
+                    prop_assert!(buf.text().is_char_boundary(sel.anchor));
+                    prop_assert!(buf.text().is_char_boundary(sel.head));
+                }
+            }
+        }
+    }
 }

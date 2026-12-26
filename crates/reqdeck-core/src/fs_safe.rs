@@ -1208,4 +1208,162 @@ mod tests {
             .collect();
         assert_eq!(entries, vec!["existing_dir"]);
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn safe_segment() -> impl Strategy<Value = String> {
+            "[a-zA-Z0-9_-]{1,10}".prop_filter("non-reserved segment", |s| {
+                !is_windows_device_name(s) && !is_reserved_name(OsStr::new(s))
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn normalized_relative_paths_never_escape_or_touch_reserved_dirs(
+                base_dirs in prop::collection::vec(safe_segment(), 0..4),
+                reference in "[a-zA-Z0-9./\\\\_ -]{0,40}",
+            ) {
+                let mut base = PathBuf::new();
+                for dir in &base_dirs {
+                    base.push(dir);
+                }
+                base.push("req.http");
+
+                if let Ok(normalized) = normalize_relative_file_in_workspace(&base, &reference) {
+                    prop_assert!(!normalized.is_absolute());
+                    let mut count = 0usize;
+                    for comp in normalized.components() {
+                        match comp {
+                            Component::Normal(name) => {
+                                prop_assert!(!is_reserved_name(name));
+                                prop_assert!(!name.to_string_lossy().contains('\0'));
+                                count += 1;
+                            }
+                            other => prop_assert!(false, "unexpected component: {other:?}"),
+                        }
+                    }
+                    prop_assert!(count >= 1);
+                }
+            }
+
+            #[test]
+            fn excessive_parent_traversal_is_always_rejected(
+                base_dirs in prop::collection::vec(safe_segment(), 0..4),
+                extra_ups in 1usize..4,
+                leaf in safe_segment(),
+            ) {
+                let mut base = PathBuf::new();
+                for dir in &base_dirs {
+                    base.push(dir);
+                }
+                base.push("req.http");
+
+                let ups = "../".repeat(base_dirs.len() + extra_ups);
+                let reference = format!("{ups}{leaf}");
+                prop_assert!(normalize_relative_file_in_workspace(&base, &reference).is_err());
+            }
+
+            #[test]
+            fn path_mutation_algebra_is_consistent(
+                dir_a in safe_segment(),
+                dir_b in safe_segment(),
+                child in safe_segment(),
+            ) {
+                let old_dir = PathBuf::from(&dir_a);
+                let new_dir = PathBuf::from(&dir_b);
+                let nested = old_dir.join(&child);
+
+                let rename = PathMutation::DirRenamed { old: &old_dir, new: &new_dir };
+                prop_assert_eq!(rename.is_noop(), dir_a == dir_b);
+                prop_assert!(!rename.matches_deleted(&nested));
+                prop_assert!(rename.affects(&nested));
+                prop_assert_eq!(rename.rewrite(&nested), Some(new_dir.join(&child)));
+
+                let delete = PathMutation::DirDeleted(&old_dir);
+                prop_assert!(!delete.is_noop());
+                prop_assert!(delete.matches_deleted(&nested));
+                prop_assert!(delete.affects(&nested));
+                prop_assert_eq!(delete.rewrite(&nested), None);
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn reserved_git_and_reqdeck_rejected_in_all_ascii_cases() {
+        let mut git = *b".git";
+        for b in &mut git[1..] {
+            if kani::any() {
+                *b = b.to_ascii_uppercase();
+            }
+        }
+        let git_str = std::str::from_utf8(&git).unwrap();
+        assert!(is_reserved_name(OsStr::new(git_str)));
+        assert!(check_component_name(OsStr::new(git_str)).is_err());
+
+        let mut reqdeck = *b".reqdeck";
+        for b in &mut reqdeck[1..] {
+            if kani::any() {
+                *b = b.to_ascii_uppercase();
+            }
+        }
+        let reqdeck_str = std::str::from_utf8(&reqdeck).unwrap();
+        assert!(is_reserved_name(OsStr::new(reqdeck_str)));
+        assert!(check_component_name(OsStr::new(reqdeck_str)).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn windows_device_names_rejected_in_all_cases() {
+        let mut com = *b"com1";
+        for b in &mut com[..3] {
+            if kani::any() {
+                *b = b.to_ascii_uppercase();
+            }
+        }
+        let digit: u8 = kani::any();
+        kani::assume((b'1'..=b'9').contains(&digit));
+        com[3] = digit;
+
+        let com_str = std::str::from_utf8(&com).unwrap();
+        assert!(is_windows_device_name(com_str));
+        assert!(check_component_name(OsStr::new(com_str)).is_err());
+
+        let mut nul = *b"nul";
+        for b in &mut nul {
+            if kani::any() {
+                *b = b.to_ascii_uppercase();
+            }
+        }
+        let nul_str = std::str::from_utf8(&nul).unwrap();
+        assert!(is_windows_device_name(nul_str));
+        assert!(check_component_name(OsStr::new(nul_str)).is_err());
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn control_chars_and_reserved_punctuation_always_rejected() {
+        let b: u8 = kani::any();
+        kani::assume(b < 128);
+        let buf = [b'a', b];
+        let name = std::str::from_utf8(&buf).unwrap();
+
+        let forbidden = (b as char).is_control()
+            || matches!(
+                b,
+                b'<' | b'>' | b':' | b'"' | b'|' | b'?' | b'*' | b'\\' | b'.' | b' '
+            );
+        if forbidden {
+            assert!(check_component_name(OsStr::new(name)).is_err());
+        } else {
+            assert!(check_component_name(OsStr::new(name)).is_ok());
+        }
+    }
 }

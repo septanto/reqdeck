@@ -332,4 +332,120 @@ mod tests {
         assert_eq!(&text[line_range_at(&idx, 5)], "    let x = 1;\n");
         assert_eq!(&text[line_range_at(&idx, 18)], "second");
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn selection_ordering_and_move_invariants(
+                anchor in any::<usize>(),
+                head in any::<usize>(),
+                pos in any::<usize>(),
+            ) {
+                let sel = Selection::new(anchor, head);
+                prop_assert!(sel.start() <= sel.end());
+                prop_assert_eq!(sel.is_empty(), sel.start() == sel.end());
+                prop_assert_eq!(sel.range(), sel.start()..sel.end());
+
+                let collapsed = sel.move_to(pos, false);
+                prop_assert!(collapsed.is_empty());
+                prop_assert_eq!(collapsed.start(), pos);
+                prop_assert_eq!(collapsed.end(), pos);
+
+                let extended = sel.move_to(pos, true);
+                prop_assert_eq!(extended.anchor, anchor);
+                prop_assert_eq!(extended.head, pos);
+            }
+
+            #[test]
+            fn unicode_navigation_never_panics_and_stays_on_char_boundaries(
+                text in ".{0,64}",
+                anchor in 0usize..128,
+                head in 0usize..128,
+                extend in any::<bool>(),
+            ) {
+                let idx = LineIndex::from_text(&text);
+                let sel = Selection::new(anchor, head);
+                let assert_valid = |s: Selection| {
+                    assert!(s.anchor <= text.len());
+                    assert!(s.head <= text.len());
+                    assert!(text.is_char_boundary(s.anchor));
+                    assert!(text.is_char_boundary(s.head));
+                };
+
+                assert_valid(sel.clamp(&text));
+                assert_valid(move_left(&text, sel, extend));
+                assert_valid(move_right(&text, sel, extend));
+                assert_valid(move_word_left(&text, sel, extend));
+                assert_valid(move_word_right(&text, sel, extend));
+                assert_valid(move_line_start(&text, &idx, sel, extend));
+                assert_valid(move_line_end(&text, &idx, sel, extend));
+                assert_valid(select_all(&text));
+
+                let wr = word_range_at(&text, head);
+                prop_assert!(wr.start <= wr.end && wr.end <= text.len());
+                prop_assert!(text.is_char_boundary(wr.start));
+                prop_assert!(text.is_char_boundary(wr.end));
+
+                let lr = line_range_at(&idx, head);
+                prop_assert!(lr.start <= lr.end && lr.end <= text.len());
+                prop_assert!(text.is_char_boundary(lr.start));
+                prop_assert!(text.is_char_boundary(lr.end));
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    fn selection_ordering_and_range_invariants() {
+        let anchor: usize = kani::any();
+        let head: usize = kani::any();
+        let sel = Selection::new(anchor, head);
+
+        assert!(sel.start() <= sel.end());
+        assert_eq!(sel.is_empty(), sel.start() == sel.end());
+        assert_eq!(sel.range(), sel.start()..sel.end());
+        assert!(
+            (sel.start() == anchor && sel.end() == head)
+                || (sel.start() == head && sel.end() == anchor)
+        );
+    }
+
+    #[kani::proof]
+    fn selection_move_to_collapse_and_extend() {
+        let anchor: usize = kani::any();
+        let head: usize = kani::any();
+        let pos: usize = kani::any();
+        let sel = Selection::new(anchor, head);
+
+        let collapsed = sel.move_to(pos, false);
+        assert!(collapsed.is_empty());
+        assert_eq!(collapsed.start(), pos);
+        assert_eq!(collapsed.end(), pos);
+
+        let extended = sel.move_to(pos, true);
+        assert_eq!(extended.anchor, anchor);
+        assert_eq!(extended.head, pos);
+    }
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn selection_clamp_always_lands_on_utf8_boundaries() {
+        // Multi-byte UTF-8 sample covering 1-, 2-, 3-, and 4-byte scalars.
+        let text = "aé世🚀";
+        let anchor: usize = kani::any();
+        let head: usize = kani::any();
+
+        let clamped = Selection::new(anchor, head).clamp(text);
+        assert!(clamped.anchor <= text.len());
+        assert!(clamped.head <= text.len());
+        assert!(text.is_char_boundary(clamped.anchor));
+        assert!(text.is_char_boundary(clamped.head));
+    }
 }

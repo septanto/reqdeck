@@ -853,4 +853,244 @@ mod tests {
         // Also reject roots inside .git or .reqdeck.
         assert!(discover(&root.join(".git")).is_err());
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn var_name() -> impl Strategy<Value = String> {
+            "[a-zA-Z_][a-zA-Z0-9_.-]{0,12}"
+        }
+
+        fn plain_value() -> impl Strategy<Value = String> {
+            "[a-zA-Z0-9:/._ -]{0,24}"
+        }
+
+        fn secret_name() -> impl Strategy<Value = String> {
+            (
+                "[a-zA-Z_][a-zA-Z0-9_]{0,6}",
+                prop_oneof![
+                    Just("SECRET"),
+                    Just("secret"),
+                    Just("Token"),
+                    Just("API_KEY"),
+                    Just("pass"),
+                    Just("Auth"),
+                    Just("credential"),
+                ],
+                "[a-zA-Z0-9_]{0,6}",
+            )
+                .prop_map(|(pre, mid, post)| format!("{pre}{mid}{post}"))
+        }
+
+        proptest! {
+            #[test]
+            fn layer_precedence_and_literal_non_reexpansion(
+                name in var_name(),
+                script_val in prop::option::of(plain_value()),
+                file_val in prop::option::of(plain_value()),
+                env_val in prop::option::of(plain_value()),
+                proc_val in plain_value(),
+            ) {
+                let mut script = Values::new();
+                let mut file = Values::new();
+                let mut environment = Values::new();
+                let mut process = Values::new();
+
+                if let Some(ref v) = script_val {
+                    // Wrap with {{...}} to prove script values are NEVER re-expanded.
+                    script.insert(name.clone(), format!("{{{{{v}}}}}"));
+                }
+                if let Some(ref v) = file_val {
+                    file.insert(name.clone(), v.clone());
+                }
+                if let Some(ref v) = env_val {
+                    environment.insert(name.clone(), v.clone());
+                }
+                process.insert(name.clone(), format!("{{{{{proc_val}}}}}"));
+
+                let vars = Variables::from_layers_with_overlay(
+                    file,
+                    script,
+                    environment,
+                    Some(PathBuf::from("env/dev.env")),
+                    process,
+                );
+
+                // Plain {{name}} follows Script > File > Environment and NEVER reads process_env.
+                let placeholder = format!("{{{{{name}}}}}");
+                match (&script_val, &file_val, &env_val) {
+                    (Some(s), _, _) => {
+                        let expected = format!("{{{{{s}}}}}");
+                        prop_assert_eq!(vars.interpolate(&placeholder).unwrap(), expected);
+                        prop_assert_eq!(vars.get(&name).unwrap().layer, VarLayer::Script);
+                    }
+                    (None, Some(f), _) => {
+                        prop_assert_eq!(vars.interpolate(&placeholder).unwrap(), f.as_str());
+                        prop_assert_eq!(vars.get(&name).unwrap().layer, VarLayer::File);
+                    }
+                    (None, None, Some(e)) => {
+                        prop_assert_eq!(vars.interpolate(&placeholder).unwrap(), e.as_str());
+                        prop_assert!(matches!(vars.get(&name).unwrap().layer, VarLayer::Environment(_)));
+                    }
+                    (None, None, None) => {
+                        prop_assert!(vars.interpolate(&placeholder).is_err());
+                        prop_assert!(vars.get(&name).is_none());
+                    }
+                }
+
+                // Explicit {{$env.name}} always returns literal process_env without re-expansion.
+                let proc_placeholder = format!("{{{{$env.{name}}}}}");
+                prop_assert_eq!(
+                    vars.interpolate(&proc_placeholder).unwrap(),
+                    format!("{{{{{proc_val}}}}}")
+                );
+            }
+
+            #[test]
+            fn secrets_from_env_script_and_process_are_always_masked_including_transitively(
+                sec_name in secret_name(),
+                secret_val in "[a-zA-Z0-9]{4,24}",
+                from_script in any::<bool>(),
+            ) {
+                let mut script = Values::new();
+                let mut file = Values::new();
+                let mut environment = Values::new();
+                let mut process = Values::new();
+
+                if from_script {
+                    script.insert(sec_name.clone(), secret_val.clone());
+                } else {
+                    environment.insert(sec_name.clone(), secret_val.clone());
+                }
+                process.insert(sec_name.clone(), secret_val.clone());
+                // Non-secret file variable transitively referencing the secret.
+                file.insert("wrapper".into(), format!("Bearer {{{{{sec_name}}}}}"));
+                file.insert("proc_wrapper".into(), format!("Bearer {{{{$env.{sec_name}}}}}"));
+
+                let vars = Variables::from_layers_with_overlay(
+                    file,
+                    script,
+                    environment,
+                    Some(PathBuf::from("env/prod.env")),
+                    process,
+                );
+
+                // Direct inspection hides value.
+                let direct = vars.inspect(&sec_name).unwrap();
+                prop_assert!(direct.masked);
+                prop_assert!(direct.value.is_none());
+
+                // Process env inspection hides value.
+                let proc_insp = vars.inspect_process_env(&sec_name).unwrap();
+                prop_assert!(proc_insp.masked);
+                prop_assert!(proc_insp.value.is_none());
+
+                // Transitive wrappers via file @var also hide value.
+                let wrapped = vars.inspect("wrapper").unwrap();
+                prop_assert!(wrapped.masked);
+                prop_assert!(wrapped.value.is_none());
+
+                let proc_wrapped = vars.inspect("proc_wrapper").unwrap();
+                prop_assert!(proc_wrapped.masked);
+                prop_assert!(proc_wrapped.value.is_none());
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(12)]
+    fn is_masked_var_respects_layer_rules() {
+        // Check all ASCII case permutations of "token" (5 bytes).
+        let mut bytes = *b"token";
+        for b in &mut bytes {
+            if kani::any() {
+                *b = b.to_ascii_uppercase();
+            }
+        }
+        let name = std::str::from_utf8(&bytes).unwrap();
+
+        assert!(is_secret_name(name));
+        assert!(!is_masked_var(&VarLayer::File, name));
+        assert!(is_masked_var(&VarLayer::Script, name));
+        assert!(is_masked_var(&VarLayer::Environment(PathBuf::new()), name));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn is_valid_name_first_ascii_byte_rule() {
+        let first: u8 = kani::any();
+        kani::assume(first < 128);
+        let buf = [first];
+        let name = std::str::from_utf8(&buf).unwrap();
+
+        let expected = first.is_ascii_alphabetic() || first == b'_';
+        assert_eq!(is_valid_name(name), expected);
+        assert!(!is_valid_name(""));
+    }
+
+    #[kani::proof]
+    #[kani::unwind(10)]
+    fn parse_process_env_ref_rejects_incomplete_and_validates_name() {
+        assert!(parse_process_env_ref("$env").is_err());
+        assert!(parse_process_env_ref("$env.").is_err());
+
+        let first: u8 = kani::any();
+        kani::assume(first < 128);
+        let buf = [b'$', b'e', b'n', b'v', b'.', first];
+        let expr = std::str::from_utf8(&buf).unwrap();
+
+        let valid = first.is_ascii_alphabetic() || first == b'_';
+        match parse_process_env_ref(expr) {
+            Ok(Some(name)) => {
+                assert!(valid);
+                assert_eq!(name.as_bytes(), &[first]);
+            }
+            Ok(None) => unreachable!("$env. prefix must never return Ok(None)"),
+            Err(_) => assert!(!valid),
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn resolve_raw_layer_precedence_is_script_then_file_then_env() {
+        let has_script: bool = kani::any();
+        let has_file: bool = kani::any();
+        let has_env: bool = kani::any();
+
+        let mut script = Values::new();
+        let mut file = Values::new();
+        let mut environment = Values::new();
+        let mut process = Values::new();
+        process.insert("k".into(), "p".into());
+
+        if has_script {
+            script.insert("k".into(), "s".into());
+        }
+        if has_file {
+            file.insert("k".into(), "f".into());
+        }
+        if has_env {
+            environment.insert("k".into(), "e".into());
+        }
+
+        let vars = Variables::from_layers_with_overlay(file, script, environment, None, process);
+
+        let resolved = vars.resolve_raw_layer("k", None);
+        if has_script {
+            assert_eq!(resolved, Some(("s", VarLayer::Script)));
+        } else if has_file {
+            assert_eq!(resolved, Some(("f", VarLayer::File)));
+        } else if has_env {
+            assert_eq!(resolved, Some(("e", VarLayer::Environment(PathBuf::new()))));
+        } else {
+            // Plain lookup NEVER falls back to OS process env.
+            assert_eq!(resolved, None);
+        }
+    }
 }

@@ -535,4 +535,39 @@ mod tests {
         assert_eq!(vars, before, "failed batch must not partially apply");
         assert!(!vars.contains_key("fills_last_slot"));
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn op_strategy() -> impl Strategy<Value = OverlayOp> {
+            prop_oneof![
+                ("[a-zA-Z_][a-zA-Z0-9_]{0,8}", "[a-zA-Z0-9 _-]{0,32}")
+                    .prop_map(|(name, value)| OverlayOp::Set { name, value }),
+                // Include invalid names / NUL values to exercise atomic rollback.
+                ("1bad", "val").prop_map(|(name, value)| OverlayOp::Set { name, value }),
+                ("[a-zA-Z_]{1,4}", "a\0b").prop_map(|(name, value)| OverlayOp::Set { name, value }),
+                "[a-zA-Z_][a-zA-Z0-9_]{0,8}".prop_map(|name| OverlayOp::Unset { name }),
+            ]
+        }
+
+        proptest! {
+            #[test]
+            fn script_vars_apply_is_always_atomic_and_within_bounds(
+                batches in prop::collection::vec(prop::collection::vec(op_strategy(), 1..8), 1..6),
+            ) {
+                let mut vars = ScriptVars::default();
+                for batch in batches {
+                    let before = vars.clone();
+                    if vars.apply(&batch).is_err() {
+                        prop_assert_eq!(&vars, &before);
+                    }
+                    prop_assert!(vars.len() <= MAX_SCRIPT_VARS_ENTRIES);
+                    let actual_bytes: usize = vars.iter().map(|(k, v)| k.len() + v.len()).sum();
+                    prop_assert_eq!(vars.total_bytes, actual_bytes);
+                    prop_assert!(vars.total_bytes <= MAX_SCRIPT_VARS_BYTES);
+                }
+            }
+        }
+    }
 }

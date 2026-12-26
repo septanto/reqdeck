@@ -490,4 +490,87 @@ mod tests {
             "\u{feff}GET /trimmed\r\n"
         );
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn lossless_encoding_preserves_bom_mixed_endings_and_final_newline(
+                bom in any::<bool>(),
+                lines in prop::collection::vec(
+                    ("[a-zA-Z0-9 \u{00e9}\u{1f680}]{0,16}", prop_oneof![Just("\n"), Just("\r\n")]),
+                    0..8,
+                ),
+                trailing in "[a-zA-Z0-9 \u{00e9}\u{1f680}]{0,16}",
+            ) {
+                let mut raw = String::new();
+                if bom {
+                    raw.push('\u{feff}');
+                }
+                for (line, ending) in &lines {
+                    raw.push_str(line);
+                    raw.push_str(ending);
+                }
+                raw.push_str(&trailing);
+
+                let dir = tempfile::tempdir().unwrap();
+                fs::write(dir.path().join("prop.http"), raw.as_bytes()).unwrap();
+                let buffer = EditorBuffer::load(dir.path(), Path::new("prop.http")).unwrap();
+
+                prop_assert!(!buffer.is_dirty());
+                prop_assert_eq!(buffer.encoded_text(), raw.as_bytes());
+                prop_assert!(!buffer.text().contains("\r\n"));
+            }
+
+            #[test]
+            fn line_start_char_index_is_monotonic_and_bounded(
+                text in "[a-z\n\u{00e9}\u{1f680}]{0,48}",
+                a in 0usize..16,
+                b in 0usize..16,
+            ) {
+                let total_chars = text.chars().count();
+                let ia = line_start_char_index(&text, a);
+                let ib = line_start_char_index(&text, b);
+                prop_assert_eq!(line_start_char_index(&text, 0), 0);
+                prop_assert!(ia <= total_chars && ib <= total_chars);
+                if a <= b {
+                    prop_assert!(ia <= ib);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    #[kani::proof]
+    #[kani::unwind(8)]
+    fn line_start_char_index_monotonic_and_bounded() {
+        let mut bytes = [b'a'; 4];
+        for slot in &mut bytes {
+            if kani::any() {
+                *slot = b'\n';
+            }
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        let text = std::str::from_utf8(&bytes[..len]).unwrap();
+
+        let a: usize = kani::any();
+        let b: usize = kani::any();
+        kani::assume(a <= b);
+
+        assert_eq!(line_start_char_index(text, 0), 0);
+        let ia = line_start_char_index(text, a);
+        let ib = line_start_char_index(text, b);
+        assert!(ia <= len);
+        assert!(ib <= len);
+        assert!(ia <= ib);
+    }
 }

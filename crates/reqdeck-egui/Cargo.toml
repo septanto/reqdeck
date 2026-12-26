@@ -24,3 +24,6 @@ resvg = "0.51.0"
 reqdeck-core = { path = "../reqdeck-core", features = ["scripting", "test-support"] }
 egui_kittest = { version = "=0.38.0", features = ["eframe"] }
 tempfile = "3"
+
+[lints]
+workspace = true
