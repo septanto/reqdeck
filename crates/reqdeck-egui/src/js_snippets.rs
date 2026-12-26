@@ -3,9 +3,8 @@
 
 #[cfg(test)]
 pub use crate::editor_snippets::apply_snippet_insertion;
-pub use crate::editor_snippets::{SnippetInsertion, plan_snippet_insertion};
 use crate::{
-    editor_snippets::reference_row,
+    editor_snippets::{SnippetInsertion, reference_row},
     icons,
     theme::{self, Palette},
 };

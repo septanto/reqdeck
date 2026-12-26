@@ -12,6 +12,7 @@ mod finder;
 mod fonts;
 mod fonts_dialog;
 mod highlight;
+mod http_snippets;
 mod http_tooltip;
 mod icons;
 mod import_dialog;

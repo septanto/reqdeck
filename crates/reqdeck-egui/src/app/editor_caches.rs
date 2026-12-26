@@ -2,7 +2,9 @@ use crate::{editor, variable_tooltip::LazyVariables};
 use eframe::egui;
 use reqdeck_core::{
     editor::SyntaxKind,
-    env, fs_safe, parser,
+    env, explorer, fs_safe,
+    http_lang::diagnostics::{self as http_diagnostics, HttpDiagnostic},
+    parser,
     script::{
         diagnostics::{self, DiagnosticsContext, ScriptDiagnostic},
         discover,
@@ -85,6 +87,23 @@ struct PendingScriptDiagnostics {
     first_seen_time: f64,
 }
 
+struct CachedHttpDiagnostics {
+    path: PathBuf,
+    buffer_revision: u64,
+    diagnostics: Arc<Vec<HttpDiagnostic>>,
+}
+
+struct PendingHttpDiagnostics {
+    path: PathBuf,
+    buffer_revision: u64,
+    first_seen_time: f64,
+}
+
+struct CachedWorkspaceFiles {
+    tree_revision: u64,
+    files: Arc<Vec<PathBuf>>,
+}
+
 /// Key identifying a cached [`env::Variables`] snapshot for the active buffer.
 pub(super) struct VariablesCacheKey {
     path: Option<PathBuf>,
@@ -105,6 +124,9 @@ pub(super) struct EditorCaches {
     paired_http_meta: Option<CachedPairedHttpMeta>,
     script_diagnostics: Option<CachedScriptDiagnostics>,
     pending_script_diagnostics: Option<PendingScriptDiagnostics>,
+    http_diagnostics: Option<CachedHttpDiagnostics>,
+    pending_http_diagnostics: Option<PendingHttpDiagnostics>,
+    workspace_files: Option<CachedWorkspaceFiles>,
 }
 
 impl EditorCaches {
@@ -116,6 +138,9 @@ impl EditorCaches {
         self.paired_http_meta = None;
         self.script_diagnostics = None;
         self.pending_script_diagnostics = None;
+        self.http_diagnostics = None;
+        self.pending_http_diagnostics = None;
+        self.workspace_files = None;
     }
 
     /// Drop cached paired `.http` metadata (e.g. after saving or switching files) so newly
@@ -485,5 +510,118 @@ impl EditorCaches {
             diagnostics: Arc::clone(&diags),
         });
         diags
+    }
+
+    /// Cached flat list of regular workspace files (rebuilt only when `workspace.tree_revision()`
+    /// changes), powering `< path` / `<@ path` completions with zero disk I/O.
+    pub(super) fn workspace_files(&mut self, workspace: &Workspace) -> Arc<Vec<PathBuf>> {
+        let tree_rev = workspace.tree_revision();
+        if let Some(cached) = &self.workspace_files
+            && cached.tree_revision == tree_rev
+        {
+            return Arc::clone(&cached.files);
+        }
+        let mut files = Vec::new();
+        collect_regular_files(workspace.tree(), &mut files);
+        let arc = Arc::new(files);
+        self.workspace_files = Some(CachedWorkspaceFiles {
+            tree_revision: tree_rev,
+            files: Arc::clone(&arc),
+        });
+        arc
+    }
+
+    /// Debounced live syntax & structural diagnostics for an open `.http` buffer.
+    ///
+    /// Runs immediately on file open or save (`!buffer.is_dirty_cached()`), and after a 250 ms
+    /// typing pause while dirty so fast typing never stalls the frame loop.
+    pub(super) fn http_diagnostics(
+        &mut self,
+        ctx: &egui::Context,
+        workspace: &Workspace,
+        doc: Option<&parser::Document>,
+    ) -> Arc<Vec<HttpDiagnostic>> {
+        let Some(buffer) = workspace.buffer() else {
+            return Arc::new(Vec::new());
+        };
+        if buffer.syntax_kind() != SyntaxKind::Http {
+            return Arc::new(Vec::new());
+        }
+        let Some(doc) = doc else {
+            return Arc::new(Vec::new());
+        };
+
+        let path = buffer.path();
+        let rev = buffer.revision();
+
+        if let Some(cached) = &self.http_diagnostics
+            && cached.path.as_path() == path
+            && cached.buffer_revision == rev
+        {
+            self.pending_http_diagnostics = None;
+            return Arc::clone(&cached.diagnostics);
+        }
+
+        let now = ctx.input(|i| i.time);
+        let is_new_file = self
+            .http_diagnostics
+            .as_ref()
+            .is_none_or(|c| c.path.as_path() != path);
+        let run_now = if is_new_file || !buffer.is_dirty_cached() {
+            true
+        } else {
+            match &self.pending_http_diagnostics {
+                Some(pending)
+                    if pending.path.as_path() == path && pending.buffer_revision == rev =>
+                {
+                    let elapsed = (now - pending.first_seen_time).max(0.0);
+                    if elapsed >= DIAGNOSTICS_DEBOUNCE_SECS {
+                        true
+                    } else {
+                        ctx.request_repaint_after(Duration::from_secs_f64(
+                            (DIAGNOSTICS_DEBOUNCE_SECS - elapsed).max(0.01),
+                        ));
+                        false
+                    }
+                }
+                _ => {
+                    self.pending_http_diagnostics = Some(PendingHttpDiagnostics {
+                        path: path.to_path_buf(),
+                        buffer_revision: rev,
+                        first_seen_time: now,
+                    });
+                    ctx.request_repaint_after(Duration::from_secs_f64(DIAGNOSTICS_DEBOUNCE_SECS));
+                    false
+                }
+            }
+        };
+
+        if !run_now {
+            return self
+                .http_diagnostics
+                .as_ref()
+                .filter(|c| c.path.as_path() == path)
+                .map(|c| Arc::clone(&c.diagnostics))
+                .unwrap_or_else(|| Arc::new(Vec::new()));
+        }
+
+        self.pending_http_diagnostics = None;
+        let diags = Arc::new(http_diagnostics::analyze(buffer.text(), doc));
+        self.http_diagnostics = Some(CachedHttpDiagnostics {
+            path: path.to_path_buf(),
+            buffer_revision: rev,
+            diagnostics: Arc::clone(&diags),
+        });
+        diags
+    }
+}
+
+fn collect_regular_files(entries: &[explorer::Entry], out: &mut Vec<PathBuf>) {
+    for entry in entries {
+        if entry.is_directory {
+            collect_regular_files(&entry.children, out);
+        } else {
+            out.push(entry.path.clone());
+        }
     }
 }
