@@ -3,11 +3,13 @@
 //! Operates on UTF-8 byte offsets and pre-lexed [`Span`] slices from `highlight::js_spans`
 //! so the editor can invoke it without char↔byte conversions or re-lexing.
 
+pub use crate::code_editor::completion::{CompletionItem, CompletionKind, CompletionList};
 use crate::{
+    code_editor::completion::{clamp_byte, finish_list, match_score},
     highlight::{Span, TokenKind},
     script::catalog::{self, ApiDoc, ApiReceiver, expand_snippet, registered_request_ids},
 };
-use fuzzy_matcher::{FuzzyMatcher, skim::SkimMatcherV2};
+use fuzzy_matcher::skim::SkimMatcherV2;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
@@ -20,55 +22,6 @@ pub struct CompletionContext<'a> {
     pub paired_request_ids: &'a [String],
     /// Known variable names (session, file `@var`, selected `env/*.env`) — names only, never values.
     pub known_vars: Option<&'a BTreeSet<String>>,
-}
-
-/// Visual/semantic category of a completion suggestion.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompletionKind {
-    Function,
-    Property,
-    Snippet,
-    RequestId,
-    Variable,
-    Header,
-    Matcher,
-    Directive,
-    Keyword,
-}
-
-impl CompletionKind {
-    pub fn badge(self) -> &'static str {
-        match self {
-            Self::Function => "fn",
-            Self::Property => "prop",
-            Self::Snippet => "snip",
-            Self::RequestId => "id",
-            Self::Variable => "var",
-            Self::Header => "hdr",
-            Self::Matcher => "chk",
-            Self::Directive => "dir",
-            Self::Keyword => "kw",
-        }
-    }
-}
-
-/// A single ranked completion candidate.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompletionItem {
-    pub label: String,
-    pub kind: CompletionKind,
-    pub detail: String,
-    pub doc: String,
-    pub insert_text: String,
-    /// UTF-8 byte offset relative to `insert_text` start where the caret should land.
-    pub cursor_byte_offset: usize,
-}
-
-/// Ranked completion results anchored to a byte replacement range in `source`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct CompletionList {
-    pub replace_range: Range<usize>,
-    pub items: Vec<CompletionItem>,
 }
 
 const COMMON_HTTP_HEADERS: &[&str] = &[
@@ -217,14 +170,6 @@ enum StringCallKind {
     ExpectType,
 }
 
-fn clamp_byte(source: &str, byte: usize) -> usize {
-    let mut b = byte.min(source.len());
-    while b > 0 && !source.is_char_boundary(b) {
-        b -= 1;
-    }
-    b
-}
-
 fn is_ident_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
@@ -318,7 +263,7 @@ fn complete_directives(prefix: &str, replace_range: Range<usize>) -> Option<Comp
             .strip_prefix("// ")
             .unwrap_or(doc.insert_template);
         let expanded = expand_snippet(template, "", "\n");
-        let cursor_byte_offset = char_index_to_byte(&expanded.text, expanded.cursor_char_offset);
+        let (cursor_byte_offset, select_byte_len) = expanded.cursor_byte_span();
         scored.push((
             score,
             CompletionItem {
@@ -328,6 +273,7 @@ fn complete_directives(prefix: &str, replace_range: Range<usize>) -> Option<Comp
                 doc: doc.summary.to_owned(),
                 insert_text: expanded.text,
                 cursor_byte_offset,
+                select_byte_len,
             },
         ));
     }
@@ -472,6 +418,7 @@ fn complete_string_context(
                         },
                         doc: format!("Paired .http request `# @name {id}`"),
                         cursor_byte_offset: id.len(),
+                        select_byte_len: 0,
                         insert_text: id.clone(),
                     },
                 ));
@@ -492,6 +439,7 @@ fn complete_string_context(
                             doc: "Known variable name from session, file @var, or selected environment."
                                 .to_owned(),
                             cursor_byte_offset: name.len(),
+                            select_byte_len: 0,
                             insert_text: name.clone(),
                         },
                     ));
@@ -511,6 +459,7 @@ fn complete_string_context(
                         detail: "HTTP header".to_owned(),
                         doc: format!("Standard HTTP header `{header}`."),
                         cursor_byte_offset: header.len(),
+                        select_byte_len: 0,
                         insert_text: header.to_owned(),
                     },
                 ));
@@ -529,6 +478,7 @@ fn complete_string_context(
                         detail: "expect(...).toBeType".to_owned(),
                         doc: format!("Assert value has runtime type `{ty}`."),
                         cursor_byte_offset: ty.len(),
+                        select_byte_len: 0,
                         insert_text: ty.to_owned(),
                     },
                 ));
@@ -918,7 +868,7 @@ fn complete_globals_and_snippets(
             continue;
         };
         let expanded = expand_snippet(snippet.body, indent, "\n");
-        let cursor_byte_offset = char_index_to_byte(&expanded.text, expanded.cursor_char_offset);
+        let (cursor_byte_offset, select_byte_len) = expanded.cursor_byte_span();
         scored.push((
             score + 100,
             CompletionItem {
@@ -928,6 +878,7 @@ fn complete_globals_and_snippets(
                 doc: snippet.description.to_owned(),
                 insert_text: expanded.text,
                 cursor_byte_offset,
+                select_byte_len,
             },
         ));
     }
@@ -944,6 +895,7 @@ fn complete_globals_and_snippets(
                 detail: "keyword".to_owned(),
                 doc: String::new(),
                 cursor_byte_offset: kw.len(),
+                select_byte_len: 0,
                 insert_text: kw.to_owned(),
             },
         ));
@@ -990,46 +942,8 @@ fn api_doc_to_item(doc: &ApiDoc) -> CompletionItem {
         doc: doc_text,
         insert_text,
         cursor_byte_offset,
+        select_byte_len: 0,
     }
-}
-
-fn char_index_to_byte(text: &str, char_idx: usize) -> usize {
-    text.char_indices()
-        .nth(char_idx)
-        .map(|(b, _)| b)
-        .unwrap_or(text.len())
-}
-
-fn match_score(matcher: &SkimMatcherV2, candidate: &str, prefix: &str) -> Option<i64> {
-    if prefix.is_empty() {
-        return Some(0);
-    }
-    let score = matcher.fuzzy_match(candidate, prefix)?;
-    let lower_cand = candidate.to_ascii_lowercase();
-    let lower_pref = prefix.to_ascii_lowercase();
-    let bonus = if lower_cand == lower_pref {
-        1_000
-    } else if lower_cand.starts_with(&lower_pref) {
-        500
-    } else {
-        0
-    };
-    Some(score + bonus)
-}
-
-fn finish_list(
-    replace_range: Range<usize>,
-    mut scored: Vec<(i64, CompletionItem)>,
-) -> Option<CompletionList> {
-    if scored.is_empty() {
-        return None;
-    }
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.label.cmp(&b.1.label)));
-    let items = scored.into_iter().map(|(_, item)| item).collect();
-    Some(CompletionList {
-        replace_range,
-        items,
-    })
 }
 
 #[cfg(test)]

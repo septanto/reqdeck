@@ -60,6 +60,13 @@ impl Workspace {
         self.buffer.as_mut()
     }
 
+    /// Split-borrow the active mutable buffer alongside the read-only in-memory response cache.
+    pub fn buffer_and_cached_responses_mut(
+        &mut self,
+    ) -> (Option<&mut EditorBuffer>, &ResponseCache) {
+        (self.buffer.as_mut(), self.session.cached_responses())
+    }
+
     pub fn cursor_index(&self) -> usize {
         self.cursor_index
     }

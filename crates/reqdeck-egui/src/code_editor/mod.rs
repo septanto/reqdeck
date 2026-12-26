@@ -453,35 +453,43 @@ pub fn show_with_options(
         suppress_completion_keys,
     };
     let output = show(ui, buffer, state, &config);
-    let mut api_tooltip_shown = false;
+    let mut tooltip_shown = false;
     if syntax == SyntaxKind::Js {
-        api_tooltip_shown = crate::js_tooltip::show_for_byte(
+        tooltip_shown = crate::js_tooltip::show_for_byte(
             &output.response,
             buffer.text(),
             state.cache.spans(),
             output.hovered_byte,
         );
-    } else if let (Some(variables), Some(cached_responses)) =
-        (variables, highlight.cached_responses)
-    {
-        let span = output
-            .hovered_byte
-            .and_then(|byte| state.cache.span_at_byte(byte));
-        crate::variable_tooltip::show_for_span(
-            &output.response,
-            buffer.text(),
-            span,
-            crate::variable_tooltip::VariableTooltip {
-                variables,
-                file_source: buffer.text(),
-                current_file: buffer.path(),
-                cached_responses,
-            },
-        );
+    } else {
+        if let (Some(variables), Some(cached_responses)) = (variables, highlight.cached_responses) {
+            let span = output
+                .hovered_byte
+                .and_then(|byte| state.cache.span_at_byte(byte));
+            tooltip_shown = crate::variable_tooltip::show_for_span(
+                &output.response,
+                buffer.text(),
+                span,
+                crate::variable_tooltip::VariableTooltip {
+                    variables,
+                    file_source: buffer.text(),
+                    current_file: buffer.path(),
+                    cached_responses,
+                },
+            );
+        }
+        if !tooltip_shown && syntax == SyntaxKind::Http {
+            tooltip_shown = crate::http_tooltip::show_for_byte(
+                &output.response,
+                buffer.text(),
+                state.cache.spans(),
+                output.hovered_byte,
+            );
+        }
     }
 
     if let Some((hovered_line, in_gutter)) = output.hovered_marker_line
-        && (in_gutter || !api_tooltip_shown)
+        && (in_gutter || !tooltip_shown)
     {
         let matching: Vec<&EditorLineMarker> = line_markers
             .iter()

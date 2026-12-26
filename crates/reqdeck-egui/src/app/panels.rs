@@ -5,11 +5,13 @@ use super::{
 };
 use crate::{
     cards::{BlockMutation, CardAction, CardShowContext, CardViewState, EditorViewMode},
+    completion_popup::CompletionProvider,
     editor,
+    editor_snippets::{self, SnippetInsertion},
     explorer::{ExplorerContext, ExplorerUiAction},
+    http_snippets,
     import_dialog::ImportDialog,
-    js_snippets::{self, SnippetInsertion},
-    pins,
+    js_snippets, pins,
     response::{ResponseAction, SplitDirection},
     theme::{self, Palette},
     toolbar::{self, ScriptVarRow, SidebarWorkspaceContext, ToolbarAction, ToolbarContext},
@@ -492,26 +494,45 @@ impl ReqDeckApp {
             .workspace
             .buffer()
             .is_some_and(EditorBuffer::is_dirty_cached);
+        let workspace_files = self.caches.workspace_files(&self.workspace);
         let script_diagnostics = self.caches.script_diagnostics(
             ctx,
             &self.workspace,
             paired_http.as_deref(),
             paired_meta.as_deref(),
         );
-        let line_markers = self
-            .workspace
-            .buffer()
-            .filter(|b| b.syntax_kind() == SyntaxKind::Js)
-            .map(|b| {
-                collect_js_line_markers(
-                    b.path(),
-                    buffer_dirty,
-                    &script_diagnostics,
-                    self.session.response.script_report(),
-                )
-            })
-            .unwrap_or_default();
+        let http_in_raw_mode = self.workspace.buffer().is_some_and(|b| {
+            b.syntax_kind() == SyntaxKind::Http && self.prefs.editor_mode == EditorViewMode::Raw
+        });
+        let http_diagnostics = if http_in_raw_mode {
+            self.caches
+                .http_diagnostics(ctx, &self.workspace, cached_doc.as_deref())
+        } else {
+            Arc::new(Vec::new())
+        };
+        let line_markers = match self.workspace.buffer().map(EditorBuffer::syntax_kind) {
+            Some(SyntaxKind::Js) => self
+                .workspace
+                .buffer()
+                .map(|b| {
+                    collect_js_line_markers(
+                        b.path(),
+                        buffer_dirty,
+                        &script_diagnostics,
+                        self.session.response.script_report(),
+                    )
+                })
+                .unwrap_or_default(),
+            Some(SyntaxKind::Http) if http_in_raw_mode => {
+                collect_http_line_markers(&http_diagnostics)
+            }
+            _ => Vec::new(),
+        };
         let diagnostic_counts = count_marker_severities(&line_markers);
+        let http_request_ids: Vec<String> = cached_doc
+            .as_deref()
+            .map(reqdeck_core::http_lang::catalog::named_request_ids)
+            .unwrap_or_default();
         let variable_inspector = prepared_variables.as_ref().map(|(_, lazy)| lazy);
 
         egui::CentralPanel::default()
@@ -520,7 +541,9 @@ impl ReqDeckApp {
                 if modal_open {
                     ui.disable();
                 }
-                if let Some(buffer) = self.workspace.buffer_mut() {
+                let (buffer_opt, cached_responses_ref) =
+                    self.workspace.buffer_and_cached_responses_mut();
+                if let Some(buffer) = buffer_opt {
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
                     let is_js = buffer.syntax_kind() == SyntaxKind::Js;
                     let is_active_env = selected_env.as_deref() == Some(buffer.path());
@@ -557,6 +580,7 @@ impl ReqDeckApp {
                         &mut self.cards,
                         &mut self.prefs,
                         &mut self.js_api_ref_filter,
+                        &mut self.http_syntax_ref_filter,
                         p,
                     );
                     header_action = header_out.action;
@@ -580,7 +604,7 @@ impl ReqDeckApp {
                             self.code_editors.retain(|path, _| path == &active_path);
                         }
                     }
-                    let editor_state = self.code_editors.entry(active_path).or_default();
+                    let editor_state = self.code_editors.entry(active_path.clone()).or_default();
                     if is_http && self.prefs.editor_mode == EditorViewMode::Cards {
                         let doc = cached_doc
                             .unwrap_or_else(|| Arc::new(parser::parse_document(buffer.text())));
@@ -662,25 +686,43 @@ impl ReqDeckApp {
                                     editor_state.request_focus = true;
                                     self.focus_editor = false;
                                 }
-                                let comp_ctx = reqdeck_core::script::complete::CompletionContext {
-                                    paired_request_ids,
-                                    known_vars: known_vars.as_deref(),
+                                let completion_provider = if is_js {
+                                    Some(CompletionProvider::Js(
+                                        reqdeck_core::script::complete::CompletionContext {
+                                            paired_request_ids,
+                                            known_vars: known_vars.as_deref(),
+                                        },
+                                    ))
+                                } else if is_http {
+                                    Some(CompletionProvider::Http(
+                                        reqdeck_core::http_lang::complete::HttpCompletionContext {
+                                            current_file: &active_path,
+                                            known_vars: known_vars.as_deref(),
+                                            request_ids: &http_request_ids,
+                                            cached_responses: Some(cached_responses_ref),
+                                            workspace_files: &workspace_files,
+                                        },
+                                    ))
+                                } else {
+                                    None
                                 };
-                                let was_popup_active = is_js
-                                    && !modal_open
+                                let completion_enabled =
+                                    completion_provider.is_some() && !modal_open;
+                                let was_popup_active = completion_enabled
                                     && self.completion_popup.is_active_for(buffer.path());
-                                if is_js && !modal_open {
+                                if let Some(provider) = completion_provider
+                                    && !modal_open
+                                {
                                     self.completion_popup.handle_keys_before_editor(
                                         ui.ctx(),
                                         id,
                                         buffer,
                                         editor_state,
-                                        comp_ctx,
+                                        provider,
                                     );
                                 }
                                 let suppress_completion_keys = was_popup_active
-                                    || (is_js
-                                        && !modal_open
+                                    || (completion_enabled
                                         && self.completion_popup.is_active_for(buffer.path()));
                                 let gutter_actions: Vec<crate::code_editor::EditorGutterAction> =
                                     if is_http && let Some(doc) = cached_doc.as_deref() {
@@ -734,12 +776,14 @@ impl ReqDeckApp {
                                 if let Some(index) = output.clicked_gutter_action {
                                     card_send_index = Some(index);
                                 }
-                                if is_js && !modal_open {
+                                if let Some(provider) = completion_provider
+                                    && !modal_open
+                                {
                                     self.completion_popup.update_after_editor(
                                         buffer,
                                         editor_state,
                                         &output,
-                                        comp_ctx,
+                                        provider,
                                     );
                                     self.completion_popup.show_popup(
                                         ui.ctx(),
@@ -819,7 +863,7 @@ impl ReqDeckApp {
             }
             Some(EditorHeaderAction::InsertSnippet(insertion)) => {
                 if let Some(buffer) = self.workspace.buffer_mut() {
-                    let plan = js_snippets::plan_snippet_insertion(
+                    let plan = editor_snippets::plan_snippet_insertion(
                         buffer.text(),
                         cursor_index,
                         &insertion,
@@ -867,6 +911,33 @@ impl ReqDeckApp {
 
         card_send_index
     }
+}
+
+fn collect_http_line_markers(
+    diags: &[reqdeck_core::http_lang::diagnostics::HttpDiagnostic],
+) -> Vec<crate::code_editor::EditorLineMarker> {
+    use crate::code_editor::{EditorLineMarker, MarkerSeverity};
+    use reqdeck_core::http_lang::diagnostics::DiagnosticSeverity;
+
+    let mut markers: Vec<EditorLineMarker> = diags
+        .iter()
+        .map(|d| EditorLineMarker {
+            line: d.line.saturating_sub(1),
+            severity: match d.severity {
+                DiagnosticSeverity::Error => MarkerSeverity::Error,
+                DiagnosticSeverity::Warning => MarkerSeverity::Warning,
+            },
+            message: d.message.clone(),
+        })
+        .collect();
+    markers.sort_by(|a, b| {
+        a.line
+            .cmp(&b.line)
+            .then_with(|| a.severity.cmp(&b.severity))
+            .then_with(|| a.message.cmp(&b.message))
+    });
+    markers.dedup();
+    markers
 }
 
 fn collect_js_line_markers(
@@ -1002,6 +1073,40 @@ fn show_word_wrap_button(ui: &mut egui::Ui, active: bool, p: &Palette) -> bool {
     .clicked()
 }
 
+fn show_diagnostic_pill(
+    ui: &mut egui::Ui,
+    diagnostic_counts: (usize, usize),
+    hover_text: &str,
+    p: &Palette,
+) -> bool {
+    let (err_count, warn_count) = diagnostic_counts;
+    if err_count == 0 && warn_count == 0 {
+        return false;
+    }
+    ui.add_space(4.0);
+    let label = match (err_count, warn_count) {
+        (e, 0) => format!("{e} {}", if e == 1 { "error" } else { "errors" }),
+        (0, w) => format!("{w} {}", if w == 1 { "warning" } else { "warnings" }),
+        (e, w) => format!(
+            "{e} {} · {w} {}",
+            if e == 1 { "error" } else { "errors" },
+            if w == 1 { "warning" } else { "warnings" }
+        ),
+    };
+    let pill_color = if err_count > 0 { p.danger } else { p.warning };
+    let pill = egui::Button::new(
+        egui::RichText::new(label)
+            .small()
+            .strong()
+            .color(pill_color),
+    )
+    .fill(p.adaptive_tint(pill_color, 32, 26))
+    .stroke(egui::Stroke::new(1.0, p.adaptive_tint(pill_color, 95, 80)))
+    .corner_radius(10.0);
+    ui.add(pill).on_hover_text(hover_text).clicked()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn show_editor_header(
     ui: &mut egui::Ui,
     ctx: EditorHeaderCtx<'_>,
@@ -1009,6 +1114,7 @@ fn show_editor_header(
     cards: &mut CardViewState,
     prefs: &mut UiPreferences,
     js_api_ref_filter: &mut String,
+    http_syntax_ref_filter: &mut String,
     p: &Palette,
 ) -> EditorHeaderOutput {
     let EditorHeaderCtx {
@@ -1126,7 +1232,29 @@ fn show_editor_header(
                     {
                         header_action = Some(EditorHeaderAction::SendAll);
                     }
+                    ui.add_space(4.0);
+                    if let Some(insertion) = http_snippets::show_syntax_reference_button(
+                        ui,
+                        http_syntax_ref_filter,
+                        p,
+                    ) {
+                        header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
+                    }
                     ui.add_space(2.0);
+                    if let Some(insertion) =
+                        http_snippets::show_snippets_button(ui, cached_doc, p)
+                    {
+                        header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
+                    }
+                    if show_diagnostic_pill(
+                        ui,
+                        diagnostic_counts,
+                        "Click to jump to next HTTP diagnostic",
+                        p,
+                    ) {
+                        header_action = Some(EditorHeaderAction::JumpNextDiagnostic);
+                    }
+                    ui.add_space(4.0);
                     if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
                         prefs.editor_word_wrap = !prefs.editor_word_wrap;
                         *prefs_changed = true;
@@ -1239,37 +1367,13 @@ fn show_editor_header(
                     {
                         header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
                     }
-                    let (err_count, warn_count) = diagnostic_counts;
-                    if err_count > 0 || warn_count > 0 {
-                        ui.add_space(4.0);
-                        let label = match (err_count, warn_count) {
-                            (e, 0) => format!("{e} {}", if e == 1 { "error" } else { "errors" }),
-                            (0, w) => {
-                                format!("{w} {}", if w == 1 { "warning" } else { "warnings" })
-                            }
-                            (e, w) => format!(
-                                "{e} {} · {w} {}",
-                                if e == 1 { "error" } else { "errors" },
-                                if w == 1 { "warning" } else { "warnings" }
-                            ),
-                        };
-                        let pill_color = if err_count > 0 { p.danger } else { p.warning };
-                        let pill = egui::Button::new(
-                            egui::RichText::new(label)
-                                .small()
-                                .strong()
-                                .color(pill_color),
-                        )
-                        .fill(p.adaptive_tint(pill_color, 32, 26))
-                        .stroke(egui::Stroke::new(1.0, p.adaptive_tint(pill_color, 95, 80)))
-                        .corner_radius(10.0);
-                        if ui
-                            .add(pill)
-                            .on_hover_text("Click to jump to next script diagnostic")
-                            .clicked()
-                        {
-                            header_action = Some(EditorHeaderAction::JumpNextDiagnostic);
-                        }
+                    if show_diagnostic_pill(
+                        ui,
+                        diagnostic_counts,
+                        "Click to jump to next script diagnostic",
+                        p,
+                    ) {
+                        header_action = Some(EditorHeaderAction::JumpNextDiagnostic);
                     }
                     ui.add_space(4.0);
                 }

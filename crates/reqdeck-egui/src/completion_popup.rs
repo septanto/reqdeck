@@ -4,11 +4,11 @@ use crate::{
 };
 use eframe::egui::{self, Key};
 use reqdeck_core::{
-    code_editor::Selection,
+    code_editor::{CompletionItem, CompletionKind, CompletionList, Selection},
     editor::EditorBuffer,
-    script::complete::{
-        CompletionContext, CompletionItem, CompletionKind, complete, should_auto_trigger,
-    },
+    highlight::Span,
+    http_lang::complete::{self as http_complete, HttpCompletionContext},
+    script::complete::{self as js_complete, CompletionContext as JsCompletionContext},
 };
 use std::{
     ops::Range,
@@ -19,7 +19,30 @@ const POPUP_WIDTH: f32 = 340.0;
 const POPUP_MAX_LIST_HEIGHT: f32 = 210.0;
 const POPUP_ESTIMATED_HEIGHT: f32 = 270.0;
 
-/// Floating caret-anchored autocomplete state for Raw-mode JS editing.
+/// Language-specific completion context supplied to [`CompletionPopupState`].
+#[derive(Clone, Copy)]
+pub enum CompletionProvider<'a> {
+    Js(JsCompletionContext<'a>),
+    Http(HttpCompletionContext<'a>),
+}
+
+impl CompletionProvider<'_> {
+    fn should_auto_trigger(self, source: &str, cursor_byte: usize, spans: &[Span]) -> bool {
+        match self {
+            Self::Js(_) => js_complete::should_auto_trigger(source, cursor_byte, spans),
+            Self::Http(_) => http_complete::should_auto_trigger(source, cursor_byte),
+        }
+    }
+
+    fn complete(self, source: &str, cursor_byte: usize, spans: &[Span]) -> Option<CompletionList> {
+        match self {
+            Self::Js(ctx) => js_complete::complete(source, cursor_byte, spans, ctx),
+            Self::Http(ctx) => http_complete::complete(source, cursor_byte, ctx),
+        }
+    }
+}
+
+/// Floating caret-anchored autocomplete state for Raw-mode JS and `.http` editing.
 #[derive(Default)]
 pub struct CompletionPopupState {
     active: bool,
@@ -62,7 +85,7 @@ impl CompletionPopupState {
         editor_id: egui::Id,
         buffer: &mut EditorBuffer,
         editor_state: &mut CodeEditorState,
-        comp_ctx: CompletionContext<'_>,
+        provider: CompletionProvider<'_>,
     ) -> bool {
         if self.active && self.buffer_path != buffer.path() {
             self.close();
@@ -88,7 +111,7 @@ impl CompletionPopupState {
 
         if manual_trigger {
             self.dismissed_at_byte = None;
-            self.refresh(buffer, editor_state, comp_ctx);
+            self.refresh(buffer, editor_state, provider);
             return false;
         }
 
@@ -149,7 +172,7 @@ impl CompletionPopupState {
         buffer: &EditorBuffer,
         editor_state: &CodeEditorState,
         output: &CodeEditorOutput,
-        comp_ctx: CompletionContext<'_>,
+        provider: CompletionProvider<'_>,
     ) {
         if self.active && self.buffer_path != buffer.path() {
             self.close();
@@ -168,9 +191,13 @@ impl CompletionPopupState {
             self.dismissed_at_byte = None;
             if editor_state.selection.is_empty()
                 && (self.is_active_for(buffer.path())
-                    || should_auto_trigger(buffer.text(), caret, editor_state.cache.spans()))
+                    || provider.should_auto_trigger(
+                        buffer.text(),
+                        caret,
+                        editor_state.cache.spans(),
+                    ))
             {
-                self.refresh(buffer, editor_state, comp_ctx);
+                self.refresh(buffer, editor_state, provider);
             } else {
                 self.close();
             }
@@ -216,7 +243,7 @@ impl CompletionPopupState {
         let now_ms = (ctx.input(|i| i.time).max(0.0) * 1000.0) as u64;
         let mut clicked_index: Option<usize> = None;
 
-        let area_resp = egui::Area::new(egui::Id::unique("js_completion_popup"))
+        let area_resp = egui::Area::new(egui::Id::unique("code_completion_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(pos_x, pos_y))
             .interactable(true)
@@ -321,13 +348,13 @@ impl CompletionPopupState {
         &mut self,
         buffer: &EditorBuffer,
         editor_state: &CodeEditorState,
-        comp_ctx: CompletionContext<'_>,
+        provider: CompletionProvider<'_>,
     ) {
         let caret = editor_state.selection.head;
         if self.dismissed_at_byte == Some(caret) {
             return;
         }
-        if let Some(list) = complete(buffer.text(), caret, editor_state.cache.spans(), comp_ctx) {
+        if let Some(list) = provider.complete(buffer.text(), caret, editor_state.cache.spans()) {
             self.active = true;
             self.buffer_path = buffer.path().to_path_buf();
             self.replace_range = list.replace_range;
@@ -350,14 +377,16 @@ impl CompletionPopupState {
             return false;
         };
         let range = self.replace_range.clone();
-        let caret = range.start + item.cursor_byte_offset.min(item.insert_text.len());
-        let changed = editor_state.insert_snippet(
-            buffer,
-            range,
-            &item.insert_text,
-            Selection::collapsed(caret),
-            now_ms,
-        );
+        let insert_end = range.start + item.insert_text.len();
+        let caret_start = range.start + item.cursor_byte_offset.min(item.insert_text.len());
+        let selection = if item.select_byte_len > 0 {
+            let caret_end = (caret_start + item.select_byte_len).min(insert_end);
+            Selection::new(caret_start, caret_end)
+        } else {
+            Selection::collapsed(caret_start)
+        };
+        let changed =
+            editor_state.insert_snippet(buffer, range, &item.insert_text, selection, now_ms);
         editor_state.request_focus = true;
         self.close();
         changed
@@ -366,9 +395,15 @@ impl CompletionPopupState {
 
 fn kind_color(kind: CompletionKind, palette: &Palette) -> egui::Color32 {
     match kind {
-        CompletionKind::Function | CompletionKind::Matcher => palette.accent,
-        CompletionKind::Property | CompletionKind::Variable => palette.success,
-        CompletionKind::Snippet | CompletionKind::Directive => palette.warning,
+        CompletionKind::Function | CompletionKind::Matcher | CompletionKind::Method => {
+            palette.accent
+        }
+        CompletionKind::Property | CompletionKind::Variable | CompletionKind::Value => {
+            palette.success
+        }
+        CompletionKind::Snippet | CompletionKind::Directive | CompletionKind::FilePath => {
+            palette.warning
+        }
         CompletionKind::RequestId | CompletionKind::Header | CompletionKind::Keyword => {
             palette.weak
         }

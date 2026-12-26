@@ -993,6 +993,194 @@ pub fn backspace_pair(
     )
 }
 
+fn json_matching_closer(open: char) -> Option<char> {
+    match open {
+        '{' => Some('}'),
+        '[' => Some(']'),
+        '"' => Some('"'),
+        _ => None,
+    }
+}
+
+/// Handle auto-closing, selection wrapping, and overtype skipping in `.http` Raw mode:
+/// - Everywhere in `.http`: typing `{` immediately after `{` auto-closes `{{|}}`; typing `}`
+///   before `}` skips over it.
+/// - Inside JSON request bodies (`in_json_body == true`): also auto-closes, wraps selection,
+///   and overtypes JSON pair delimiters (`{}`, `[]`, `""`), and turning `{|}` + `{` into `{{|}}`.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_http_pair_or_overtype(
+    buffer: &mut EditorBuffer,
+    line_index: &mut LineIndex,
+    selection: &mut Selection,
+    history: &mut EditHistory,
+    ch: char,
+    in_json_body: bool,
+    timestamp_ms: u64,
+) -> PairAction {
+    let text = buffer.text();
+    let sel = selection.clamp(text);
+
+    // 1. Non-empty selection wrapping (JSON body delimiters only).
+    if !sel.is_empty() {
+        if !in_json_body {
+            return PairAction::NotHandled;
+        }
+        let Some(close) = json_matching_closer(ch) else {
+            return PairAction::NotHandled;
+        };
+        let range = sel.range();
+        let selected = &text[range.clone()];
+        let mut wrapped = String::with_capacity(selected.len() + 2);
+        wrapped.push(ch);
+        wrapped.push_str(selected);
+        wrapped.push(close);
+        let new_start = range.start + ch.len_utf8();
+        let new_end = new_start + selected.len();
+        let new_sel = if sel.anchor <= sel.head {
+            Selection::new(new_start, new_end)
+        } else {
+            Selection::new(new_end, new_start)
+        };
+        history.break_group();
+        apply_replace(
+            buffer,
+            line_index,
+            selection,
+            history,
+            range,
+            &wrapped,
+            new_sel,
+            EditKind::Replace,
+            timestamp_ms,
+        );
+        return PairAction::Mutated;
+    }
+
+    let pos = sel.head;
+    let bytes = text.as_bytes();
+    let prev_byte = pos.checked_sub(1).map(|i| bytes[i]);
+    let next_byte = bytes.get(pos).copied();
+
+    // 2. Typing `{` immediately after `{` -> auto-close `{{|}}` everywhere in `.http`.
+    if ch == '{' && prev_byte == Some(b'{') {
+        if next_byte == Some(b'}') {
+            // Caret is already between `{|}` (e.g. inside JSON body): insert `{}` -> `{{|}}`.
+            history.break_group();
+            apply_replace(
+                buffer,
+                line_index,
+                selection,
+                history,
+                pos..pos,
+                "{}",
+                Selection::collapsed(pos + 1),
+                EditKind::Replace,
+                timestamp_ms,
+            );
+            return PairAction::Mutated;
+        }
+        if allows_auto_close_before(next_byte) || next_byte == Some(b'/') || next_byte == Some(b'"')
+        {
+            history.break_group();
+            apply_replace(
+                buffer,
+                line_index,
+                selection,
+                history,
+                pos..pos,
+                "{}}",
+                Selection::collapsed(pos + 1),
+                EditKind::Replace,
+                timestamp_ms,
+            );
+            return PairAction::Mutated;
+        }
+    }
+
+    // 3. Overtype closing `}` everywhere in `.http` (and `]`, `"` inside JSON bodies).
+    let can_overtype = ch == '}' || (in_json_body && matches!(ch, ']' | '"'));
+    if can_overtype
+        && next_byte == Some(ch as u8)
+        && !(ch == '"' && preceded_by_odd_backslashes(bytes, pos))
+    {
+        *selection = Selection::collapsed(pos + 1);
+        history.break_group();
+        return PairAction::SkippedOver;
+    }
+
+    // 4. Auto-close JSON delimiters (`{}`, `[]`, `""`) inside JSON bodies only.
+    if !in_json_body {
+        return PairAction::NotHandled;
+    }
+    let Some(close) = json_matching_closer(ch) else {
+        return PairAction::NotHandled;
+    };
+    if !allows_auto_close_before(next_byte) {
+        return PairAction::NotHandled;
+    }
+    if ch == '"'
+        && pos > 0
+        && let Some(prev_ch) = text[..pos].chars().next_back()
+        && (prev_ch.is_alphanumeric() || prev_ch == '_' || prev_ch == '"' || prev_ch == '\\')
+    {
+        return PairAction::NotHandled;
+    }
+
+    let pair = [ch as u8, close as u8];
+    let pair_str = std::str::from_utf8(&pair).unwrap();
+    history.break_group();
+    apply_replace(
+        buffer,
+        line_index,
+        selection,
+        history,
+        pos..pos,
+        pair_str,
+        Selection::collapsed(pos + 1),
+        EditKind::Replace,
+        timestamp_ms,
+    );
+    PairAction::Mutated
+}
+
+/// Delete an empty `{}` pair (including inside `{{|}}`) everywhere in `.http`, plus `[]` and `""`
+/// inside JSON bodies.
+pub fn backspace_http_pair(
+    buffer: &mut EditorBuffer,
+    line_index: &mut LineIndex,
+    selection: &mut Selection,
+    history: &mut EditHistory,
+    in_json_body: bool,
+    timestamp_ms: u64,
+) -> bool {
+    let text = buffer.text();
+    let sel = selection.clamp(text);
+    if !sel.is_empty() || sel.head == 0 || sel.head >= text.len() {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let pair = (bytes[sel.head - 1], bytes[sel.head]);
+    let is_pair =
+        pair == (b'{', b'}') || (in_json_body && matches!(pair, (b'[', b']') | (b'"', b'"')));
+    if !is_pair {
+        return false;
+    }
+    let start = sel.head - 1;
+    let end = sel.head + 1;
+    history.break_group();
+    apply_replace(
+        buffer,
+        line_index,
+        selection,
+        history,
+        start..end,
+        "",
+        Selection::collapsed(start),
+        EditKind::Replace,
+        timestamp_ms,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1391,5 +1579,92 @@ mod tests {
             30,
         ));
         assert_eq!(buf.text(), "### Get Users\nGET /users\nX-A: 1");
+    }
+
+    #[test]
+    fn http_pairing_auto_closes_double_braces_and_json_delimiters_only_in_json() {
+        // Outside JSON body: single `{`, `(`, `"` do not auto-pair, while second `{` yields `{{|}}`.
+        let mut buf = EditorBuffer::from_str_for_test("a.http", "GET /users");
+        let mut idx = LineIndex::from_text(buf.text());
+        let mut sel = Selection::collapsed(4); // `GET |/users`
+        let mut hist = EditHistory::new();
+
+        assert_eq!(
+            insert_http_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '"', false, 10),
+            PairAction::NotHandled
+        );
+        assert_eq!(
+            insert_http_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '{', false, 10),
+            PairAction::NotHandled
+        );
+        insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "{", 10);
+        assert_eq!(buf.text(), "GET {/users");
+        assert_eq!(
+            insert_http_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '{', false, 20),
+            PairAction::Mutated
+        );
+        assert_eq!(buf.text(), "GET {{}}/users");
+        assert_eq!(sel, Selection::collapsed(6));
+
+        // Typing `}}` skips over both closing braces.
+        assert_eq!(
+            insert_http_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '}', false, 30),
+            PairAction::SkippedOver
+        );
+        assert_eq!(
+            insert_http_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '}', false, 40),
+            PairAction::SkippedOver
+        );
+        assert_eq!(sel, Selection::collapsed(8));
+
+        // Backspace inside `{{|}}` removes inner `{}` and second backspace removes outer `{}`.
+        sel = Selection::collapsed(6);
+        assert!(backspace_http_pair(
+            &mut buf, &mut idx, &mut sel, &mut hist, false, 50
+        ));
+        assert_eq!(buf.text(), "GET {}/users");
+        assert!(backspace_http_pair(
+            &mut buf, &mut idx, &mut sel, &mut hist, false, 60
+        ));
+        assert_eq!(buf.text(), "GET /users");
+
+        // Inside JSON body: `{`, `[`, `"` auto-close, `{|}` + `{` becomes `{{|}}`, `'` stays unpaired.
+        let mut jbuf = EditorBuffer::from_str_for_test("a.http", "");
+        let mut jidx = LineIndex::from_text(jbuf.text());
+        let mut jsel = Selection::collapsed(0);
+        let mut jhist = EditHistory::new();
+
+        assert_eq!(
+            insert_http_pair_or_overtype(
+                &mut jbuf, &mut jidx, &mut jsel, &mut jhist, '\'', true, 10
+            ),
+            PairAction::NotHandled
+        );
+        assert_eq!(
+            insert_http_pair_or_overtype(
+                &mut jbuf, &mut jidx, &mut jsel, &mut jhist, '{', true, 20
+            ),
+            PairAction::Mutated
+        );
+        assert_eq!(jbuf.text(), "{}");
+        assert_eq!(
+            insert_http_pair_or_overtype(
+                &mut jbuf, &mut jidx, &mut jsel, &mut jhist, '{', true, 30
+            ),
+            PairAction::Mutated
+        );
+        assert_eq!(jbuf.text(), "{{}}");
+        assert_eq!(jsel, Selection::collapsed(2));
+        assert_eq!(
+            insert_http_pair_or_overtype(
+                &mut jbuf, &mut jidx, &mut jsel, &mut jhist, '"', true, 40
+            ),
+            PairAction::Mutated
+        );
+        assert_eq!(jbuf.text(), "{{\"\"}}");
+        assert!(backspace_http_pair(
+            &mut jbuf, &mut jidx, &mut jsel, &mut jhist, true, 50
+        ));
+        assert_eq!(jbuf.text(), "{{}}");
     }
 }

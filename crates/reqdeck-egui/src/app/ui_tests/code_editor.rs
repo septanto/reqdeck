@@ -492,3 +492,314 @@ fn raw_editor_multiline_tab_shift_tab_and_http_comment_toggle() {
         "GET https://api.test\nX-A: 1\nX-B: 2"
     );
 }
+
+#[test]
+fn http_raw_snippets_menu_and_syntax_reference_insert_and_undo() {
+    let dir = workspace(&[(
+        "api.http",
+        "### Login\n# @name login\nPOST https://api.test/login\n\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Raw");
+
+    // Place caret at the end of the file.
+    let end_byte = h.state().workspace.buffer().unwrap().text().len();
+    {
+        let app = h.state_mut();
+        let buf = app.workspace.buffer().unwrap();
+        let end_char = reqdeck_core::code_editor::byte_to_char_index(buf.text(), end_byte);
+        app.workspace.set_cursor_index(end_char);
+        if let Some(ed) = app.code_editors.get_mut(Path::new("api.http")) {
+            ed.selection = reqdeck_core::code_editor::Selection::collapsed(end_byte);
+        }
+    }
+    h.run_steps(2);
+
+    // Open Snippets dropdown -> dynamic `# @name login` response-chaining item appears.
+    click(&mut h, "Snippets");
+    assert!(
+        h.query_by_label("{{login.response.body.…}}").is_some(),
+        "named request should appear in .http Snippets menu"
+    );
+    click(&mut h, "{{login.response.body.…}}");
+
+    let text = h.state().workspace.buffer().unwrap().text().to_owned();
+    assert!(
+        text.contains("{{login.response.body.id}}"),
+        "expected chained response ref inserted, got:\n{text}"
+    );
+    let sel = h
+        .state()
+        .code_editors
+        .get(Path::new("api.http"))
+        .unwrap()
+        .selection;
+    assert!(
+        !sel.is_empty(),
+        "inserted snippet should select placeholder"
+    );
+
+    // Single Ctrl+Z undoes the snippet cleanly.
+    key_press(&mut h, egui::Key::Z, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "### Login\n# @name login\nPOST https://api.test/login\n\n"
+    );
+
+    // Open Syntax reference popover, filter to Authorization, and insert it.
+    click(&mut h, "Syntax");
+    h.state_mut().http_syntax_ref_filter = "Authorization".into();
+    h.run_steps(2);
+    assert!(h.query_by_label("Insert Authorization").is_some());
+    assert!(h.query_by_label("Insert GET <url> [HTTP/1.1]").is_none());
+    click(&mut h, "Insert Authorization");
+
+    let auth_text = h.state().workspace.buffer().unwrap().text().to_owned();
+    assert!(auth_text.contains("Authorization: Bearer {{token}}"));
+    let auth_sel = h
+        .state()
+        .code_editors
+        .get(Path::new("api.http"))
+        .unwrap()
+        .selection;
+    assert_eq!(
+        &auth_text[auth_sel.range()],
+        "Bearer {{token}}",
+        "placeholder selection must cover nested {{token}} braces completely"
+    );
+    key_press(&mut h, egui::Key::Z, cmd_mod());
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "### Login\n# @name login\nPOST https://api.test/login\n\n"
+    );
+}
+
+#[test]
+fn http_raw_completion_popup_vars_headers_and_files() {
+    let dir = workspace(&[
+        (
+            "api.http",
+            "@baseUrl = https://api.test\n### Login\n# @name login\nPOST {{baseUrl}}/login\n\n### Create\n",
+        ),
+        ("payload.json", "{\"ok\":true}\n"),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Raw");
+
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::End, cmd_mod());
+
+    // Type `POST {{` -> auto-closes to `POST {{}}` and opens variable/ref completions.
+    h.event(egui::Event::Text("POST ".into()));
+    h.run_steps(2);
+    h.event(egui::Event::Text("{".into()));
+    h.run_steps(1);
+    h.event(egui::Event::Text("{".into()));
+    h.run_steps(2);
+
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text()
+            .ends_with("POST {{}}")
+    );
+    assert!(
+        h.state()
+            .completion_popup
+            .is_active_for(Path::new("api.http"))
+    );
+
+    // Filter to `baseUrl` and press Enter -> inserts `{{baseUrl}}` with caret after `}}`.
+    h.event(egui::Event::Text("base".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().completion_popup.items()[0].label, "baseUrl");
+    key_press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(
+        !h.state()
+            .completion_popup
+            .is_active_for(Path::new("api.http"))
+    );
+    h.event(egui::Event::Text("/items".into()));
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text()
+            .ends_with("POST {{baseUrl}}/items")
+    );
+
+    // Header value completion for `Content-Type: `.
+    key_press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.event(egui::Event::Text("Content-Type: ".into()));
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .completion_popup
+            .is_active_for(Path::new("api.http"))
+    );
+    assert_eq!(
+        h.state().completion_popup.items()[0].label,
+        "application/json"
+    );
+    key_press(&mut h, egui::Key::Tab, egui::Modifiers::NONE);
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text()
+            .ends_with("Content-Type: application/json")
+    );
+
+    // Body file include completion `< ` suggests `./payload.json`.
+    key_press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    key_press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.event(egui::Event::Text("< ".into()));
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .completion_popup
+            .is_active_for(Path::new("api.http"))
+    );
+    assert!(
+        h.state()
+            .completion_popup
+            .items()
+            .iter()
+            .any(|i| i.label == "./payload.json")
+    );
+    key_press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text()
+            .ends_with("< ./payload.json")
+    );
+}
+
+#[test]
+fn http_raw_hover_hints_on_method_and_header() {
+    let dir = workspace(&[(
+        "hints.http",
+        "GET https://api.test/users\nAuthorization: Bearer tok\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "hints.http");
+    click(&mut h, "Raw");
+
+    let input_rect = h.get_by_role(Role::MultilineTextInput).rect();
+
+    // Hover `GET` on line 1.
+    h.hover_at(egui::pos2(input_rect.min.x + 14.0, input_rect.min.y + 8.0));
+    h.run_steps(4);
+    assert!(
+        h.query_by_label("GET <url> [HTTP/1.1]").is_some(),
+        "Raw .http editor should show method hint when hovering GET"
+    );
+
+    // Hover `Authorization` on line 2.
+    h.hover_at(egui::pos2(input_rect.min.x + 30.0, input_rect.min.y + 24.0));
+    h.run_steps(4);
+    assert!(
+        h.query_by_label("Authorization: Bearer {{token}}")
+            .is_some(),
+        "Raw .http editor should show header hint when hovering Authorization"
+    );
+}
+
+#[test]
+fn http_raw_diagnostics_pill_reports_syntax_errors_only_and_jumps() {
+    let dir = workspace(&[(
+        "diag.http",
+        "### Broken\nGET\n\n### Valid\nGET https://{{undefinedVar}}/items\nX-Bad: {{unclosed\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "diag.http");
+    click(&mut h, "Raw");
+
+    // Only syntax/structural errors (line 2 malformed request, line 6 unclosed `{{`),
+    // never undefined variable warnings.
+    assert!(
+        h.query_by_label("2 errors").is_some(),
+        "expected '2 errors' diagnostic pill"
+    );
+
+    // First click jumps to line 2, second click jumps to line 6.
+    click(&mut h, "2 errors");
+    let first_line = {
+        let ed = h.state().code_editors.get(Path::new("diag.http")).unwrap();
+        ed.line_index.byte_to_line(ed.selection.head) + 1
+    };
+    assert_eq!(first_line, 2);
+
+    click(&mut h, "2 errors");
+    let second_line = {
+        let ed = h.state().code_editors.get(Path::new("diag.http")).unwrap();
+        ed.line_index.byte_to_line(ed.selection.head) + 1
+    };
+    assert_eq!(second_line, 6);
+}
+
+#[test]
+fn http_raw_auto_pairing_json_body_and_double_braces() {
+    let dir = workspace(&[(
+        "json.http",
+        "POST https://api.test/items\nContent-Type: application/json\n\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "json.http");
+    click(&mut h, "Raw");
+
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::End, cmd_mod());
+
+    // Inside JSON body: `{` auto-closes to `{}`, Enter splits with 2-space indent, `"` pairs.
+    h.event(egui::Event::Text("{".into()));
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text()
+            .ends_with("\n\n{}")
+    );
+    key_press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.event(egui::Event::Text("\"".into()));
+    h.run_steps(1);
+    h.event(egui::Event::Text("k".into()));
+    h.run_steps(1);
+    h.event(egui::Event::Text("\"".into()));
+    h.run_steps(1);
+    h.event(egui::Event::Text(": ".into()));
+    h.run_steps(1);
+    h.event(egui::Event::Text("[".into()));
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text()
+            .ends_with("{\n  \"k\": []\n}")
+    );
+    key_press(&mut h, egui::Key::Backspace, egui::Modifiers::NONE);
+    assert!(
+        h.state()
+            .workspace
+            .buffer()
+            .unwrap()
+            .text()
+            .ends_with("{\n  \"k\": \n}")
+    );
+}

@@ -185,7 +185,7 @@ pub fn show(
     else {
         return;
     };
-    show_for_span(
+    let _ = show_for_span(
         &output.response,
         output.galley.job.text.as_str(),
         cache.span_at_byte(byte_offset),
@@ -194,27 +194,27 @@ pub fn show(
 }
 
 /// Show the variable provenance tooltip for a precomputed hovered highlight span
-/// (used by the retained `code_editor` widget).
+/// (used by the retained `code_editor` widget). Returns `true` when a tooltip was shown.
 pub fn show_for_span(
     response: &egui::Response,
     text: &str,
     span: Option<&reqdeck_core::highlight::Span>,
     ctx: VariableTooltip<'_>,
-) {
+) -> bool {
     if !response.hovered() {
-        return;
+        return false;
     }
     let Some(span) = span else {
-        return;
+        return false;
     };
     if !matches!(span.kind, TokenKind::Variable | TokenKind::MissingVariable) {
-        return;
+        return false;
     }
     let Some(raw) = text.get(span.range.clone()) else {
-        return;
+        return false;
     };
     let Some(inner) = raw.strip_prefix("{{") else {
-        return;
+        return false;
     };
     let Some((name, _)) = inner.split_once("}}") else {
         // Anchor tooltips to the pointer (not the editor rect, which can be huge).
@@ -226,22 +226,22 @@ pub fn show_for_span(
                     .color(Palette::of(ui.ctx()).danger),
             );
         });
-        return;
+        return true;
     };
     let name = name.trim();
     if name.is_empty() {
-        return;
+        return false;
     }
 
     match env::parse_process_env_ref(name) {
         Ok(Some(env_name)) => {
             let Some(variables) = ctx.variables.get(ctx.file_source) else {
-                return;
+                return false;
             };
             let _ = response.clone().on_hover_ui_at_pointer(|ui| {
                 show_process_env(ui, name, env_name, variables);
             });
-            return;
+            return true;
         }
         Err(error) => {
             let _ = response.clone().on_hover_ui_at_pointer(|ui| {
@@ -252,7 +252,7 @@ pub fn show_for_span(
                         .color(Palette::of(ui.ctx()).danger),
                 );
             });
-            return;
+            return true;
         }
         Ok(None) => {}
     }
@@ -262,6 +262,7 @@ pub fn show_for_span(
             let _ = response.clone().on_hover_ui_at_pointer(|ui| {
                 show_response_reference(ui, name, &reference, &ctx);
             });
+            true
         }
         Err(error) => {
             let _ = response.clone().on_hover_ui_at_pointer(|ui| {
@@ -272,14 +273,16 @@ pub fn show_for_span(
                         .color(Palette::of(ui.ctx()).danger),
                 );
             });
+            true
         }
         Ok(None) => {
             let Some(variables) = ctx.variables.get(ctx.file_source) else {
-                return;
+                return false;
             };
             let _ = response.clone().on_hover_ui_at_pointer(|ui| {
                 show_variable(ui, name, variables);
             });
+            true
         }
     }
 }
