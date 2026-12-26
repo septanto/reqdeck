@@ -4,15 +4,19 @@
 //! operating directly on [`crate::editor::EditorBuffer`] without `egui` dependencies.
 
 pub mod brackets;
+pub mod completion;
 pub mod history;
 pub mod line_index;
 pub mod ops;
 pub mod selection;
+pub mod snippet;
 
 pub use brackets::find_matching_bracket;
+pub use completion::{CompletionItem, CompletionKind, CompletionList};
 pub use history::{COALESCE_WINDOW_MS, EditEntry, EditHistory, EditKind};
 pub use line_index::{
     LineIndex, byte_to_char_index, char_index_to_byte, clamp_to_char_boundary, next_char_boundary,
     prev_char_boundary,
 };
 pub use selection::Selection;
+pub use snippet::{ExpandedSnippet, expand_snippet};

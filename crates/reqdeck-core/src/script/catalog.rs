@@ -3,6 +3,7 @@
 //! Kept in sync with `prelude.js` and `docs/scripting.md`. Powers hover tooltips,
 //! the Snippets menu, Quick API Reference popover, and (Phase 3) autocomplete.
 
+pub use crate::code_editor::snippet::{ExpandedSnippet, expand_snippet};
 use crate::highlight::{TokenKind, js_spans};
 use std::collections::BTreeSet;
 
@@ -137,14 +138,6 @@ pub struct SnippetTemplate {
     pub top_level: bool,
 }
 
-/// Expanded snippet text with char-indexed cursor/selection offset relative to `text` start.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExpandedSnippet {
-    pub text: String,
-    pub cursor_char_offset: usize,
-    pub select_char_len: usize,
-}
-
 pub fn all_api_docs() -> &'static [ApiDoc] {
     API_DOCS
 }
@@ -171,65 +164,6 @@ pub fn lookup_member(receiver: ApiReceiver, name: &str) -> Option<&'static ApiDo
 
 pub fn lookup_directive(name: &str) -> Option<&'static DirectiveDoc> {
     DIRECTIVE_DOCS.iter().find(|doc| doc.name == name)
-}
-
-/// Expand a snippet template body with the given line indentation and line ending (`"\n"` or `"\r\n"`).
-///
-/// Supports:
-/// - `$0`: places a collapsed caret at that position.
-/// - `${0:default}`: inserts `default` and selects it (`select_char_len = default.chars().count()`).
-///
-/// If no marker is present, places the caret at the end of the expanded text.
-pub fn expand_snippet(body: &str, indent: &str, line_ending: &str) -> ExpandedSnippet {
-    let mut text = String::with_capacity(body.len() + indent.len() * 4);
-    let mut cursor_char_offset: Option<usize> = None;
-    let mut select_char_len = 0usize;
-    let mut char_count = 0usize;
-
-    let push_str = |text: &mut String, char_count: &mut usize, s: &str| {
-        text.push_str(s);
-        *char_count += s.chars().count();
-    };
-
-    let bytes = body.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\n' {
-            push_str(&mut text, &mut char_count, line_ending);
-            if !indent.is_empty() && i + 1 < bytes.len() && bytes[i + 1] != b'\n' {
-                push_str(&mut text, &mut char_count, indent);
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'$' && cursor_char_offset.is_none() {
-            if body[i..].starts_with("$0") {
-                cursor_char_offset = Some(char_count);
-                i += 2;
-                continue;
-            }
-            if let Some(rest) = body[i..].strip_prefix("${0:")
-                && let Some(close) = rest.find('}')
-            {
-                let placeholder = &rest[..close];
-                cursor_char_offset = Some(char_count);
-                select_char_len = placeholder.chars().count();
-                push_str(&mut text, &mut char_count, placeholder);
-                i += "${0:".len() + close + 1;
-                continue;
-            }
-        }
-        let ch = body[i..].chars().next().expect("valid UTF-8");
-        text.push(ch);
-        char_count += 1;
-        i += ch.len_utf8();
-    }
-
-    ExpandedSnippet {
-        text,
-        cursor_char_offset: cursor_char_offset.unwrap_or(char_count),
-        select_char_len,
-    }
 }
 
 /// Build the unexpanded `request("<id>", { ... })` template string (with `${0:200}` marker)

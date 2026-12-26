@@ -366,9 +366,15 @@ impl CompletionPopupState {
 
 fn kind_color(kind: CompletionKind, palette: &Palette) -> egui::Color32 {
     match kind {
-        CompletionKind::Function | CompletionKind::Matcher => palette.accent,
-        CompletionKind::Property | CompletionKind::Variable => palette.success,
-        CompletionKind::Snippet | CompletionKind::Directive => palette.warning,
+        CompletionKind::Function | CompletionKind::Matcher | CompletionKind::Method => {
+            palette.accent
+        }
+        CompletionKind::Property | CompletionKind::Variable | CompletionKind::Value => {
+            palette.success
+        }
+        CompletionKind::Snippet | CompletionKind::Directive | CompletionKind::FilePath => {
+            palette.warning
+        }
         CompletionKind::RequestId | CompletionKind::Header | CompletionKind::Keyword => {
             palette.weak
         }
