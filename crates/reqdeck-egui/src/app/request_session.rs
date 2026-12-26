@@ -265,3 +265,228 @@ impl RequestSession {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app::response_cache::{BlockKey, ResponseKey};
+    use proptest::prelude::*;
+    use reqdeck_core::http::HttpResponse;
+    use std::{path::Path, time::Duration};
+
+    const PATHS: &[&str] = &["auth/a.http", "auth/b.http", "api/c.http"];
+    const BLOCKS: &[&str] = &["req1", "req2"];
+
+    fn make_identity(path: &str, name: &str) -> RequestIdentity {
+        RequestIdentity {
+            key: ResponseKey {
+                path: PathBuf::from(path),
+                block: BlockKey::Named(name.to_owned()),
+            },
+            signature: format!("GET /{name}"),
+        }
+    }
+
+    fn make_http_response(body: &str) -> HttpResponse {
+        HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            url: "http://localhost".into(),
+            elapsed: Duration::ZERO,
+            headers: Vec::new(),
+            body: body.as_bytes().to_vec(),
+            pretty_json: None,
+            json_tree: None,
+            format: reqdeck_core::response_format::ResponseFormat::Plain,
+            prepared: None,
+        }
+    }
+
+    fn spawn_fake_worker(session: &mut RequestSession, path: &str, name: &str) -> Arc<AtomicBool> {
+        let (_tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let identity = make_identity(path, name);
+        session.sync_panel(Some(identity.clone()));
+        session.response.begin(format!("{path} · {name}"));
+        session.sending_block = Some((PathBuf::from(path), 0));
+        session.http_worker = Some(InFlightRequest {
+            receiver: rx,
+            cancel: Arc::clone(&cancel),
+            workspace_root: PathBuf::from("/ws"),
+            session_generation: 0,
+            file_path: PathBuf::from(path),
+            request_id: Some(name.to_owned()),
+            origin_prefix: path.to_owned(),
+            request_name: name.to_owned(),
+            environment_label: "None".into(),
+            origin: format!("{path} · {name}"),
+            identity: Some(identity),
+            generation: session.panel_generation,
+        });
+        cancel
+    }
+
+    #[derive(Clone, Debug)]
+    enum SessionOp {
+        StartWorker { path_idx: usize, block_idx: usize },
+        FinishResponse,
+        SyncPanel(Option<(usize, usize)>),
+        CancelInFlight,
+        Reset { clear_last_blocks: bool },
+        RenameDir,
+        DeleteDir,
+        DeleteFile,
+    }
+
+    fn op_strategy() -> impl Strategy<Value = SessionOp> {
+        prop_oneof![
+            (0usize..PATHS.len(), 0usize..BLOCKS.len()).prop_map(|(path_idx, block_idx)| {
+                SessionOp::StartWorker {
+                    path_idx,
+                    block_idx,
+                }
+            }),
+            Just(SessionOp::FinishResponse),
+            prop::option::of((0usize..PATHS.len(), 0usize..BLOCKS.len()))
+                .prop_map(SessionOp::SyncPanel),
+            Just(SessionOp::CancelInFlight),
+            any::<bool>().prop_map(|clear_last_blocks| SessionOp::Reset { clear_last_blocks }),
+            Just(SessionOp::RenameDir),
+            Just(SessionOp::DeleteDir),
+            Just(SessionOp::DeleteFile),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn request_session_state_machine_preserves_safety_invariants(
+            ops in prop::collection::vec(op_strategy(), 1..40),
+        ) {
+            let mut session = RequestSession::default();
+            let mut active_cancel: Option<Arc<AtomicBool>> = None;
+
+            for op in ops {
+                match op {
+                    SessionOp::StartWorker { path_idx, block_idx } => {
+                        session.cancel_in_flight();
+                        session.last_http_block.insert(
+                            PathBuf::from(PATHS[path_idx]),
+                            (block_idx, BLOCKS[block_idx].to_owned()),
+                        );
+                        active_cancel = Some(spawn_fake_worker(
+                            &mut session,
+                            PATHS[path_idx],
+                            BLOCKS[block_idx],
+                        ));
+                        prop_assert!(session.is_sending());
+                        prop_assert!(session.response.pending);
+                    }
+                    SessionOp::FinishResponse => {
+                        if let Some(worker) = session.http_worker.take() {
+                            session.sending_block = None;
+                            session.response.finish_request(
+                                worker.origin,
+                                Ok(make_http_response("done")),
+                                None,
+                                None,
+                            );
+                            active_cancel = None;
+                            prop_assert!(!session.response.pending);
+                        }
+                    }
+                    SessionOp::SyncPanel(target) => {
+                        let target_id = target.map(|(p, b)| make_identity(PATHS[p], BLOCKS[b]));
+                        let matches_in_flight = session.http_worker.as_ref().is_some_and(|w| {
+                            w.generation == session.panel_generation
+                                && w.identity.as_ref().map(|i| &i.key)
+                                    == target_id.as_ref().map(|i| &i.key)
+                        });
+                        session.sync_panel(target_id.clone());
+                        prop_assert!(session.is_displaying(target_id.as_ref()));
+                        if matches_in_flight {
+                            prop_assert!(session.response.pending);
+                        }
+                    }
+                    SessionOp::CancelInFlight => {
+                        let had = session.is_sending();
+                        let cancelled = session.cancel_in_flight();
+                        prop_assert_eq!(cancelled, had);
+                        prop_assert!(!session.is_sending());
+                        prop_assert!(session.sending_block.is_none());
+                        prop_assert!(!session.response.pending);
+                        if let Some(flag) = active_cancel.take() {
+                            prop_assert!(flag.load(Ordering::Relaxed));
+                        }
+                    }
+                    SessionOp::Reset { clear_last_blocks } => {
+                        let prev_gen = session.panel_generation;
+                        let prev_last_count = session.last_http_block.len();
+                        session.reset_for_session_change(clear_last_blocks);
+                        prop_assert_eq!(session.panel_generation, prev_gen.wrapping_add(1));
+                        prop_assert!(!session.is_sending());
+                        prop_assert!(session.sending_block.is_none());
+                        prop_assert!(session.raw_panel_override.is_none());
+                        prop_assert!(session.response_identity.is_none());
+                        prop_assert!(session.panel_cache.is_empty());
+                        prop_assert!(!session.response.pending);
+                        if clear_last_blocks {
+                            prop_assert!(session.last_http_block.is_empty());
+                        } else {
+                            prop_assert_eq!(session.last_http_block.len(), prev_last_count);
+                        }
+                        if let Some(flag) = active_cancel.take() {
+                            prop_assert!(flag.load(Ordering::Relaxed));
+                        }
+                    }
+                    SessionOp::RenameDir => {
+                        session.apply_path_mutation(PathMutation::DirRenamed {
+                            old: Path::new("auth"),
+                            new: Path::new("identity"),
+                        });
+                        if let Some(id) = &session.response_identity {
+                            prop_assert!(!id.key.path.starts_with("auth"));
+                        }
+                        if let Some(w) = &session.http_worker {
+                            prop_assert!(!w.file_path.starts_with("auth"));
+                        }
+                        prop_assert!(session.last_http_block.keys().all(|p| !p.starts_with("auth")));
+                    }
+                    SessionOp::DeleteDir => {
+                        let worker_in_auth = session
+                            .http_worker
+                            .as_ref()
+                            .is_some_and(|w| w.file_path.starts_with("auth"));
+                        session.apply_path_mutation(PathMutation::DirDeleted(Path::new("auth")));
+                        if worker_in_auth {
+                            prop_assert!(session.http_worker.is_none());
+                            if let Some(flag) = active_cancel.take() {
+                                prop_assert!(flag.load(Ordering::Relaxed));
+                            }
+                        }
+                        if let Some(id) = &session.response_identity {
+                            prop_assert!(!id.key.path.starts_with("auth"));
+                        }
+                        prop_assert!(session.last_http_block.keys().all(|p| !p.starts_with("auth")));
+                    }
+                    SessionOp::DeleteFile => {
+                        let worker_in_c = session
+                            .http_worker
+                            .as_ref()
+                            .is_some_and(|w| w.file_path == Path::new("api/c.http"));
+                        session.apply_path_mutation(PathMutation::FileDeleted(Path::new("api/c.http")));
+                        if worker_in_c {
+                            prop_assert!(session.http_worker.is_none());
+                            if let Some(flag) = active_cancel.take() {
+                                prop_assert!(flag.load(Ordering::Relaxed));
+                            }
+                        }
+                        if let Some(id) = &session.response_identity {
+                            prop_assert_ne!(id.key.path.as_path(), Path::new("api/c.http"));
+                        }
+                        prop_assert!(!session.last_http_block.contains_key(Path::new("api/c.http")));
+                    }
+                }
+            }
+        }
+    }
+}

@@ -399,4 +399,83 @@ mod tests {
             crate::fonts::revision(&ctx)
         );
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn fixed_visible_range_is_in_bounds_and_covers_all_overlapping_rows(
+                total_rows in 0usize..300,
+                row_height in 1.0f32..60.0,
+                top_pad in 0.0f32..40.0,
+                min_y in -20.0f32..2000.0,
+                height in 0.0f32..600.0,
+            ) {
+                let vp = viewport(min_y, min_y + height);
+                let range = visible_range_fixed(vp, top_pad, total_rows, row_height);
+
+                prop_assert!(range.start <= range.end);
+                prop_assert!(range.end <= total_rows);
+
+                if total_rows == 0 {
+                    prop_assert_eq!(range, 0..0);
+                } else {
+                    let view_top = (vp.min.y - top_pad).max(0.0);
+                    let view_bottom = (vp.max.y - top_pad).max(view_top);
+                    for row in 0..total_rows {
+                        let row_top = row as f32 * row_height;
+                        let row_bottom = (row + 1) as f32 * row_height;
+                        if row_bottom > view_top && row_top < view_bottom {
+                            prop_assert!(
+                                range.contains(&row),
+                                "row {row} ({row_top}..{row_bottom}) missed for view {view_top}..{view_bottom}, range={range:?}"
+                            );
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn variable_visible_range_is_in_bounds_and_covers_all_overlapping_rows(
+                row_heights in prop::collection::vec(1.0f32..80.0, 0..64),
+                top_pad in 0.0f32..40.0,
+                min_y in -20.0f32..2000.0,
+                height in 0.0f32..600.0,
+            ) {
+                let mut prefix_y = Vec::with_capacity(row_heights.len() + 1);
+                prefix_y.push(0.0);
+                let mut acc = 0.0f32;
+                for h in &row_heights {
+                    acc += h;
+                    prefix_y.push(acc);
+                }
+
+                let total_rows = row_heights.len();
+                let vp = viewport(min_y, min_y + height);
+                let range = visible_range_variable(vp, top_pad, &prefix_y);
+
+                prop_assert!(range.start <= range.end);
+                prop_assert!(range.end <= total_rows);
+
+                if total_rows == 0 {
+                    prop_assert_eq!(range, 0..0);
+                } else {
+                    let view_top = (vp.min.y - top_pad).max(0.0);
+                    let view_bottom = (vp.max.y - top_pad).max(view_top);
+                    for row in 0..total_rows {
+                        let row_top = prefix_y[row];
+                        let row_bottom = prefix_y[row + 1];
+                        if row_bottom > view_top && row_top < view_bottom {
+                            prop_assert!(
+                                range.contains(&row),
+                                "row {row} ({row_top}..{row_bottom}) missed for view {view_top}..{view_bottom}, range={range:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
 }

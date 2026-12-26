@@ -613,3 +613,92 @@ impl EditorCaches {
         diags
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::fs;
+
+    fn set_ctx_time(ctx: &egui::Context, time: f64) {
+        let input = egui::RawInput {
+            time: Some(time),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |_| {});
+        out.textures_delta.clear();
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn http_diagnostics_debounce_and_cache_invalidation_invariants(
+            dt_steps in prop::collection::vec(0.01f64..0.20, 1..8),
+        ) {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join("api.http"), "GET https://example.test\n").unwrap();
+
+            let mut workspace = Workspace::default();
+            workspace.open(dir.path()).unwrap();
+            workspace.select(Path::new("api.http")).unwrap();
+
+            let ctx = egui::Context::default();
+            let mut caches = EditorCaches::default();
+
+            // Clean open runs diagnostics immediately without queuing debounce.
+            set_ctx_time(&ctx, 1.0);
+            let doc1 = caches.cached_document(&workspace).unwrap();
+            let doc1_hit = caches.cached_document(&workspace).unwrap();
+            prop_assert!(Arc::ptr_eq(&doc1, &doc1_hit));
+
+            let clean_diags = caches.http_diagnostics(&ctx, &workspace, Some(&doc1));
+            prop_assert!(caches.pending_http_diagnostics.is_none());
+            prop_assert!(clean_diags.is_empty());
+
+            // Dirty edit starts the 250ms debounce window.
+            workspace
+                .buffer_mut()
+                .unwrap()
+                .set_text("NOTAMETHOD https://example.test\n");
+            let doc2 = caches.cached_document(&workspace).unwrap();
+            prop_assert!(!Arc::ptr_eq(&doc1, &doc2));
+
+            let mut now = 1.0f64;
+            let start_time = now;
+            set_ctx_time(&ctx, now);
+            let _ = caches.http_diagnostics(&ctx, &workspace, Some(&doc2));
+            prop_assert!(caches.pending_http_diagnostics.is_some());
+
+            for dt in dt_steps {
+                now += dt;
+                set_ctx_time(&ctx, now);
+                let _ = caches.http_diagnostics(&ctx, &workspace, Some(&doc2));
+                if now - start_time < DIAGNOSTICS_DEBOUNCE_SECS {
+                    prop_assert!(caches.pending_http_diagnostics.is_some());
+                } else {
+                    prop_assert!(caches.pending_http_diagnostics.is_none());
+                    break;
+                }
+            }
+
+            // Advancing past the debounce window always settles pending diagnostics.
+            now = start_time + DIAGNOSTICS_DEBOUNCE_SECS + 0.05;
+            set_ctx_time(&ctx, now);
+            let _ = caches.http_diagnostics(&ctx, &workspace, Some(&doc2));
+            prop_assert!(caches.pending_http_diagnostics.is_none());
+            prop_assert_eq!(
+                caches.http_diagnostics.as_ref().map(|c| c.buffer_revision),
+                Some(workspace.buffer().unwrap().revision())
+            );
+
+            // Clearing empties all cached entries.
+            caches.clear();
+            prop_assert!(caches.doc.is_none());
+            prop_assert!(caches.known_vars.is_none());
+            prop_assert!(caches.variables.is_none());
+            prop_assert!(caches.http_diagnostics.is_none());
+            prop_assert!(caches.pending_http_diagnostics.is_none());
+        }
+    }
+}
