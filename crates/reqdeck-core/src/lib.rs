@@ -55,6 +55,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
+    #[kani::unwind(6)]
     fn strip_utf8_bom_bytes_exact_behavior() {
         let bytes: [u8; 4] = kani::any();
         let len: usize = kani::any();
@@ -71,6 +72,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
+    #[kani::unwind(6)]
     fn split_utf8_bom_preserves_length_invariant() {
         let has_bom: bool = kani::any();
         let tail: u8 = kani::any();

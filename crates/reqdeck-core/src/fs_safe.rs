@@ -66,18 +66,21 @@ impl<'a> PathMutation<'a> {
 /// Returns `true` if `name` matches a Windows reserved device name (e.g. `CON`, `NUL`, `COM1`, `LPT9`),
 /// ignoring any extension after the first `.`.
 pub fn is_windows_device_name(name: &str) -> bool {
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or_default()
-        .trim_end_matches(' ');
-    let bytes = stem.as_bytes();
+    let bytes = name.as_bytes();
+    let mut end = 0;
+    while end < bytes.len() && bytes[end] != b'.' {
+        end += 1;
+    }
+    while end > 0 && bytes[end - 1] == b' ' {
+        end -= 1;
+    }
+    let stem = &bytes[..end];
     ["CON", "PRN", "AUX", "NUL"]
         .iter()
-        .any(|reserved| stem.eq_ignore_ascii_case(reserved))
-        || (bytes.len() == 4
-            && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
-            && matches!(bytes[3], b'1'..=b'9'))
+        .any(|reserved| stem.eq_ignore_ascii_case(reserved.as_bytes()))
+        || (stem.len() == 4
+            && (stem[..3].eq_ignore_ascii_case(b"COM") || stem[..3].eq_ignore_ascii_case(b"LPT"))
+            && matches!(stem[3], b'1'..=b'9'))
 }
 
 /// Returns `true` if `name` is a reserved workspace internal directory (`.git` or `.reqdeck`).
@@ -111,7 +114,7 @@ pub fn canonical_safe_root(root: &Path) -> Result<PathBuf> {
 /// trailing dots/spaces, control characters, or reserved punctuation).
 fn is_portable_component_name(name: &str) -> bool {
     !(is_windows_device_name(name)
-        || name.ends_with(['.', ' '])
+        || matches!(name.as_bytes().last(), Some(b'.' | b' '))
         || name.chars().any(|ch| {
             ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\\')
         }))
@@ -1347,7 +1350,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(10)]
+    #[kani::unwind(6)]
     fn windows_serial_and_parallel_device_names_rejected_in_all_cases() {
         let mut dev = if kani::any() { *b"com1" } else { *b"lpt1" };
         for b in &mut dev[..3] {
@@ -1366,7 +1369,7 @@ mod kani_proofs {
     }
 
     #[kani::proof]
-    #[kani::unwind(12)]
+    #[kani::unwind(8)]
     fn windows_fixed_device_names_rejected_with_extensions_and_spaces() {
         let idx: u8 = kani::any();
         kani::assume(idx < 4);
