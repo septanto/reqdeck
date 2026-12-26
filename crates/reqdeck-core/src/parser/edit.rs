@@ -1,6 +1,4 @@
-use super::{
-    HttpBlockFormat, Preamble, Request, RequestBlock, parse::KNOWN_METHODS, parse_document,
-};
+use super::{HttpBlockFormat, Preamble, Request, RequestBlock, parse_document};
 use std::ops::Range;
 
 /// A single byte-range patch into a `.http` document source string.
@@ -96,14 +94,10 @@ pub fn rename_block(source: &mut String, block: &RequestBlock, new_name: &str) -
 }
 
 fn sanitize_block_title(raw: &str) -> String {
-    let single_line: String = raw
-        .chars()
-        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
-        .collect();
-    let trimmed = single_line.trim();
+    let trimmed = super::sanitize_single_line(raw);
     let stripped = match trimmed.strip_prefix("###") {
         Some(rest) if rest.is_empty() || rest.starts_with(char::is_whitespace) => rest.trim(),
-        _ => trimmed,
+        _ => trimmed.as_str(),
     };
     stripped.to_owned()
 }
@@ -249,14 +243,7 @@ fn set_request_method_edit(
     {
         return None;
     }
-    let normalized = if KNOWN_METHODS
-        .iter()
-        .any(|method| method.eq_ignore_ascii_case(trimmed))
-    {
-        trimmed.to_ascii_uppercase()
-    } else {
-        trimmed.to_owned()
-    };
+    let normalized = super::normalize_method(trimmed);
     let layout = block.layout.as_ref()?;
     if let Some(range) = &layout.method_range {
         if source.get(range.clone())? == normalized {
@@ -325,18 +312,6 @@ pub fn set_request_url(source: &mut String, block: &RequestBlock, new_url: &str)
     true
 }
 
-fn sanitize_header_part(raw: &str) -> String {
-    raw.chars()
-        .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
-        .collect::<String>()
-        .trim()
-        .to_owned()
-}
-
-fn is_valid_header_name(name: &str) -> bool {
-    validate_header_name(name).is_none()
-}
-
 /// Compute a [`TextEdit`] updating header `header_index` of a valid request block in place.
 fn set_request_header_edit(
     source: &str,
@@ -345,18 +320,14 @@ fn set_request_header_edit(
     new_name: &str,
     new_value: &str,
 ) -> Option<TextEdit> {
-    let name = sanitize_header_part(new_name);
-    if !is_valid_header_name(&name) {
+    let name = super::sanitize_single_line(new_name);
+    if validate_header_name(&name).is_some() {
         return None;
     }
-    let value = sanitize_header_part(new_value);
+    let value = super::sanitize_single_line(new_value);
     let layout = block.layout.as_ref()?;
     let header = layout.headers.get(header_index)?;
-    let replacement = if value.is_empty() {
-        format!("{name}:")
-    } else {
-        format!("{name}: {value}")
-    };
+    let replacement = super::format_header_line(&name, &value);
     if source.get(header.content_bytes.clone())? == replacement {
         return None;
     }
@@ -387,20 +358,16 @@ fn add_request_header_edit(
     name: &str,
     value: &str,
 ) -> Option<TextEdit> {
-    let name = sanitize_header_part(name);
-    if !is_valid_header_name(&name) {
+    let name = super::sanitize_single_line(name);
+    if validate_header_name(&name).is_some() {
         return None;
     }
-    let value = sanitize_header_part(value);
+    let value = super::sanitize_single_line(value);
     let layout = block.layout.as_ref()?;
     let eol = detect_eol(source);
     let offset = layout.header_insert_offset;
     let has_prev_nl = offset == 0 || source[..offset].ends_with('\n');
-    let line = if value.is_empty() {
-        format!("{name}:")
-    } else {
-        format!("{name}: {value}")
-    };
+    let line = super::format_header_line(&name, &value);
     let mut insertion = String::new();
     if !has_prev_nl {
         insertion.push_str(eol);

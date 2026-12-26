@@ -5,12 +5,12 @@ mod markup;
 mod yaml;
 
 pub use http::{
-    body_spans_with_multipart, env_spans, headers_json_content_type, http_spans_with_responses,
-    is_json_content_type, variable_spans_with_responses,
+    body_spans_with_multipart, env_spans, http_spans_with_responses, variable_spans_with_responses,
 };
 #[cfg(test)]
 pub(crate) use js::is_js_reqdeck_global;
 pub use js::js_spans;
+pub(crate) use js::{is_js_ident_continue, is_js_ident_start};
 pub use json::json_spans;
 pub use markup::markup_spans;
 pub use yaml::yaml_spans;
@@ -79,6 +79,28 @@ pub fn plain_spans(text: &str) -> Vec<Span> {
             range: 0..text.len(),
             kind: TokenKind::Plain,
         }]
+    }
+}
+
+/// Binary-search sorted, non-overlapping `spans` for the span covering `byte`, returning
+/// `(span_index, span)` if found.
+pub fn span_at_byte(spans: &[Span], byte: usize) -> Option<(usize, &Span)> {
+    let idx = spans.partition_point(|s| s.range.end <= byte);
+    let span = spans.get(idx)?;
+    if span.range.start <= byte && byte < span.range.end {
+        Some((idx, span))
+    } else {
+        None
+    }
+}
+
+/// Syntax spans for a code document, chosen from the detected response format.
+pub fn spans_for_format(format: crate::response_format::ResponseFormat, text: &str) -> Vec<Span> {
+    use crate::response_format::ResponseFormat;
+    match format {
+        ResponseFormat::Xml | ResponseFormat::Html => markup_spans(text),
+        ResponseFormat::Yaml => yaml_spans(text),
+        _ => plain_spans(text),
     }
 }
 
@@ -499,10 +521,13 @@ mod tests {
             "Content-Type".into(),
             "application/json; charset=utf-8".into(),
         )];
-        assert_eq!(headers_json_content_type(&headers), Some(true));
+        assert_eq!(
+            crate::response_format::headers_json_content_type(&headers),
+            Some(true)
+        );
         let body_spans = body_spans_with_multipart(
             body,
-            headers_json_content_type(&headers),
+            crate::response_format::headers_json_content_type(&headers),
             None,
             Some(&known),
             Some(ctx),

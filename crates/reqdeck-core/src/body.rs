@@ -91,6 +91,11 @@ pub enum PreparedPartContent {
 /// with quote-aware `;` splitting. Returns `None` if no valid boundary is present.
 pub fn extract_multipart_boundary(headers: &[(String, String)]) -> Option<String> {
     let value = crate::response_format::header_content_type(headers)?;
+    extract_multipart_boundary_from_value(value)
+}
+
+/// Extract the `boundary` parameter directly from a `Content-Type` header value string.
+pub fn extract_multipart_boundary_from_value(value: &str) -> Option<String> {
     let (raw_media, params) = match value.split_once(';') {
         Some((media, rest)) => (media, rest),
         None => (value, ""),
@@ -235,7 +240,7 @@ pub fn classify_body(headers: &[(String, String)], body: Option<&str>) -> BodyKi
             FileDirectiveKind::Template => BodyKind::TemplateFile,
         };
     }
-    let json_ct = crate::highlight::headers_json_content_type(headers);
+    let json_ct = crate::response_format::headers_json_content_type(headers);
     let trimmed = body.trim_start();
     if json_ct == Some(true)
         || (json_ct.is_none() && !trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']))

@@ -30,6 +30,55 @@ pub enum VarLayer {
     Environment(PathBuf),
 }
 
+impl VarLayer {
+    /// Short display label for hover badges and override lists (`"Session"`, `"File @var"`,
+    /// or the POSIX workspace-relative path of the `.env` file).
+    pub fn short_label(&self) -> String {
+        match self {
+            VarLayer::Script => "Session".into(),
+            VarLayer::File => "File @var".into(),
+            VarLayer::Environment(path) => crate::fs_safe::format_posix_path(path.as_path()),
+        }
+    }
+}
+
+/// Extract the display stem label for an environment file path (e.g., `env/dev.env` → `"dev"`).
+pub fn env_label(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Merge environment/session variable names with file-level `@var` declarations.
+/// Returns `None` when `layers` is `None` (snapshot failed to load, so unknown
+/// names are not painted red).
+pub fn known_variables(
+    full_text: &str,
+    layers: Option<&std::collections::BTreeSet<String>>,
+) -> Option<std::collections::BTreeSet<String>> {
+    let layers = layers?;
+    let mut known = layers.clone();
+    known.extend(file_variable_names_lossy(full_text));
+    Some(known)
+}
+
+/// Compact one-line preview for a variable value (newlines become `↵`, control chars `·`),
+/// truncated to at most `max_chars` characters with a trailing `…` if longer.
+pub fn value_preview(value: &str, max_chars: usize) -> String {
+    let mut chars = value.chars().map(|ch| match ch {
+        '\n' => '↵',
+        '\r' => ' ',
+        ch if ch.is_control() => '·',
+        ch => ch,
+    });
+    let mut preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        preview.push('…');
+    }
+    preview
+}
+
 /// Returns `true` when `name` matches common secret variable naming patterns
 /// (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`).
 pub fn is_secret_name(name: &str) -> bool {

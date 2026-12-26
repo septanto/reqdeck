@@ -11,6 +11,7 @@ pub mod catalog;
 pub mod complete;
 pub mod diagnostics;
 pub mod discover;
+pub mod hover;
 #[cfg(feature = "scripting")]
 pub mod js;
 

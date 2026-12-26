@@ -16,10 +16,10 @@ use crate::{
 };
 use eframe::egui;
 use reqdeck_core::{
+    contains_ascii_case_insensitive,
     editor::EditorBuffer,
     fs_safe::PathMutation,
     highlight::ResponseHighlightContext,
-    json_tree::contains_ascii_case_insensitive,
     parser::{self, Document, RequestBlock},
 };
 use std::{

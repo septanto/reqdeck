@@ -1,8 +1,6 @@
 //! Editor header `Snippets` menu, dynamic `# @name` hook stubs, and searchable
 //! Quick API Reference popover for `<file>.http.js` files.
 
-#[cfg(test)]
-pub use crate::editor_snippets::apply_snippet_insertion;
 use crate::{
     editor_snippets::{SnippetInsertion, reference_row},
     icons,
@@ -10,7 +8,7 @@ use crate::{
 };
 use eframe::egui;
 use reqdeck_core::{
-    json_tree::contains_ascii_case_insensitive,
+    contains_ascii_case_insensitive,
     script::catalog::{self, ApiReceiver, SnippetCategory},
 };
 
@@ -243,111 +241,4 @@ pub fn show_api_reference_button(
                 });
         });
     chosen
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use reqdeck_core::editor::EditorBuffer;
-    use std::path::Path;
-
-    #[test]
-    fn apply_snippet_insertion_preserves_crlf_on_save_and_selects_placeholder() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("users.http.js"),
-            "beforeEach((req) => {\r\n  \r\n});\r\n",
-        )
-        .unwrap();
-        let mut buf = EditorBuffer::load(dir.path(), Path::new("users.http.js")).unwrap();
-        // Cursor after the two spaces on line 2 (`EditorBuffer` stores normalized `\n`).
-        let cursor = "beforeEach((req) => {\n  ".chars().count();
-        let (start, end) = apply_snippet_insertion(
-            &mut buf,
-            cursor,
-            &SnippetInsertion {
-                template: "req.setHeader(\"${0:X-Id}\", crypto.uuid());".into(),
-                top_level: false,
-                label: "X-Id".into(),
-            },
-        );
-        assert!(buf.is_dirty());
-        assert!(
-            buf.text()
-                .contains("  req.setHeader(\"X-Id\", crypto.uuid());\n")
-        );
-        let end = end.expect("placeholder should be selected");
-        let selected: String = buf.text().chars().skip(start).take(end - start).collect();
-        assert_eq!(selected, "X-Id");
-
-        buf.save(dir.path()).unwrap();
-        let saved = std::fs::read_to_string(dir.path().join("users.http.js")).unwrap();
-        assert!(saved.contains("  req.setHeader(\"X-Id\", crypto.uuid());\r\n"));
-    }
-
-    #[test]
-    fn apply_top_level_snippet_adds_clean_blank_line_separation() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("users.http.js"), "beforeEach(() => {});\n").unwrap();
-        let mut buf = EditorBuffer::load(dir.path(), Path::new("users.http.js")).unwrap();
-        let end_cursor = buf.text().chars().count();
-        let _ = apply_snippet_insertion(
-            &mut buf,
-            end_cursor,
-            &SnippetInsertion {
-                template: "afterEach((res) => {\n  $0\n});".into(),
-                top_level: true,
-                label: "afterEach".into(),
-            },
-        );
-        assert_eq!(
-            buf.text(),
-            "beforeEach(() => {});\n\nafterEach((res) => {\n  \n});\n"
-        );
-    }
-
-    #[test]
-    fn apply_snippet_handles_empty_file_utf8_cursor_and_mid_line_insertion() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("empty.http.js"), "").unwrap();
-        let mut empty = EditorBuffer::load(dir.path(), Path::new("empty.http.js")).unwrap();
-        let (start, end) = apply_snippet_insertion(
-            &mut empty,
-            0,
-            &SnippetInsertion {
-                template: "// @timeout ${0:1500}".into(),
-                top_level: true,
-                label: "timeout".into(),
-            },
-        );
-        assert_eq!(empty.text(), "// @timeout 1500\n");
-        let sel: String = empty
-            .text()
-            .chars()
-            .skip(start)
-            .take(end.unwrap() - start)
-            .collect();
-        assert_eq!(sel, "1500");
-
-        std::fs::write(dir.path().join("utf8.http.js"), "// 🚀 café\nconst x = ;\n").unwrap();
-        let mut utf8 = EditorBuffer::load(dir.path(), Path::new("utf8.http.js")).unwrap();
-        let cursor = "// 🚀 café\nconst x = ".chars().count();
-        let (start, end) = apply_snippet_insertion(
-            &mut utf8,
-            cursor,
-            &SnippetInsertion {
-                template: "vars.get(\"${0:token}\")".into(),
-                top_level: false,
-                label: "vars.get".into(),
-            },
-        );
-        assert_eq!(utf8.text(), "// 🚀 café\nconst x = vars.get(\"token\");\n");
-        let sel: String = utf8
-            .text()
-            .chars()
-            .skip(start)
-            .take(end.unwrap() - start)
-            .collect();
-        assert_eq!(sel, "token");
-    }
 }

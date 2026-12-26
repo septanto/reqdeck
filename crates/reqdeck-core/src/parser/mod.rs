@@ -16,6 +16,40 @@ use std::ops::Range;
 
 pub const UNNAMED_REQUEST: &str = "Unnamed request";
 
+/// Standard HTTP methods shown in request pickers and syntax validation.
+pub const STANDARD_METHODS: &[&str] = &["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+
+/// Whether `method` typically carries a request body (`POST`, `PUT`, or `PATCH`).
+pub fn is_write_method(method: &str) -> bool {
+    matches!(
+        method.to_ascii_uppercase().as_str(),
+        "POST" | "PUT" | "PATCH"
+    )
+}
+
+pub(super) fn sanitize_single_line(text: &str) -> String {
+    text.replace(['\r', '\n'], " ").trim().to_owned()
+}
+
+pub(super) fn normalize_method(raw: &str) -> String {
+    if parse::KNOWN_METHODS
+        .iter()
+        .any(|method| method.eq_ignore_ascii_case(raw))
+    {
+        raw.to_ascii_uppercase()
+    } else {
+        raw.to_owned()
+    }
+}
+
+pub(super) fn format_header_line(name: &str, value: &str) -> String {
+    if value.is_empty() {
+        format!("{name}:")
+    } else {
+        format!("{name}: {value}")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     pub method: String,
@@ -81,19 +115,19 @@ impl RequestBlock {
         if query.is_empty() {
             return true;
         }
-        if crate::json_tree::contains_ascii_case_insensitive(&self.name, query) {
+        if crate::contains_ascii_case_insensitive(&self.name, query) {
             return true;
         }
         if self
             .request_id
             .as_deref()
-            .is_some_and(|id| crate::json_tree::contains_ascii_case_insensitive(id, query))
+            .is_some_and(|id| crate::contains_ascii_case_insensitive(id, query))
         {
             return true;
         }
         if let Ok(req) = &self.request
-            && (crate::json_tree::contains_ascii_case_insensitive(&req.method, query)
-                || crate::json_tree::contains_ascii_case_insensitive(&req.url, query))
+            && (crate::contains_ascii_case_insensitive(&req.method, query)
+                || crate::contains_ascii_case_insensitive(&req.url, query))
         {
             return true;
         }

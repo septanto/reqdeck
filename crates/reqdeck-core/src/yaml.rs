@@ -173,34 +173,6 @@ impl<'de> Visitor<'de> for BoundedYamlVisitor<'_> {
     }
 }
 
-struct LimitedBuffer {
-    buf: Vec<u8>,
-    max_bytes: usize,
-}
-
-impl LimitedBuffer {
-    fn new(max_bytes: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            max_bytes,
-        }
-    }
-}
-
-impl Write for LimitedBuffer {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.buf.len().saturating_add(bytes.len()) > self.max_bytes {
-            return Err(std::io::Error::other("YAML pretty size limit exceeded"));
-        }
-        self.buf.extend_from_slice(bytes);
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
 /// Parse a single YAML document into `serde_json::Value` under node/byte expansion budgets.
 pub(crate) fn parse_yaml_str_to_json_bounded(
     source: &str,
@@ -211,14 +183,14 @@ pub(crate) fn parse_yaml_str_to_json_bounded(
     Ok(yaml_to_json(yaml))
 }
 
-fn key_to_string(value: &YamlValue) -> String {
+fn key_to_string(value: YamlValue) -> String {
     match value {
         YamlValue::Null => "null".to_owned(),
         YamlValue::Bool(flag) => flag.to_string(),
         YamlValue::Number(number) => number.to_string(),
-        YamlValue::String(text) => text.clone(),
+        YamlValue::String(text) => text,
         // Composite keys are rendered as compact JSON so they stay on one line.
-        other => serde_json::to_string(&yaml_to_json(other.clone())).unwrap_or_default(),
+        other => serde_json::to_string(&yaml_to_json(other)).unwrap_or_default(),
     }
 }
 
@@ -248,11 +220,19 @@ pub fn yaml_to_json(value: YamlValue) -> JsonValue {
         YamlValue::Mapping(mapping) => {
             let mut object = serde_json::Map::new();
             for (key, item) in mapping {
-                object.insert(key_to_string(&key), yaml_to_json(item));
+                object.insert(key_to_string(key), yaml_to_json(item));
             }
             JsonValue::Object(object)
         }
         YamlValue::Tagged(tagged) => yaml_to_json(tagged.value),
+    }
+}
+
+fn documents_to_json(documents: Vec<YamlValue>) -> JsonValue {
+    if documents.len() == 1 {
+        yaml_to_json(documents.into_iter().next().unwrap_or(YamlValue::Null))
+    } else {
+        JsonValue::Array(documents.into_iter().map(yaml_to_json).collect())
     }
 }
 
@@ -262,13 +242,7 @@ pub fn yaml_to_json(value: YamlValue) -> JsonValue {
 /// or empty input returns `None`.
 pub fn parse_yaml_to_json(body: &[u8]) -> Option<JsonValue> {
     let documents = parse_yaml_documents(body)?;
-    if documents.len() == 1 {
-        documents.into_iter().next().map(yaml_to_json)
-    } else {
-        Some(JsonValue::Array(
-            documents.into_iter().map(yaml_to_json).collect(),
-        ))
-    }
+    Some(documents_to_json(documents))
 }
 
 fn parse_yaml_documents(body: &[u8]) -> Option<Vec<YamlValue>> {
@@ -296,7 +270,8 @@ pub fn prepare_yaml(body: &[u8]) -> (Option<String>, Option<Arc<JsonTree>>) {
         return (None, None);
     };
 
-    let mut buffer = LimitedBuffer::new(MAX_YAML_PRETTY_BYTES);
+    let mut buffer =
+        crate::LimitedBuffer::new(MAX_YAML_PRETTY_BYTES, "YAML pretty size limit exceeded");
     let write_ok = if documents.len() == 1 {
         serde_yaml_ng::to_writer(&mut buffer, &documents[0]).is_ok()
     } else {
@@ -306,16 +281,12 @@ pub fn prepare_yaml(body: &[u8]) -> (Option<String>, Option<Arc<JsonTree>>) {
         })
     };
     let pretty = if write_ok {
-        String::from_utf8(buffer.buf).ok()
+        String::from_utf8(buffer.into_bytes()).ok()
     } else {
         return (None, None);
     };
 
-    let json = if documents.len() == 1 {
-        yaml_to_json(documents.into_iter().next().unwrap_or(YamlValue::Null))
-    } else {
-        JsonValue::Array(documents.into_iter().map(yaml_to_json).collect())
-    };
+    let json = documents_to_json(documents);
     (pretty, Some(Arc::new(JsonTree::from_value(json))))
 }
 

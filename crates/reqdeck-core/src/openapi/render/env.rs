@@ -1,4 +1,4 @@
-use super::collapse_whitespace;
+use super::{collapse_whitespace, is_reserved_env_var, replace_brace_templates};
 use crate::openapi::{OpenApiSpec, resolve::Resolver, sanitize_var_name};
 use serde_json::Value;
 use std::{collections::HashSet, path::Path};
@@ -72,45 +72,28 @@ fn resolve_server_url(
         .unwrap_or_else(|| "/".into());
     let variables = server.get("variables").and_then(Value::as_object);
 
-    let mut substituted = String::with_capacity(raw_url.len());
     let mut extra_vars: Vec<(String, String)> = Vec::new();
     let mut seen_extra: HashSet<String> = HashSet::new();
 
-    let mut rest = raw_url.as_str();
-    while let Some(open) = rest.find('{') {
-        substituted.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        if let Some(close) = after.find('}') {
-            let var_name = after[..close].trim();
-            let default_val = variables
-                .and_then(|vars| vars.get(var_name))
-                .and_then(|v| v.get("default"))
-                .and_then(Value::as_str)
-                .map(collapse_whitespace)
-                .filter(|s| !s.is_empty());
-            if let Some(default_val) = default_val {
-                substituted.push_str(&default_val);
-            } else {
-                let sanitized = sanitize_var_name(var_name);
-                if !matches!(
-                    sanitized.as_str(),
-                    "baseUrl" | "token" | "basicAuth" | "apiKey"
-                ) && seen_extra.insert(sanitized.clone())
-                {
-                    extra_vars.push((sanitized.clone(), String::new()));
-                }
-                substituted.push_str("{{");
-                substituted.push_str(&sanitized);
-                substituted.push_str("}}");
-            }
-            rest = &after[close + 1..];
+    let substituted = replace_brace_templates(&raw_url, |var_name, out| {
+        let default_val = variables
+            .and_then(|vars| vars.get(var_name))
+            .and_then(|v| v.get("default"))
+            .and_then(Value::as_str)
+            .map(collapse_whitespace)
+            .filter(|s| !s.is_empty());
+        if let Some(default_val) = default_val {
+            out.push_str(&default_val);
         } else {
-            substituted.push_str(&rest[open..]);
-            rest = "";
-            break;
+            let sanitized = sanitize_var_name(var_name);
+            if !is_reserved_env_var(&sanitized) && seen_extra.insert(sanitized.clone()) {
+                extra_vars.push((sanitized.clone(), String::new()));
+            }
+            out.push_str("{{");
+            out.push_str(&sanitized);
+            out.push_str("}}");
         }
-    }
-    substituted.push_str(rest);
+    });
 
     let trimmed = substituted.trim_end_matches('/');
     let lower = trimmed.to_ascii_lowercase();

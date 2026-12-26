@@ -435,6 +435,32 @@ fn open_workspace_file_no_follow(
     })
 }
 
+fn read_open_file_bytes_bounded(
+    file: fs::File,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("Could not read {display_name}"))?;
+    if bytes.len() as u64 > max_bytes {
+        bail!("{display_name} exceeds the {limit_desc}");
+    }
+    Ok(bytes)
+}
+
+fn read_open_file_utf8_bounded(
+    file: fs::File,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<String> {
+    let bytes = read_open_file_bytes_bounded(file, max_bytes, display_name, limit_desc)?;
+    String::from_utf8(bytes).with_context(|| format!("{display_name} must be UTF-8 text"))
+}
+
 fn read_file_bytes_bounded(
     file: fs::File,
     max_bytes: u64,
@@ -450,14 +476,7 @@ fn read_file_bytes_bounded(
     if metadata.len() > max_bytes {
         bail!("{display_name} exceeds the {limit_desc}");
     }
-    let mut bytes = Vec::new();
-    file.take(max_bytes.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("Could not read {display_name}"))?;
-    if bytes.len() as u64 > max_bytes {
-        bail!("{display_name} exceeds the {limit_desc}");
-    }
-    Ok(bytes)
+    read_open_file_bytes_bounded(file, max_bytes, display_name, limit_desc)
 }
 
 fn read_file_utf8_bounded(
@@ -591,7 +610,7 @@ pub fn read_workspace_utf8_if_changed(
     if stamp.modified.is_some() && cached_stamp == Some(stamp) {
         return Ok(None);
     }
-    let text = read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)?;
+    let text = read_open_file_utf8_bounded(file, max_bytes, display_name, limit_desc)?;
     Ok(Some((stamp, text)))
 }
 
@@ -646,6 +665,41 @@ pub fn read_relative_utf8_bounded(
     read_workspace_utf8_bounded(root, &relative, max_bytes, &display, limit_desc)
 }
 
+fn write_temp_file_synced(
+    path: &Path,
+    bytes: &[u8],
+    create_err: impl FnOnce() -> String,
+    write_err: impl FnOnce() -> String,
+    sync_err: impl FnOnce() -> String,
+) -> Result<tempfile::NamedTempFile> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent).with_context(create_err)?;
+    temp.write_all(bytes).with_context(write_err)?;
+    temp.as_file().sync_all().with_context(sync_err)?;
+    Ok(temp)
+}
+
+/// Atomically create a brand-new file at `path` using a sibling `NamedTempFile` and
+/// `persist_noclobber`, syncing before persist and refusing to overwrite an existing file.
+pub fn write_atomic_noclobber(path: &Path, bytes: &[u8], display_name: &str) -> Result<()> {
+    let temp = write_temp_file_synced(
+        path,
+        bytes,
+        || format!("Could not create {display_name}"),
+        || format!("Could not write {display_name}"),
+        || format!("Could not sync {display_name}"),
+    )?;
+    temp.persist_noclobber(path)
+        .map_err(|err| err.error)
+        .with_context(|| {
+            format!("Could not create {display_name} (existing files are never overwritten)")
+        })?;
+    Ok(())
+}
+
 /// Atomically replace `path` using a sibling `NamedTempFile`, optionally preserving existing
 /// file permissions. Syncs file contents before persisting so interrupted writes never truncate.
 pub fn write_atomic(path: &Path, bytes: &[u8], preserve_permissions: bool) -> Result<()> {
@@ -660,14 +714,13 @@ pub fn write_atomic(path: &Path, bytes: &[u8], preserve_permissions: bool) -> Re
         None
     };
 
-    let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
-    let mut temp =
-        tempfile::NamedTempFile::new_in(parent).context("Could not create temporary file")?;
-    temp.write_all(bytes).context("Could not write file")?;
-    temp.as_file().sync_all().context("Could not sync file")?;
+    let temp = write_temp_file_synced(
+        path,
+        bytes,
+        || "Could not create temporary file".into(),
+        || "Could not write file".into(),
+        || "Could not sync file".into(),
+    )?;
     if let Some(perms) = &target_permissions {
         temp.as_file().set_permissions(perms.clone())?;
     }
@@ -1305,6 +1358,32 @@ mod tests {
                 prop_assert_eq!(file_delete.rewrite(&nested), None);
             }
         }
+    }
+
+    #[test]
+    fn formats_workspace_paths_cleanly_across_wsl_windows_and_posix() {
+        let wsl = format_workspace_path(Path::new(
+            r"\\?\UNC\wsl.localhost\archVCP\home\siprianus\reqdeck-dev-wrkspc",
+        ));
+        assert_eq!(wsl.folder_name, "reqdeck-dev-wrkspc");
+        assert_eq!(
+            wsl.display_path,
+            r"\\wsl.localhost\archVCP\home\siprianus\reqdeck-dev-wrkspc"
+        );
+        assert_eq!(wsl.location_badge, "WSL · archVCP");
+        assert_eq!(wsl.subtitle.as_deref(), Some("WSL · archVCP"));
+
+        let win = format_workspace_path(Path::new(r"\\?\C:\Users\dev\code\reqdeck"));
+        assert_eq!(win.folder_name, "reqdeck");
+        assert_eq!(win.display_path, r"C:\Users\dev\code\reqdeck");
+        assert_eq!(win.location_badge, "Workspace");
+        assert_eq!(win.subtitle.as_deref(), Some(r"…\dev\code"));
+
+        let posix = format_workspace_path(Path::new("/home/siprianus/btc/reqdeck"));
+        assert_eq!(posix.folder_name, "reqdeck");
+        assert_eq!(posix.display_path, "/home/siprianus/btc/reqdeck");
+        assert_eq!(posix.location_badge, "Workspace");
+        assert_eq!(posix.subtitle.as_deref(), Some("…/siprianus/btc"));
     }
 }
 

@@ -6,18 +6,16 @@
 
 use crate::{
     code_editor::LineIndex,
-    highlight::{Span, TokenKind, js_spans},
+    highlight::{Span, TokenKind, is_js_ident_continue, is_js_ident_start, js_spans},
     script::{
-        MAX_MEMORY_BYTES, MAX_TIMEOUT_MS, MIN_MEMORY_BYTES, MIN_TIMEOUT_MS,
-        catalog::decode_simple_js_string, discover::strip_directive_name,
+        MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
+        catalog::decode_simple_js_string,
+        discover::{DirectiveKind, MAX_MEMORY_MIB, MIN_MEMORY_MIB, scan_leading_directives},
     },
 };
 use std::collections::BTreeSet;
 
-const MIN_MEMORY_MIB: u64 = (MIN_MEMORY_BYTES / (1024 * 1024)) as u64;
-const MAX_MEMORY_MIB: u64 = (MAX_MEMORY_BYTES / (1024 * 1024)) as u64;
-
-/// Severity of a script diagnostic.
+/// Severity of a diagnostic.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum DiagnosticSeverity {
     Error,
@@ -58,6 +56,11 @@ pub fn analyze(source: &str, ctx: DiagnosticsContext<'_>) -> Vec<ScriptDiagnosti
     #[cfg(feature = "scripting")]
     check_syntax_compile_only(source, ctx.script_path, &mut diags);
 
+    sort_and_dedup_diagnostics(&mut diags);
+    diags
+}
+
+pub(crate) fn sort_and_dedup_diagnostics(diags: &mut Vec<ScriptDiagnostic>) {
     diags.sort_by(|a, b| {
         a.line
             .cmp(&b.line)
@@ -66,75 +69,53 @@ pub fn analyze(source: &str, ctx: DiagnosticsContext<'_>) -> Vec<ScriptDiagnosti
             .then_with(|| a.message.cmp(&b.message))
     });
     diags.dedup_by(|a, b| a.line == b.line && a.code == b.code && a.message == b.message);
-    diags
 }
 
 fn check_directives(source: &str, diags: &mut Vec<ScriptDiagnostic>) {
-    let text = crate::strip_utf8_bom(source);
-    for (idx, raw_line) in text.lines().enumerate() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Some(comment) = trimmed.strip_prefix("//") else {
-            break;
-        };
-        let comment = comment.trim_start();
-        let line = idx + 1;
-        if let Some(rest) = strip_directive_name(comment, "@timeout") {
-            let token = rest.split_whitespace().next().unwrap_or_default();
-            match token.parse::<u64>() {
-                Ok(raw_ms) => {
-                    let clamped = raw_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
-                    if clamped != raw_ms {
-                        diags.push(ScriptDiagnostic {
-                            line,
-                            severity: DiagnosticSeverity::Warning,
-                            code: "directive.clamped-timeout",
-                            message: format!(
-                                "@timeout {raw_ms} ms is outside {MIN_TIMEOUT_MS}–{MAX_TIMEOUT_MS} ms and will be clamped to {clamped} ms."
-                            ),
-                        });
-                    }
-                }
-                Err(_) => {
-                    diags.push(ScriptDiagnostic {
-                        line,
-                        severity: DiagnosticSeverity::Error,
-                        code: "directive.invalid-timeout",
-                        message: format!(
-                            "Invalid @timeout directive: expected integer milliseconds ({MIN_TIMEOUT_MS}–{MAX_TIMEOUT_MS})."
-                        ),
-                    });
-                }
+    for entry in scan_leading_directives(source) {
+        let line = entry.line;
+        match (entry.kind, entry.value) {
+            (DirectiveKind::Timeout, Ok((raw_ms, clamped))) if clamped != raw_ms => {
+                diags.push(ScriptDiagnostic {
+                    line,
+                    severity: DiagnosticSeverity::Warning,
+                    code: "directive.clamped-timeout",
+                    message: format!(
+                        "@timeout {raw_ms} ms is outside {MIN_TIMEOUT_MS}–{MAX_TIMEOUT_MS} ms and will be clamped to {clamped} ms."
+                    ),
+                });
             }
-        } else if let Some(rest) = strip_directive_name(comment, "@memory") {
-            let token = rest.split_whitespace().next().unwrap_or_default();
-            match token.parse::<u64>() {
-                Ok(raw_mib) => {
-                    let clamped = raw_mib.clamp(MIN_MEMORY_MIB, MAX_MEMORY_MIB);
-                    if clamped != raw_mib {
-                        diags.push(ScriptDiagnostic {
-                            line,
-                            severity: DiagnosticSeverity::Warning,
-                            code: "directive.clamped-memory",
-                            message: format!(
-                                "@memory {raw_mib} MiB is outside {MIN_MEMORY_MIB}–{MAX_MEMORY_MIB} MiB and will be clamped to {clamped} MiB."
-                            ),
-                        });
-                    }
-                }
-                Err(_) => {
-                    diags.push(ScriptDiagnostic {
-                        line,
-                        severity: DiagnosticSeverity::Error,
-                        code: "directive.invalid-memory",
-                        message: format!(
-                            "Invalid @memory directive: expected integer MiB ({MIN_MEMORY_MIB}–{MAX_MEMORY_MIB})."
-                        ),
-                    });
-                }
+            (DirectiveKind::Timeout, Err(())) => {
+                diags.push(ScriptDiagnostic {
+                    line,
+                    severity: DiagnosticSeverity::Error,
+                    code: "directive.invalid-timeout",
+                    message: format!(
+                        "Invalid @timeout directive: expected integer milliseconds ({MIN_TIMEOUT_MS}–{MAX_TIMEOUT_MS})."
+                    ),
+                });
             }
+            (DirectiveKind::Memory, Ok((raw_mib, clamped))) if clamped != raw_mib => {
+                diags.push(ScriptDiagnostic {
+                    line,
+                    severity: DiagnosticSeverity::Warning,
+                    code: "directive.clamped-memory",
+                    message: format!(
+                        "@memory {raw_mib} MiB is outside {MIN_MEMORY_MIB}–{MAX_MEMORY_MIB} MiB and will be clamped to {clamped} MiB."
+                    ),
+                });
+            }
+            (DirectiveKind::Memory, Err(())) => {
+                diags.push(ScriptDiagnostic {
+                    line,
+                    severity: DiagnosticSeverity::Error,
+                    code: "directive.invalid-memory",
+                    message: format!(
+                        "Invalid @memory directive: expected integer MiB ({MIN_MEMORY_MIB}–{MAX_MEMORY_MIB})."
+                    ),
+                });
+            }
+            _ => {}
         }
     }
 }
@@ -174,10 +155,10 @@ fn tokenize_non_trivia<'a>(source: &'a str, spans: &[Span]) -> Vec<Tok<'a>> {
                 i += 1;
                 continue;
             }
-            if is_ident_start(bytes[i]) {
+            if is_js_ident_start(bytes[i]) {
                 let s = i;
                 i += 1;
-                while i < bytes.len() && is_ident_continue(bytes[i]) {
+                while i < bytes.len() && is_js_ident_continue(bytes[i]) {
                     i += 1;
                 }
                 out.push(Tok {
@@ -198,14 +179,6 @@ fn tokenize_non_trivia<'a>(source: &'a str, spans: &[Span]) -> Vec<Tok<'a>> {
         }
     }
     out
-}
-
-fn is_ident_start(b: u8) -> bool {
-    b.is_ascii_alphabetic() || b == b'_' || b == b'$'
-}
-
-fn is_ident_continue(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
 }
 
 fn check_static_hooks(
@@ -370,7 +343,7 @@ fn inspect_request_hook_object(
                     .text
                     .as_bytes()
                     .first()
-                    .is_some_and(|&b| is_ident_start(b))
+                    .is_some_and(|&b| is_js_ident_start(b))
                 {
                     Some(key_tok.text.to_owned())
                 } else {

@@ -490,10 +490,7 @@ impl ReqDeckApp {
             self.caches.cached_document(&self.workspace)
         };
         let send_all_progress = self.session.send_all_progress();
-        let buffer_dirty = self
-            .workspace
-            .buffer()
-            .is_some_and(EditorBuffer::is_dirty_cached);
+        let buffer_dirty = self.workspace.buffer().is_some_and(EditorBuffer::is_dirty);
         let workspace_files = self.caches.workspace_files(&self.workspace);
         let script_diagnostics = self.caches.script_diagnostics(
             ctx,

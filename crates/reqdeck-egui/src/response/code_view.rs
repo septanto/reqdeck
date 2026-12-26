@@ -14,22 +14,12 @@ use eframe::egui::{
     text::{LayoutJob, TextWrapping},
 };
 use reqdeck_core::{
-    highlight::{Span, markup_spans, plain_spans, yaml_spans},
+    highlight::{Span, spans_for_format},
     markup::{CodeRow, visible_code_rows},
-    response_format::ResponseFormat,
 };
 use std::{ops::Range, sync::Arc};
 
 const CODE_ROW_HEIGHT: f32 = 20.0;
-
-/// Syntax spans for a code document, chosen from the detected response format.
-pub(super) fn code_spans(format: ResponseFormat, text: &str) -> Vec<Span> {
-    match format {
-        ResponseFormat::Xml | ResponseFormat::Html => markup_spans(text),
-        ResponseFormat::Yaml => yaml_spans(text),
-        _ => plain_spans(text),
-    }
-}
 
 enum CodeAction {
     Toggle(usize),
@@ -123,7 +113,7 @@ impl ResponseView {
                 .iter()
                 .enumerate()
                 .filter(|(_, range)| {
-                    reqdeck_core::json_tree::contains_ascii_case_insensitive(
+                    reqdeck_core::contains_ascii_case_insensitive(
                         &code.text[range.start..range.end],
                         query,
                     )
@@ -153,7 +143,7 @@ impl ResponseView {
         let text = Arc::clone(&code.text);
         let spans = Arc::clone(
             code.spans
-                .get_or_insert_with(|| Arc::new(code_spans(format, &text))),
+                .get_or_insert_with(|| Arc::new(spans_for_format(format, &text))),
         );
 
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
@@ -483,7 +473,7 @@ mod tests {
     #[test]
     fn line_job_covers_the_line_and_appends_a_collapse_badge() {
         let text = "<a>\n  <b>1</b>\n</a>";
-        let spans = markup_spans(text);
+        let spans = reqdeck_core::highlight::markup_spans(text);
         let palette = SyntaxPalette::new(true);
         let font = FontId::monospace(13.0);
         let ctx = CodeRowCtx {
@@ -504,11 +494,12 @@ mod tests {
 
     #[test]
     fn code_spans_picks_a_lexer_from_the_response_format() {
-        let markup = code_spans(ResponseFormat::Xml, "<a b=\"1\"/>");
+        use reqdeck_core::response_format::ResponseFormat;
+        let markup = spans_for_format(ResponseFormat::Xml, "<a b=\"1\"/>");
         assert!(markup.iter().any(|span| span.kind == TokenKind::Method));
-        let yaml = code_spans(ResponseFormat::Yaml, "key: 1");
+        let yaml = spans_for_format(ResponseFormat::Yaml, "key: 1");
         assert!(yaml.iter().any(|span| span.kind == TokenKind::Header));
-        let plain = code_spans(ResponseFormat::Csv, "a,b");
+        let plain = spans_for_format(ResponseFormat::Csv, "a,b");
         assert!(plain.iter().all(|span| span.kind == TokenKind::Plain));
     }
 }

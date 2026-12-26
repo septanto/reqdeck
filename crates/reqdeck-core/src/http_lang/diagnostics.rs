@@ -10,21 +10,15 @@ use crate::{
     body::{extract_multipart_boundary, parse_multipart_body, parse_whole_body_file_directive},
     code_editor::LineIndex,
     env,
-    highlight::headers_json_content_type,
     parser::{Document, HttpLineKind, parse_name_directive, scan_http_lines},
+    response_format::headers_json_content_type,
     response_ref::ResponseRef,
+    script::diagnostics::{ScriptDiagnostic, sort_and_dedup_diagnostics},
 };
 use std::collections::BTreeSet;
 
 /// A single syntax or structural diagnostic for a `.http` file.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HttpDiagnostic {
-    /// 1-based line number.
-    pub line: usize,
-    pub severity: DiagnosticSeverity,
-    pub code: &'static str,
-    pub message: String,
-}
+pub type HttpDiagnostic = ScriptDiagnostic;
 
 /// Analyze `source` (and its already-parsed [`Document`]) for syntax and structural diagnostics.
 pub fn analyze(source: &str, doc: &Document) -> Vec<HttpDiagnostic> {
@@ -34,14 +28,7 @@ pub fn analyze(source: &str, doc: &Document) -> Vec<HttpDiagnostic> {
     check_blocks(source, doc, &line_index, &mut diags);
     check_placeholders(source, &mut diags);
 
-    diags.sort_by(|a, b| {
-        a.line
-            .cmp(&b.line)
-            .then_with(|| a.severity.cmp(&b.severity))
-            .then_with(|| a.code.cmp(b.code))
-            .then_with(|| a.message.cmp(&b.message))
-    });
-    diags.dedup_by(|a, b| a.line == b.line && a.code == b.code && a.message == b.message);
+    sort_and_dedup_diagnostics(&mut diags);
     diags
 }
 

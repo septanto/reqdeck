@@ -90,14 +90,6 @@ fn layer_label(layer: &VarLayer) -> String {
     }
 }
 
-fn short_layer_name(layer: &VarLayer) -> String {
-    match layer {
-        VarLayer::Script => "Session".into(),
-        VarLayer::File => "File @var".into(),
-        VarLayer::Environment(path) => reqdeck_core::fs_safe::format_posix_path(path.as_path()),
-    }
-}
-
 fn masked_caption(layer: &VarLayer, name: &str) -> &'static str {
     if env::is_masked_var(layer, name) {
         match layer {
@@ -114,27 +106,7 @@ fn masked_caption(layer: &VarLayer, name: &str) -> &'static str {
 
 /// Compact one-line preview for a value (newlines become `↵`).
 pub(crate) fn value_preview(value: &str) -> String {
-    let mut chars = value.chars().map(|ch| match ch {
-        '\n' => '↵',
-        '\r' => ' ',
-        ch if ch.is_control() => '·',
-        ch => ch,
-    });
-    let mut preview: String = chars.by_ref().take(MAX_VALUE_CHARS).collect();
-    if chars.next().is_some() {
-        preview.push('…');
-    }
-    preview
-}
-
-fn byte_offset_for_char(text: &str, char_index: usize) -> Option<usize> {
-    if char_index == 0 {
-        return Some(0);
-    }
-    text.char_indices()
-        .nth(char_index)
-        .map(|(byte, _)| byte)
-        .or(Some(text.len()))
+    env::value_preview(value, MAX_VALUE_CHARS)
 }
 
 /// Return the byte offset under `pointer`, but only when it is over an actual glyph.
@@ -160,7 +132,7 @@ pub(crate) fn byte_offset_at_pointer(
     })?;
     let row_byte_start = cache.row_byte_start(row_index)?;
     let row_tail = galley.job.text.get(row_byte_start..)?;
-    Some(row_byte_start + byte_offset_for_char(row_tail, glyph)?)
+    Some(row_byte_start + reqdeck_core::code_editor::char_index_to_byte(row_tail, glyph))
 }
 
 /// Show the variable provenance tooltip when the pointer hovers a placeholder in `output`.
@@ -404,7 +376,7 @@ fn show_variable(ui: &mut egui::Ui, name: &str, variables: &Variables) {
         let overridden = info
             .overrides
             .iter()
-            .map(short_layer_name)
+            .map(VarLayer::short_label)
             .collect::<Vec<_>>()
             .join(", ");
         ui.label(

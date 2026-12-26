@@ -774,14 +774,6 @@ fn layer_badge_spec(layer: &VarLayer, p: &Palette) -> (&'static str, egui::Color
     }
 }
 
-fn short_override_label(layer: &VarLayer) -> String {
-    match layer {
-        VarLayer::Script => "Session".into(),
-        VarLayer::File => "File @var".into(),
-        VarLayer::Environment(path) => reqdeck_core::fs_safe::format_posix_path(path.as_path()),
-    }
-}
-
 fn show_variable_inspector_row(
     ui: &mut egui::Ui,
     entry: &VarEntrySummary,
@@ -871,7 +863,7 @@ fn show_variable_inspector_row(
                 let overridden = entry
                     .overrides
                     .iter()
-                    .map(short_override_label)
+                    .map(VarLayer::short_label)
                     .collect::<Vec<_>>()
                     .join(", ");
                 ui.label(

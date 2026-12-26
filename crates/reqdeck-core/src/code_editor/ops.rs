@@ -8,6 +8,8 @@ use crate::{
 };
 use std::{borrow::Cow, ops::Range};
 
+const INDENT_WIDTH: usize = 2;
+
 /// Normalize `\r\n` and bare `\r` into `\n` for insertion into [`EditorBuffer`].
 pub fn normalize_newlines(text: &str) -> Cow<'_, str> {
     if !text.contains('\r') {
@@ -34,335 +36,6 @@ pub fn selected_text(buffer: &EditorBuffer, selection: Selection) -> &str {
     &buffer.text()[sel.range()]
 }
 
-/// Core mutation primitive: replace `range` with `replacement`, update `line_index`,
-/// set `selection` to `after_sel`, and record an undo entry.
-#[allow(clippy::too_many_arguments)]
-pub fn apply_replace(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    range: Range<usize>,
-    replacement: &str,
-    after_sel: Selection,
-    kind: EditKind,
-    timestamp_ms: u64,
-) -> bool {
-    let before_sel = selection.clamp(buffer.text());
-    let start = clamp_to_char_boundary(buffer.text(), range.start);
-    let end = clamp_to_char_boundary(buffer.text(), range.end.max(start));
-    let clamped = start..end;
-
-    if &buffer.text()[clamped.clone()] == replacement {
-        *selection = after_sel.clamp(buffer.text());
-        return false;
-    }
-
-    let removed = buffer.text()[clamped.clone()].to_owned();
-    let changed = buffer.replace_byte_range(clamped.clone(), replacement);
-    debug_assert!(changed);
-    line_index.apply_edit(clamped.clone(), replacement);
-
-    let after_clamped = after_sel.clamp(buffer.text());
-    *selection = after_clamped;
-
-    history.record(EditEntry {
-        range: clamped,
-        removed,
-        inserted: replacement.to_owned(),
-        before_sel,
-        after_sel: after_clamped,
-        kind,
-        timestamp_ms,
-    });
-    true
-}
-
-/// Insert typed text at the current selection (replacing any selected text).
-pub fn insert_text(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    text: &str,
-    timestamp_ms: u64,
-) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    let normalized = normalize_newlines(text);
-    let sel = selection.clamp(buffer.text());
-    let range = sel.range();
-    let kind = if range.is_empty() && !normalized.contains('\n') {
-        EditKind::Insert
-    } else {
-        EditKind::Replace
-    };
-    let caret_after = range.start + normalized.len();
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        range,
-        &normalized,
-        Selection::collapsed(caret_after),
-        kind,
-        timestamp_ms,
-    )
-}
-
-/// Delete the current selection, or the single UTF-8 char before the caret.
-pub fn backspace(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    timestamp_ms: u64,
-) -> bool {
-    let sel = selection.clamp(buffer.text());
-    let (range, kind) = if !sel.is_empty() {
-        (sel.range(), EditKind::Replace)
-    } else {
-        if sel.head == 0 {
-            return false;
-        }
-        let prev = prev_char_boundary(buffer.text(), sel.head);
-        (prev..sel.head, EditKind::DeleteBackward)
-    };
-    let caret_after = range.start;
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        range,
-        "",
-        Selection::collapsed(caret_after),
-        kind,
-        timestamp_ms,
-    )
-}
-
-/// Delete the current selection, or the single UTF-8 char after the caret.
-pub fn delete_forward(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    timestamp_ms: u64,
-) -> bool {
-    let sel = selection.clamp(buffer.text());
-    let (range, kind) = if !sel.is_empty() {
-        (sel.range(), EditKind::Replace)
-    } else {
-        if sel.head >= buffer.text().len() {
-            return false;
-        }
-        let next = next_char_boundary(buffer.text(), sel.head);
-        (sel.head..next, EditKind::DeleteForward)
-    };
-    let caret_after = range.start;
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        range,
-        "",
-        Selection::collapsed(caret_after),
-        kind,
-        timestamp_ms,
-    )
-}
-
-/// Delete the current selection, or from the previous word boundary to the caret.
-pub fn delete_word_backward(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    timestamp_ms: u64,
-) -> bool {
-    let sel = selection.clamp(buffer.text());
-    let range = if !sel.is_empty() {
-        sel.range()
-    } else {
-        if sel.head == 0 {
-            return false;
-        }
-        let prev = prev_word_boundary(buffer.text(), sel.head);
-        prev..sel.head
-    };
-    let caret_after = range.start;
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        range,
-        "",
-        Selection::collapsed(caret_after),
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
-/// Delete the current selection, or from the caret to the next word boundary.
-pub fn delete_word_forward(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    timestamp_ms: u64,
-) -> bool {
-    let sel = selection.clamp(buffer.text());
-    let range = if !sel.is_empty() {
-        sel.range()
-    } else {
-        if sel.head >= buffer.text().len() {
-            return false;
-        }
-        let next = next_word_boundary(buffer.text(), sel.head);
-        sel.head..next
-    };
-    let caret_after = range.start;
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        range,
-        "",
-        Selection::collapsed(caret_after),
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
-/// Delete all logical lines touched by `selection` (including trailing `\n` or preceding `\n` on last line).
-pub fn delete_line(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    timestamp_ms: u64,
-) -> bool {
-    if buffer.text().is_empty() {
-        return false;
-    }
-    let sel = selection.clamp(buffer.text());
-    let start_line = line_index.byte_to_line(sel.start());
-    let end_line = line_index.byte_to_line(sel.end());
-    let mut start = line_index.line_byte_range(start_line).start;
-    let end = line_index.line_byte_range(end_line).end;
-
-    // If deleting the last line and it has no trailing newline, also remove the preceding `\n`.
-    if end == buffer.text().len() && start > 0 && buffer.text().as_bytes()[start - 1] == b'\n' {
-        start -= 1;
-    }
-
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        start..end,
-        "",
-        Selection::collapsed(start),
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
-/// Paste clipboard text at the current selection (always a standalone undo group).
-pub fn paste(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    text: &str,
-    timestamp_ms: u64,
-) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    history.break_group();
-    let normalized = normalize_newlines(text);
-    let sel = selection.clamp(buffer.text());
-    let range = sel.range();
-    let caret_after = range.start + normalized.len();
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        range,
-        &normalized,
-        Selection::collapsed(caret_after),
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
-/// Cut the current selection, returning the removed text if the selection was non-empty.
-pub fn cut(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    timestamp_ms: u64,
-) -> Option<String> {
-    let sel = selection.clamp(buffer.text());
-    if sel.is_empty() {
-        return None;
-    }
-    let removed = buffer.text()[sel.range()].to_owned();
-    history.break_group();
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        sel.range(),
-        "",
-        Selection::collapsed(sel.start()),
-        EditKind::Replace,
-        timestamp_ms,
-    );
-    Some(removed)
-}
-
-/// Replace an arbitrary byte range with `replacement` and set `new_selection`
-/// as a single non-coalescing undo group (used for snippet insertion and programmatic edits).
-#[allow(clippy::too_many_arguments)]
-pub fn replace_range_with_selection(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    range: Range<usize>,
-    replacement: &str,
-    new_selection: Selection,
-    timestamp_ms: u64,
-) -> bool {
-    history.break_group();
-    let normalized = normalize_newlines(replacement);
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        range,
-        &normalized,
-        new_selection,
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
-const INDENT_WIDTH: usize = 2;
-
 /// Result of attempting an auto-close, wrap, or overtype pair action for a single typed character.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PairAction {
@@ -372,6 +45,674 @@ pub enum PairAction {
     Mutated,
     /// Caret skipped over an existing closing delimiter without mutating the buffer.
     SkippedOver,
+}
+
+/// Language-specific delimiter pairing rules for [`EditCtx::insert_pair_or_overtype`] and
+/// [`EditCtx::backspace_pair`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PairPolicy {
+    /// JavaScript delimiters: `()`, `{}`, `[]`, `""`, `''`, `` `` ``.
+    Js,
+    /// `.http` raw mode: `{{|}}` template braces everywhere, plus JSON delimiters (`{}`, `[]`,
+    /// `""`) when `in_json_body` is `true`.
+    Http { in_json_body: bool },
+}
+
+/// Mutable bundle of buffer, line index, selection, and undo history for code-editor operations.
+pub struct EditCtx<'a> {
+    pub buffer: &'a mut EditorBuffer,
+    pub line_index: &'a mut LineIndex,
+    pub selection: &'a mut Selection,
+    pub history: &'a mut EditHistory,
+}
+
+impl<'a> EditCtx<'a> {
+    pub fn new(
+        buffer: &'a mut EditorBuffer,
+        line_index: &'a mut LineIndex,
+        selection: &'a mut Selection,
+        history: &'a mut EditHistory,
+    ) -> Self {
+        Self {
+            buffer,
+            line_index,
+            selection,
+            history,
+        }
+    }
+
+    /// Core mutation primitive: replace `range` with `replacement`, update `line_index`,
+    /// set `selection` to `after_sel`, and record an undo entry.
+    pub fn apply_replace(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        after_sel: Selection,
+        kind: EditKind,
+        timestamp_ms: u64,
+    ) -> bool {
+        let before_sel = self.selection.clamp(self.buffer.text());
+        let start = clamp_to_char_boundary(self.buffer.text(), range.start);
+        let end = clamp_to_char_boundary(self.buffer.text(), range.end.max(start));
+        let clamped = start..end;
+
+        if &self.buffer.text()[clamped.clone()] == replacement {
+            *self.selection = after_sel.clamp(self.buffer.text());
+            return false;
+        }
+
+        let removed = self.buffer.text()[clamped.clone()].to_owned();
+        let changed = self.buffer.replace_byte_range(clamped.clone(), replacement);
+        debug_assert!(changed);
+        self.line_index.apply_edit(clamped.clone(), replacement);
+
+        let after_clamped = after_sel.clamp(self.buffer.text());
+        *self.selection = after_clamped;
+
+        self.history.record(EditEntry {
+            range: clamped,
+            removed,
+            inserted: replacement.to_owned(),
+            before_sel,
+            after_sel: after_clamped,
+            kind,
+            timestamp_ms,
+        });
+        true
+    }
+
+    /// Insert typed text at the current selection (replacing any selected text).
+    pub fn insert_text(&mut self, text: &str, timestamp_ms: u64) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let normalized = normalize_newlines(text);
+        let sel = self.selection.clamp(self.buffer.text());
+        let range = sel.range();
+        let kind = if range.is_empty() && !normalized.contains('\n') {
+            EditKind::Insert
+        } else {
+            EditKind::Replace
+        };
+        let caret_after = range.start + normalized.len();
+        self.apply_replace(
+            range,
+            &normalized,
+            Selection::collapsed(caret_after),
+            kind,
+            timestamp_ms,
+        )
+    }
+
+    fn delete_or_selection(
+        &mut self,
+        collapsed_kind: EditKind,
+        timestamp_ms: u64,
+        collapsed_range: impl FnOnce(&str, usize) -> Option<Range<usize>>,
+    ) -> bool {
+        let text = self.buffer.text();
+        let sel = self.selection.clamp(text);
+        let (range, kind) = if !sel.is_empty() {
+            (sel.range(), EditKind::Replace)
+        } else {
+            let Some(range) = collapsed_range(text, sel.head) else {
+                return false;
+            };
+            (range, collapsed_kind)
+        };
+        let caret_after = range.start;
+        self.apply_replace(
+            range,
+            "",
+            Selection::collapsed(caret_after),
+            kind,
+            timestamp_ms,
+        )
+    }
+
+    /// Delete the current selection, or the single UTF-8 char before the caret.
+    pub fn backspace(&mut self, timestamp_ms: u64) -> bool {
+        self.delete_or_selection(EditKind::DeleteBackward, timestamp_ms, |text, head| {
+            (head > 0).then(|| prev_char_boundary(text, head)..head)
+        })
+    }
+
+    /// Delete the current selection, or the single UTF-8 char after the caret.
+    pub fn delete_forward(&mut self, timestamp_ms: u64) -> bool {
+        self.delete_or_selection(EditKind::DeleteForward, timestamp_ms, |text, head| {
+            (head < text.len()).then(|| head..next_char_boundary(text, head))
+        })
+    }
+
+    /// Delete the current selection, or from the previous word boundary to the caret.
+    pub fn delete_word_backward(&mut self, timestamp_ms: u64) -> bool {
+        self.delete_or_selection(EditKind::Replace, timestamp_ms, |text, head| {
+            (head > 0).then(|| prev_word_boundary(text, head)..head)
+        })
+    }
+
+    /// Delete the current selection, or from the caret to the next word boundary.
+    pub fn delete_word_forward(&mut self, timestamp_ms: u64) -> bool {
+        self.delete_or_selection(EditKind::Replace, timestamp_ms, |text, head| {
+            (head < text.len()).then(|| head..next_word_boundary(text, head))
+        })
+    }
+
+    /// Delete all logical lines touched by `selection` (including trailing `\n` or preceding `\n` on last line).
+    pub fn delete_line(&mut self, timestamp_ms: u64) -> bool {
+        if self.buffer.text().is_empty() {
+            return false;
+        }
+        let sel = self.selection.clamp(self.buffer.text());
+        let start_line = self.line_index.byte_to_line(sel.start());
+        let end_line = self.line_index.byte_to_line(sel.end());
+        let mut start = self.line_index.line_byte_range(start_line).start;
+        let end = self.line_index.line_byte_range(end_line).end;
+
+        // If deleting the last line and it has no trailing newline, also remove the preceding `\n`.
+        if end == self.buffer.text().len()
+            && start > 0
+            && self.buffer.text().as_bytes()[start - 1] == b'\n'
+        {
+            start -= 1;
+        }
+
+        self.apply_replace(
+            start..end,
+            "",
+            Selection::collapsed(start),
+            EditKind::Replace,
+            timestamp_ms,
+        )
+    }
+
+    /// Paste clipboard text at the current selection (always a standalone undo group).
+    pub fn paste(&mut self, text: &str, timestamp_ms: u64) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        self.history.break_group();
+        let normalized = normalize_newlines(text);
+        let sel = self.selection.clamp(self.buffer.text());
+        let range = sel.range();
+        let caret_after = range.start + normalized.len();
+        self.apply_replace(
+            range,
+            &normalized,
+            Selection::collapsed(caret_after),
+            EditKind::Replace,
+            timestamp_ms,
+        )
+    }
+
+    /// Cut the current selection, returning the removed text if the selection was non-empty.
+    pub fn cut(&mut self, timestamp_ms: u64) -> Option<String> {
+        let sel = self.selection.clamp(self.buffer.text());
+        if sel.is_empty() {
+            return None;
+        }
+        let removed = self.buffer.text()[sel.range()].to_owned();
+        self.history.break_group();
+        self.apply_replace(
+            sel.range(),
+            "",
+            Selection::collapsed(sel.start()),
+            EditKind::Replace,
+            timestamp_ms,
+        );
+        Some(removed)
+    }
+
+    /// Replace an arbitrary byte range with `replacement` and set `new_selection`
+    /// as a single non-coalescing undo group (used for snippet insertion and programmatic edits).
+    pub fn replace_range_with_selection(
+        &mut self,
+        range: Range<usize>,
+        replacement: &str,
+        new_selection: Selection,
+        timestamp_ms: u64,
+    ) -> bool {
+        self.history.break_group();
+        let normalized = normalize_newlines(replacement);
+        self.apply_replace(
+            range,
+            &normalized,
+            new_selection,
+            EditKind::Replace,
+            timestamp_ms,
+        )
+    }
+
+    /// Insert a newline at the current selection with auto-indentation and smart brace splitting.
+    ///
+    /// - Preserves leading whitespace of the current line up to the caret.
+    /// - Increases indentation by 2 spaces when the trimmed prefix before the caret ends with `{`, `(`, or `[`.
+    /// - When the caret is strictly between a matching empty pair (`{}`, `()`, `[]`), expands into
+    ///   three lines with the caret indented on the middle line and the closer aligned below.
+    pub fn insert_newline_auto_indent(&mut self, timestamp_ms: u64) -> bool {
+        self.history.break_group();
+        let text = self.buffer.text();
+        let sel = self.selection.clamp(text);
+        let range = sel.range();
+
+        let line = self.line_index.byte_to_line(range.start);
+        let line_start = self.line_index.line_start(line).unwrap_or(0);
+        let before_cursor = &text[line_start..range.start];
+        let base_indent = leading_whitespace(before_cursor);
+        let opens_block = before_cursor
+            .trim_end()
+            .as_bytes()
+            .last()
+            .is_some_and(|&b| matches!(b, b'{' | b'(' | b'['));
+
+        let is_brace_split = sel.is_empty()
+            && matches!(
+                (
+                    text.as_bytes()[..range.start].last().copied(),
+                    text.as_bytes().get(range.end).copied(),
+                ),
+                (Some(b'{'), Some(b'}')) | (Some(b'('), Some(b')')) | (Some(b'['), Some(b']'))
+            );
+
+        let (replacement, caret_after) = if is_brace_split {
+            let mut s = String::with_capacity(base_indent.len() * 2 + INDENT_WIDTH + 2);
+            s.push('\n');
+            s.push_str(base_indent);
+            for _ in 0..INDENT_WIDTH {
+                s.push(' ');
+            }
+            let caret = range.start + s.len();
+            s.push('\n');
+            s.push_str(base_indent);
+            (s, caret)
+        } else {
+            let mut s = String::with_capacity(base_indent.len() + INDENT_WIDTH + 1);
+            s.push('\n');
+            s.push_str(base_indent);
+            if opens_block {
+                for _ in 0..INDENT_WIDTH {
+                    s.push(' ');
+                }
+            }
+            let caret = range.start + s.len();
+            (s, caret)
+        };
+
+        self.apply_replace(
+            range,
+            &replacement,
+            Selection::collapsed(caret_after),
+            EditKind::Replace,
+            timestamp_ms,
+        )
+    }
+
+    /// Transform every line touched by `selection`, tracking anchor/head deltas automatically.
+    ///
+    /// `transform(line_text, &mut replacement)` appends the transformed line into `replacement`
+    /// and returns `Some((local_col, removed_len, inserted_len))` when the line was modified.
+    fn transform_touched_lines(
+        &mut self,
+        extra_cap_per_line: usize,
+        timestamp_ms: u64,
+        mut transform: impl FnMut(&str, &mut String) -> Option<(usize, usize, usize)>,
+    ) -> bool {
+        let text = self.buffer.text();
+        let sel = self.selection.clamp(text);
+        let (start_line, end_line) = touched_line_bounds(self.line_index, sel);
+        let block_start = self.line_index.line_start(start_line).unwrap_or(0);
+        let block_end = self.line_index.line_content_range(text, end_line).end;
+
+        let mut replacement = String::with_capacity(
+            block_end - block_start + (end_line - start_line + 1) * extra_cap_per_line,
+        );
+        let mut anchor_delta: isize = 0;
+        let mut head_delta: isize = 0;
+        let mut any_changed = false;
+
+        for line in start_line..=end_line {
+            if line > start_line {
+                replacement.push('\n');
+            }
+            let content_range = self.line_index.line_content_range(text, line);
+            let line_text = &text[content_range.clone()];
+            if let Some((local_col, removed_len, inserted_len)) =
+                transform(line_text, &mut replacement)
+            {
+                let edit_pos = content_range.start + local_col;
+                accumulate_offset_delta(
+                    sel.anchor,
+                    &mut anchor_delta,
+                    edit_pos,
+                    removed_len,
+                    inserted_len,
+                );
+                accumulate_offset_delta(
+                    sel.head,
+                    &mut head_delta,
+                    edit_pos,
+                    removed_len,
+                    inserted_len,
+                );
+                any_changed = true;
+            }
+        }
+
+        if !any_changed {
+            return false;
+        }
+
+        let new_sel = Selection::new(
+            (sel.anchor as isize + anchor_delta).max(0) as usize,
+            (sel.head as isize + head_delta).max(0) as usize,
+        );
+        self.history.break_group();
+        self.apply_replace(
+            block_start..block_end,
+            &replacement,
+            new_sel,
+            EditKind::Replace,
+            timestamp_ms,
+        )
+    }
+
+    /// Indent at the current caret (spaces to next 2-space tab stop) or prepend 2 spaces
+    /// to every non-empty line touched by a non-empty selection.
+    pub fn indent_selection(&mut self, timestamp_ms: u64) -> bool {
+        let text = self.buffer.text();
+        let sel = self.selection.clamp(text);
+        if sel.is_empty() {
+            let (_, char_col) = self.line_index.byte_to_line_col(text, sel.head);
+            let spaces = INDENT_WIDTH - (char_col % INDENT_WIDTH);
+            return self.insert_text(&"  "[..spaces], timestamp_ms);
+        }
+
+        self.transform_touched_lines(INDENT_WIDTH, timestamp_ms, |line_text, out| {
+            if line_text.is_empty() {
+                return None;
+            }
+            out.push_str("  ");
+            out.push_str(line_text);
+            Some((0, 0, INDENT_WIDTH))
+        })
+    }
+
+    /// Remove up to 2 leading spaces (or 1 leading `\t`) from each line touched by `selection`.
+    pub fn outdent_selection(&mut self, timestamp_ms: u64) -> bool {
+        self.transform_touched_lines(0, timestamp_ms, |line_text, out| {
+            let remove_len = if line_text.starts_with('\t') {
+                1
+            } else {
+                line_text
+                    .bytes()
+                    .take(INDENT_WIDTH)
+                    .take_while(|&b| b == b' ')
+                    .count()
+            };
+            out.push_str(&line_text[remove_len..]);
+            (remove_len > 0).then_some((0, remove_len, 0))
+        })
+    }
+
+    /// Toggle line comments (`// ` for JS, `# ` for HTTP/Env, disabled for Plain) across all
+    /// lines touched by `selection`. Preserves `.http` `###` request separators untouched.
+    pub fn toggle_line_comment(&mut self, syntax: SyntaxKind, timestamp_ms: u64) -> bool {
+        let Some(token) = comment_token_for_syntax(syntax) else {
+            return false;
+        };
+        let text = self.buffer.text();
+        let sel = self.selection.clamp(text);
+        let (start_line, end_line) = touched_line_bounds(self.line_index, sel);
+
+        let mut non_empty_count = 0usize;
+        let mut all_commented = true;
+        let mut min_indent = usize::MAX;
+        let mut any_separator = false;
+
+        for line in start_line..=end_line {
+            let content_range = self.line_index.line_content_range(text, line);
+            let line_text = &text[content_range];
+            if line_text.trim().is_empty() {
+                continue;
+            }
+            if is_http_separator(syntax, line_text) {
+                any_separator = true;
+                continue;
+            }
+            non_empty_count += 1;
+            let ws = leading_whitespace(line_text).len();
+            min_indent = min_indent.min(ws);
+            if !line_text[ws..].starts_with(token) {
+                all_commented = false;
+            }
+        }
+
+        if non_empty_count == 0 && any_separator {
+            return false;
+        }
+
+        let prefix_with_space = format!("{token} ");
+        let indent = if min_indent == usize::MAX {
+            0
+        } else {
+            min_indent
+        };
+
+        self.transform_touched_lines(prefix_with_space.len(), timestamp_ms, |line_text, out| {
+            if non_empty_count == 0 {
+                // All touched lines are blank/whitespace: comment them at their start.
+                out.push_str(&prefix_with_space);
+                out.push_str(line_text);
+                return Some((0, 0, prefix_with_space.len()));
+            }
+            if line_text.trim().is_empty() || is_http_separator(syntax, line_text) {
+                out.push_str(line_text);
+                return None;
+            }
+            if all_commented {
+                let ws = leading_whitespace(line_text).len();
+                let rest = &line_text[ws..];
+                let remove_len = if rest[token.len()..].starts_with(' ') {
+                    token.len() + 1
+                } else {
+                    token.len()
+                };
+                out.push_str(&line_text[..ws]);
+                out.push_str(&rest[remove_len..]);
+                Some((ws, remove_len, 0))
+            } else {
+                let insert_col = indent.min(line_text.len());
+                out.push_str(&line_text[..insert_col]);
+                out.push_str(&prefix_with_space);
+                out.push_str(&line_text[insert_col..]);
+                Some((insert_col, 0, prefix_with_space.len()))
+            }
+        })
+    }
+
+    fn wrap_selection(&mut self, sel: Selection, open: char, close: char, timestamp_ms: u64) {
+        let range = sel.range();
+        let selected = &self.buffer.text()[range.clone()];
+        let mut wrapped = String::with_capacity(selected.len() + 2);
+        wrapped.push(open);
+        wrapped.push_str(selected);
+        wrapped.push(close);
+        let new_start = range.start + open.len_utf8();
+        let new_end = new_start + selected.len();
+        let new_sel = if sel.anchor <= sel.head {
+            Selection::new(new_start, new_end)
+        } else {
+            Selection::new(new_end, new_start)
+        };
+        self.history.break_group();
+        self.apply_replace(range, &wrapped, new_sel, EditKind::Replace, timestamp_ms);
+    }
+
+    fn insert_ascii_pair(&mut self, pos: usize, open: char, close: char, timestamp_ms: u64) {
+        let pair = [open as u8, close as u8];
+        let pair_str = std::str::from_utf8(&pair).unwrap();
+        self.history.break_group();
+        self.apply_replace(
+            pos..pos,
+            pair_str,
+            Selection::collapsed(pos + 1),
+            EditKind::Replace,
+            timestamp_ms,
+        );
+    }
+
+    /// Handle auto-closing, selection wrapping, and overtype skipping for pair delimiters
+    /// according to `policy`.
+    pub fn insert_pair_or_overtype(
+        &mut self,
+        policy: PairPolicy,
+        ch: char,
+        timestamp_ms: u64,
+    ) -> PairAction {
+        let text = self.buffer.text();
+        let sel = self.selection.clamp(text);
+
+        // 1. Non-empty selection + opening delimiter: wrap selection.
+        if !sel.is_empty() {
+            let Some(close) = policy.matching_closer(ch) else {
+                return PairAction::NotHandled;
+            };
+            self.wrap_selection(sel, ch, close, timestamp_ms);
+            return PairAction::Mutated;
+        }
+
+        let pos = sel.head;
+        let bytes = text.as_bytes();
+        let next_byte = bytes.get(pos).copied();
+
+        // 2. `.http` double-brace template auto-close (`{{|}}`), everywhere in `.http`.
+        if matches!(policy, PairPolicy::Http { .. })
+            && ch == '{'
+            && pos.checked_sub(1).map(|i| bytes[i]) == Some(b'{')
+        {
+            let inserted = if next_byte == Some(b'}') {
+                // Caret is already between `{|}` (e.g. inside JSON body): insert `{}` -> `{{|}}`.
+                Some("{}")
+            } else if allows_auto_close_before(next_byte) || matches!(next_byte, Some(b'/' | b'"'))
+            {
+                Some("{}}")
+            } else {
+                None
+            };
+            if let Some(inserted) = inserted {
+                self.history.break_group();
+                self.apply_replace(
+                    pos..pos,
+                    inserted,
+                    Selection::collapsed(pos + 1),
+                    EditKind::Replace,
+                    timestamp_ms,
+                );
+                return PairAction::Mutated;
+            }
+        }
+
+        // 3. Overtype: typing a closing delimiter when the next char already matches it skips
+        // over, unless typing an escaped quote (odd number of preceding backslashes).
+        if policy.can_overtype(ch)
+            && next_byte == Some(ch as u8)
+            && !(is_quote(ch) && preceded_by_odd_backslashes(bytes, pos))
+        {
+            *self.selection = Selection::collapsed(pos + 1);
+            self.history.break_group();
+            return PairAction::SkippedOver;
+        }
+
+        // 4. Auto-close: opening delimiter when followed by whitespace, newline, EOF, or closing punct.
+        let Some(close) = policy.matching_closer(ch) else {
+            return PairAction::NotHandled;
+        };
+        if !allows_auto_close_before(next_byte) {
+            return PairAction::NotHandled;
+        }
+        if is_quote(ch) && quote_auto_close_blocked(text, pos, ch) {
+            return PairAction::NotHandled;
+        }
+
+        self.insert_ascii_pair(pos, ch, close, timestamp_ms);
+        PairAction::Mutated
+    }
+
+    /// When the collapsed caret sits directly between an empty pair allowed by `policy`,
+    /// delete both characters in a single edit and return `true`.
+    pub fn backspace_pair(&mut self, policy: PairPolicy, timestamp_ms: u64) -> bool {
+        let text = self.buffer.text();
+        let sel = self.selection.clamp(text);
+        if !sel.is_empty() || sel.head == 0 || sel.head >= text.len() {
+            return false;
+        }
+        let bytes = text.as_bytes();
+        if !policy.is_backspace_pair(bytes[sel.head - 1], bytes[sel.head]) {
+            return false;
+        }
+        let start = sel.head - 1;
+        let end = sel.head + 1;
+        self.history.break_group();
+        self.apply_replace(
+            start..end,
+            "",
+            Selection::collapsed(start),
+            EditKind::Replace,
+            timestamp_ms,
+        )
+    }
+}
+
+impl PairPolicy {
+    fn matching_closer(self, open: char) -> Option<char> {
+        match self {
+            PairPolicy::Js => match open {
+                '(' => Some(')'),
+                '{' => Some('}'),
+                '[' => Some(']'),
+                '"' => Some('"'),
+                '\'' => Some('\''),
+                '`' => Some('`'),
+                _ => None,
+            },
+            PairPolicy::Http { in_json_body: true } => match open {
+                '{' => Some('}'),
+                '[' => Some(']'),
+                '"' => Some('"'),
+                _ => None,
+            },
+            PairPolicy::Http {
+                in_json_body: false,
+            } => None,
+        }
+    }
+
+    fn can_overtype(self, ch: char) -> bool {
+        match self {
+            PairPolicy::Js => matches!(ch, ')' | '}' | ']' | '"' | '\'' | '`'),
+            PairPolicy::Http { in_json_body } => {
+                ch == '}' || (in_json_body && matches!(ch, ']' | '"'))
+            }
+        }
+    }
+
+    fn is_backspace_pair(self, prev: u8, next: u8) -> bool {
+        match self {
+            PairPolicy::Js => matches!(
+                (prev, next),
+                (b'(', b')')
+                    | (b'{', b'}')
+                    | (b'[', b']')
+                    | (b'"', b'"')
+                    | (b'\'', b'\'')
+                    | (b'`', b'`')
+            ),
+            PairPolicy::Http { in_json_body } => {
+                (prev, next) == (b'{', b'}')
+                    || (in_json_body && matches!((prev, next), (b'[', b']') | (b'"', b'"')))
+            }
+        }
+    }
 }
 
 fn leading_whitespace(line: &str) -> &str {
@@ -415,234 +756,6 @@ fn accumulate_offset_delta(
     }
 }
 
-/// Insert a newline at the current selection with auto-indentation and smart brace splitting.
-///
-/// - Preserves leading whitespace of the current line up to the caret.
-/// - Increases indentation by 2 spaces when the trimmed prefix before the caret ends with `{`, `(`, or `[`.
-/// - When the caret is strictly between a matching empty pair (`{}`, `()`, `[]`), expands into
-///   three lines with the caret indented on the middle line and the closer aligned below.
-pub fn insert_newline_auto_indent(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    timestamp_ms: u64,
-) -> bool {
-    history.break_group();
-    let text = buffer.text();
-    let sel = selection.clamp(text);
-    let range = sel.range();
-
-    let line = line_index.byte_to_line(range.start);
-    let line_start = line_index.line_start(line).unwrap_or(0);
-    let before_cursor = &text[line_start..range.start];
-    let base_indent = leading_whitespace(before_cursor);
-    let opens_block = before_cursor
-        .trim_end()
-        .as_bytes()
-        .last()
-        .is_some_and(|&b| matches!(b, b'{' | b'(' | b'['));
-
-    let is_brace_split = sel.is_empty()
-        && matches!(
-            (
-                text.as_bytes()[..range.start].last().copied(),
-                text.as_bytes().get(range.end).copied(),
-            ),
-            (Some(b'{'), Some(b'}')) | (Some(b'('), Some(b')')) | (Some(b'['), Some(b']'))
-        );
-
-    let (replacement, caret_after) = if is_brace_split {
-        let mut s = String::with_capacity(base_indent.len() * 2 + INDENT_WIDTH + 2);
-        s.push('\n');
-        s.push_str(base_indent);
-        for _ in 0..INDENT_WIDTH {
-            s.push(' ');
-        }
-        let caret = range.start + s.len();
-        s.push('\n');
-        s.push_str(base_indent);
-        (s, caret)
-    } else {
-        let mut s = String::with_capacity(base_indent.len() + INDENT_WIDTH + 1);
-        s.push('\n');
-        s.push_str(base_indent);
-        if opens_block {
-            for _ in 0..INDENT_WIDTH {
-                s.push(' ');
-            }
-        }
-        let caret = range.start + s.len();
-        (s, caret)
-    };
-
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        range,
-        &replacement,
-        Selection::collapsed(caret_after),
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
-/// Indent at the current caret (spaces to next 2-space tab stop) or prepend 2 spaces
-/// to every non-empty line touched by a non-empty selection.
-pub fn indent_selection(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    timestamp_ms: u64,
-) -> bool {
-    let text = buffer.text();
-    let sel = selection.clamp(text);
-
-    if sel.is_empty() {
-        let (_, char_col) = line_index.byte_to_line_col(text, sel.head);
-        let spaces = INDENT_WIDTH - (char_col % INDENT_WIDTH);
-        let insert = &"  "[..spaces];
-        return insert_text(buffer, line_index, selection, history, insert, timestamp_ms);
-    }
-
-    let (start_line, end_line) = touched_line_bounds(line_index, sel);
-    let block_start = line_index.line_start(start_line).unwrap_or(0);
-    let block_end = line_index.line_content_range(text, end_line).end;
-
-    let mut replacement =
-        String::with_capacity(block_end - block_start + (end_line - start_line + 1) * INDENT_WIDTH);
-    let mut anchor_delta: isize = 0;
-    let mut head_delta: isize = 0;
-    let mut any_changed = false;
-
-    for line in start_line..=end_line {
-        if line > start_line {
-            replacement.push('\n');
-        }
-        let content_range = line_index.line_content_range(text, line);
-        let line_text = &text[content_range.clone()];
-        if !line_text.is_empty() {
-            replacement.push_str("  ");
-            accumulate_offset_delta(
-                sel.anchor,
-                &mut anchor_delta,
-                content_range.start,
-                0,
-                INDENT_WIDTH,
-            );
-            accumulate_offset_delta(
-                sel.head,
-                &mut head_delta,
-                content_range.start,
-                0,
-                INDENT_WIDTH,
-            );
-            any_changed = true;
-        }
-        replacement.push_str(line_text);
-    }
-
-    if !any_changed {
-        return false;
-    }
-
-    let new_sel = Selection::new(
-        (sel.anchor as isize + anchor_delta).max(0) as usize,
-        (sel.head as isize + head_delta).max(0) as usize,
-    );
-    history.break_group();
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        block_start..block_end,
-        &replacement,
-        new_sel,
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
-/// Remove up to 2 leading spaces (or 1 leading `\t`) from each line touched by `selection`.
-pub fn outdent_selection(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    timestamp_ms: u64,
-) -> bool {
-    let text = buffer.text();
-    let sel = selection.clamp(text);
-    let (start_line, end_line) = touched_line_bounds(line_index, sel);
-    let block_start = line_index.line_start(start_line).unwrap_or(0);
-    let block_end = line_index.line_content_range(text, end_line).end;
-
-    let mut replacement = String::with_capacity(block_end - block_start);
-    let mut anchor_delta: isize = 0;
-    let mut head_delta: isize = 0;
-    let mut any_changed = false;
-
-    for line in start_line..=end_line {
-        if line > start_line {
-            replacement.push('\n');
-        }
-        let content_range = line_index.line_content_range(text, line);
-        let line_text = &text[content_range.clone()];
-        let remove_len = if line_text.starts_with('\t') {
-            1
-        } else {
-            line_text
-                .bytes()
-                .take(INDENT_WIDTH)
-                .take_while(|&b| b == b' ')
-                .count()
-        };
-        if remove_len > 0 {
-            accumulate_offset_delta(
-                sel.anchor,
-                &mut anchor_delta,
-                content_range.start,
-                remove_len,
-                0,
-            );
-            accumulate_offset_delta(
-                sel.head,
-                &mut head_delta,
-                content_range.start,
-                remove_len,
-                0,
-            );
-            any_changed = true;
-        }
-        replacement.push_str(&line_text[remove_len..]);
-    }
-
-    if !any_changed {
-        return false;
-    }
-
-    let new_sel = Selection::new(
-        (sel.anchor as isize + anchor_delta).max(0) as usize,
-        (sel.head as isize + head_delta).max(0) as usize,
-    );
-    history.break_group();
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        block_start..block_end,
-        &replacement,
-        new_sel,
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
 fn comment_token_for_syntax(syntax: SyntaxKind) -> Option<&'static str> {
     match syntax {
         SyntaxKind::Js => Some("//"),
@@ -655,191 +768,16 @@ fn is_http_separator(syntax: SyntaxKind, line_text: &str) -> bool {
     syntax == SyntaxKind::Http && line_text.trim_start().starts_with("###")
 }
 
-/// Toggle line comments (`// ` for JS, `# ` for HTTP/Env, disabled for Plain) across all
-/// lines touched by `selection`. Preserves `.http` `###` request separators untouched.
-pub fn toggle_line_comment(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    syntax: SyntaxKind,
-    timestamp_ms: u64,
-) -> bool {
-    let Some(token) = comment_token_for_syntax(syntax) else {
-        return false;
-    };
-    let text = buffer.text();
-    let sel = selection.clamp(text);
-    let (start_line, end_line) = touched_line_bounds(line_index, sel);
-    let block_start = line_index.line_start(start_line).unwrap_or(0);
-    let block_end = line_index.line_content_range(text, end_line).end;
-
-    let mut non_empty_count = 0usize;
-    let mut all_commented = true;
-    let mut min_indent = usize::MAX;
-    let mut any_separator = false;
-
-    for line in start_line..=end_line {
-        let content_range = line_index.line_content_range(text, line);
-        let line_text = &text[content_range];
-        if line_text.trim().is_empty() {
-            continue;
-        }
-        if is_http_separator(syntax, line_text) {
-            any_separator = true;
-            continue;
-        }
-        non_empty_count += 1;
-        let ws = leading_whitespace(line_text).len();
-        min_indent = min_indent.min(ws);
-        if !line_text[ws..].starts_with(token) {
-            all_commented = false;
-        }
-    }
-
-    let prefix_with_space = format!("{token} ");
-    let mut replacement = String::with_capacity(
-        block_end - block_start + (end_line - start_line + 1) * prefix_with_space.len(),
-    );
-    let mut anchor_delta: isize = 0;
-    let mut head_delta: isize = 0;
-
-    if non_empty_count == 0 {
-        if any_separator {
-            return false;
-        }
-        // All touched lines are blank/whitespace: comment them at their start.
-        for line in start_line..=end_line {
-            if line > start_line {
-                replacement.push('\n');
-            }
-            let content_range = line_index.line_content_range(text, line);
-            let line_text = &text[content_range.clone()];
-            replacement.push_str(&prefix_with_space);
-            replacement.push_str(line_text);
-            accumulate_offset_delta(
-                sel.anchor,
-                &mut anchor_delta,
-                content_range.start,
-                0,
-                prefix_with_space.len(),
-            );
-            accumulate_offset_delta(
-                sel.head,
-                &mut head_delta,
-                content_range.start,
-                0,
-                prefix_with_space.len(),
-            );
-        }
-    } else if all_commented {
-        for line in start_line..=end_line {
-            if line > start_line {
-                replacement.push('\n');
-            }
-            let content_range = line_index.line_content_range(text, line);
-            let line_text = &text[content_range.clone()];
-            if line_text.trim().is_empty() || is_http_separator(syntax, line_text) {
-                replacement.push_str(line_text);
-                continue;
-            }
-            let ws = leading_whitespace(line_text).len();
-            let rest = &line_text[ws..];
-            let remove_len = if rest[token.len()..].starts_with(' ') {
-                token.len() + 1
-            } else {
-                token.len()
-            };
-            replacement.push_str(&line_text[..ws]);
-            replacement.push_str(&rest[remove_len..]);
-            accumulate_offset_delta(
-                sel.anchor,
-                &mut anchor_delta,
-                content_range.start + ws,
-                remove_len,
-                0,
-            );
-            accumulate_offset_delta(
-                sel.head,
-                &mut head_delta,
-                content_range.start + ws,
-                remove_len,
-                0,
-            );
-        }
-    } else {
-        let indent = if min_indent == usize::MAX {
-            0
-        } else {
-            min_indent
-        };
-        for line in start_line..=end_line {
-            if line > start_line {
-                replacement.push('\n');
-            }
-            let content_range = line_index.line_content_range(text, line);
-            let line_text = &text[content_range.clone()];
-            if line_text.trim().is_empty() || is_http_separator(syntax, line_text) {
-                replacement.push_str(line_text);
-                continue;
-            }
-            let insert_col = indent.min(line_text.len());
-            replacement.push_str(&line_text[..insert_col]);
-            replacement.push_str(&prefix_with_space);
-            replacement.push_str(&line_text[insert_col..]);
-            accumulate_offset_delta(
-                sel.anchor,
-                &mut anchor_delta,
-                content_range.start + insert_col,
-                0,
-                prefix_with_space.len(),
-            );
-            accumulate_offset_delta(
-                sel.head,
-                &mut head_delta,
-                content_range.start + insert_col,
-                0,
-                prefix_with_space.len(),
-            );
-        }
-    }
-
-    let new_sel = Selection::new(
-        (sel.anchor as isize + anchor_delta).max(0) as usize,
-        (sel.head as isize + head_delta).max(0) as usize,
-    );
-    history.break_group();
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        block_start..block_end,
-        &replacement,
-        new_sel,
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
-fn matching_closer(open: char) -> Option<char> {
-    match open {
-        '(' => Some(')'),
-        '{' => Some('}'),
-        '[' => Some(']'),
-        '"' => Some('"'),
-        '\'' => Some('\''),
-        '`' => Some('`'),
-        _ => None,
-    }
-}
-
-fn is_closing_delimiter(ch: char) -> bool {
-    matches!(ch, ')' | '}' | ']' | '"' | '\'' | '`')
-}
-
 fn is_quote(ch: char) -> bool {
     matches!(ch, '"' | '\'' | '`')
+}
+
+fn quote_auto_close_blocked(text: &str, pos: usize, quote: char) -> bool {
+    pos > 0
+        && text[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == quote || c == '\\')
 }
 
 fn preceded_by_odd_backslashes(bytes: &[u8], pos: usize) -> bool {
@@ -861,326 +799,6 @@ fn allows_auto_close_before(next_byte: Option<u8>) -> bool {
     }
 }
 
-/// Handle auto-closing, selection wrapping, and overtype skipping for pair delimiters
-/// (`()`, `{}`, `[]`, `""`, `''`, `` `` ``) in JS mode.
-pub fn insert_pair_or_overtype(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    ch: char,
-    timestamp_ms: u64,
-) -> PairAction {
-    let text = buffer.text();
-    let sel = selection.clamp(text);
-
-    // 1. Non-empty selection + opening delimiter: wrap selection.
-    if !sel.is_empty() {
-        let Some(close) = matching_closer(ch) else {
-            return PairAction::NotHandled;
-        };
-        let range = sel.range();
-        let selected = &text[range.clone()];
-        let mut wrapped = String::with_capacity(selected.len() + 2);
-        wrapped.push(ch);
-        wrapped.push_str(selected);
-        wrapped.push(close);
-        let new_start = range.start + ch.len_utf8();
-        let new_end = new_start + selected.len();
-        let new_sel = if sel.anchor <= sel.head {
-            Selection::new(new_start, new_end)
-        } else {
-            Selection::new(new_end, new_start)
-        };
-        history.break_group();
-        apply_replace(
-            buffer,
-            line_index,
-            selection,
-            history,
-            range,
-            &wrapped,
-            new_sel,
-            EditKind::Replace,
-            timestamp_ms,
-        );
-        return PairAction::Mutated;
-    }
-
-    let pos = sel.head;
-    let next_byte = text.as_bytes().get(pos).copied();
-
-    // 2. Overtype: typing a closing delimiter when the next char already matches it skips over,
-    // unless typing an escaped quote (odd number of preceding backslashes).
-    if is_closing_delimiter(ch)
-        && next_byte == Some(ch as u8)
-        && !(is_quote(ch) && preceded_by_odd_backslashes(text.as_bytes(), pos))
-    {
-        *selection = Selection::collapsed(pos + 1);
-        history.break_group();
-        return PairAction::SkippedOver;
-    }
-
-    // 3. Auto-close: opening delimiter when followed by whitespace, newline, EOF, or closing punct.
-    let Some(close) = matching_closer(ch) else {
-        return PairAction::NotHandled;
-    };
-    if !allows_auto_close_before(next_byte) {
-        return PairAction::NotHandled;
-    }
-    if is_quote(ch)
-        && pos > 0
-        && let Some(prev_ch) = text[..pos].chars().next_back()
-        && (prev_ch.is_alphanumeric() || prev_ch == '_' || prev_ch == ch || prev_ch == '\\')
-    {
-        return PairAction::NotHandled;
-    }
-
-    let mut pair = [0u8; 2];
-    pair[0] = ch as u8;
-    pair[1] = close as u8;
-    let pair_str = std::str::from_utf8(&pair).unwrap();
-    history.break_group();
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        pos..pos,
-        pair_str,
-        Selection::collapsed(pos + 1),
-        EditKind::Replace,
-        timestamp_ms,
-    );
-    PairAction::Mutated
-}
-
-/// When the collapsed caret sits directly between an empty pair (`()`, `{}`, `[]`, `""`, `''`,
-/// `` `` ``), delete both characters in a single edit and return `true`.
-pub fn backspace_pair(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    timestamp_ms: u64,
-) -> bool {
-    let text = buffer.text();
-    let sel = selection.clamp(text);
-    if !sel.is_empty() || sel.head == 0 || sel.head >= text.len() {
-        return false;
-    }
-    let bytes = text.as_bytes();
-    let is_pair = matches!(
-        (bytes[sel.head - 1], bytes[sel.head]),
-        (b'(', b')') | (b'{', b'}') | (b'[', b']') | (b'"', b'"') | (b'\'', b'\'') | (b'`', b'`')
-    );
-    if !is_pair {
-        return false;
-    }
-    let start = sel.head - 1;
-    let end = sel.head + 1;
-    history.break_group();
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        start..end,
-        "",
-        Selection::collapsed(start),
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
-fn json_matching_closer(open: char) -> Option<char> {
-    match open {
-        '{' => Some('}'),
-        '[' => Some(']'),
-        '"' => Some('"'),
-        _ => None,
-    }
-}
-
-/// Handle auto-closing, selection wrapping, and overtype skipping in `.http` Raw mode:
-/// - Everywhere in `.http`: typing `{` immediately after `{` auto-closes `{{|}}`; typing `}`
-///   before `}` skips over it.
-/// - Inside JSON request bodies (`in_json_body == true`): also auto-closes, wraps selection,
-///   and overtypes JSON pair delimiters (`{}`, `[]`, `""`), and turning `{|}` + `{` into `{{|}}`.
-#[allow(clippy::too_many_arguments)]
-pub fn insert_http_pair_or_overtype(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    ch: char,
-    in_json_body: bool,
-    timestamp_ms: u64,
-) -> PairAction {
-    let text = buffer.text();
-    let sel = selection.clamp(text);
-
-    // 1. Non-empty selection wrapping (JSON body delimiters only).
-    if !sel.is_empty() {
-        if !in_json_body {
-            return PairAction::NotHandled;
-        }
-        let Some(close) = json_matching_closer(ch) else {
-            return PairAction::NotHandled;
-        };
-        let range = sel.range();
-        let selected = &text[range.clone()];
-        let mut wrapped = String::with_capacity(selected.len() + 2);
-        wrapped.push(ch);
-        wrapped.push_str(selected);
-        wrapped.push(close);
-        let new_start = range.start + ch.len_utf8();
-        let new_end = new_start + selected.len();
-        let new_sel = if sel.anchor <= sel.head {
-            Selection::new(new_start, new_end)
-        } else {
-            Selection::new(new_end, new_start)
-        };
-        history.break_group();
-        apply_replace(
-            buffer,
-            line_index,
-            selection,
-            history,
-            range,
-            &wrapped,
-            new_sel,
-            EditKind::Replace,
-            timestamp_ms,
-        );
-        return PairAction::Mutated;
-    }
-
-    let pos = sel.head;
-    let bytes = text.as_bytes();
-    let prev_byte = pos.checked_sub(1).map(|i| bytes[i]);
-    let next_byte = bytes.get(pos).copied();
-
-    // 2. Typing `{` immediately after `{` -> auto-close `{{|}}` everywhere in `.http`.
-    if ch == '{' && prev_byte == Some(b'{') {
-        if next_byte == Some(b'}') {
-            // Caret is already between `{|}` (e.g. inside JSON body): insert `{}` -> `{{|}}`.
-            history.break_group();
-            apply_replace(
-                buffer,
-                line_index,
-                selection,
-                history,
-                pos..pos,
-                "{}",
-                Selection::collapsed(pos + 1),
-                EditKind::Replace,
-                timestamp_ms,
-            );
-            return PairAction::Mutated;
-        }
-        if allows_auto_close_before(next_byte) || next_byte == Some(b'/') || next_byte == Some(b'"')
-        {
-            history.break_group();
-            apply_replace(
-                buffer,
-                line_index,
-                selection,
-                history,
-                pos..pos,
-                "{}}",
-                Selection::collapsed(pos + 1),
-                EditKind::Replace,
-                timestamp_ms,
-            );
-            return PairAction::Mutated;
-        }
-    }
-
-    // 3. Overtype closing `}` everywhere in `.http` (and `]`, `"` inside JSON bodies).
-    let can_overtype = ch == '}' || (in_json_body && matches!(ch, ']' | '"'));
-    if can_overtype
-        && next_byte == Some(ch as u8)
-        && !(ch == '"' && preceded_by_odd_backslashes(bytes, pos))
-    {
-        *selection = Selection::collapsed(pos + 1);
-        history.break_group();
-        return PairAction::SkippedOver;
-    }
-
-    // 4. Auto-close JSON delimiters (`{}`, `[]`, `""`) inside JSON bodies only.
-    if !in_json_body {
-        return PairAction::NotHandled;
-    }
-    let Some(close) = json_matching_closer(ch) else {
-        return PairAction::NotHandled;
-    };
-    if !allows_auto_close_before(next_byte) {
-        return PairAction::NotHandled;
-    }
-    if ch == '"'
-        && pos > 0
-        && let Some(prev_ch) = text[..pos].chars().next_back()
-        && (prev_ch.is_alphanumeric() || prev_ch == '_' || prev_ch == '"' || prev_ch == '\\')
-    {
-        return PairAction::NotHandled;
-    }
-
-    let pair = [ch as u8, close as u8];
-    let pair_str = std::str::from_utf8(&pair).unwrap();
-    history.break_group();
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        pos..pos,
-        pair_str,
-        Selection::collapsed(pos + 1),
-        EditKind::Replace,
-        timestamp_ms,
-    );
-    PairAction::Mutated
-}
-
-/// Delete an empty `{}` pair (including inside `{{|}}`) everywhere in `.http`, plus `[]` and `""`
-/// inside JSON bodies.
-pub fn backspace_http_pair(
-    buffer: &mut EditorBuffer,
-    line_index: &mut LineIndex,
-    selection: &mut Selection,
-    history: &mut EditHistory,
-    in_json_body: bool,
-    timestamp_ms: u64,
-) -> bool {
-    let text = buffer.text();
-    let sel = selection.clamp(text);
-    if !sel.is_empty() || sel.head == 0 || sel.head >= text.len() {
-        return false;
-    }
-    let bytes = text.as_bytes();
-    let pair = (bytes[sel.head - 1], bytes[sel.head]);
-    let is_pair =
-        pair == (b'{', b'}') || (in_json_body && matches!(pair, (b'[', b']') | (b'"', b'"')));
-    if !is_pair {
-        return false;
-    }
-    let start = sel.head - 1;
-    let end = sel.head + 1;
-    history.break_group();
-    apply_replace(
-        buffer,
-        line_index,
-        selection,
-        history,
-        start..end,
-        "",
-        Selection::collapsed(start),
-        EditKind::Replace,
-        timestamp_ms,
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1199,61 +817,48 @@ mod tests {
         let mut sel = Selection::collapsed(5);
         let mut hist = EditHistory::new();
 
-        assert!(insert_text(
-            &mut buf, &mut idx, &mut sel, &mut hist, " 🚀", 10
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text(" 🚀", 10));
         assert_eq!(buf.text(), "hello 🚀 world\nsecond line");
         assert_eq!(idx, LineIndex::from_text(buf.text()));
 
         // Delete word backward removes "🚀"
-        assert!(delete_word_backward(
-            &mut buf, &mut idx, &mut sel, &mut hist, 20
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).delete_word_backward(20));
         assert_eq!(buf.text(), "hello  world\nsecond line");
         assert_eq!(idx, LineIndex::from_text(buf.text()));
 
         // Delete word forward removes " world"
-        assert!(delete_word_forward(
-            &mut buf, &mut idx, &mut sel, &mut hist, 30
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).delete_word_forward(30));
         assert_eq!(buf.text(), "hello \nsecond line");
         assert_eq!(idx, LineIndex::from_text(buf.text()));
 
         // Cut & paste
         sel = Selection::new(0, 5);
-        let cut_str = cut(&mut buf, &mut idx, &mut sel, &mut hist, 40).unwrap();
+        let cut_str = EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+            .cut(40)
+            .unwrap();
         assert_eq!(cut_str, "hello");
         assert_eq!(buf.text(), " \nsecond line");
 
         sel = Selection::collapsed(buf.text().len());
-        assert!(paste(
-            &mut buf,
-            &mut idx,
-            &mut sel,
-            &mut hist,
-            "\r\nthird",
-            50
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).paste("\r\nthird", 50));
         assert_eq!(buf.text(), " \nsecond line\nthird");
         assert_eq!(idx, LineIndex::from_text(buf.text()));
 
         // Delete last line removes preceding newline too.
-        assert!(delete_line(&mut buf, &mut idx, &mut sel, &mut hist, 60));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).delete_line(60));
         assert_eq!(buf.text(), " \nsecond line");
         assert_eq!(idx, LineIndex::from_text(buf.text()));
 
         // Snippet-style replace_range_with_selection
         let end = buf.text().len();
-        assert!(replace_range_with_selection(
-            &mut buf,
-            &mut idx,
-            &mut sel,
-            &mut hist,
-            end..end,
-            "\nvars.get(\"token\")",
-            Selection::new(end + 11, end + 16),
-            70,
-        ));
+        assert!(
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).replace_range_with_selection(
+                end..end,
+                "\nvars.get(\"token\")",
+                Selection::new(end + 11, end + 16),
+                70,
+            )
+        );
         assert_eq!(selected_text(&buf, sel), "token");
         assert_eq!(idx, LineIndex::from_text(buf.text()));
 
@@ -1278,9 +883,7 @@ mod tests {
         let mut sel = Selection::new(5, 8); // "old"
         let mut hist = EditHistory::new();
 
-        assert!(insert_text(
-            &mut buf, &mut idx, &mut sel, &mut hist, "new", 10
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text("new", 10));
         assert!(buf.is_dirty());
         assert!(buf.save(dir.path()).unwrap());
         assert_eq!(
@@ -1297,20 +900,18 @@ mod tests {
         let mut sel = Selection::collapsed(11);
         let mut hist = EditHistory::new();
 
-        assert!(insert_newline_auto_indent(
-            &mut buf, &mut idx, &mut sel, &mut hist, 10
-        ));
+        assert!(
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_newline_auto_indent(10)
+        );
         assert_eq!(buf.text(), "  if (ok) {\n    \n  }");
         assert_eq!(sel, Selection::collapsed("  if (ok) {\n    ".len()));
         assert_eq!(idx, LineIndex::from_text(buf.text()));
 
         // Typing inside the block and pressing Enter preserves 4-space indent.
-        assert!(insert_text(
-            &mut buf, &mut idx, &mut sel, &mut hist, "log(1);", 20
-        ));
-        assert!(insert_newline_auto_indent(
-            &mut buf, &mut idx, &mut sel, &mut hist, 30
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text("log(1);", 20));
+        assert!(
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_newline_auto_indent(30)
+        );
         assert_eq!(buf.text(), "  if (ok) {\n    log(1);\n    \n  }");
         assert_eq!(idx, LineIndex::from_text(buf.text()));
 
@@ -1332,9 +933,9 @@ mod tests {
         let mut sel = Selection::collapsed(buf.text().len());
         let mut hist = EditHistory::new();
 
-        assert!(insert_newline_auto_indent(
-            &mut buf, &mut idx, &mut sel, &mut hist, 10
-        ));
+        assert!(
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_newline_auto_indent(10)
+        );
         assert_eq!(buf.text(), "  const arr = [\n    ");
         assert_eq!(sel, Selection::collapsed(buf.text().len()));
         assert_eq!(idx, LineIndex::from_text(buf.text()));
@@ -1348,9 +949,7 @@ mod tests {
         let mut sel = Selection::collapsed(1); // col 1 on "a"
         let mut hist = EditHistory::new();
 
-        assert!(indent_selection(
-            &mut buf, &mut idx, &mut sel, &mut hist, 10
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).indent_selection(10));
         assert_eq!(buf.text(), "a \n\nb\nc");
         assert_eq!(sel, Selection::collapsed(2));
 
@@ -1362,16 +961,12 @@ mod tests {
         let mut sel = Selection::new(0, gamma_start);
         let mut hist = EditHistory::new();
 
-        assert!(indent_selection(
-            &mut buf, &mut idx, &mut sel, &mut hist, 20
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).indent_selection(20));
         assert_eq!(buf.text(), "  alpha\n\n  beta\ngamma");
         assert_eq!(idx, LineIndex::from_text(buf.text()));
 
         // Outdent reverses it cleanly.
-        assert!(outdent_selection(
-            &mut buf, &mut idx, &mut sel, &mut hist, 30
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).outdent_selection(30));
         assert_eq!(buf.text(), "alpha\n\nbeta\ngamma");
         assert_eq!(idx, LineIndex::from_text(buf.text()));
 
@@ -1380,9 +975,7 @@ mod tests {
         let mut idx = LineIndex::from_text(buf.text());
         let mut sel = Selection::collapsed(3);
         let mut hist = EditHistory::new();
-        assert!(outdent_selection(
-            &mut buf, &mut idx, &mut sel, &mut hist, 40
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).outdent_selection(40));
         assert_eq!(buf.text(), "hello");
         assert_eq!(sel, Selection::collapsed(2));
     }
@@ -1396,26 +989,18 @@ mod tests {
         let mut sel = Selection::new(0, buf.text().len());
         let mut hist = EditHistory::new();
 
-        assert!(toggle_line_comment(
-            &mut buf,
-            &mut idx,
-            &mut sel,
-            &mut hist,
-            SyntaxKind::Js,
-            10,
-        ));
+        assert!(
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                .toggle_line_comment(SyntaxKind::Js, 10)
+        );
         assert_eq!(buf.text(), "  // const a = 1;\n\n  //   const b = 2;");
         assert_eq!(idx, LineIndex::from_text(buf.text()));
 
         // Second toggle uncomments cleanly.
-        assert!(toggle_line_comment(
-            &mut buf,
-            &mut idx,
-            &mut sel,
-            &mut hist,
-            SyntaxKind::Js,
-            20,
-        ));
+        assert!(
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                .toggle_line_comment(SyntaxKind::Js, 20)
+        );
         assert_eq!(buf.text(), "  const a = 1;\n\n    const b = 2;");
 
         // HTTP uses `# `, Plain is a no-op.
@@ -1424,22 +1009,14 @@ mod tests {
         let mut http_sel = Selection::collapsed(4);
         let mut http_hist = EditHistory::new();
 
-        assert!(!toggle_line_comment(
-            &mut http_buf,
-            &mut http_idx,
-            &mut http_sel,
-            &mut http_hist,
-            SyntaxKind::Plain,
-            30,
-        ));
-        assert!(toggle_line_comment(
-            &mut http_buf,
-            &mut http_idx,
-            &mut http_sel,
-            &mut http_hist,
-            SyntaxKind::Http,
-            40,
-        ));
+        assert!(
+            !EditCtx::new(&mut http_buf, &mut http_idx, &mut http_sel, &mut http_hist)
+                .toggle_line_comment(SyntaxKind::Plain, 30)
+        );
+        assert!(
+            EditCtx::new(&mut http_buf, &mut http_idx, &mut http_sel, &mut http_hist)
+                .toggle_line_comment(SyntaxKind::Http, 40)
+        );
         assert_eq!(http_buf.text(), "# GET /test");
         assert_eq!(http_sel, Selection::collapsed(6));
 
@@ -1458,7 +1035,11 @@ mod tests {
 
         // Auto-close '(' at EOF.
         assert_eq!(
-            insert_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '(', 10),
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_pair_or_overtype(
+                PairPolicy::Js,
+                '(',
+                10
+            ),
             PairAction::Mutated
         );
         assert_eq!(buf.text(), "fn()");
@@ -1466,7 +1047,11 @@ mod tests {
 
         // Overtype ')' skips over instead of duplicating.
         assert_eq!(
-            insert_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, ')', 20),
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_pair_or_overtype(
+                PairPolicy::Js,
+                ')',
+                20
+            ),
             PairAction::SkippedOver
         );
         assert_eq!(buf.text(), "fn()");
@@ -1474,14 +1059,21 @@ mod tests {
 
         // Backspace between empty pair deletes both chars.
         sel = Selection::collapsed(3);
-        assert!(backspace_pair(&mut buf, &mut idx, &mut sel, &mut hist, 30));
+        assert!(
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                .backspace_pair(PairPolicy::Js, 30)
+        );
         assert_eq!(buf.text(), "fn");
         assert_eq!(sel, Selection::collapsed(2));
 
         // Selection wrap keeps inner text selected.
         sel = Selection::new(0, 2);
         assert_eq!(
-            insert_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '"', 40),
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_pair_or_overtype(
+                PairPolicy::Js,
+                '"',
+                40
+            ),
             PairAction::Mutated
         );
         assert_eq!(buf.text(), "\"fn\"");
@@ -1493,12 +1085,20 @@ mod tests {
         let mut sel2 = Selection::collapsed(3);
         let mut hist2 = EditHistory::new();
         assert_eq!(
-            insert_pair_or_overtype(&mut buf2, &mut idx2, &mut sel2, &mut hist2, '\'', 50),
+            EditCtx::new(&mut buf2, &mut idx2, &mut sel2, &mut hist2).insert_pair_or_overtype(
+                PairPolicy::Js,
+                '\'',
+                50
+            ),
             PairAction::NotHandled
         );
         sel2 = Selection::collapsed(0);
         assert_eq!(
-            insert_pair_or_overtype(&mut buf2, &mut idx2, &mut sel2, &mut hist2, '(', 60),
+            EditCtx::new(&mut buf2, &mut idx2, &mut sel2, &mut hist2).insert_pair_or_overtype(
+                PairPolicy::Js,
+                '(',
+                60
+            ),
             PairAction::NotHandled
         );
 
@@ -1509,14 +1109,8 @@ mod tests {
         let mut esc_sel = Selection::collapsed(2); // `"\|"`
         let mut esc_hist = EditHistory::new();
         assert_eq!(
-            insert_pair_or_overtype(
-                &mut esc_buf,
-                &mut esc_idx,
-                &mut esc_sel,
-                &mut esc_hist,
-                '"',
-                70
-            ),
+            EditCtx::new(&mut esc_buf, &mut esc_idx, &mut esc_sel, &mut esc_hist)
+                .insert_pair_or_overtype(PairPolicy::Js, '"', 70),
             PairAction::NotHandled
         );
 
@@ -1525,14 +1119,8 @@ mod tests {
         let mut even_sel = Selection::collapsed(3); // `"\\|"`
         let mut even_hist = EditHistory::new();
         assert_eq!(
-            insert_pair_or_overtype(
-                &mut even_buf,
-                &mut even_idx,
-                &mut even_sel,
-                &mut even_hist,
-                '"',
-                80,
-            ),
+            EditCtx::new(&mut even_buf, &mut even_idx, &mut even_sel, &mut even_hist)
+                .insert_pair_or_overtype(PairPolicy::Js, '"', 80),
             PairAction::SkippedOver
         );
         assert_eq!(even_sel, Selection::collapsed(4));
@@ -1547,37 +1135,25 @@ mod tests {
         let mut hist = EditHistory::new();
 
         // Commenting skips `### Get Users` and comments the request lines.
-        assert!(toggle_line_comment(
-            &mut buf,
-            &mut idx,
-            &mut sel,
-            &mut hist,
-            SyntaxKind::Http,
-            10,
-        ));
+        assert!(
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                .toggle_line_comment(SyntaxKind::Http, 10)
+        );
         assert_eq!(buf.text(), "### Get Users\n# GET /users\n# X-A: 1");
 
         // Uncommenting strips `# ` from the request lines without touching `### Get Users`.
-        assert!(toggle_line_comment(
-            &mut buf,
-            &mut idx,
-            &mut sel,
-            &mut hist,
-            SyntaxKind::Http,
-            20,
-        ));
+        assert!(
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                .toggle_line_comment(SyntaxKind::Http, 20)
+        );
         assert_eq!(buf.text(), "### Get Users\nGET /users\nX-A: 1");
 
         // Caret solely on a `###` separator is a no-op.
         sel = Selection::collapsed(5);
-        assert!(!toggle_line_comment(
-            &mut buf,
-            &mut idx,
-            &mut sel,
-            &mut hist,
-            SyntaxKind::Http,
-            30,
-        ));
+        assert!(
+            !EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                .toggle_line_comment(SyntaxKind::Http, 30)
+        );
         assert_eq!(buf.text(), "### Get Users\nGET /users\nX-A: 1");
     }
 
@@ -1588,19 +1164,26 @@ mod tests {
         let mut idx = LineIndex::from_text(buf.text());
         let mut sel = Selection::collapsed(4); // `GET |/users`
         let mut hist = EditHistory::new();
+        let outside = PairPolicy::Http {
+            in_json_body: false,
+        };
+        let inside = PairPolicy::Http { in_json_body: true };
 
         assert_eq!(
-            insert_http_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '"', false, 10),
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                .insert_pair_or_overtype(outside, '"', 10),
             PairAction::NotHandled
         );
         assert_eq!(
-            insert_http_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '{', false, 10),
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                .insert_pair_or_overtype(outside, '{', 10),
             PairAction::NotHandled
         );
-        insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "{", 10);
+        EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).insert_text("{", 10);
         assert_eq!(buf.text(), "GET {/users");
         assert_eq!(
-            insert_http_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '{', false, 20),
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                .insert_pair_or_overtype(outside, '{', 20),
             PairAction::Mutated
         );
         assert_eq!(buf.text(), "GET {{}}/users");
@@ -1608,24 +1191,22 @@ mod tests {
 
         // Typing `}}` skips over both closing braces.
         assert_eq!(
-            insert_http_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '}', false, 30),
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                .insert_pair_or_overtype(outside, '}', 30),
             PairAction::SkippedOver
         );
         assert_eq!(
-            insert_http_pair_or_overtype(&mut buf, &mut idx, &mut sel, &mut hist, '}', false, 40),
+            EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist)
+                .insert_pair_or_overtype(outside, '}', 40),
             PairAction::SkippedOver
         );
         assert_eq!(sel, Selection::collapsed(8));
 
         // Backspace inside `{{|}}` removes inner `{}` and second backspace removes outer `{}`.
         sel = Selection::collapsed(6);
-        assert!(backspace_http_pair(
-            &mut buf, &mut idx, &mut sel, &mut hist, false, 50
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).backspace_pair(outside, 50));
         assert_eq!(buf.text(), "GET {}/users");
-        assert!(backspace_http_pair(
-            &mut buf, &mut idx, &mut sel, &mut hist, false, 60
-        ));
+        assert!(EditCtx::new(&mut buf, &mut idx, &mut sel, &mut hist).backspace_pair(outside, 60));
         assert_eq!(buf.text(), "GET /users");
 
         // Inside JSON body: `{`, `[`, `"` auto-close, `{|}` + `{` becomes `{{|}}`, `'` stays unpaired.
@@ -1635,36 +1216,32 @@ mod tests {
         let mut jhist = EditHistory::new();
 
         assert_eq!(
-            insert_http_pair_or_overtype(
-                &mut jbuf, &mut jidx, &mut jsel, &mut jhist, '\'', true, 10
-            ),
+            EditCtx::new(&mut jbuf, &mut jidx, &mut jsel, &mut jhist)
+                .insert_pair_or_overtype(inside, '\'', 10),
             PairAction::NotHandled
         );
         assert_eq!(
-            insert_http_pair_or_overtype(
-                &mut jbuf, &mut jidx, &mut jsel, &mut jhist, '{', true, 20
-            ),
+            EditCtx::new(&mut jbuf, &mut jidx, &mut jsel, &mut jhist)
+                .insert_pair_or_overtype(inside, '{', 20),
             PairAction::Mutated
         );
         assert_eq!(jbuf.text(), "{}");
         assert_eq!(
-            insert_http_pair_or_overtype(
-                &mut jbuf, &mut jidx, &mut jsel, &mut jhist, '{', true, 30
-            ),
+            EditCtx::new(&mut jbuf, &mut jidx, &mut jsel, &mut jhist)
+                .insert_pair_or_overtype(inside, '{', 30),
             PairAction::Mutated
         );
         assert_eq!(jbuf.text(), "{{}}");
         assert_eq!(jsel, Selection::collapsed(2));
         assert_eq!(
-            insert_http_pair_or_overtype(
-                &mut jbuf, &mut jidx, &mut jsel, &mut jhist, '"', true, 40
-            ),
+            EditCtx::new(&mut jbuf, &mut jidx, &mut jsel, &mut jhist)
+                .insert_pair_or_overtype(inside, '"', 40),
             PairAction::Mutated
         );
         assert_eq!(jbuf.text(), "{{\"\"}}");
-        assert!(backspace_http_pair(
-            &mut jbuf, &mut jidx, &mut jsel, &mut jhist, true, 50
-        ));
+        assert!(
+            EditCtx::new(&mut jbuf, &mut jidx, &mut jsel, &mut jhist).backspace_pair(inside, 50)
+        );
         assert_eq!(jbuf.text(), "{{}}");
     }
 }

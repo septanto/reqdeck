@@ -324,7 +324,8 @@ fn build_row_job(
             job.append(open_ch, 0.0, TextFormat::simple(font.clone(), colors.plain));
         }
         JsonRowKind::ContainerClose => {
-            let close_str = close_token(node.is_object(), node.has_trailing_comma);
+            let close_str =
+                reqdeck_core::json_tree::close_token(node.is_object(), node.has_trailing_comma);
             job.append(
                 close_str,
                 0.0,
@@ -348,15 +349,6 @@ fn build_row_job(
         }
     }
     job
-}
-
-pub(super) fn close_token(is_object: bool, has_trailing_comma: bool) -> &'static str {
-    match (is_object, has_trailing_comma) {
-        (true, true) => "},",
-        (true, false) => "}",
-        (false, true) => "],",
-        (false, false) => "]",
-    }
 }
 
 fn compute_wrapped_prefix_y(
@@ -540,7 +532,8 @@ fn layout_json_row(
                 f.layout_no_wrap(summary_text, badge_font, egui::Color32::PLACEHOLDER)
             });
             let badge_size = badge_galley.size() + Vec2::new(10.0, 3.0);
-            let close_str = close_token(node.is_object(), node.has_trailing_comma);
+            let close_str =
+                reqdeck_core::json_tree::close_token(node.is_object(), node.has_trailing_comma);
             let close_galley = ui.ctx().fonts_mut(|f| {
                 f.layout_no_wrap(
                     close_str.to_owned(),

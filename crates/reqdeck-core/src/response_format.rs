@@ -114,6 +114,23 @@ pub fn header_format(headers: &[(String, String)]) -> Option<ResponseFormat> {
     header_content_type(headers).and_then(content_type_format)
 }
 
+/// Whether a `Content-Type` header value explicitly declares JSON (`Some(true)`),
+/// explicitly declares a non-JSON media type (`Some(false)`), or is empty/templated (`None`).
+pub fn is_json_content_type(value: &str) -> Option<bool> {
+    let media = media_type(value);
+    if media.is_empty() || media.contains("{{") {
+        None
+    } else {
+        Some(content_type_format(value) == Some(ResponseFormat::Json))
+    }
+}
+
+/// Inspect parsed request headers to determine whether the body should be treated as JSON.
+/// Follows the last-header-wins rule of [`header_content_type`].
+pub fn headers_json_content_type(headers: &[(String, String)]) -> Option<bool> {
+    header_content_type(headers).and_then(is_json_content_type)
+}
+
 /// Identify an image from its magic bytes. SVG has no magic bytes, so it is only
 /// recognized through `Content-Type`.
 pub fn sniff_image(body: &[u8]) -> Option<ImageFormat> {

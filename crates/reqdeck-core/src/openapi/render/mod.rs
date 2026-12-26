@@ -1,8 +1,11 @@
 mod env;
 mod http;
 
-use super::{ImportOptions, ImportPlan, OpenApiSpec, PlannedFile, resolve::Resolver, slugify};
-use anyhow::{Result, bail};
+use super::{
+    ImportOptions, ImportPlan, OpenApiSpec, PlannedFile, resolve::Resolver, slugify,
+    validate_target_paths,
+};
+use anyhow::Result;
 use env::render_env_file;
 use http::{collect_parameters, merge_parameters, render_http_file};
 use serde_json::Value;
@@ -27,13 +30,18 @@ pub(super) enum AuthKind {
     ApiKeyCookie(String),
 }
 
+pub(super) const RESERVED_ENV_VARS: &[&str] = &["baseUrl", "token", "basicAuth", "apiKey"];
+
+pub(super) fn is_reserved_env_var(name: &str) -> bool {
+    RESERVED_ENV_VARS.contains(&name)
+}
+
 pub fn plan_import(spec: &OpenApiSpec, options: &ImportOptions) -> Result<ImportPlan> {
-    if options.target_folder.as_os_str().is_empty() {
-        bail!("Enter a target folder path");
-    }
-    if options.generate_env && options.env_path.as_os_str().is_empty() {
-        bail!("Enter an environment file path");
-    }
+    validate_target_paths(
+        &options.target_folder,
+        options.generate_env,
+        &options.env_path,
+    )?;
 
     let mut resolver = Resolver::new(&spec.root);
     let mut grouped: BTreeMap<String, Vec<OperationEntry>> = BTreeMap::new();
@@ -169,6 +177,28 @@ fn deduplicate_slug(base: &str, used: &mut HashSet<String>) -> String {
         }
         n += 1;
     }
+}
+
+pub(super) fn replace_brace_templates(
+    input: &str,
+    mut on_placeholder: impl FnMut(&str, &mut String),
+) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 1..];
+        if let Some(close) = after.find('}') {
+            on_placeholder(after[..close].trim(), &mut out);
+            rest = &after[close + 1..];
+        } else {
+            out.push_str(&rest[open..]);
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(super) fn collapse_whitespace(input: &str) -> String {

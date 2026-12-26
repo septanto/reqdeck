@@ -5,8 +5,11 @@
 
 pub use crate::code_editor::completion::{CompletionItem, CompletionKind, CompletionList};
 use crate::{
-    code_editor::completion::{clamp_byte, finish_list, match_score},
-    highlight::{Span, TokenKind},
+    code_editor::{
+        clamp_to_char_boundary,
+        completion::{finish_list, match_score, score_snippet_completion},
+    },
+    highlight::{Span, TokenKind, is_js_ident_continue, span_at_byte},
     script::catalog::{self, ApiDoc, ApiReceiver, expand_snippet, registered_request_ids},
 };
 use fuzzy_matcher::skim::SkimMatcherV2;
@@ -23,25 +26,6 @@ pub struct CompletionContext<'a> {
     /// Known variable names (session, file `@var`, selected `env/*.env`) — names only, never values.
     pub known_vars: Option<&'a BTreeSet<String>>,
 }
-
-const COMMON_HTTP_HEADERS: &[&str] = &[
-    "Accept",
-    "Accept-Encoding",
-    "Accept-Language",
-    "Authorization",
-    "Cache-Control",
-    "Content-Type",
-    "Cookie",
-    "If-Modified-Since",
-    "If-None-Match",
-    "Origin",
-    "Referer",
-    "User-Agent",
-    "X-Api-Key",
-    "X-Correlation-Id",
-    "X-Forwarded-For",
-    "X-Request-Id",
-];
 
 const JS_TYPE_NAMES: &[&str] = &[
     "string",
@@ -79,7 +63,7 @@ const JS_KEYWORDS: &[&str] = &[
 /// after an edit (typing `.`, inside a known string-context call, inside `// @...`, or after
 /// typing `>= 2` identifier characters in code).
 pub fn should_auto_trigger(source: &str, cursor_byte: usize, spans: &[Span]) -> bool {
-    let cursor = clamp_byte(source, cursor_byte);
+    let cursor = clamp_to_char_boundary(source, cursor_byte);
     if cursor == 0 {
         return false;
     }
@@ -123,7 +107,7 @@ pub fn complete(
     spans: &[Span],
     ctx: CompletionContext<'_>,
 ) -> Option<CompletionList> {
-    let cursor = clamp_byte(source, cursor_byte);
+    let cursor = clamp_to_char_boundary(source, cursor_byte);
 
     // 1. Comment directive (`// @...`) or string literal context.
     if let Some(span) = span_covering_or_ending(spans, cursor) {
@@ -170,14 +154,10 @@ enum StringCallKind {
     ExpectType,
 }
 
-fn is_ident_byte(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || b == b'_' || b == b'$'
-}
-
 fn ident_start_before(source: &str, cursor: usize) -> usize {
     let bytes = source.as_bytes();
     let mut i = cursor;
-    while i > 0 && is_ident_byte(bytes[i - 1]) {
+    while i > 0 && is_js_ident_continue(bytes[i - 1]) {
         i -= 1;
     }
     i
@@ -447,20 +427,20 @@ fn complete_string_context(
             }
         }
         StringCallKind::HeaderName => {
-            for &header in COMMON_HTTP_HEADERS {
-                let Some(score) = match_score(&matcher, header, prefix) else {
+            for doc in crate::http_lang::catalog::all_headers() {
+                let Some(score) = match_score(&matcher, doc.name, prefix) else {
                     continue;
                 };
                 scored.push((
                     score,
                     CompletionItem {
-                        label: header.to_owned(),
+                        label: doc.name.to_owned(),
                         kind: CompletionKind::Header,
                         detail: "HTTP header".to_owned(),
-                        doc: format!("Standard HTTP header `{header}`."),
-                        cursor_byte_offset: header.len(),
+                        doc: doc.summary.to_owned(),
+                        cursor_byte_offset: doc.name.len(),
                         select_byte_len: 0,
-                        insert_text: header.to_owned(),
+                        insert_text: doc.name.to_owned(),
                     },
                 ));
             }
@@ -569,18 +549,18 @@ fn enclosing_hook_param_aliases(
     let mut i = 0;
     while i < limit {
         // Skip strings & comments using spans.
-        if let Some(span) = span_at_byte(spans, i)
+        if let Some((_, span)) = span_at_byte(spans, i)
             && matches!(span.kind, TokenKind::String | TokenKind::Comment)
         {
             i = span.range.end;
             continue;
         }
-        if !is_ident_byte(bytes[i]) {
+        if !is_js_ident_continue(bytes[i]) {
             i += 1;
             continue;
         }
         let start = i;
-        while i < limit && is_ident_byte(bytes[i]) {
+        while i < limit && is_js_ident_continue(bytes[i]) {
             i += 1;
         }
         let word = &source[start..i];
@@ -617,12 +597,6 @@ fn enclosing_hook_param_aliases(
     aliases
 }
 
-fn span_at_byte(spans: &[Span], byte: usize) -> Option<&Span> {
-    let idx = spans.partition_point(|s| s.range.end <= byte);
-    let span = spans.get(idx)?;
-    (span.range.start <= byte && byte < span.range.end).then_some(span)
-}
-
 fn skip_trivia_forward(source: &str, mut pos: usize, limit: usize, spans: &[Span]) -> usize {
     let bytes = source.as_bytes();
     while pos < limit {
@@ -630,7 +604,7 @@ fn skip_trivia_forward(source: &str, mut pos: usize, limit: usize, spans: &[Span
             pos += 1;
             continue;
         }
-        if let Some(span) = span_at_byte(spans, pos)
+        if let Some((_, span)) = span_at_byte(spans, pos)
             && span.kind == TokenKind::Comment
         {
             pos = span.range.end.min(limit);
@@ -677,7 +651,7 @@ fn parse_hook_callback_header(
         && !source
             .as_bytes()
             .get(pos + "function".len())
-            .is_some_and(|&b| is_ident_byte(b))
+            .is_some_and(|&b| is_js_ident_continue(b))
     {
         pos = skip_trivia_forward(source, pos + "function".len(), limit, spans);
     }
@@ -688,9 +662,9 @@ fn parse_hook_callback_header(
         let list = parse_param_names(&source[pos + 1..close]);
         pos = skip_trivia_forward(source, close + 1, limit, spans);
         list
-    } else if pos < limit && is_ident_byte(bytes[pos]) {
+    } else if pos < limit && is_js_ident_continue(bytes[pos]) {
         let start = pos;
-        while pos < limit && is_ident_byte(bytes[pos]) {
+        while pos < limit && is_js_ident_continue(bytes[pos]) {
             pos += 1;
         }
         let name = source[start..pos].to_owned();
@@ -730,7 +704,7 @@ fn find_matching_close_paren(
     let mut depth = 1usize;
     let mut i = open_pos + 1;
     while i < limit {
-        if let Some(span) = span_at_byte(spans, i)
+        if let Some((_, span)) = span_at_byte(spans, i)
             && matches!(span.kind, TokenKind::String | TokenKind::Comment)
         {
             i = span.range.end;
@@ -755,7 +729,10 @@ fn parse_param_names(raw: &str) -> Vec<String> {
     raw.split(',')
         .map(|part| {
             let trimmed = part.trim();
-            let end = trimmed.bytes().take_while(|&b| is_ident_byte(b)).count();
+            let end = trimmed
+                .bytes()
+                .take_while(|&b| is_js_ident_continue(b))
+                .count();
             trimmed[..end].to_owned()
         })
         .collect()
@@ -773,7 +750,7 @@ fn body_contains_cursor(
         let mut depth = 0usize;
         let mut i = body_start;
         while i < cursor {
-            if let Some(span) = span_at_byte(spans, i)
+            if let Some((_, span)) = span_at_byte(spans, i)
                 && matches!(span.kind, TokenKind::String | TokenKind::Comment)
             {
                 i = span.range.end;
@@ -797,7 +774,7 @@ fn body_contains_cursor(
         let mut paren_depth = 0usize;
         let mut i = body_start;
         while i < cursor {
-            if let Some(span) = span_at_byte(spans, i)
+            if let Some((_, span)) = span_at_byte(spans, i)
                 && matches!(span.kind, TokenKind::String | TokenKind::Comment)
             {
                 i = span.range.end;
@@ -862,25 +839,17 @@ fn complete_globals_and_snippets(
     }
 
     for snippet in catalog::all_snippets() {
-        let trigger_score = match_score(&matcher, snippet.trigger, prefix);
-        let label_score = match_score(&matcher, snippet.label, prefix);
-        let Some(score) = trigger_score.into_iter().chain(label_score).max() else {
-            continue;
-        };
-        let expanded = expand_snippet(snippet.body, indent, "\n");
-        let (cursor_byte_offset, select_byte_len) = expanded.cursor_byte_span();
-        scored.push((
-            score + 100,
-            CompletionItem {
-                label: snippet.trigger.to_owned(),
-                kind: CompletionKind::Snippet,
-                detail: snippet.label.to_owned(),
-                doc: snippet.description.to_owned(),
-                insert_text: expanded.text,
-                cursor_byte_offset,
-                select_byte_len,
-            },
-        ));
+        if let Some((score, item)) = score_snippet_completion(
+            &matcher,
+            prefix,
+            snippet.trigger,
+            snippet.label,
+            snippet.description,
+            snippet.body,
+            indent,
+        ) {
+            scored.push((score + 100, item));
+        }
     }
 
     for &kw in JS_KEYWORDS {

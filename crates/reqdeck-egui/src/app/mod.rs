@@ -1374,10 +1374,7 @@ impl ReqDeckApp {
 
         let send_requested = self.handle_shortcuts_and_close(&ctx);
         let modal_open = self.modal.is_some();
-        let buffer_dirty = self
-            .workspace
-            .buffer()
-            .is_some_and(EditorBuffer::is_dirty_cached);
+        let buffer_dirty = self.workspace.buffer().is_some_and(EditorBuffer::is_dirty);
 
         self.show_toolbar(ui, &ctx, modal_open, buffer_dirty, &p);
         self.show_status_bar(ui, buffer_dirty, &p);
