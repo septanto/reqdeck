@@ -274,7 +274,21 @@ pub fn pill(
     fg: Color32,
     bg: Color32,
 ) -> egui::Response {
-    pill_with_sense(ui, text, fg, bg, Sense::hover())
+    let text: WidgetText = text.into();
+    let label = text.text().to_owned();
+    pill_with_sense(ui, text, &label, fg, bg, Sense::hover())
+}
+
+/// A small non-interactive rounded badge with a distinct accessible label (useful when
+/// narrow headers display a shortened text like `@token` while keeping `Cached as @token`).
+pub fn pill_accessible(
+    ui: &mut egui::Ui,
+    text: impl Into<WidgetText>,
+    accessible_label: &str,
+    fg: Color32,
+    bg: Color32,
+) -> egui::Response {
+    pill_with_sense(ui, text, accessible_label, fg, bg, Sense::hover())
 }
 
 /// A small clickable rounded badge used inside clickable card headers.
@@ -284,11 +298,13 @@ pub fn clickable_pill(
     fg: Color32,
     bg: Color32,
 ) -> egui::Response {
-    pill_with_sense(ui, text, fg, bg, Sense::click())
+    let text: WidgetText = text.into();
+    let label = text.text().to_owned();
+    pill_with_sense(ui, text, &label, fg, bg, Sense::click())
 }
 
 /// Measure the rendered size of [`pill`] for a given string without allocating space.
-fn pill_size(ui: &egui::Ui, text: &str) -> Vec2 {
+pub fn pill_size(ui: &egui::Ui, text: &str) -> Vec2 {
     let font = FontId::proportional(11.0);
     text_size(ui, text, &font) + Vec2::new(16.0, 7.0)
 }
@@ -296,6 +312,7 @@ fn pill_size(ui: &egui::Ui, text: &str) -> Vec2 {
 fn pill_with_sense(
     ui: &mut egui::Ui,
     text: impl Into<WidgetText>,
+    accessible_label: &str,
     fg: Color32,
     bg: Color32,
     sense: Sense,
@@ -303,7 +320,7 @@ fn pill_with_sense(
     let text: WidgetText = text.into();
     let label = text.text().to_owned();
     let font = FontId::proportional(11.0);
-    let job = LayoutJob::simple(label.clone(), font, fg, f32::INFINITY);
+    let job = LayoutJob::simple(label, font, fg, f32::INFINITY);
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let size = galley.size() + Vec2::new(16.0, 7.0);
     let (rect, response) = ui.allocate_exact_size(size, sense);
@@ -319,7 +336,8 @@ fn pill_with_sense(
     } else {
         egui::Role::Label
     };
-    response.widget_info(|| egui::WidgetInfo::labeled(widget_type, ui.is_enabled(), &label));
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(widget_type, ui.is_enabled(), accessible_label));
     response
 }
 
@@ -487,6 +505,26 @@ pub fn accent_labeled_icon_button(
     )
 }
 
+/// Accent-tinted variant of [`labeled_icon_button_accessible`] for truncated primary action labels.
+pub fn accent_labeled_icon_button_accessible(
+    ui: &mut egui::Ui,
+    icon: &str,
+    display_text: &str,
+    accessible_label: &str,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    labeled_icon_button_impl(
+        ui,
+        icon,
+        display_text,
+        accessible_label,
+        LabeledButtonTone::Accent,
+        enabled,
+        p,
+    )
+}
+
 fn labeled_icon_button_impl(
     ui: &mut egui::Ui,
     icon: &str,
@@ -626,6 +664,30 @@ pub fn ghost_action_button(
         egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), accessible_label)
     });
     response
+}
+
+/// Measure the rendered footprint of [`segmented_toggle`] without allocating space.
+pub fn segmented_toggle_size(ui: &egui::Ui, first: (&str, &str), second: (&str, &str)) -> Vec2 {
+    let icon_font = crate::icons::font(ui.ctx(), 11.5);
+    let text_font = FontId::proportional(11.5);
+    let pad = Vec2::new(7.0, 2.0);
+    let seg_gap = 4.0;
+    let seg = |icon: &str, label: &str| {
+        let icon_s = text_size(ui, icon, &icon_font);
+        let text_s = text_size(ui, label, &text_font);
+        Vec2::new(
+            pad.x * 2.0 + icon_s.x + seg_gap + text_s.x,
+            icon_s.y.max(text_s.y) + pad.y * 2.0,
+        )
+    };
+    let s1 = seg(first.0, first.1);
+    let s2 = seg(second.0, second.1);
+    let inner_pad = 2.0;
+    let gap = 2.0;
+    Vec2::new(
+        s1.x + s2.x + gap + inner_pad * 2.0,
+        s1.y.max(s2.y) + inner_pad * 2.0,
+    )
 }
 
 /// Compact two-option segmented pill toggle (e.g. `Cards | Raw`) that allocates its exact

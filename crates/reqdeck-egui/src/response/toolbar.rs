@@ -41,6 +41,7 @@ impl ResponseView {
 
     pub(super) fn show_header(&self, ui: &mut egui::Ui, split: &mut SplitDirection, p: &Palette) {
         ui.horizontal(|ui| {
+            ui.set_min_height(24.0);
             ui.spacing_mut().item_spacing.x = 6.0;
             theme::section(ui, "Response");
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -78,47 +79,103 @@ impl ResponseView {
 
                 ui.add_space(4.0);
 
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if self.state.pending {
-                        ui.spinner();
-                        ui.add(
-                            egui::Label::new(egui::RichText::new("Sending…").small().color(p.weak))
+                let mid_rect = ui.available_rect_before_wrap();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(mid_rect.width().max(1.0), mid_rect.height().max(24.0)),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if self.state.pending {
+                            ui.spinner();
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new("Sending…").small().color(p.weak),
+                                )
                                 .truncate(),
-                        )
-                        .on_hover_text("Sending request… (30 s timeout)");
-                    } else if let Some(response) = &self.state.response {
-                        let color = theme::status_color(response.status, p);
-                        theme::pill(
-                            ui,
-                            format!("{} {}", response.status, response.reason),
-                            color,
-                            p.pill_bg(color),
-                        );
-                        let elapsed_ms = response.elapsed.as_secs_f64() * 1000.0;
-                        let size_text = theme::format_bytes(response.body.len());
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(format!("{elapsed_ms:.0} ms · {size_text}"))
-                                    .small()
-                                    .color(p.weak),
                             )
-                            .truncate(),
-                        )
-                        .on_hover_text(format!(
-                            "{elapsed_ms:.1} ms · {} bytes",
-                            response.body.len()
-                        ));
-                        if let Some(request_id) = &self.state.cached_as {
+                            .on_hover_text("Sending request… (30 s timeout)");
+                        } else if let Some(response) = &self.state.response {
+                            let color = theme::status_color(response.status, p);
                             theme::pill(
                                 ui,
-                                format!("Cached as @{request_id}"),
-                                p.accent,
-                                p.pill_bg(p.accent),
+                                format!("{} {}", response.status, response.reason),
+                                color,
+                                p.pill_bg(color),
                             );
+                            let elapsed_ms = response.elapsed.as_secs_f64() * 1000.0;
+                            let size_text = theme::format_bytes(response.body.len());
+                            let metrics_text = format!("{elapsed_ms:.0} ms · {size_text}");
+                            let metrics_tip =
+                                format!("{elapsed_ms:.1} ms · {} bytes", response.body.len());
+
+                            if let Some(request_id) = &self.state.cached_as {
+                                let item_gap = ui.spacing().item_spacing.x;
+                                let full_cached = format!("Cached as @{request_id}");
+                                let compact_cached = format!("@{request_id}");
+                                let full_cached_w = theme::pill_size(ui, &full_cached).x;
+                                let compact_cached_w = theme::pill_size(ui, &compact_cached).x;
+                                let avail_after_status = ui.available_width();
+                                let small_font = egui::TextStyle::Small.resolve(ui.style());
+                                let metrics_w = ui
+                                    .fonts_mut(|fonts| {
+                                        fonts.layout_no_wrap(
+                                            metrics_text.clone(),
+                                            small_font,
+                                            p.weak,
+                                        )
+                                    })
+                                    .size()
+                                    .x;
+
+                                let (cached_display, cached_w) =
+                                    if metrics_w + item_gap + full_cached_w <= avail_after_status {
+                                        (full_cached.as_str(), full_cached_w)
+                                    } else {
+                                        (compact_cached.as_str(), compact_cached_w)
+                                    };
+
+                                let metrics_max_w =
+                                    (avail_after_status - item_gap - cached_w).max(0.0);
+                                if metrics_max_w >= 28.0 {
+                                    let label_w = (metrics_w + 1.0).min(metrics_max_w);
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(label_w, ui.available_height()),
+                                        egui::Layout::left_to_right(egui::Align::Center),
+                                        |ui| {
+                                            ui.add(
+                                                egui::Label::new(
+                                                    egui::RichText::new(&metrics_text)
+                                                        .small()
+                                                        .color(p.weak),
+                                                )
+                                                .truncate(),
+                                            )
+                                            .on_hover_text(&metrics_tip);
+                                        },
+                                    );
+                                }
+
+                                theme::pill_accessible(
+                                    ui,
+                                    cached_display,
+                                    &full_cached,
+                                    p.accent,
+                                    p.pill_bg(p.accent),
+                                )
+                                .on_hover_text(&full_cached);
+                            } else {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(&metrics_text).small().color(p.weak),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&metrics_tip);
+                            }
                         }
-                    }
-                });
+                    },
+                );
             });
         });
     }
@@ -157,44 +214,11 @@ impl ResponseView {
             (false, false, false)
         };
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let (body_resp, headers_resp) = theme::segmented_toggle(
-                ui,
-                (icons::BRACES, "Body", self.state.tab == ResponseTab::Body),
-                (
-                    icons::LIST,
-                    "Headers",
-                    self.state.tab == ResponseTab::Headers,
-                ),
-                p,
-            );
-            if body_resp.on_hover_text("Response body").clicked() {
-                self.state.tab = ResponseTab::Body;
-            }
-            if headers_resp
-                .on_hover_text(format!("Response headers ({header_count})"))
-                .clicked()
-            {
-                self.state.tab = ResponseTab::Headers;
-            }
-
-            if let Some(report) = &self.state.script_report {
+        let script_badge: Option<(String, egui::Color32)> =
+            self.state.script_report.as_ref().and_then(|report| {
                 let has_failures = report.has_failures();
                 let passed = report.passed_count();
                 let failed = report.failed_test_count();
-                let scripts_resp = theme::labeled_icon_button(
-                    ui,
-                    icons::CODE,
-                    "Scripts",
-                    self.state.tab == ResponseTab::Scripts,
-                    true,
-                    p,
-                )
-                .on_hover_text("Script hooks, assertions, warnings, and logs");
-                if scripts_resp.clicked() {
-                    self.state.tab = ResponseTab::Scripts;
-                }
                 if has_failures {
                     let badge = if failed > 0 {
                         format!("{failed} failed")
@@ -203,182 +227,238 @@ impl ResponseView {
                     } else {
                         "Error".into()
                     };
-                    theme::pill(ui, badge, p.danger, p.pill_bg(p.danger));
+                    Some((badge, p.danger))
                 } else if passed > 0 {
-                    theme::pill(
-                        ui,
-                        format!("{passed} passed"),
-                        p.success,
-                        p.pill_bg(p.success),
-                    );
+                    Some((format!("{passed} passed"), p.success))
+                } else {
+                    None
+                }
+            });
+
+        // Estimate combined left-tabs + right-actions widths so narrow vertical splits wrap
+        // cleanly onto two compact rows instead of colliding.
+        let mut left_w =
+            theme::segmented_toggle_size(ui, (icons::BRACES, "Body"), (icons::LIST, "Headers")).x;
+        if self.state.script_report.is_some() {
+            left_w += 6.0 + theme::labeled_icon_button_size(ui, icons::CODE, "Scripts").x;
+            if let Some((badge, _)) = &script_badge {
+                left_w += 6.0 + theme::pill_size(ui, badge).x;
+            }
+        }
+        if self.state.tab == ResponseTab::Headers && header_count > 0 {
+            left_w += 6.0 + theme::pill_size(ui, &header_count.to_string()).x;
+        }
+        if self.state.tab == ResponseTab::Body && self.state.response.is_some() {
+            left_w += 6.0 + theme::pill_size(ui, self.state.format.label()).x;
+        }
+
+        let right_w = if self.state.tab == ResponseTab::Body && self.state.response.is_some() {
+            let mut icons_count = 1usize; // Copy
+            if has_formatted {
+                icons_count += 1;
+            }
+            if wrap_supported {
+                icons_count += 1;
+            }
+            if (showing_json_tree || showing_code) && has_foldables {
+                icons_count += 2;
+            }
+            if can_filter {
+                icons_count += 1;
+            }
+            icons_count as f32 * 24.0 + 11.0 // 22px icon + 2px spacing, plus hairline divider
+        } else if self.state.tab == ResponseTab::Headers && header_count > 0 {
+            2.0 * 24.0 + 11.0
+        } else {
+            24.0
+        };
+
+        let single_row = left_w + right_w + 12.0 <= ui.available_width();
+
+        let has_response = self.state.response.is_some();
+        let format_label = self.state.format.label();
+
+        let render_tabs = |ui: &mut egui::Ui,
+                           tab: &mut ResponseTab,
+                           script_report_present: bool| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+            let (body_resp, headers_resp) = theme::segmented_toggle(
+                ui,
+                (icons::BRACES, "Body", *tab == ResponseTab::Body),
+                (icons::LIST, "Headers", *tab == ResponseTab::Headers),
+                p,
+            );
+            if body_resp.on_hover_text("Response body").clicked() {
+                *tab = ResponseTab::Body;
+            }
+            if headers_resp
+                .on_hover_text(format!("Response headers ({header_count})"))
+                .clicked()
+            {
+                *tab = ResponseTab::Headers;
+            }
+
+            if script_report_present {
+                let scripts_resp = theme::labeled_icon_button(
+                    ui,
+                    icons::CODE,
+                    "Scripts",
+                    *tab == ResponseTab::Scripts,
+                    true,
+                    p,
+                )
+                .on_hover_text("Script hooks, assertions, warnings, and logs");
+                if scripts_resp.clicked() {
+                    *tab = ResponseTab::Scripts;
+                }
+                if let Some((badge, color)) = &script_badge {
+                    theme::pill(ui, badge.as_str(), *color, p.pill_bg(*color));
                 }
             }
 
-            if self.state.tab == ResponseTab::Headers && header_count > 0 {
+            if *tab == ResponseTab::Headers && header_count > 0 {
                 theme::pill(ui, header_count.to_string(), p.weak, p.subtle_pill_bg());
             }
 
-            if self.state.tab == ResponseTab::Body && self.state.response.is_some() {
-                let label = self.state.format.label();
-                let tooltip = format!("Detected response format: {label}");
-                theme::pill(ui, label, p.weak, p.subtle_pill_bg()).on_hover_text(tooltip);
+            if *tab == ResponseTab::Body && has_response {
+                let tooltip = format!("Detected response format: {format_label}");
+                theme::pill(ui, format_label, p.weak, p.subtle_pill_bg()).on_hover_text(tooltip);
+            }
+        };
+
+        let render_actions = |ui: &mut egui::Ui,
+                              view: &mut Self,
+                              copy_text: &mut Option<String>| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+
+            let copy_tip = match view.state.tab {
+                ResponseTab::Body => "Copy response body",
+                ResponseTab::Headers => "Copy response headers",
+                ResponseTab::Scripts => "Copy script report",
+            };
+            if copy_icon_button(
+                ui,
+                "Copy",
+                copy_tip,
+                copied_recently,
+                view.state.can_copy(),
+                p,
+            ) {
+                *copy_text = view.state.copy_text();
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
+            if view.state.tab == ResponseTab::Body && view.state.response.is_some() {
+                theme::vertical_hairline(ui, 14.0, p);
 
-                let copy_tip = match self.state.tab {
-                    ResponseTab::Body => "Copy response body",
-                    ResponseTab::Headers => "Copy response headers",
-                    ResponseTab::Scripts => "Copy script report",
-                };
-                if copy_icon_button(
-                    ui,
-                    "Copy",
-                    copy_tip,
-                    copied_recently,
-                    self.state.can_copy(),
-                    p,
-                ) {
-                    copy_text = self.state.copy_text();
+                if has_formatted {
+                    let raw_tip = if view.state.raw {
+                        "Show formatted response"
+                    } else {
+                        "Show exact raw response text"
+                    };
+                    if theme::icon_button(ui, icons::CODE, "Raw body", view.state.raw, true, p)
+                        .on_hover_text(raw_tip)
+                        .clicked()
+                    {
+                        view.state.raw = !view.state.raw;
+                    }
                 }
 
-                if self.state.tab == ResponseTab::Body && self.state.response.is_some() {
-                    theme::vertical_hairline(ui, 14.0, p);
-
-                    if has_formatted {
-                        let raw_tip = if self.state.raw {
-                            "Show formatted response"
-                        } else {
-                            "Show exact raw response text"
-                        };
-                        if theme::icon_button(ui, icons::CODE, "Raw body", self.state.raw, true, p)
-                            .on_hover_text(raw_tip)
-                            .clicked()
-                        {
-                            self.state.raw = !self.state.raw;
-                        }
+                if wrap_supported {
+                    let wrap_tip = if view.word_wrap {
+                        "Disable word wrap"
+                    } else {
+                        "Wrap long lines to fit panel width"
+                    };
+                    if theme::icon_button(
+                        ui,
+                        icons::TEXT_WRAP,
+                        "Word wrap",
+                        view.word_wrap,
+                        true,
+                        p,
+                    )
+                    .on_hover_text(wrap_tip)
+                    .clicked()
+                    {
+                        view.word_wrap = !view.word_wrap;
+                        view.body_view.invalidate_wrapped_heights();
+                        view.raw_view.wrapped_heights = None;
                     }
+                }
 
-                    if wrap_supported {
-                        let wrap_tip = if self.word_wrap {
-                            "Disable word wrap"
-                        } else {
-                            "Wrap long lines to fit panel width"
-                        };
-                        if theme::icon_button(
-                            ui,
-                            icons::TEXT_WRAP,
-                            "Word wrap",
-                            self.word_wrap,
-                            true,
-                            p,
+                if (showing_json_tree || showing_code) && has_foldables {
+                    let (collapse_label, collapse_tip, expand_label, expand_tip) = if showing_code {
+                        (
+                            "Collapse markup",
+                            "Collapse nested elements",
+                            "Expand markup",
+                            "Expand all elements",
                         )
-                        .on_hover_text(wrap_tip)
-                        .clicked()
-                        {
-                            self.word_wrap = !self.word_wrap;
-                            self.body_view.invalidate_wrapped_heights();
-                            self.raw_view.wrapped_heights = None;
-                        }
-                    }
-
-                    if (showing_json_tree || showing_code) && has_foldables {
-                        let (collapse_label, collapse_tip, expand_label, expand_tip) =
-                            if showing_code {
-                                (
-                                    "Collapse markup",
-                                    "Collapse nested elements",
-                                    "Expand markup",
-                                    "Expand all elements",
-                                )
-                            } else {
-                                (
-                                    "Collapse JSON",
-                                    "Collapse JSON nodes",
-                                    "Expand JSON",
-                                    "Expand all JSON nodes",
-                                )
-                            };
-                        if theme::icon_button(
-                            ui,
-                            icons::CHEVRONS_DOWN_UP,
-                            collapse_label,
-                            false,
-                            can_collapse,
-                            p,
+                    } else {
+                        (
+                            "Collapse JSON",
+                            "Collapse JSON nodes",
+                            "Expand JSON",
+                            "Expand all JSON nodes",
                         )
-                        .on_hover_text(collapse_tip)
-                        .clicked()
-                        {
-                            match &mut self.body_view {
-                                super::BodyViewState::Code(code) if showing_code => {
-                                    for &open in &code.collapse_targets {
-                                        code.collapsed.insert(open);
-                                    }
-                                    code.rows_dirty = true;
+                    };
+                    if theme::icon_button(
+                        ui,
+                        icons::CHEVRONS_DOWN_UP,
+                        collapse_label,
+                        false,
+                        can_collapse,
+                        p,
+                    )
+                    .on_hover_text(collapse_tip)
+                    .clicked()
+                    {
+                        match &mut view.body_view {
+                            super::BodyViewState::Code(code) if showing_code => {
+                                for &open in &code.collapse_targets {
+                                    code.collapsed.insert(open);
                                 }
-                                super::BodyViewState::Json(json) if !showing_code => {
-                                    for id in json.tree.collapse_all_targets() {
-                                        json.collapsed.insert(id);
-                                    }
-                                    json.rows_dirty = true;
-                                }
-                                _ => {}
+                                code.rows_dirty = true;
                             }
-                        }
-
-                        if theme::icon_button(
-                            ui,
-                            icons::CHEVRONS_UP_DOWN,
-                            expand_label,
-                            false,
-                            can_expand,
-                            p,
-                        )
-                        .on_hover_text(expand_tip)
-                        .clicked()
-                        {
-                            match &mut self.body_view {
-                                super::BodyViewState::Code(code) if showing_code => {
-                                    code.collapsed.clear();
-                                    code.rows_dirty = true;
+                            super::BodyViewState::Json(json) if !showing_code => {
+                                for id in json.tree.collapse_all_targets() {
+                                    json.collapsed.insert(id);
                                 }
-                                super::BodyViewState::Json(json) if !showing_code => {
-                                    json.collapsed.clear();
-                                    json.rows_dirty = true;
-                                }
-                                _ => {}
+                                json.rows_dirty = true;
                             }
+                            _ => {}
                         }
                     }
 
-                    if can_filter {
-                        let filter_active =
-                            self.body_filter_open || !self.body_filter_query.trim().is_empty();
-                        if theme::icon_button(
-                            ui,
-                            icons::SEARCH,
-                            "Filter response",
-                            filter_active,
-                            can_filter,
-                            p,
-                        )
-                        .on_hover_text(match renderer {
-                            BodyRenderer::HighlightedCode => "Filter response lines",
-                            BodyRenderer::Table => "Filter response rows",
-                            BodyRenderer::Sse => "Filter response events",
-                            _ => "Filter JSON keys and values",
-                        })
-                        .clicked()
-                        {
-                            self.toggle_filter();
+                    if theme::icon_button(
+                        ui,
+                        icons::CHEVRONS_UP_DOWN,
+                        expand_label,
+                        false,
+                        can_expand,
+                        p,
+                    )
+                    .on_hover_text(expand_tip)
+                    .clicked()
+                    {
+                        match &mut view.body_view {
+                            super::BodyViewState::Code(code) if showing_code => {
+                                code.collapsed.clear();
+                                code.rows_dirty = true;
+                            }
+                            super::BodyViewState::Json(json) if !showing_code => {
+                                json.collapsed.clear();
+                                json.rows_dirty = true;
+                            }
+                            _ => {}
                         }
                     }
-                } else if self.state.tab == ResponseTab::Headers && header_count > 0 {
-                    theme::vertical_hairline(ui, 14.0, p);
+                }
+
+                if can_filter {
                     let filter_active =
-                        self.headers_filter_open || !self.headers_filter_query.trim().is_empty();
+                        view.body_filter_open || !view.body_filter_query.trim().is_empty();
                     if theme::icon_button(
                         ui,
                         icons::SEARCH,
@@ -387,14 +467,67 @@ impl ResponseView {
                         can_filter,
                         p,
                     )
-                    .on_hover_text("Filter response headers")
+                    .on_hover_text(match renderer {
+                        BodyRenderer::HighlightedCode => "Filter response lines",
+                        BodyRenderer::Table => "Filter response rows",
+                        BodyRenderer::Sse => "Filter response events",
+                        _ => "Filter JSON keys and values",
+                    })
                     .clicked()
                     {
-                        self.toggle_filter();
+                        view.toggle_filter();
                     }
                 }
+            } else if view.state.tab == ResponseTab::Headers && header_count > 0 {
+                theme::vertical_hairline(ui, 14.0, p);
+                let filter_active =
+                    view.headers_filter_open || !view.headers_filter_query.trim().is_empty();
+                if theme::icon_button(
+                    ui,
+                    icons::SEARCH,
+                    "Filter response",
+                    filter_active,
+                    can_filter,
+                    p,
+                )
+                .on_hover_text("Filter response headers")
+                .clicked()
+                {
+                    view.toggle_filter();
+                }
+            }
+        };
+
+        let script_report_present = self.state.script_report.is_some();
+        if single_row {
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0);
+                render_tabs(ui, &mut self.state.tab, script_report_present);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    render_actions(ui, self, &mut copy_text);
+                });
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.set_min_height(26.0);
+                let row_rect = ui.available_rect_before_wrap();
+                ui.allocate_ui_with_layout(
+                    egui::vec2(row_rect.width().max(1.0), row_rect.height().max(26.0)),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                        render_tabs(ui, &mut self.state.tab, script_report_present);
+                    },
+                );
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.set_min_height(24.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    render_actions(ui, self, &mut copy_text);
+                });
+            });
+        }
 
         copy_text
     }

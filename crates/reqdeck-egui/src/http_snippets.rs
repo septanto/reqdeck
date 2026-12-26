@@ -35,7 +35,7 @@ pub fn show_snippets_button(
     let mut chosen = None;
     egui::Popup::menu(&btn)
         .id(popup_id)
-        .align(egui::RectAlign::BOTTOM_END)
+        .align(egui::RectAlign::BOTTOM_START)
         .gap(6.0)
         .width(280.0)
         .frame(theme::dropdown_frame(p))
@@ -137,7 +137,7 @@ pub fn show_syntax_reference_button(
     let mut chosen = None;
     egui::Popup::menu(&btn)
         .id(popup_id)
-        .align(egui::RectAlign::BOTTOM_END)
+        .align(egui::RectAlign::BOTTOM_START)
         .gap(6.0)
         .width(360.0)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)

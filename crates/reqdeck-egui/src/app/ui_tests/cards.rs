@@ -984,14 +984,15 @@ fn raw_mode_shows_contextual_send_button_in_editor_header() {
         "Cards view should only show per-card Send below the editor header: cards={cards_rect:?}, send={card_send_rect:?}"
     );
 
-    // Switching to Raw view shows a contextual Send button aligned in the editor header.
+    // Switching to Raw view shows a contextual Send button on Row 2 of the editor header,
+    // cleanly below Row 1 (`Cards | Raw`) and above the editor body.
     click(&mut h, "Raw");
     let raw_rect = h.get_by_label("Raw").rect();
     let raw_send_rect = h.get_by_label("Send").rect();
+    let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
     assert!(
-        (raw_send_rect.center().y - raw_rect.center().y).abs() <= 4.0
-            && raw_send_rect.max.x < raw_rect.min.x,
-        "Raw view Send button should sit inside the editor header left of Cards|Raw: raw={raw_rect:?}, send={raw_send_rect:?}"
+        raw_send_rect.min.y >= raw_rect.max.y && raw_send_rect.max.y <= editor_rect.min.y,
+        "Raw view Send button should sit on editor header Row 2 between Cards|Raw and the editor body: raw={raw_rect:?}, send={raw_send_rect:?}, editor={editor_rect:?}"
     );
 
     click(&mut h, "Send");
