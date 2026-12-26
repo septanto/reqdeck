@@ -512,10 +512,10 @@ impl ResponseView {
                 ui.set_min_height(26.0);
                 let row_rect = ui.available_rect_before_wrap();
                 ui.allocate_ui_with_layout(
-                    egui::vec2(row_rect.width().max(1.0), row_rect.height().max(26.0)),
-                    egui::Layout::left_to_right(egui::Align::Center),
+                    egui::vec2(row_rect.width().max(1.0), 26.0),
+                    egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
                     |ui| {
-                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                         render_tabs(ui, &mut self.state.tab, script_report_present);
                     },
                 );

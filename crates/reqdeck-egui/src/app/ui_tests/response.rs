@@ -1398,11 +1398,12 @@ fn narrow_vertical_split_response_header_and_sub_toolbar_never_overlap() {
         ),
     ]);
 
-    // Compact 860x700 window with sidebar open forces a narrow vertical-split response pane
-    // where tabs/badges + all 6 body utility icons cannot fit on a single row.
+    // Compact 760x700 window with sidebar open forces a narrow (~330 px) vertical-split
+    // response pane where both header `Cached as @get_token` compaction and sub-toolbar
+    // two-row wrapping must trigger cleanly.
     let root = dir.path().to_path_buf();
     let mut h = Harness::builder()
-        .with_size([860.0, 700.0])
+        .with_size([760.0, 700.0])
         .with_max_steps(60)
         .build_eframe(move |cc| {
             let mut app = ReqDeckApp::new(Some(root));
@@ -1420,7 +1421,8 @@ fn narrow_vertical_split_response_header_and_sub_toolbar_never_overlap() {
     wait_for_response(&mut h);
     let _ = server.received();
 
-    // 1. Response header: `Cached as @get_token` must never overlap the Horizontal/Vertical icons.
+    // 1. Response header: `Cached as @get_token` compacts visually to `@get_token` (width < 95 px)
+    //    and never overlaps the Horizontal/Vertical icons or escapes the 760 px window.
     let status_rect = h.get_by_label("200 OK").rect();
     let cached_rect = h.get_by_label("Cached as @get_token").rect();
     let horiz_rect = h.get_by_label("Horizontal").rect();
@@ -1428,19 +1430,23 @@ fn narrow_vertical_split_response_header_and_sub_toolbar_never_overlap() {
     assert!(
         status_rect.max.x <= cached_rect.min.x
             && cached_rect.max.x <= horiz_rect.min.x
-            && horiz_rect.max.x <= vert_rect.min.x,
-        "Response header pills must not overlap split buttons: status={status_rect:?}, cached={cached_rect:?}, horiz={horiz_rect:?}, vert={vert_rect:?}"
+            && cached_rect.width() < 95.0
+            && horiz_rect.max.x <= vert_rect.min.x
+            && vert_rect.max.x <= 760.0,
+        "Response header must compact Cached pill and keep split buttons non-overlapping inside window: status={status_rect:?}, cached={cached_rect:?}, horiz={horiz_rect:?}, vert={vert_rect:?}"
     );
 
-    // 2. Response sub-toolbar: left tabs/badges must have zero 2D overlap with right action icons
-    //    (wrapping cleanly onto two rows when the pane is narrow).
+    // 2. Response sub-toolbar: wraps cleanly onto two rows (right action icons below left tabs)
+    //    with zero 2D overlap and all items within the response panel bounds.
     let scripts_tab_rect = h
         .get_all_by_label("Scripts")
         .map(|node| node.rect())
         .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
         .expect("response Scripts tab");
+    let body_rect = h.get_by_label("Body").rect();
+    let copy_rect = h.get_by_label("Copy").rect();
     let left_rects = [
-        ("Body", h.get_by_label("Body").rect()),
+        ("Body", body_rect),
         ("Headers", h.get_by_label("Headers").rect()),
         ("Scripts", scripts_tab_rect),
         ("1 passed", h.get_by_label("1 passed").rect()),
@@ -1451,12 +1457,20 @@ fn narrow_vertical_split_response_header_and_sub_toolbar_never_overlap() {
         ("Collapse JSON", h.get_by_label("Collapse JSON").rect()),
         ("Word wrap", h.get_by_label("Word wrap").rect()),
         ("Raw body", h.get_by_label("Raw body").rect()),
-        ("Copy", h.get_by_label("Copy").rect()),
+        ("Copy", copy_rect),
     ];
+    assert!(
+        copy_rect.min.y >= body_rect.max.y,
+        "Narrow response sub-toolbar must wrap action icons onto Row 2: body={body_rect:?}, copy={copy_rect:?}"
+    );
     for (left_name, l) in &left_rects {
+        assert!(
+            l.max.x <= 760.0,
+            "Response sub-toolbar `{left_name}` must fit inside window: {l:?}"
+        );
         for (right_name, r) in &right_rects {
             assert!(
-                !l.intersects(*r),
+                r.max.x <= 760.0 && !l.intersects(*r),
                 "Response sub-toolbar `{left_name}` ({l:?}) must not overlap `{right_name}` ({r:?})"
             );
         }
