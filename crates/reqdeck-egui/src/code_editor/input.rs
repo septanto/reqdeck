@@ -185,24 +185,42 @@ pub fn handle_input(
                 if text.is_empty() || text.chars().all(|c| c.is_control()) {
                     continue;
                 }
-                // Don't insert a literal space when Ctrl+Space triggers manual JS completion.
-                if syntax == SyntaxKind::Js
+                // Don't insert a literal space when Ctrl+Space triggers manual completion.
+                if matches!(syntax, SyntaxKind::Js | SyntaxKind::Http)
                     && text == " "
                     && ui.input(|i| i.modifiers.ctrl && !i.modifiers.alt)
                 {
                     continue;
                 }
                 state.ime_preedit = None;
-                if syntax == SyntaxKind::Js && text.chars().count() == 1 {
+                if matches!(syntax, SyntaxKind::Js | SyntaxKind::Http) && text.chars().count() == 1
+                {
                     let ch = text.chars().next().unwrap();
-                    match ops::insert_pair_or_overtype(
-                        buffer,
-                        &mut state.line_index,
-                        &mut state.selection,
-                        &mut state.history,
-                        ch,
-                        now_ms,
-                    ) {
+                    let action = if syntax == SyntaxKind::Js {
+                        ops::insert_pair_or_overtype(
+                            buffer,
+                            &mut state.line_index,
+                            &mut state.selection,
+                            &mut state.history,
+                            ch,
+                            now_ms,
+                        )
+                    } else {
+                        let in_json = reqdeck_core::http_lang::is_cursor_in_json_body(
+                            buffer.text(),
+                            state.selection.head,
+                        );
+                        ops::insert_http_pair_or_overtype(
+                            buffer,
+                            &mut state.line_index,
+                            &mut state.selection,
+                            &mut state.history,
+                            ch,
+                            in_json,
+                            now_ms,
+                        )
+                    };
+                    match action {
                         ops::PairAction::Mutated => {
                             state.record_internal_rev(buffer);
                             mark_edit_activity(state, now);
@@ -410,24 +428,39 @@ pub fn handle_input(
                                 &mut state.history,
                                 now_ms,
                             )
-                        } else if syntax == SyntaxKind::Js
-                            && ops::backspace_pair(
-                                buffer,
-                                &mut state.line_index,
-                                &mut state.selection,
-                                &mut state.history,
-                                now_ms,
-                            )
-                        {
-                            true
                         } else {
-                            ops::backspace(
-                                buffer,
-                                &mut state.line_index,
-                                &mut state.selection,
-                                &mut state.history,
-                                now_ms,
-                            )
+                            let paired = match syntax {
+                                SyntaxKind::Js => ops::backspace_pair(
+                                    buffer,
+                                    &mut state.line_index,
+                                    &mut state.selection,
+                                    &mut state.history,
+                                    now_ms,
+                                ),
+                                SyntaxKind::Http => {
+                                    let in_json = reqdeck_core::http_lang::is_cursor_in_json_body(
+                                        buffer.text(),
+                                        state.selection.head,
+                                    );
+                                    ops::backspace_http_pair(
+                                        buffer,
+                                        &mut state.line_index,
+                                        &mut state.selection,
+                                        &mut state.history,
+                                        in_json,
+                                        now_ms,
+                                    )
+                                }
+                                _ => false,
+                            };
+                            paired
+                                || ops::backspace(
+                                    buffer,
+                                    &mut state.line_index,
+                                    &mut state.selection,
+                                    &mut state.history,
+                                    now_ms,
+                                )
                         };
                         if edited {
                             state.record_internal_rev(buffer);
