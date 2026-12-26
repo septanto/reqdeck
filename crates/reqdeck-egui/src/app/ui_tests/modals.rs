@@ -142,7 +142,7 @@ fn ctrl_p_searches_and_jumps_to_request_across_files_in_cards_mode() {
         .workspace
         .buffer_mut()
         .unwrap()
-        .set_text("### Ping edited\nGET https://example.test/ping\n");
+        .edit_text(|t| *t = "### Ping edited\nGET https://example.test/ping\n".into());
     h.run_steps(2);
 
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
@@ -211,9 +211,9 @@ fn ctrl_p_indexes_unsaved_buffer_edits_and_supports_scope_tabs() {
     let mut h = harness(dir.path());
     h.state_mut().open_file(Path::new("a.http")).unwrap();
     // Unsaved edit adds a brand new request block.
-    h.state_mut().workspace.buffer_mut().unwrap().set_text(
-        "### Old\nGET https://example.test/old\n\n### Fresh endpoint\nPOST {{baseUrl}}/fresh\n",
-    );
+    h.state_mut().workspace.buffer_mut().unwrap().edit_text(|t| {
+        *t = "### Old\nGET https://example.test/old\n\n### Fresh endpoint\nPOST {{baseUrl}}/fresh\n".into();
+    });
     h.run_steps(2);
 
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);

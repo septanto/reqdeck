@@ -19,7 +19,6 @@ pub struct PreparedRequest {
     pub request_id: Option<String>,
     pub file_path: PathBuf,
     pub workspace_root: PathBuf,
-    pub selected_environment: Option<PathBuf>,
     pub script: Option<ScriptPlan>,
     pub script_context: Option<ScriptExecutionContext>,
 }
@@ -102,7 +101,6 @@ where
         request_id: block.request_id.clone(),
         file_path: file_path.to_path_buf(),
         workspace_root: root.to_path_buf(),
-        selected_environment: selected_environment.map(Path::to_path_buf),
         script,
         script_context,
     })

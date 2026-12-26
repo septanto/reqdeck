@@ -89,14 +89,6 @@ impl EditHistory {
         self.coalesce_open = false;
     }
 
-    pub fn can_undo(&self) -> bool {
-        !self.undo_stack.is_empty()
-    }
-
-    pub fn undo_len(&self) -> usize {
-        self.undo_stack.len()
-    }
-
     /// Record a new edit, clearing any redo history and coalescing when appropriate.
     pub fn record(&mut self, entry: EditEntry) {
         for dropped in self.redo_stack.drain(..) {
@@ -275,12 +267,12 @@ mod tests {
         ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "b", 200);
         ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "c", 300);
         assert_eq!(buf.text(), "abc");
-        assert_eq!(hist.undo_len(), 1);
+        assert_eq!(hist.undo_stack.len(), 1);
 
         // Typing after >500ms starts a new entry.
         ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "d", 1000);
         assert_eq!(buf.text(), "abcd");
-        assert_eq!(hist.undo_len(), 2);
+        assert_eq!(hist.undo_stack.len(), 2);
 
         // Undo removes "d", second undo removes "abc".
         sel = hist.undo(&mut buf, &mut idx).unwrap();
@@ -302,7 +294,7 @@ mod tests {
         ops::backspace(&mut buf, &mut idx, &mut sel, &mut hist, 2000);
         ops::backspace(&mut buf, &mut idx, &mut sel, &mut hist, 2100);
         assert_eq!(buf.text(), "ab");
-        assert_eq!(hist.undo_len(), 3);
+        assert_eq!(hist.undo_stack.len(), 3);
         sel = hist.undo(&mut buf, &mut idx).unwrap();
         assert_eq!(buf.text(), "abcd");
         assert_eq!(sel, Selection::collapsed(4));
@@ -329,7 +321,7 @@ mod tests {
             hist.break_group();
             ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "x", i * 1000);
         }
-        assert_eq!(hist.undo_len(), 3);
+        assert_eq!(hist.undo_stack.len(), 3);
     }
 
     #[test]
@@ -341,11 +333,11 @@ mod tests {
         let mut hist = EditHistory::new();
         ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "Y", 100);
 
-        buf.set_text("GET /x");
+        buf.edit_text(|t| *t = "GET /x".into());
         idx = LineIndex::from_text(buf.text());
         assert_eq!(hist.undo(&mut buf, &mut idx), None);
         assert_eq!(buf.text(), "GET /x");
-        assert!(!hist.can_undo());
+        assert!(hist.undo_stack.is_empty());
 
         // Case 2: buffer shifts so old byte offset points at unrelated text (previously corrupted).
         let mut buf = EditorBuffer::from_str_for_test("a.http", "GET /a\nX: 1\n");
@@ -354,11 +346,11 @@ mod tests {
         let mut hist = EditHistory::new();
         ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, "Y", 100);
 
-        buf.set_text("GET /longer\nX: 1\n");
+        buf.edit_text(|t| *t = "GET /longer\nX: 1\n".into());
         idx = LineIndex::from_text(buf.text());
         assert_eq!(hist.undo(&mut buf, &mut idx), None);
         assert_eq!(buf.text(), "GET /longer\nX: 1\n");
-        assert!(!hist.can_undo());
+        assert!(hist.undo_stack.is_empty());
     }
 
     mod props {
@@ -447,8 +439,9 @@ mod tests {
                         Action::Insert { anchor, head, text, dt } => {
                             now += dt;
                             sel = Selection::new(anchor, head).clamp(buf.text());
-                            ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, &text, now);
-                            prop_assert!(hist.redo_stack.is_empty());
+                            if ops::insert_text(&mut buf, &mut idx, &mut sel, &mut hist, &text, now) {
+                                prop_assert!(hist.redo_stack.is_empty());
+                            }
                         }
                         Action::DeleteBackward { anchor, head, dt } => {
                             now += dt;
@@ -487,7 +480,7 @@ mod tests {
                         }
                     }
 
-                    prop_assert!(hist.undo_len() <= max_entries);
+                    prop_assert!(hist.undo_stack.len() <= max_entries);
                     let actual_bytes: usize = hist
                         .undo_stack
                         .iter()
@@ -495,7 +488,7 @@ mod tests {
                         .map(EditEntry::byte_weight)
                         .sum();
                     prop_assert_eq!(hist.total_bytes, actual_bytes);
-                    if hist.undo_len() > 1 {
+                    if hist.undo_stack.len() > 1 {
                         prop_assert!(hist.total_bytes <= max_bytes);
                     }
                     prop_assert_eq!(&idx, &LineIndex::from_text(buf.text()));

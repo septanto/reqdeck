@@ -660,7 +660,7 @@ mod tests {
             workspace
                 .buffer_mut()
                 .unwrap()
-                .set_text("GET https://example.test/{{}}\n");
+                .edit_text(|t| *t = "GET https://example.test/{{}}\n".into());
             let doc2 = caches.cached_document(&workspace).unwrap();
             prop_assert!(!Arc::ptr_eq(&doc1, &doc2));
 

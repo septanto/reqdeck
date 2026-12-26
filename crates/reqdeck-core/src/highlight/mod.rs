@@ -2,19 +2,17 @@ mod http;
 mod js;
 mod json;
 mod markup;
-mod sse;
 mod yaml;
 
 pub use http::{
-    body_spans_with_multipart, body_spans_with_responses, env_spans, headers_json_content_type,
-    http_spans, http_spans_with_responses, is_json_content_type, variable_spans_with_responses,
+    body_spans_with_multipart, env_spans, headers_json_content_type, http_spans_with_responses,
+    is_json_content_type, variable_spans_with_responses,
 };
 #[cfg(test)]
 pub(crate) use js::is_js_reqdeck_global;
 pub use js::js_spans;
 pub use json::json_spans;
 pub use markup::markup_spans;
-pub use sse::sse_spans;
 pub use yaml::yaml_spans;
 
 use std::{
@@ -112,7 +110,7 @@ mod tests {
     fn highlighting_preserves_utf8_and_only_colors_structural_comments() {
         let text = "@base = {{host}}\n# comment {{ignored}}\n### Unicode 世界\nGET {{base}}/é\nX-Header: {{token}}\n\n# body is literal\n// body also literal\n";
         let known = BTreeSet::from(["host".into()]);
-        let spans = http_spans(text, Some(&known));
+        let spans = http_spans_with_responses(text, Some(&known), None);
         assert_full_coverage(text, &spans);
         assert_eq!(
             kind_at(&spans, text.find("# comment").unwrap()),
@@ -164,7 +162,7 @@ mod tests {
         let text =
             "GET {{ name }}/{{missing}}/{{$randomInt}}\nGET {{open\nnext\n  ?id={{missing}}\n";
         let known = BTreeSet::from(["name".into()]);
-        let spans = http_spans(text, Some(&known));
+        let spans = http_spans_with_responses(text, Some(&known), None);
         assert_full_coverage(text, &spans);
         assert_eq!(
             kind_at(&spans, text.find("{{ name }}").unwrap()),
@@ -188,7 +186,7 @@ mod tests {
     fn highlights_explicit_process_env_placeholders_in_http_and_env() {
         let text = "GET https://example.test/{{$env.CARGO_PKG_NAME}}/{{$env.REQDECK_UNSET_TEST_VAR_XYZ}}/{{$env.}}/{{$env}}\n";
         let known = BTreeSet::new();
-        let spans = http_spans(text, Some(&known));
+        let spans = http_spans_with_responses(text, Some(&known), None);
         assert_full_coverage(text, &spans);
         assert_eq!(
             kind_at(&spans, text.find("{{$env.CARGO_PKG_NAME}}").unwrap()),
@@ -228,7 +226,7 @@ mod tests {
     fn http_json_body_highlights_keys_strings_numbers_keywords_and_variables() {
         let text = "### Create user\nPOST {{base}}/users\nContent-Type: application/json; charset=utf-8\n\n{\n  \"name\": \"{{name}}\",\n  \"id\": {{user1}},\n  \"missing\": \"{{unknown}}\",\n  \"score\": -42.5,\n  \"active\": true,\n  \"deleted\": null\n}\n### Plain body\nPOST {{base}}/raw\nContent-Type: text/plain\n\nnot_json = 123\n### Inferred JSON body\nPOST {{base}}/auto\n\n[{\"ok\": false}]\n";
         let known = BTreeSet::from(["base".into(), "name".into(), "user1".into()]);
-        let spans = http_spans(text, Some(&known));
+        let spans = http_spans_with_responses(text, Some(&known), None);
         assert_full_coverage(text, &spans);
         assert_eq!(
             kind_at(&spans, text.find("\"name\"").unwrap()),
@@ -305,7 +303,7 @@ mod tests {
             "subtype".into(),
             "ct".into(),
         ]);
-        let spans = http_spans(text, Some(&known));
+        let spans = http_spans_with_responses(text, Some(&known), None);
         assert_full_coverage(text, &spans);
         assert_eq!(
             kind_at(&spans, text.find("{{payload}}").unwrap()),
@@ -380,7 +378,7 @@ mod tests {
         let http = "GET {{base}}/users\n  ?id={{id}}\n";
         let env = "KEY=value\n# comment\n";
         let json = r#"{"a":1,"b":"x"}"#;
-        assert_full_coverage(http, &http_spans(http, None));
+        assert_full_coverage(http, &http_spans_with_responses(http, None, None));
         assert_full_coverage(env, &env_spans(env, None));
         assert_full_coverage(json, &json_spans(json));
         assert_full_coverage("plain", &plain_spans("plain"));
@@ -502,9 +500,10 @@ mod tests {
             "application/json; charset=utf-8".into(),
         )];
         assert_eq!(headers_json_content_type(&headers), Some(true));
-        let body_spans = body_spans_with_responses(
+        let body_spans = body_spans_with_multipart(
             body,
             headers_json_content_type(&headers),
+            None,
             Some(&known),
             Some(ctx),
         );
@@ -532,7 +531,8 @@ mod tests {
 
         // Plain body does not highlight JSON numbers/keywords.
         let plain = "count=42 true {{name}}";
-        let plain_body = body_spans_with_responses(plain, Some(false), Some(&known), Some(ctx));
+        let plain_body =
+            body_spans_with_multipart(plain, Some(false), None, Some(&known), Some(ctx));
         assert_full_coverage(plain, &plain_body);
         assert_eq!(
             kind_at(&plain_body, plain.find("42").unwrap()),
@@ -554,7 +554,7 @@ mod tests {
 
         // Bare URL with HTTP version highlights URL as Url and version as Plain (not Method/Url).
         let bare = "https://example.test/{{ id }} HTTP/1.1\n";
-        let spans = http_spans(bare, Some(&known));
+        let spans = http_spans_with_responses(bare, Some(&known), None);
         assert_full_coverage(bare, &spans);
         assert_eq!(kind_at(&spans, 0), TokenKind::Url);
         assert_eq!(
@@ -568,7 +568,7 @@ mod tests {
 
         // Empty `# @name` directive emits a MissingVariable error span on `@name`.
         let empty_name = "### Empty name\n# @name   \nGET https://example.test\n";
-        let spans = http_spans(empty_name, None);
+        let spans = http_spans_with_responses(empty_name, None, None);
         assert_full_coverage(empty_name, &spans);
         assert_eq!(
             kind_at(&spans, empty_name.find("@name").unwrap()),
@@ -577,7 +577,7 @@ mod tests {
 
         // Multiline JSON key (`"key"\n  : value`) is highlighted as Header in both HTTP and body spans.
         let multiline_http = "POST https://example.test\nContent-Type: application/json\n\n{\n  \"key\"\n  : \"val\"\n}\n### Next\nGET https://example.test\n";
-        let spans = http_spans(multiline_http, None);
+        let spans = http_spans_with_responses(multiline_http, None, None);
         assert_full_coverage(multiline_http, &spans);
         assert_eq!(
             kind_at(&spans, multiline_http.find("\"key\"").unwrap()),
@@ -593,7 +593,7 @@ mod tests {
         );
 
         let multiline_body = "{\n  \"key\"\n  : 42\n}";
-        let body_spans = body_spans_with_responses(multiline_body, None, None, None);
+        let body_spans = body_spans_with_multipart(multiline_body, None, None, None, None);
         assert_full_coverage(multiline_body, &body_spans);
         assert_eq!(
             kind_at(&body_spans, multiline_body.find("\"key\"").unwrap()),
@@ -606,7 +606,7 @@ mod tests {
 
         // Leading UTF-8 BOM preserves full byte coverage and does not break line-0 tokens.
         let bom_http = "\u{feff}### First\nGET https://example.test\n";
-        let bom_spans = http_spans(bom_http, None);
+        let bom_spans = http_spans_with_responses(bom_http, None, None);
         assert_full_coverage(bom_http, &bom_spans);
         assert_eq!(
             kind_at(&bom_spans, bom_http.find("### First").unwrap()),
@@ -899,56 +899,6 @@ mod tests {
     }
 
     #[test]
-    fn sse_highlights_fields_comments_and_json_data() {
-        let text = concat!(
-            ": keep-alive\n",
-            "event: message\n",
-            "id: 42\n",
-            "retry: 1500\n",
-            "data: {\"a\": 1, \"b\": [true]}\n",
-            "data: plain 世界\n",
-            "\n",
-            "unknown: value\n",
-            "no-colon-line\n",
-        );
-        let spans = sse_spans(text);
-        assert_full_coverage(text, &spans);
-        assert_eq!(
-            kind_at(&spans, text.find(": keep-alive").unwrap()),
-            TokenKind::Comment
-        );
-        assert_eq!(
-            kind_at(&spans, text.find("event").unwrap()),
-            TokenKind::Header
-        );
-        assert_eq!(
-            kind_at(&spans, text.find("retry").unwrap()),
-            TokenKind::Header
-        );
-        assert_eq!(
-            kind_at(&spans, text.find("\"a\"").unwrap()),
-            TokenKind::Header
-        );
-        assert_eq!(kind_at(&spans, text.find("1,").unwrap()), TokenKind::Number);
-        assert_eq!(
-            kind_at(&spans, text.find("true").unwrap()),
-            TokenKind::Method
-        );
-        assert_eq!(
-            kind_at(&spans, text.find("plain 世界").unwrap()),
-            TokenKind::Plain
-        );
-        assert_eq!(
-            kind_at(&spans, text.find("unknown").unwrap()),
-            TokenKind::Plain
-        );
-        assert_eq!(
-            kind_at(&spans, text.find("no-colon-line").unwrap()),
-            TokenKind::Plain
-        );
-    }
-
-    #[test]
     fn highlights_multipart_boundaries_part_headers_and_file_directives() {
         let known: BTreeSet<String> = ["avatar".into()].into_iter().collect();
         let text = concat!(
@@ -966,7 +916,7 @@ mod tests {
             "\n",
             "<@ ./tpl.json\n",
         );
-        let spans = http_spans(text, Some(&known));
+        let spans = http_spans_with_responses(text, Some(&known), None);
         assert_full_coverage(text, &spans);
         assert_eq!(
             kind_at(&spans, text.find("--B1\n").unwrap()),
@@ -1012,7 +962,7 @@ mod tests {
             "<@ ./no_blank.json\n",
             "--B1--\n",
         );
-        let malformed_spans = http_spans(malformed, None);
+        let malformed_spans = http_spans_with_responses(malformed, None, None);
         assert_full_coverage(malformed, &malformed_spans);
         assert_eq!(
             kind_at(

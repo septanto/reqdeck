@@ -111,14 +111,9 @@ pub(super) fn selected_values(root: &Path, selected: Option<&Path>) -> Result<Va
 }
 
 /// Names visible to plain `{{var}}` interpolation, using the same layers and path checks as
-/// [`super::Variables::load`]. An empty value still counts. File variables come from
+/// [`super::Variables::load_with_overlay`]. An empty value still counts. File variables come from
 /// `source`; pass an empty source for the selected environment and script overlay only.
 /// OS process environment variables are excluded (they require explicit `{{$env.NAME}}`).
-pub fn known_names(root: &Path, selected: Option<&Path>, source: &str) -> Result<BTreeSet<String>> {
-    known_names_with_overlay(root, selected, source, std::iter::empty())
-}
-
-/// Like [`known_names`], additionally including session script overlay keys.
 pub fn known_names_with_overlay<'a>(
     root: &Path,
     selected: Option<&Path>,

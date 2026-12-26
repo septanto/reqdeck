@@ -9,7 +9,6 @@ use crate::{
 };
 use eframe::egui;
 use reqdeck_core::{
-    editor::SyntaxKind,
     highlight::{TokenKind, headers_json_content_type},
     parser::{self, Request},
 };
@@ -78,7 +77,6 @@ pub(super) struct CardMultilineField<'a> {
     pub hscroll_id: egui::Id,
     pub syntax: SliceSyntax,
     pub initial: &'a str,
-    pub first_line_number: usize,
     pub min_rows: usize,
     pub hint_text: Option<&'a str>,
     pub env: CardRenderEnv<'a>,
@@ -135,18 +133,12 @@ pub(super) fn show_card_multiline_field(
                         SliceConfig {
                             syntax: field.syntax,
                             id: field.editor_id,
-                            content_rev: None,
                             known: field.env.known,
                             known_rev: Some(field.env.known_rev),
                             responses: Some(field.env.response_highlight),
                             responses_rev: Some(field.env.responses_rev),
-                            first_line_number: field.first_line_number,
                             desired_rows: line_count.max(field.min_rows),
-                            min_gutter_digits: 1,
-                            show_line_numbers: false,
-                            word_wrap: false,
                             hint_text: field.hint_text,
-                            frame: false,
                         },
                     )
                 })
@@ -517,7 +509,6 @@ fn show_request_body(
                     multipart_boundary,
                 },
                 initial: initial_body,
-                first_line_number: 1,
                 min_rows: 3,
                 hint_text: Some("Request body…"),
                 env,
@@ -615,9 +606,8 @@ pub(super) fn show_malformed_card_body(
         CardMultilineField {
             editor_id: egui::Id::unique(("card_editor", env.root, env.buffer_path, block_id)),
             hscroll_id: egui::Id::unique(("card_hscroll", env.root, env.buffer_path, block_id)),
-            syntax: SliceSyntax::File(SyntaxKind::Http),
+            syntax: SliceSyntax::Http,
             initial: initial_slice,
-            first_line_number: block.body_start_line + 1,
             min_rows: 3,
             hint_text: None,
             env,

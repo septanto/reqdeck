@@ -182,18 +182,21 @@ mod tests {
     fn state(body: &str) -> ResponseState {
         let mut state = ResponseState::default();
         state.begin("origin".into());
-        state.finish(Ok(HttpResponse {
-            status: 200,
-            reason: "OK".into(),
-            url: "http://localhost".into(),
-            elapsed: Duration::ZERO,
-            headers: Vec::new(),
-            body: body.as_bytes().to_vec(),
-            pretty_json: None,
-            json_tree: None,
-            format: reqdeck_core::response_format::ResponseFormat::Plain,
-            prepared: None,
-        }));
+        state.finish_with_script(
+            Ok(HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                url: "http://localhost".into(),
+                elapsed: Duration::ZERO,
+                headers: Vec::new(),
+                body: body.as_bytes().to_vec(),
+                pretty_json: None,
+                json_tree: None,
+                format: reqdeck_core::response_format::ResponseFormat::Plain,
+                prepared: None,
+            }),
+            None,
+        );
         state
     }
 

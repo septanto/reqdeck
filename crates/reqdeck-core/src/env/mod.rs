@@ -3,7 +3,7 @@ mod expand;
 mod parse;
 
 pub(crate) use discover::is_env_file_path;
-pub use discover::{discover, known_names, known_names_with_overlay};
+pub use discover::{discover, known_names_with_overlay};
 pub use parse::{
     file_variable_names_lossy, file_variables, file_variables_lossy, is_valid_name, parse_env,
     parse_process_env_ref,
@@ -91,13 +91,6 @@ pub struct VarEntrySummary {
     pub overrides: Vec<VarLayer>,
 }
 
-/// A resolved variable together with the layer that provided its winning value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ResolvedVar {
-    pub value: String,
-    pub layer: VarLayer,
-}
-
 #[derive(Clone, Debug)]
 pub struct Variables {
     /// Session script overlay (`vars.set`), highest precedence and inserted literally.
@@ -112,10 +105,6 @@ pub struct Variables {
 }
 
 impl Variables {
-    pub fn load(root: &Path, selected: Option<&Path>, source: &str) -> Result<Self> {
-        Self::load_with_overlay(root, selected, source, &Values::new())
-    }
-
     pub fn load_with_overlay(
         root: &Path,
         selected: Option<&Path>,
@@ -155,7 +144,7 @@ impl Variables {
     }
 
     #[cfg(test)]
-    pub fn names(&self) -> std::collections::BTreeSet<String> {
+    fn names(&self) -> std::collections::BTreeSet<String> {
         self.script_overlay
             .keys()
             .chain(self.file_entries.keys())
@@ -326,8 +315,13 @@ mod tests {
             discover(dir.path()).unwrap(),
             [PathBuf::from("env/dev.env"), PathBuf::from("env/prod.env")]
         );
-        let vars =
-            Variables::load(dir.path(), Some(Path::new("env/dev.env")), "@path = users").unwrap();
+        let vars = Variables::load_with_overlay(
+            dir.path(),
+            Some(Path::new("env/dev.env")),
+            "@path = users",
+            &Values::new(),
+        )
+        .unwrap();
         assert_eq!(
             vars.interpolate("{{base}}/{{path}}").unwrap(),
             "http://dev/users"
@@ -335,14 +329,35 @@ mod tests {
         assert!(vars.interpolate("{{token}}").is_err());
         fs::write(dir.path().join("env/dev.env"), "base=http://changed").unwrap();
         assert_eq!(
-            Variables::load(dir.path(), Some(Path::new("env/dev.env")), "")
-                .unwrap()
-                .interpolate("{{base}}")
-                .unwrap(),
+            Variables::load_with_overlay(
+                dir.path(),
+                Some(Path::new("env/dev.env")),
+                "",
+                &Values::new()
+            )
+            .unwrap()
+            .interpolate("{{base}}")
+            .unwrap(),
             "http://changed"
         );
-        assert!(Variables::load(dir.path(), Some(Path::new("env/missing.env")), "").is_err());
-        assert!(Variables::load(dir.path(), Some(Path::new("../outside.env")), "").is_err());
+        assert!(
+            Variables::load_with_overlay(
+                dir.path(),
+                Some(Path::new("env/missing.env")),
+                "",
+                &Values::new()
+            )
+            .is_err()
+        );
+        assert!(
+            Variables::load_with_overlay(
+                dir.path(),
+                Some(Path::new("../outside.env")),
+                "",
+                &Values::new()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -352,13 +367,33 @@ mod tests {
         fs::write(dir.path().join("env/dev.env"), "selected=\n").unwrap();
         fs::write(dir.path().join(".env.local"), "secret=local\n").unwrap();
         let source = "@file = value\nGET {{file}}\n";
-        let loaded = Variables::load(dir.path(), Some(Path::new("env/dev.env")), source).unwrap();
-        let known = known_names(dir.path(), Some(Path::new("env/dev.env")), source).unwrap();
+        let loaded = Variables::load_with_overlay(
+            dir.path(),
+            Some(Path::new("env/dev.env")),
+            source,
+            &Values::new(),
+        )
+        .unwrap();
+        let known = known_names_with_overlay(
+            dir.path(),
+            Some(Path::new("env/dev.env")),
+            source,
+            std::iter::empty(),
+        )
+        .unwrap();
         assert_eq!(known, loaded.names());
         assert_eq!(known, BTreeSet::from(["selected".into(), "file".into()]));
         assert!(!known.contains("secret"));
         assert!(!known.contains("PATH"));
-        assert!(known_names(dir.path(), Some(Path::new("../outside.env")), "").is_err());
+        assert!(
+            known_names_with_overlay(
+                dir.path(),
+                Some(Path::new("../outside.env")),
+                "",
+                std::iter::empty()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -389,10 +424,10 @@ mod tests {
             &values(&[("shared", "from-session")]),
         )
         .unwrap();
-        assert_eq!(vars.get("shared").unwrap().layer, VarLayer::Script);
-        assert_eq!(vars.get("file_only").unwrap().layer, VarLayer::File);
+        assert_eq!(vars.inspect("shared").unwrap().layer, VarLayer::Script);
+        assert_eq!(vars.inspect("file_only").unwrap().layer, VarLayer::File);
         assert_eq!(
-            vars.get("env_only").unwrap().layer,
+            vars.inspect("env_only").unwrap().layer,
             VarLayer::Environment(PathBuf::from("env/dev.env"))
         );
         let shared = vars.inspect("shared").unwrap();
@@ -432,10 +467,24 @@ mod tests {
         .unwrap();
         let error = format!(
             "{:#}",
-            known_names(dir.path(), Some(Path::new("env/dev.env")), "").unwrap_err()
+            known_names_with_overlay(
+                dir.path(),
+                Some(Path::new("env/dev.env")),
+                "",
+                std::iter::empty()
+            )
+            .unwrap_err()
         );
         assert!(!error.contains("secret"), "{error}");
-        assert!(Variables::load(dir.path(), Some(Path::new("env/dev.env")), "").is_err());
+        assert!(
+            Variables::load_with_overlay(
+                dir.path(),
+                Some(Path::new("env/dev.env")),
+                "",
+                &Values::new()
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -553,7 +602,13 @@ mod tests {
         fs::write(dir.path().join("env/STAGING.ENV"), "base=https://staging\n").unwrap();
         let discovered = discover(dir.path()).unwrap();
         assert_eq!(discovered, [PathBuf::from("env/STAGING.ENV")]);
-        let loaded = Variables::load(dir.path(), Some(Path::new("env/STAGING.ENV")), "").unwrap();
+        let loaded = Variables::load_with_overlay(
+            dir.path(),
+            Some(Path::new("env/STAGING.ENV")),
+            "",
+            &Values::new(),
+        )
+        .unwrap();
         assert_eq!(loaded.interpolate("{{base}}").unwrap(), "https://staging");
     }
 
@@ -583,8 +638,8 @@ mod tests {
             ]),
         );
 
-        assert_eq!(vars.get("all").unwrap().layer, VarLayer::Script);
-        assert_eq!(vars.get("fromScript").unwrap().layer, VarLayer::Script);
+        assert_eq!(vars.inspect("all").unwrap().layer, VarLayer::Script);
+        assert_eq!(vars.inspect("fromScript").unwrap().layer, VarLayer::Script);
         assert_eq!(
             vars.interpolate("{{all}}/{{fromScript}}/{{fromEnv}}/{{wrapped}}")
                 .unwrap(),
@@ -927,19 +982,19 @@ mod tests {
                     (Some(s), _, _) => {
                         let expected = format!("{{{{{s}}}}}");
                         prop_assert_eq!(vars.interpolate(&placeholder).unwrap(), expected);
-                        prop_assert_eq!(vars.get(&name).unwrap().layer, VarLayer::Script);
+                        prop_assert_eq!(vars.inspect(&name).unwrap().layer, VarLayer::Script);
                     }
                     (None, Some(f), _) => {
                         prop_assert_eq!(vars.interpolate(&placeholder).unwrap(), f.as_str());
-                        prop_assert_eq!(vars.get(&name).unwrap().layer, VarLayer::File);
+                        prop_assert_eq!(vars.inspect(&name).unwrap().layer, VarLayer::File);
                     }
                     (None, None, Some(e)) => {
                         prop_assert_eq!(vars.interpolate(&placeholder).unwrap(), e.as_str());
-                        prop_assert!(matches!(vars.get(&name).unwrap().layer, VarLayer::Environment(_)));
+                        prop_assert!(matches!(vars.inspect(&name).unwrap().layer, VarLayer::Environment(_)));
                     }
                     (None, None, None) => {
                         prop_assert!(vars.interpolate(&placeholder).is_err());
-                        prop_assert!(vars.get(&name).is_none());
+                        prop_assert!(vars.inspect(&name).is_none());
                     }
                 }
 

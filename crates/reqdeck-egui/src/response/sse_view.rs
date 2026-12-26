@@ -310,6 +310,7 @@ impl ResponseView {
                         } else {
                             panel_width.max(*events_content_width)
                         };
+                        ui.spacing_mut().item_spacing.y = 0.0;
                         VirtualizedList::new(viewport, scroll_origin_y, row_width).show_variable(
                             ui,
                             prefix_y,
@@ -325,20 +326,20 @@ impl ResponseView {
                                     Vec2::new(row_width, height),
                                     Sense::hover(),
                                 );
-                                ui.scope_builder(
+                                // Use `new_child` instead of `scope_builder` so a shorter inner
+                                // `min_rect` cannot rewind the parent cursor into `EVENT_GAP`
+                                // and overlap the divider line.
+                                let mut child_ui = ui.new_child(
                                     egui::UiBuilder::new()
                                         .id_salt(("response_event", index))
                                         .max_rect(rect),
-                                    |ui| {
-                                        let spans =
-                                            cached_data_spans(events_data_spans, index, event);
-                                        if let Some(text) =
-                                            show_event(ui, index, event, spans, &ctx)
-                                        {
-                                            copy_text = Some(text);
-                                        }
-                                    },
                                 );
+                                let spans = cached_data_spans(events_data_spans, index, event);
+                                if let Some(text) =
+                                    show_event(&mut child_ui, index, event, spans, &ctx)
+                                {
+                                    copy_text = Some(text);
+                                }
                                 let line_y = rect.bottom() - EVENT_GAP / 2.0;
                                 ui.painter().hline(
                                     rect.x_range(),

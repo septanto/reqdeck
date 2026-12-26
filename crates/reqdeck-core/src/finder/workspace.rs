@@ -262,7 +262,6 @@ impl MatchHighlights {
 #[derive(Clone, Copy, Debug)]
 pub struct FinderMatch<'a> {
     pub item: &'a FinderItem,
-    pub score: i64,
     pub highlights: &'a MatchHighlights,
 }
 
@@ -434,7 +433,6 @@ impl WorkspaceFinder {
     pub fn matched_items(&self) -> impl ExactSizeIterator<Item = FinderMatch<'_>> {
         self.matches.iter().map(|m| FinderMatch {
             item: &self.items[m.item_index],
-            score: m.score,
             highlights: &m.highlights,
         })
     }
@@ -447,10 +445,6 @@ impl WorkspaceFinder {
         self.matches
             .get(self.selected)
             .map(|m| &self.items[m.item_index])
-    }
-
-    pub fn selected_path(&self) -> Option<&Path> {
-        self.selected_item().map(FinderItem::path)
     }
 
     /// Move selection by `delta`, wrapping around at list boundaries.

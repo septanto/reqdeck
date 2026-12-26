@@ -86,18 +86,6 @@ impl LineIndex {
         (line, col)
     }
 
-    /// Map `(line, char_col)` to a valid UTF-8 byte offset, clamped to the line's content end.
-    pub fn line_col_to_byte(&self, text: &str, line: usize, char_col: usize) -> usize {
-        let content = self.line_content_range(text, line);
-        let slice = &text[content.clone()];
-        let offset = slice
-            .char_indices()
-            .nth(char_col)
-            .map(|(i, _)| i)
-            .unwrap_or(slice.len());
-        content.start + offset
-    }
-
     /// Incrementally update the line table after replacing `range` with `replacement`.
     pub fn apply_edit(&mut self, range: Range<usize>, replacement: &str) {
         assert!(
@@ -213,8 +201,6 @@ mod tests {
 
         let rocket_byte = "café\n世界".len();
         assert_eq!(idx.byte_to_line_col(text, rocket_byte), (1, 2));
-        assert_eq!(idx.line_col_to_byte(text, 1, 2), rocket_byte);
-        assert_eq!(idx.line_col_to_byte(text, 1, 99), "café\n世界🚀".len());
 
         // Mid-codepoint byte clamps down to char boundary.
         assert_eq!(clamp_to_char_boundary(text, rocket_byte + 2), rocket_byte);
@@ -286,11 +272,10 @@ mod tests {
 
                 let (l, c) = idx.byte_to_line_col(&text, clamped);
                 prop_assert_eq!(l, line);
-                // If `clamped` is within line content (not after trailing `\n`), round-trip matches.
-                let content = idx.line_content_range(&text, l);
-                if clamped <= content.end {
-                    prop_assert_eq!(idx.line_col_to_byte(&text, l, c), clamped);
-                }
+                prop_assert_eq!(c, text[range.start..clamped].chars().count());
+                let slice = &text[range.start..range.end];
+                let roundtrip = slice.char_indices().nth(c).map_or(slice.len(), |(i, _)| i);
+                prop_assert_eq!(range.start + roundtrip, clamped);
 
                 let char_idx = byte_to_char_index(&text, clamped);
                 prop_assert_eq!(char_index_to_byte(&text, char_idx), clamped);

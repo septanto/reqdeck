@@ -184,7 +184,6 @@ fn word_at_byte(text: &str, byte_offset: usize) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqdeck_core::highlight::http_spans;
 
     #[test]
     fn resolves_methods_headers_directives_separators_files_and_versions() {
@@ -198,7 +197,7 @@ Content-Type: application/json
 
 <@ ./payload.json
 "#;
-        let spans = http_spans(src, None);
+        let spans = reqdeck_core::highlight::http_spans_with_responses(src, None, None);
         let at = |needle: &str| src.find(needle).unwrap();
 
         assert!(matches!(
@@ -240,7 +239,7 @@ Content-Type: application/json
     #[test]
     fn resolves_binary_include_and_multipart_boundary_and_ignores_unknown_headers() {
         let src = "POST https://api.test/up\nContent-Type: multipart/form-data; boundary=b\nX-Unknown-Custom: 1\n\n--b\nContent-Disposition: form-data; name=\"f\"\n\n< ./a.bin\n--b--\n";
-        let spans = http_spans(src, None);
+        let spans = reqdeck_core::highlight::http_spans_with_responses(src, None, None);
         assert!(matches!(
             resolve_hover_doc(src, &spans, src.find("--b").unwrap()),
             Some(HttpHoverDoc::Syntax(s)) if s.name == "boundary"

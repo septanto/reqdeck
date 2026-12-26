@@ -13,8 +13,8 @@ mod tests {
     };
     use crate::{
         script::{
-            HookPhase, MAX_LOG_ENTRIES, MAX_SCRIPT_BODY_BYTES, OverlayOp, ScriptErrorKind,
-            ScriptOutcome, ScriptVars,
+            HookPhase, HookReport, MAX_LOG_ENTRIES, MAX_SCRIPT_BODY_BYTES, OverlayOp, ScriptError,
+            ScriptErrorKind, ScriptOutcome, ScriptVars,
         },
         test_support::TestServer,
         workspace::{PreparedRequest, Workspace},
@@ -28,6 +28,10 @@ mod tests {
         },
         time::{Duration, Instant},
     };
+
+    fn first_error(report: &HookReport) -> Option<&ScriptError> {
+        report.hooks.iter().find_map(|hook| hook.error.as_ref())
+    }
 
     fn run_outcome(prepared: PreparedRequest, cancel: Arc<AtomicBool>) -> ScriptOutcome {
         crate::script::spawn(prepared, cancel, || {})
@@ -124,7 +128,7 @@ request("create", {
         let mut ws = Workspace::default();
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("users.http")).unwrap();
-        let prepared = ws.prepare_request().unwrap();
+        let prepared = ws.prepare_request_with_scripts(true).unwrap();
         let outcome = run_outcome(prepared, Arc::new(AtomicBool::new(false)));
 
         let response = outcome.response.expect("http response");
@@ -204,7 +208,7 @@ beforeEach((req) => {
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("abort.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
 
@@ -213,7 +217,7 @@ beforeEach((req) => {
         assert_eq!(report.aborted.as_deref(), Some("missing precondition"));
         assert_eq!(report.logs.len(), 1);
         assert_eq!(report.logs[0].message, "about to abort");
-        assert_eq!(report.first_error().unwrap().kind, ScriptErrorKind::Aborted);
+        assert_eq!(first_error(&report).unwrap().kind, ScriptErrorKind::Aborted);
         // No connection was attempted.
         assert!(matches!(
             listener.accept(),
@@ -247,7 +251,7 @@ beforeEach((req) => {
         let root = ws.root().unwrap().to_path_buf();
         ws.select(Path::new("module.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
 
@@ -269,8 +273,20 @@ beforeEach((req) => {
 
         ws.apply_script_overlay_in_session(ws.session_generation(), &root, &outcome.overlay)
             .unwrap();
-        assert_eq!(ws.script_vars().get("module_scope"), Some("kept"));
-        assert_eq!(ws.script_vars().get("from_hook"), Some("hook-value"));
+        assert_eq!(
+            ws.script_vars()
+                .as_values_ref()
+                .get("module_scope")
+                .map(String::as_str),
+            Some("kept")
+        );
+        assert_eq!(
+            ws.script_vars()
+                .as_values_ref()
+                .get("from_hook")
+                .map(String::as_str),
+            Some("hook-value")
+        );
     }
 
     #[test]
@@ -316,7 +332,7 @@ beforeEach(() => {
         .unwrap();
         ws.select(Path::new("flow.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
 
@@ -374,7 +390,7 @@ request("check", {
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("checks.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
 
@@ -391,7 +407,7 @@ request("check", {
             Some("checks.http.js")
         );
         assert!(report.tests[2].passed);
-        let err = report.first_error().expect("bare expect failure recorded");
+        let err = first_error(&report).expect("bare expect failure recorded");
         assert_eq!(err.kind, ScriptErrorKind::Assertion);
         assert_eq!(
             err.location.as_ref().map(|l| l.file.as_str()),
@@ -463,7 +479,7 @@ request("boom", {
 
         // 1. Transport error routes to request.onError -> onError and skips after / afterEach.
         let down_outcome = run_outcome(
-            ws.prepare_request_by_index(0).unwrap(),
+            ws.prepare_request_by_index_with_scripts(0, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(down_outcome.response.is_err());
@@ -484,7 +500,7 @@ request("boom", {
 
         // 2. HTTP 500 is an HTTP response -> runs request.after -> afterEach, skips onError.
         let boom_outcome = run_outcome(
-            ws.prepare_request_by_index(1).unwrap(),
+            ws.prepare_request_by_index_with_scripts(1, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(boom_outcome.response.unwrap().status, 500);
@@ -534,7 +550,7 @@ onError(() => {
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("err.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(outcome.response.is_err());
@@ -546,8 +562,7 @@ onError(() => {
         assert!(report.has_hook_error());
         assert_eq!(report.hooks.last().unwrap().phase, HookPhase::OnError);
         assert!(
-            report
-                .first_error()
+            first_error(&report)
                 .unwrap()
                 .message
                 .contains("onError exploded")
@@ -628,7 +643,7 @@ request("typo_name", {
             },
         );
         ws.select(Path::new("flow.http")).unwrap();
-        let prepared = ws.prepare_request_by_index(1).unwrap();
+        let prepared = ws.prepare_request_by_index_with_scripts(1, true).unwrap();
         let outcome = run_outcome(prepared, Arc::new(AtomicBool::new(false)));
 
         assert!(outcome.response.is_ok());
@@ -716,17 +731,14 @@ request("typo_name", {
         for (source, expected) in cases {
             fs::write(dir.path().join("a.http.js"), source).unwrap();
             let outcome = run_outcome(
-                ws.prepare_request().unwrap(),
+                ws.prepare_request_with_scripts(true).unwrap(),
                 Arc::new(AtomicBool::new(false)),
             );
             assert!(
                 outcome.response.is_err(),
                 "expected failure for source:\n{source}"
             );
-            let msg = outcome
-                .report
-                .unwrap()
-                .first_error()
+            let msg = first_error(&outcome.report.unwrap())
                 .expect("hook error")
                 .message
                 .clone();
@@ -739,7 +751,7 @@ request("typo_name", {
         // Evaluating cleanly without calling any registration function produces a warning and still sends.
         fs::write(dir.path().join("a.http.js"), "const x = 1 + 1;\n").unwrap();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(outcome.response.is_ok());
@@ -791,7 +803,7 @@ beforeEach(() => {
             .unwrap();
         ws.select(Path::new("mask.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(outcome.response.is_ok());
@@ -844,12 +856,12 @@ beforeEach(() => {
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("swallow.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(outcome.response.is_err());
         assert_eq!(
-            outcome.report.unwrap().first_error().unwrap().kind,
+            first_error(&outcome.report.unwrap()).unwrap().kind,
             ScriptErrorKind::Timeout
         );
         assert!(outcome.overlay.is_empty());
@@ -890,7 +902,7 @@ beforeEach(() => {
             .unwrap();
         ws.select(Path::new("warn.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         let report = outcome.report.unwrap();
@@ -925,7 +937,7 @@ afterEach(() => {
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("cap.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         let report = outcome.report.unwrap();
@@ -974,11 +986,11 @@ beforeEach((req) => {
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("prim.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         let report = outcome.report.unwrap();
-        assert!(report.first_error().is_none(), "{}", report.format_text());
+        assert!(first_error(&report).is_none(), "{}", report.format_text());
         assert!(outcome.response.is_ok());
         assert_eq!(report.logs.len(), 1);
     }
@@ -1009,12 +1021,12 @@ beforeEach(() => {
         ws.select(Path::new("loop.http")).unwrap();
         let started = Instant::now();
         let outcome = run_outcome(
-            ws.prepare_request().unwrap(),
+            ws.prepare_request_with_scripts(true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(outcome.response.is_err());
         assert_eq!(
-            outcome.report.unwrap().first_error().unwrap().kind,
+            first_error(&outcome.report.unwrap()).unwrap().kind,
             ScriptErrorKind::Timeout
         );
         assert!(
@@ -1057,7 +1069,7 @@ afterEach(() => {
         )
         .unwrap();
         ws.select(Path::new("skip.http")).unwrap();
-        let outcome = run_outcome(ws.prepare_request().unwrap(), cancel);
+        let outcome = run_outcome(ws.prepare_request_with_scripts(true).unwrap(), cancel);
         server.join().unwrap();
         let report = outcome.report.unwrap();
         assert!(
@@ -1129,7 +1141,7 @@ request("create_user", {
 
         // 1. Run login
         let login_outcome = run_outcome(
-            ws.prepare_request_by_index(0).unwrap(),
+            ws.prepare_request_by_index_with_scripts(0, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(login_outcome.response.unwrap().status, 200);
@@ -1138,11 +1150,17 @@ request("create_user", {
         assert_eq!(login_report.failed_test_count(), 0);
         ws.apply_script_overlay_in_session(ws.session_generation(), &root, &login_outcome.overlay)
             .unwrap();
-        assert_eq!(ws.script_vars().get("token"), Some("tok-abc-123"));
+        assert_eq!(
+            ws.script_vars()
+                .as_values_ref()
+                .get("token")
+                .map(String::as_str),
+            Some("tok-abc-123")
+        );
 
         // 2. Run create_user using token set by login
         let create_outcome = run_outcome(
-            ws.prepare_request_by_index(1).unwrap(),
+            ws.prepare_request_by_index_with_scripts(1, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(create_outcome.response.unwrap().status, 201);
@@ -1151,7 +1169,13 @@ request("create_user", {
         assert_eq!(create_report.failed_test_count(), 0);
         ws.apply_script_overlay_in_session(ws.session_generation(), &root, &create_outcome.overlay)
             .unwrap();
-        assert_eq!(ws.script_vars().get("last_user_id"), Some("usr_42"));
+        assert_eq!(
+            ws.script_vars()
+                .as_values_ref()
+                .get("last_user_id")
+                .map(String::as_str),
+            Some("usr_42")
+        );
 
         let received = create_server.received();
         assert_eq!(received.header("accept"), Some("application/json"));
@@ -1250,7 +1274,7 @@ afterEach((res) => {
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("slow.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request_by_index(0).unwrap(),
+            ws.prepare_request_by_index_with_scripts(0, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         server.join().unwrap();
@@ -1310,7 +1334,7 @@ request("after_err", {
 
         // 1. Aborted before-hook masks both env secret and staged secret in abort, hook error, and outcome err.
         let abort_outcome = run_outcome(
-            ws.prepare_request_by_index(0).unwrap(),
+            ws.prepare_request_by_index_with_scripts(0, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         let err_text = format!("{:#}", abort_outcome.response.unwrap_err());
@@ -1332,7 +1356,7 @@ request("after_err", {
 
         // 2. Test name, test error, and bare expect hook error all mask secrets.
         let after_outcome = run_outcome(
-            ws.prepare_request_by_index(1).unwrap(),
+            ws.prepare_request_by_index_with_scripts(1, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(after_outcome.response.unwrap().status, 200);
@@ -1398,7 +1422,7 @@ beforeEach((req) => {
         ws.select(Path::new("unset.http")).unwrap();
 
         let outcome = run_outcome(
-            ws.prepare_request_by_index(0).unwrap(),
+            ws.prepare_request_by_index_with_scripts(0, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(outcome.response.unwrap().status, 200);
@@ -1457,7 +1481,7 @@ request("bin_abort", {
 
         // 1. Header added in `before`, binary body sent intact.
         let out1 = run_outcome(
-            ws.prepare_request_by_index(0).unwrap(),
+            ws.prepare_request_by_index_with_scripts(0, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(out1.response.unwrap().status, 200);
@@ -1467,7 +1491,7 @@ request("bin_abort", {
 
         // 2. `req.setBody("< ./payload.bin")` sends literal text, never reads disk.
         let out2 = run_outcome(
-            ws.prepare_request_by_index(1).unwrap(),
+            ws.prepare_request_by_index_with_scripts(1, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(out2.response.unwrap().status, 200);
@@ -1476,7 +1500,7 @@ request("bin_abort", {
 
         // 3. `req.abort()` stops before touching missing `< ./missing.bin`.
         let out3 = run_outcome(
-            ws.prepare_request_by_index(2).unwrap(),
+            ws.prepare_request_by_index_with_scripts(2, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(out3.response.is_err());
@@ -1553,7 +1577,7 @@ request("override_body", {
 
         // 1. Adding an unrelated header keeps multipart framing intact.
         let out_keep = run_outcome(
-            ws.prepare_request_by_index(0).unwrap(),
+            ws.prepare_request_by_index_with_scripts(0, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(out_keep.response.unwrap().status, 200);
@@ -1563,7 +1587,7 @@ request("override_body", {
 
         // 2. Changing Content-Type without replacing body fails before sending.
         let out_bad_ct = run_outcome(
-            ws.prepare_request_by_index(1).unwrap(),
+            ws.prepare_request_by_index_with_scripts(1, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         let err_ct = format!("{:#}", out_bad_ct.response.unwrap_err());
@@ -1571,7 +1595,7 @@ request("override_body", {
 
         // 3. Changing boundary parameter without replacing body fails before sending.
         let out_bad_b = run_outcome(
-            ws.prepare_request_by_index(2).unwrap(),
+            ws.prepare_request_by_index_with_scripts(2, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         let err_b = format!("{:#}", out_bad_b.response.unwrap_err());
@@ -1582,7 +1606,7 @@ request("override_body", {
 
         // 4. Changing Content-Type AND replacing body with req.setBody succeeds.
         let out_override = run_outcome(
-            ws.prepare_request_by_index(3).unwrap(),
+            ws.prepare_request_by_index_with_scripts(3, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert_eq!(out_override.response.unwrap().status, 200);
@@ -1632,7 +1656,7 @@ afterEach((res, req, ctx) => {
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("api.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request_by_index(0).unwrap(),
+            ws.prepare_request_by_index_with_scripts(0, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(outcome.response.is_ok());
@@ -1709,7 +1733,7 @@ afterEach((res) => {
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("api.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request_by_index(0).unwrap(),
+            ws.prepare_request_by_index_with_scripts(0, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(outcome.response.is_ok());
@@ -1772,7 +1796,7 @@ afterEach(() => {
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("api.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request_by_index(0).unwrap(),
+            ws.prepare_request_by_index_with_scripts(0, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(outcome.response.is_ok());
@@ -1831,7 +1855,7 @@ beforeEach((req) => {
         ws.open(dir.path()).unwrap();
         ws.select(Path::new("api.http")).unwrap();
         let outcome = run_outcome(
-            ws.prepare_request_by_index(0).unwrap(),
+            ws.prepare_request_by_index_with_scripts(0, true).unwrap(),
             Arc::new(AtomicBool::new(false)),
         );
         assert!(

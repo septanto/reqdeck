@@ -1,7 +1,7 @@
 //! Embedded [Lucide](https://lucide.dev) v1.86.0 icon font (`assets/lucide.ttf`).
 //!
 //! Codepoints correspond to Lucide v1.86.0's `codepoints.json` mapping (for example,
-//! `send` = `"\u{e152}"`, `pin` = `"\u{e259}"`, `pin-off` = `"\u{e2b6}"`).
+//! `send` = `"\u{e152}"`, `pin` = `"\u{e259}"`).
 
 use eframe::egui::{self, FontFamily, RichText};
 use std::sync::OnceLock;

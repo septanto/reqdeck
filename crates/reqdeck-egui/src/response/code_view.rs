@@ -14,7 +14,7 @@ use eframe::egui::{
     text::{LayoutJob, TextWrapping},
 };
 use reqdeck_core::{
-    highlight::{Span, markup_spans, plain_spans, sse_spans, yaml_spans},
+    highlight::{Span, markup_spans, plain_spans, yaml_spans},
     markup::{CodeRow, visible_code_rows},
     response_format::ResponseFormat,
 };
@@ -27,7 +27,6 @@ pub(super) fn code_spans(format: ResponseFormat, text: &str) -> Vec<Span> {
     match format {
         ResponseFormat::Xml | ResponseFormat::Html => markup_spans(text),
         ResponseFormat::Yaml => yaml_spans(text),
-        ResponseFormat::Sse => sse_spans(text),
         _ => plain_spans(text),
     }
 }
@@ -509,8 +508,6 @@ mod tests {
         assert!(markup.iter().any(|span| span.kind == TokenKind::Method));
         let yaml = code_spans(ResponseFormat::Yaml, "key: 1");
         assert!(yaml.iter().any(|span| span.kind == TokenKind::Header));
-        let sse = code_spans(ResponseFormat::Sse, "data: x");
-        assert!(sse.iter().any(|span| span.kind == TokenKind::Header));
         let plain = code_spans(ResponseFormat::Csv, "a,b");
         assert!(plain.iter().all(|span| span.kind == TokenKind::Plain));
     }

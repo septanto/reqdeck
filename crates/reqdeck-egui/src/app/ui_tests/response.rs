@@ -1182,14 +1182,20 @@ fn sse_word_wrap_recomputes_event_heights_and_yaml_response_refs_chain_end_to_en
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = sse_server.received();
-    let unwrapped_total = h
+    let (unwrapped_first_h, unwrapped_total) = h
         .state()
         .session
         .response
         .events_heights()
         .as_ref()
-        .and_then(|cache| cache.prefix_y.last().copied())
+        .and_then(|cache| Some((*cache.prefix_y.get(1)?, *cache.prefix_y.last()?)))
         .expect("measured unwrapped sse heights");
+    // Ensure VirtualizedList does not inject extra vertical item spacing between SSE events.
+    let event_step_y = h.get_by_label("#2").rect().min.y - h.get_by_label("#1").rect().min.y;
+    assert!(
+        (event_step_y - unwrapped_first_h).abs() < 0.5,
+        "expected SSE event step ({event_step_y}) to match prefix_y[1] ({unwrapped_first_h})"
+    );
     click(&mut h, "Word wrap");
     h.run_steps(2);
     let wrapped_total = h

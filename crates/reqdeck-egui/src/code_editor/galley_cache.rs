@@ -120,8 +120,7 @@ impl LineGalleyCache {
     }
 
     /// Ensure full-file syntax spans are up to date for `req`.
-    /// Returns `true` if spans were recomputed.
-    pub fn sync_lex(&mut self, req: LexRequest<'_>) -> bool {
+    pub fn sync_lex(&mut self, req: LexRequest<'_>) {
         let trust_known = req.known.is_some();
         let known_changed = match (req.known_rev, self.lex_known_rev) {
             (Some(rev), Some(cached)) => rev != cached || self.lex_trust_known != trust_known,
@@ -152,7 +151,7 @@ impl LineGalleyCache {
             && !known_changed
             && !responses_changed;
         if valid {
-            return false;
+            return;
         }
 
         self.spans = match req.syntax {
@@ -190,11 +189,9 @@ impl LineGalleyCache {
         {
             self.lex_count += 1;
         }
-        true
     }
 
     /// Ensure per-line galley cache matches the current style/font/wrap parameters.
-    /// Returns `true` if the per-line cache was invalidated (e.g. wrap width or theme changed).
     pub fn sync_style(
         &mut self,
         ctx: &egui::Context,
@@ -202,7 +199,7 @@ impl LineGalleyCache {
         dark: bool,
         wrap_width: Option<f32>,
         syntax: SyntaxKind,
-    ) -> bool {
+    ) {
         let key = ShapeKey {
             font: font.clone(),
             font_revision: crate::fonts::revision(ctx),
@@ -212,11 +209,10 @@ impl LineGalleyCache {
             syntax,
         };
         if self.shape_key.as_ref() == Some(&key) {
-            return false;
+            return;
         }
         self.shape_key = Some(key);
         self.lines.clear();
-        true
     }
 
     /// Fetch or shape the cached [`CachedLineGalley`] for `line_range` (excluding trailing `\n`).

@@ -661,22 +661,16 @@ impl ReqDeckApp {
                                     .pending_raw_jump
                                     .as_ref()
                                     .filter(|jump| jump.path.as_path() == buffer.path())
-                                    .map(|jump| (jump.char_index, jump.select_end));
-                                if let Some((jump_char, select_end)) = raw_jump {
+                                    .map(|jump| jump.char_index);
+                                if let Some(jump_char) = raw_jump {
                                     let start_byte = reqdeck_core::code_editor::char_index_to_byte(
                                         buffer.text(),
                                         jump_char,
                                     );
-                                    let end_byte = select_end.map(|end| {
-                                        reqdeck_core::code_editor::char_index_to_byte(
-                                            buffer.text(),
-                                            end,
-                                        )
-                                    });
                                     editor_state.jump_to(
                                         buffer,
                                         start_byte,
-                                        end_byte,
+                                        None,
                                         crate::code_editor::state::ScrollRequest::Center,
                                     );
                                     editor_state.request_focus = true;
@@ -900,7 +894,6 @@ impl ReqDeckApp {
                     self.pending_raw_jump = Some(super::RawJump {
                         path: buffer.path().to_path_buf(),
                         char_index,
-                        select_end: None,
                     });
                     self.focus_editor = true;
                     ctx.request_repaint();

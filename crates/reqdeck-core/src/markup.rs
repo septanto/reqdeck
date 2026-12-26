@@ -114,14 +114,6 @@ pub fn precompute_folds(document: &MarkupDocument) -> (HashMap<usize, usize>, Ve
 pub struct MarkupDocument {
     pub text: String,
     pub folds: Vec<MarkupFold>,
-    pub element_count: usize,
-    line_count: usize,
-}
-
-impl MarkupDocument {
-    pub fn line_count(&self) -> usize {
-        self.line_count
-    }
 }
 
 #[derive(Debug)]
@@ -132,7 +124,8 @@ struct Element {
     close_tag: Option<String>,
     /// Void or self-closing: no children and no end tag.
     leaf: bool,
-    /// HTML `<pre>` and `<textarea>`: keep internal whitespace and newlines verbatim.
+    /// HTML raw-text / whitespace-preserving elements (`<pre>`, `<textarea>`, `<script>`,
+    /// `<style>`): keep internal whitespace and newlines verbatim.
     preserve_whitespace: bool,
 }
 
@@ -450,7 +443,7 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse(mut self) -> Option<(Vec<Node>, Vec<usize>, usize)> {
+    fn parse(mut self) -> Option<(Vec<Node>, Vec<usize>)> {
         let source = self.source;
         let mut i = 0usize;
         while i < source.len() {
@@ -562,7 +555,7 @@ impl<'a> Parser<'a> {
         if self.element_count == 0 {
             return None;
         }
-        Some((self.nodes, self.roots, self.element_count))
+        Some((self.nodes, self.roots))
     }
 
     /// Close the innermost matching element, recording its verbatim end tag.
@@ -819,7 +812,7 @@ fn pretty_print_limited(
         return None;
     }
     let text = crate::strip_utf8_bom(source);
-    let (nodes, roots, element_count) = Parser::new(text, flavor).parse()?;
+    let (nodes, roots) = Parser::new(text, flavor).parse()?;
     let mut renderer = Renderer {
         nodes: &nodes,
         lines: Vec::new(),
@@ -840,14 +833,11 @@ fn pretty_print_limited(
     if renderer.overflowed || renderer.lines.is_empty() {
         return None;
     }
-    let line_count = renderer.lines.len();
     let mut folds = renderer.folds;
     folds.sort_by_key(|fold| (fold.open_line, fold.close_line));
     Some(MarkupDocument {
         text: renderer.lines.join("\n"),
         folds,
-        element_count,
-        line_count,
     })
 }
 
@@ -880,8 +870,7 @@ mod tests {
                 "</root>"
             )
         );
-        assert_eq!(doc.element_count, 5);
-        assert_eq!(doc.line_count(), 8);
+        assert_eq!(doc.text.lines().count(), 8);
         assert_eq!(
             doc.folds,
             vec![

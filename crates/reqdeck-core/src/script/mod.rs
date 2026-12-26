@@ -193,14 +193,6 @@ impl ScriptVars {
         self.entries.is_empty()
     }
 
-    pub fn get(&self, name: &str) -> Option<&str> {
-        self.entries.get(name).map(String::as_str)
-    }
-
-    pub fn contains_key(&self, name: &str) -> bool {
-        self.entries.contains_key(name)
-    }
-
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
         self.entries
             .iter()
@@ -361,10 +353,6 @@ impl HookReport {
 
     pub fn has_failures(&self) -> bool {
         self.failed_test_count() > 0 || self.has_hook_error() || self.aborted.is_some()
-    }
-
-    pub fn first_error(&self) -> Option<&ScriptError> {
-        self.hooks.iter().find_map(|hook| hook.error.as_ref())
     }
 
     pub fn approx_bytes(&self) -> usize {
@@ -533,7 +521,7 @@ mod tests {
 
         assert!(vars.apply(&ops).is_err());
         assert_eq!(vars, before, "failed batch must not partially apply");
-        assert!(!vars.contains_key("fills_last_slot"));
+        assert!(!vars.as_values_ref().contains_key("fills_last_slot"));
     }
 
     mod props {

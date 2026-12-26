@@ -628,11 +628,7 @@ mod tests {
 
     #[test]
     fn byte_offset_at_pointer_resolves_utf8_rows_via_cached_row_starts() {
-        let dir = tempfile::tempdir().unwrap();
-        let text = "### Café\nGET https://{{host}}/🚀\n";
-        std::fs::write(dir.path().join("hover.http"), text).unwrap();
-        let mut buffer =
-            reqdeck_core::editor::EditorBuffer::load(dir.path(), Path::new("hover.http")).unwrap();
+        let mut text = "### Café\nGET https://{{host}}/🚀\n".to_owned();
         let mut cache = HighlightCache::default();
         let ctx = egui::Context::default();
         let mut captured = None;
@@ -646,12 +642,20 @@ mod tests {
             },
             |ui| {
                 egui::CentralPanel::default().show(ui, |ui| {
-                    let output = crate::editor::show(
+                    let output = crate::editor::show_slice(
                         ui,
-                        &mut buffer,
+                        &mut text,
                         &mut cache,
-                        egui::Id::unique("hover_test"),
-                        crate::editor::EditorHighlightContext::default(),
+                        crate::editor::SliceConfig {
+                            syntax: crate::editor::SliceSyntax::Http,
+                            id: egui::Id::unique("hover_test"),
+                            known: None,
+                            known_rev: None,
+                            responses: None,
+                            responses_rev: None,
+                            desired_rows: 3,
+                            hint_text: None,
+                        },
                     );
                     captured = Some((Arc::clone(&output.galley), output.galley_pos));
                 });

@@ -23,15 +23,6 @@ pub struct SseEvent {
 }
 
 impl SseEvent {
-    /// Whether the entry only carries comments (a keep-alive or note).
-    pub fn is_comment_only(&self) -> bool {
-        self.data.is_empty()
-            && self.event.is_none()
-            && self.id.is_none()
-            && self.retry.is_none()
-            && !self.comments.is_empty()
-    }
-
     /// Whether any field of this event contains `query` (ASCII case-insensitive).
     pub fn matches_query(&self, query: &str) -> bool {
         use crate::json_tree::contains_ascii_case_insensitive;
@@ -209,7 +200,10 @@ mod tests {
         let text = ": note\n\nid: 7\n\ndata: last";
         let stream = parse_sse(text).expect("stream");
         assert_eq!(stream.events.len(), 3);
-        assert!(stream.events[0].is_comment_only());
+        assert!(stream.events[0].data.is_empty());
+        assert!(stream.events[0].event.is_none());
+        assert!(stream.events[0].id.is_none());
+        assert!(stream.events[0].retry.is_none());
         assert_eq!(stream.events[0].comments, ["note"]);
         assert_eq!(stream.events[1].id.as_deref(), Some("7"));
         assert!(stream.events[1].data.is_empty());

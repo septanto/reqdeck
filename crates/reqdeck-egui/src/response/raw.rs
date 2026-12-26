@@ -166,7 +166,10 @@ impl ResponseView {
 fn paint_binary_banner(ui: &mut egui::Ui, p: &Palette) {
     theme::pill(
         ui,
-        "Binary/non-UTF-8 body · hex preview (first 4096 bytes)",
+        format!(
+            "Binary/non-UTF-8 body · hex preview (first {} bytes)",
+            reqdeck_core::response::HEX_PREVIEW_MAX_BYTES
+        ),
         p.warning,
         p.pill_bg(p.warning),
     );

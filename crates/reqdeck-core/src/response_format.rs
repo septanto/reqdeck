@@ -57,11 +57,6 @@ impl ResponseFormat {
     pub const fn is_image(self) -> bool {
         matches!(self, ResponseFormat::Image(_))
     }
-
-    /// Whether the body is expected to be human-readable UTF-8 text.
-    pub const fn is_text(self) -> bool {
-        !self.is_image()
-    }
 }
 
 /// The media type of a `Content-Type` value: everything before the first `;`,
@@ -158,17 +153,13 @@ pub fn sniff_format(body: &[u8]) -> ResponseFormat {
     }
 }
 
-/// Detect the format of a response body from its headers, falling back to sniffing.
-///
-/// Prefer [`header_format`] plus an actual JSON parse when the caller already has
-/// one: sniffing only guesses that a `{`/`[` prefix is JSON.
-pub fn detect_format(headers: &[(String, String)], body: &[u8]) -> ResponseFormat {
-    header_format(headers).unwrap_or_else(|| sniff_format(body))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn detect_format(headers: &[(String, String)], body: &[u8]) -> ResponseFormat {
+        header_format(headers).unwrap_or_else(|| sniff_format(body))
+    }
 
     fn headers(content_type: &str) -> Vec<(String, String)> {
         vec![("Content-Type".into(), content_type.into())]
@@ -200,8 +191,7 @@ mod tests {
         }
         assert_eq!(ResponseFormat::Image(ImageFormat::Svg).label(), "SVG");
         assert!(ResponseFormat::Image(ImageFormat::Png).is_image());
-        assert!(!ResponseFormat::Image(ImageFormat::Png).is_text());
-        assert!(ResponseFormat::Xml.is_text());
+        assert!(!ResponseFormat::Xml.is_image());
     }
 
     #[test]

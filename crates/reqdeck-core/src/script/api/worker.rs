@@ -298,11 +298,9 @@ fn execute_with_script(
         };
 
         if !inspect.registered {
-            host_state
-                .borrow_mut()
-                .report
-                .warnings
-                .push("Sidecar script evaluated cleanly without registering any hooks".into());
+            host_state.borrow_mut().push_warning(
+                "Sidecar script evaluated cleanly without registering any hooks".into(),
+            );
         }
         for key in &inspect.request_keys {
             if !known_request_ids.contains(key) {

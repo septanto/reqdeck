@@ -1,7 +1,7 @@
 //! Canonical metadata for ReqDeck's JavaScript scripting API, directives, and snippets.
 //!
 //! Kept in sync with `prelude.js` and `docs/scripting.md`. Powers hover tooltips,
-//! the Snippets menu, Quick API Reference popover, and (Phase 3) autocomplete.
+//! the Snippets menu, Quick API Reference popover, and autocomplete.
 
 pub use crate::code_editor::snippet::{ExpandedSnippet, expand_snippet};
 use crate::highlight::{TokenKind, js_spans};
@@ -129,7 +129,6 @@ impl SnippetCategory {
 /// (`${0:placeholder}`). Intentionally avoids multi-tabstop state for clean `TextEdit` undo.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnippetTemplate {
-    pub id: &'static str,
     pub label: &'static str,
     pub trigger: &'static str,
     pub category: SnippetCategory,
@@ -175,11 +174,6 @@ pub fn request_hook_template(id: &str) -> String {
     format!(
         "request({id_lit}, {{\n  after(res) {{\n    test({test_name}, () => {{\n      expect(res.status).toBe(${{0:200}});\n    }});\n  }},\n}});"
     )
-}
-
-/// Generate a `request("<id>", { ... })` hook stub for a `# @name` ID from the paired `.http` file.
-pub fn request_hook_stub(id: &str, indent: &str, line_ending: &str) -> ExpandedSnippet {
-    expand_snippet(&request_hook_template(id), indent, line_ending)
 }
 
 /// Extract `# @name` IDs already registered via `request("<id>", ...)` in `source`.
@@ -993,7 +987,6 @@ const API_DOCS: &[ApiDoc] = &[
 const SNIPPETS: &[SnippetTemplate] = &[
     // ── Hooks ─────────────────────────────────────────────────────────────────
     SnippetTemplate {
-        id: "hook_before_each",
         label: "beforeEach hook",
         trigger: "beforeEach",
         category: SnippetCategory::Hooks,
@@ -1002,7 +995,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
         top_level: true,
     },
     SnippetTemplate {
-        id: "hook_after_each",
         label: "afterEach hook",
         trigger: "afterEach",
         category: SnippetCategory::Hooks,
@@ -1011,7 +1003,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
         top_level: true,
     },
     SnippetTemplate {
-        id: "hook_on_error",
         label: "onError hook",
         trigger: "onError",
         category: SnippetCategory::Hooks,
@@ -1020,7 +1011,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
         top_level: true,
     },
     SnippetTemplate {
-        id: "hook_request",
         label: "request(id, { before, after })",
         trigger: "request",
         category: SnippetCategory::Hooks,
@@ -1030,7 +1020,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
     },
     // ── Assertions & Tests ────────────────────────────────────────────────────
     SnippetTemplate {
-        id: "assert_status_json",
         label: "Test status 200 & JSON key",
         trigger: "test",
         category: SnippetCategory::Assertions,
@@ -1039,7 +1028,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
         top_level: false,
     },
     SnippetTemplate {
-        id: "assert_status_one_of",
         label: "Assert status is 200 or 201",
         trigger: "expectStatus",
         category: SnippetCategory::Assertions,
@@ -1048,7 +1036,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
         top_level: false,
     },
     SnippetTemplate {
-        id: "assert_response_time",
         label: "Assert response time < ms",
         trigger: "expectFast",
         category: SnippetCategory::Assertions,
@@ -1058,7 +1045,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
     },
     // ── Variables ─────────────────────────────────────────────────────────────
     SnippetTemplate {
-        id: "vars_extract_token",
         label: "Extract JSON field to vars.set",
         trigger: "varsSet",
         category: SnippetCategory::Variables,
@@ -1067,7 +1053,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
         top_level: false,
     },
     SnippetTemplate {
-        id: "vars_require",
         label: "Require variable (throws if missing)",
         trigger: "varsRequire",
         category: SnippetCategory::Variables,
@@ -1076,7 +1061,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
         top_level: false,
     },
     SnippetTemplate {
-        id: "guard_prod_env",
         label: "Guard request against prod env",
         trigger: "guardProd",
         category: SnippetCategory::Variables,
@@ -1086,7 +1070,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
     },
     // ── Headers & Query ───────────────────────────────────────────────────────
     SnippetTemplate {
-        id: "header_bearer",
         label: "Set Bearer Authorization header",
         trigger: "bearer",
         category: SnippetCategory::HeadersAndQuery,
@@ -1095,7 +1078,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
         top_level: false,
     },
     SnippetTemplate {
-        id: "header_request_id",
         label: "Set X-Request-Id UUID header",
         trigger: "reqId",
         category: SnippetCategory::HeadersAndQuery,
@@ -1104,7 +1086,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
         top_level: false,
     },
     SnippetTemplate {
-        id: "query_cursor",
         label: "Set or clear pagination cursor query",
         trigger: "queryCursor",
         category: SnippetCategory::HeadersAndQuery,
@@ -1114,7 +1095,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
     },
     // ── Auth & Crypto ─────────────────────────────────────────────────────────
     SnippetTemplate {
-        id: "crypto_hmac_sign",
         label: "HMAC-SHA256 request signing",
         trigger: "hmac",
         category: SnippetCategory::AuthAndCrypto,
@@ -1123,7 +1103,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
         top_level: false,
     },
     SnippetTemplate {
-        id: "crypto_basic_auth",
         label: "Basic Auth header (base64)",
         trigger: "basicAuth",
         category: SnippetCategory::AuthAndCrypto,
@@ -1133,7 +1112,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
     },
     // ── Directives ────────────────────────────────────────────────────────────
     SnippetTemplate {
-        id: "directive_timeout",
         label: "// @timeout 1500",
         trigger: "@timeout",
         category: SnippetCategory::Directives,
@@ -1142,7 +1120,6 @@ const SNIPPETS: &[SnippetTemplate] = &[
         top_level: true,
     },
     SnippetTemplate {
-        id: "directive_memory",
         label: "// @memory 32",
         trigger: "@memory",
         category: SnippetCategory::Directives,
@@ -1212,8 +1189,8 @@ mod tests {
     }
 
     #[test]
-    fn request_hook_stub_quotes_special_ids_and_selects_status() {
-        let stub = request_hook_stub("create\"user", "", "\n");
+    fn request_hook_template_quotes_special_ids_and_selects_status() {
+        let stub = expand_snippet(&request_hook_template("create\"user"), "", "\n");
         assert!(stub.text.contains("request(\"create\\\"user\", {"));
         assert!(
             stub.text

@@ -35,7 +35,7 @@ Focused commands:
 cargo test -p reqdeck-core <filter>
 cargo test -p reqdeck-core --features scripting script::api
 
-# Headless UI tests (submodules: cards, explorer, modals, pins, response, scripts)
+# Headless UI tests (submodules: cards, code_editor, explorer, modals, pins, response, scripts)
 cargo test -p reqdeck-egui app::ui_tests::cards
 
 # Kani formal verification harnesses in reqdeck-core (requires cargo-kani)
@@ -43,9 +43,6 @@ cargo kani -p reqdeck-core
 
 # Run GUI with sample workspace (unset WAYLAND_DISPLAY to force X11)
 cargo run -- examples/workspace
-
-# Cross-build Windows x64 from Linux/WSL (needs mingw-w64 gcc + dlltool and x86_64-pc-windows-gnu target)
-bash scripts/build-windows.sh
 ```
 
 Nix users can enter the dev shell with `nix develop` (or `direnv allow` via `.envrc`), which configures the Rust toolchain and Linux runtime `LD_LIBRARY_PATH` (Wayland/X11/Vulkan/dbus + `zenity`).

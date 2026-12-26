@@ -55,13 +55,8 @@ enum CursorSection<'a> {
         line_start: usize,
         line: &'a str,
     },
-    PreambleVariable {
-        line_start: usize,
-        line: &'a str,
-    },
-    PreambleBlank {
-        line_start: usize,
-    },
+    PreambleVariable,
+    PreambleBlank,
     RequestLine {
         line_start: usize,
         line: &'a str,
@@ -72,9 +67,7 @@ enum CursorSection<'a> {
         line_start: usize,
         line: &'a str,
     },
-    BodySeparator {
-        line_start: usize,
-    },
+    BodySeparator,
     Body {
         line_start: usize,
         line: &'a str,
@@ -131,11 +124,11 @@ pub fn should_auto_trigger(source: &str, cursor_byte: usize) -> bool {
             false
         }
         CursorSection::Separator
-        | CursorSection::PreambleVariable { .. }
-        | CursorSection::PreambleBlank { .. }
+        | CursorSection::PreambleVariable
+        | CursorSection::PreambleBlank
         | CursorSection::HeaderComment
         | CursorSection::QueryContinuation
-        | CursorSection::BodySeparator { .. } => false,
+        | CursorSection::BodySeparator => false,
     }
 }
 
@@ -154,7 +147,7 @@ pub fn complete(
         CursorSection::PreambleComment { .. } | CursorSection::HeaderComment
     ) && let Some(ph) = find_placeholder_context(source, cursor)
     {
-        return complete_placeholder(source, ph, ctx);
+        return complete_placeholder(ph, ctx);
     }
 
     match section {
@@ -163,11 +156,7 @@ pub fn complete(
             let prefix = &source[range.clone()];
             complete_preamble_directives(prefix, range)
         }
-        CursorSection::PreambleBlank { line_start } => {
-            let replace_range = cursor..cursor;
-            let _ = line_start;
-            complete_methods_and_snippets("", replace_range, true)
-        }
+        CursorSection::PreambleBlank => complete_methods_and_snippets("", cursor..cursor, true),
         CursorSection::RequestLine { line_start, line } => {
             let before = &line[..cursor - line_start];
             let trimmed = before.trim_start();
@@ -181,9 +170,9 @@ pub fn complete(
             None
         }
         CursorSection::Header { line_start, line } => {
-            complete_header_line(source, line_start, line, cursor, false)
+            complete_header_line(line_start, line, cursor, false)
         }
-        CursorSection::BodySeparator { .. } => {
+        CursorSection::BodySeparator => {
             // Manual Ctrl+Space on blank line after headers: offer common headers + body snippets.
             complete_headers_and_body_snippets(cursor..cursor)
         }
@@ -193,7 +182,7 @@ pub fn complete(
             in_multipart_headers,
         } => {
             if in_multipart_headers {
-                return complete_header_line(source, line_start, line, cursor, true);
+                return complete_header_line(line_start, line, cursor, true);
             }
             if let Some((range, prefix)) = file_directive_prefix_range(line_start, line, cursor) {
                 return complete_workspace_files(prefix, range, ctx);
@@ -207,7 +196,7 @@ pub fn complete(
             None
         }
         CursorSection::Separator
-        | CursorSection::PreambleVariable { .. }
+        | CursorSection::PreambleVariable
         | CursorSection::HeaderComment
         | CursorSection::QueryContinuation => None,
     }
@@ -306,11 +295,8 @@ fn locate_cursor_section(source: &str, cursor: usize) -> CursorSection<'_> {
                     line_start,
                     line: stripped,
                 },
-                HttpLineKind::PreambleVariable => CursorSection::PreambleVariable {
-                    line_start,
-                    line: stripped,
-                },
-                HttpLineKind::PreambleBlank => CursorSection::PreambleBlank { line_start },
+                HttpLineKind::PreambleVariable => CursorSection::PreambleVariable,
+                HttpLineKind::PreambleBlank => CursorSection::PreambleBlank,
                 HttpLineKind::RequestLine => CursorSection::RequestLine {
                     line_start,
                     line: stripped,
@@ -321,7 +307,7 @@ fn locate_cursor_section(source: &str, cursor: usize) -> CursorSection<'_> {
                     line_start,
                     line: stripped,
                 },
-                HttpLineKind::BodySeparator => CursorSection::BodySeparator { line_start },
+                HttpLineKind::BodySeparator => CursorSection::BodySeparator,
                 HttpLineKind::Body => CursorSection::Body {
                     line_start,
                     line: stripped,
@@ -339,7 +325,7 @@ fn locate_cursor_section(source: &str, cursor: usize) -> CursorSection<'_> {
         | Some(HttpLineKind::Separator)
         | Some(HttpLineKind::PreambleComment)
         | Some(HttpLineKind::PreambleVariable)
-        | Some(HttpLineKind::PreambleBlank) => CursorSection::PreambleBlank { line_start: cursor },
+        | Some(HttpLineKind::PreambleBlank) => CursorSection::PreambleBlank,
         Some(HttpLineKind::RequestLine)
         | Some(HttpLineKind::HeaderComment)
         | Some(HttpLineKind::QueryContinuation)
@@ -403,7 +389,6 @@ fn find_placeholder_context(source: &str, cursor: usize) -> Option<PlaceholderCo
 }
 
 fn complete_placeholder(
-    _source: &str,
     ph: PlaceholderContext<'_>,
     ctx: HttpCompletionContext<'_>,
 ) -> Option<CompletionList> {
@@ -765,8 +750,9 @@ fn split_response_chain<'a>(
     }
 }
 
-/// Inspect a cached JSON response body and return child object `(key, is_nested_object)` pairs
-/// at `parent_path` (e.g. `""`, `"$"`, `"data"`, `"$.data.user"`). Never exposes JSON values.
+/// Inspect a cached JSON (including UTF-8 BOM-prefixed) or YAML response body and return child
+/// object `(key, is_nested_object)` pairs at `parent_path` (e.g. `""`, `"$"`, `"data"`,
+/// `"$.data.user"`). Never exposes response values.
 fn cached_json_object_keys(
     cache: Option<&ResponseCache>,
     target_file: &Path,
@@ -776,7 +762,7 @@ fn cached_json_object_keys(
     let Some(resp) = cache.and_then(|c| c.get(target_file, request_id)) else {
         return Vec::new();
     };
-    let Ok(root) = serde_json::from_slice::<serde_json::Value>(&resp.body) else {
+    let Ok(root) = crate::response_ref::parse_cached_structured_body(resp, request_id) else {
         return Vec::new();
     };
     let mut current = &root;
@@ -848,7 +834,7 @@ fn request_version_range(line_start: usize, line: &str, cursor: usize) -> Option
     let before = &line[..cursor - line_start];
     let mut parts = before.split_whitespace();
     let _first = parts.next()?;
-    let second = parts.next()?;
+    let _second = parts.next()?;
     // Either cursor is after `METHOD URL ` (0-char 3rd token) or inside the 3rd token.
     let third = parts.next();
     if parts.next().is_some() {
@@ -860,8 +846,7 @@ fn request_version_range(line_start: usize, line: &str, cursor: usize) -> Option
         }
         Some((cursor - ver.len(), ver))
     } else if before.ends_with(char::is_whitespace) {
-        // Only offer version after a full URL token (`second`), not after `GET ` (where second is None anyway).
-        let _ = second;
+        // Only offer version after a full URL token (`_second`), not after `GET `.
         Some((cursor, ""))
     } else {
         None
@@ -892,7 +877,6 @@ fn complete_http_versions(prefix: &str, replace_range: Range<usize>) -> Option<C
 }
 
 fn complete_header_line(
-    _source: &str,
     line_start: usize,
     line: &str,
     cursor: usize,
@@ -1291,6 +1275,47 @@ mod tests {
             .items
             .iter()
             .all(|i| !i.doc.contains("SUPER_SECRET") && !i.insert_text.contains("SUPER_SECRET")));
+
+        // Cached YAML and BOM-prefixed JSON responses expose nested keys without leaking values.
+        let mut structured_cache = ResponseCache::default();
+        structured_cache.insert(
+            PathBuf::from("api/users.http"),
+            "yaml_login".into(),
+            CachedResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/yaml".into())],
+                body: b"user:\n  token: YAML_SECRET\n  id: 7\n".to_vec(),
+            },
+        );
+        structured_cache.insert(
+            PathBuf::from("api/users.http"),
+            "bom_login".into(),
+            CachedResponse {
+                status: 200,
+                headers: vec![("Content-Type".into(), "application/json".into())],
+                body: "\u{feff}{\"user\":{\"token\":\"BOM_SECRET\",\"id\":8}}"
+                    .as_bytes()
+                    .to_vec(),
+            },
+        );
+        let structured_ids = vec!["yaml_login".into(), "bom_login".into()];
+        let structured_ctx = base_ctx(None, &structured_ids, Some(&structured_cache), &[]);
+        for (expr, secret) in [
+            ("GET {{yaml_login.response.body.user.}}", "YAML_SECRET"),
+            ("GET {{bom_login.response.body.user.}}", "BOM_SECRET"),
+        ] {
+            let c = expr.find("}}").unwrap();
+            let list = complete(expr, c, structured_ctx).unwrap();
+            let labels: Vec<&str> = list.items.iter().map(|i| i.label.as_str()).collect();
+            assert!(labels.contains(&"token"), "{expr}: {labels:?}");
+            assert!(labels.contains(&"id"), "{expr}: {labels:?}");
+            assert!(
+                list.items
+                    .iter()
+                    .all(|i| !i.doc.contains(secret) && !i.insert_text.contains(secret)),
+                "{expr} leaked secret"
+            );
+        }
 
         // `{{login.response.headers.|}}` prioritizes cached response header names.
         let src_hdr = "X-Trace: {{login.response.headers.}}";

@@ -145,17 +145,6 @@ pub fn synthesize_media_value(
     ))
 }
 
-/// Synthesize a JSON value directly from an OpenAPI 3.0 / 3.1 schema.
-pub fn synthesize_schema(
-    resolver: &mut Resolver<'_>,
-    schema: &Value,
-    skip_read_only: bool,
-    context: &str,
-) -> Value {
-    let mut budget = SchemaBudget::for_body();
-    synthesize_schema_with_budget(resolver, schema, skip_read_only, context, &mut budget)
-}
-
 pub(crate) fn synthesize_schema_with_budget(
     resolver: &mut Resolver<'_>,
     schema: &Value,
@@ -794,6 +783,16 @@ fn scalar_to_string(value: &Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn synthesize_schema(
+        resolver: &mut Resolver<'_>,
+        schema: &Value,
+        skip_read_only: bool,
+        context: &str,
+    ) -> Value {
+        let mut budget = SchemaBudget::for_body();
+        synthesize_schema_with_budget(resolver, schema, skip_read_only, context, &mut budget)
+    }
 
     #[test]
     fn synthesizes_examples_const_default_enum_and_formats() {

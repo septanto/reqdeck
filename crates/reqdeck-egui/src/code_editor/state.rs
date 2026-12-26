@@ -150,7 +150,7 @@ impl CodeEditorState {
     }
 
     /// Replace `range` with `replacement` and set `new_selection` as a single undo group
-    /// (used for JS snippet insertion and future autocomplete commits).
+    /// (used for snippet insertion and autocomplete commits).
     pub fn insert_snippet(
         &mut self,
         buffer: &mut EditorBuffer,

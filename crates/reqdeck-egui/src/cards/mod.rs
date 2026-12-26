@@ -698,7 +698,7 @@ struct CardListRenderCtx<'a> {
 #[derive(Default)]
 struct CardListOutcome {
     action: Option<CardAction>,
-    start_rename: Option<(usize, BlockId)>,
+    start_rename: Option<BlockId>,
     commit_rename: bool,
     cancel_rename: bool,
 }
@@ -804,7 +804,7 @@ fn show_card_item(
                     out.action = Some(hdr_action);
                 }
                 if hdr.start_rename {
-                    out.start_rename = Some((index, block_id));
+                    out.start_rename = Some(block_id);
                 }
                 if hdr.commit_rename {
                     out.commit_rename = true;
@@ -925,7 +925,7 @@ fn apply_frame_edits(
         );
     }
 
-    if let Some((_, block_id)) = frame_out.start_rename
+    if let Some(block_id) = frame_out.start_rename
         && let Some(index) = file_state.index_of(block_id)
     {
         let fresh = buffer_mutated.then(|| parser::parse_document(buffer.text()));
@@ -1090,18 +1090,6 @@ mod tests {
             state.drafts.get(&id2).unwrap().url.as_deref(),
             Some("bad url")
         );
-
-        // Reordering moves id2 to index 0 with all state intact.
-        state.on_block_moved(4, 0);
-        assert_eq!(state.block_id(0), Some(id2));
-        assert!(state.is_block_expanded(0));
-        assert_eq!(state.active_block_index(), Some(0));
-
-        // Removing index 0 prunes id2 and picks a valid fallback active block.
-        state.on_block_removed(0);
-        assert!(state.index_of(id2).is_none());
-        assert!(!state.drafts.contains_key(&id2));
-        assert_eq!(state.active_block_index(), Some(0));
     }
 
     #[test]

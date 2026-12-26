@@ -202,6 +202,11 @@ pub fn resolve_existing_in_workspace(root: &Path, relative: &Path) -> Result<Pat
     Ok(path)
 }
 
+fn has_windows_drive_prefix(segment: &str) -> bool {
+    let bytes = segment.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
 /// Normalize a file reference (such as `./avatar.png` or `../fixtures/data.bin`) relative to
 /// `base_file`'s parent directory inside the workspace, rejecting absolute paths, drive prefixes,
 /// NUL bytes, workspace escapes, and `.git`/`.reqdeck` segments.
@@ -213,11 +218,9 @@ pub fn normalize_relative_file_in_workspace(base_file: &Path, reference: &str) -
     if trimmed.contains('\0') {
         bail!("File reference path contains a NUL byte");
     }
-    let bytes = trimmed.as_bytes();
-    let has_drive_prefix = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
     if trimmed.starts_with('/')
         || trimmed.starts_with('\\')
-        || has_drive_prefix
+        || has_windows_drive_prefix(trimmed)
         || Path::new(trimmed).is_absolute()
     {
         bail!("File reference '{trimmed}' must be a workspace-relative path");
@@ -227,7 +230,13 @@ pub fn normalize_relative_file_in_workspace(base_file: &Path, reference: &str) -
     if let Some(parent) = base_file.parent() {
         for component in parent.components() {
             match component {
-                Component::Normal(name) => stack.push(name.to_string_lossy().into_owned()),
+                Component::Normal(name) => {
+                    let name = name.to_string_lossy().into_owned();
+                    if has_windows_drive_prefix(&name) {
+                        bail!("Invalid base file path");
+                    }
+                    stack.push(name);
+                }
                 Component::CurDir => {}
                 _ => bail!("Invalid base file path"),
             }
@@ -244,6 +253,9 @@ pub fn normalize_relative_file_in_workspace(base_file: &Path, reference: &str) -
             }
             continue;
         }
+        if has_windows_drive_prefix(segment) {
+            bail!("File reference '{trimmed}' cannot contain a drive prefix");
+        }
         if segment.eq_ignore_ascii_case(".git") || segment.eq_ignore_ascii_case(".reqdeck") {
             bail!("Git internals and .reqdeck cache cannot be read");
         }
@@ -255,27 +267,6 @@ pub fn normalize_relative_file_in_workspace(base_file: &Path, reference: &str) -
     }
 
     Ok(stack.iter().collect())
-}
-
-/// Normalize a file reference (such as `./avatar.png` or `../fixtures/data.bin`) relative to
-/// `base_file`'s parent directory inside `root`, then resolve it as an existing regular file
-/// without following any symlinks.
-///
-/// Returns `(resolved_absolute_path, workspace_relative_path)`.
-pub fn resolve_relative_file_in_workspace(
-    root: &Path,
-    base_file: &Path,
-    reference: &str,
-) -> Result<(PathBuf, PathBuf)> {
-    check_root_safe(root)?;
-    let relative = normalize_relative_file_in_workspace(base_file, reference)?;
-    let abs = resolve_existing_in_workspace(root, &relative)?;
-    let metadata = fs::symlink_metadata(&abs)
-        .with_context(|| format!("Could not inspect {}", format_posix_path(&relative)))?;
-    if !metadata.is_file() {
-        bail!("{} is not a regular file", format_posix_path(&relative));
-    }
-    Ok((abs, relative))
 }
 
 #[cfg(target_os = "linux")]
@@ -523,20 +514,6 @@ pub fn read_bytes_bounded_optional(
         Err(error) => return Err(error).with_context(|| format!("Could not open {display_name}")),
     };
     read_file_bytes_bounded(file, max_bytes, display_name, limit_desc).map(Some)
-}
-
-/// Read up to `max_bytes` raw bytes from a regular file (follows symlinks; intended for
-/// user-local files outside workspaces).
-pub fn read_bytes_bounded(
-    path: &Path,
-    max_bytes: u64,
-    display_name: &str,
-    limit_desc: &str,
-) -> Result<Vec<u8>> {
-    read_bytes_bounded_optional(path, max_bytes, display_name, limit_desc)?.ok_or_else(|| {
-        anyhow::Error::new(std::io::Error::from(std::io::ErrorKind::NotFound))
-            .context(format!("Could not read {display_name}"))
-    })
 }
 
 /// Read up to `max_bytes` raw bytes from a regular file without following a symlink at `path`.
@@ -974,13 +951,22 @@ mod tests {
         let base = Path::new("api/users/upload.http");
 
         // Sibling relative path.
-        let (_, rel) = resolve_relative_file_in_workspace(root, base, "./avatar.png").unwrap();
-        assert_eq!(rel, PathBuf::from("api/users/avatar.png"));
+        assert_eq!(
+            normalize_relative_file_in_workspace(base, "./avatar.png").unwrap(),
+            PathBuf::from("api/users/avatar.png")
+        );
+        let bytes = read_relative_bytes_bounded(root, base, "./avatar.png", 1024, "1 KiB").unwrap();
+        assert_eq!(bytes, b"\x89PNG");
 
         // Parent traversal staying inside the workspace.
-        let (_, rel) =
-            resolve_relative_file_in_workspace(root, base, "../../fixtures/payload.bin").unwrap();
-        assert_eq!(rel, PathBuf::from("fixtures/payload.bin"));
+        assert_eq!(
+            normalize_relative_file_in_workspace(base, "../../fixtures/payload.bin").unwrap(),
+            PathBuf::from("fixtures/payload.bin")
+        );
+        let bytes =
+            read_relative_bytes_bounded(root, base, "../../fixtures/payload.bin", 1024, "1 KiB")
+                .unwrap();
+        assert_eq!(bytes, b"\x00\x01\x02");
 
         // Escaping workspace, absolute paths, drive prefixes, directories, .git, and empty.
         for bad in [
@@ -992,13 +978,16 @@ mod tests {
             "/etc/passwd",
             "C:\\Windows\\win.ini",
             "C:/Windows/win.ini",
+            "A\\A:",
+            "./C:secret.txt",
+            "a/../C:secret.txt",
             "../../fixtures",
             "../../.git/config",
             "../../.git/../fixtures/payload.bin",
             "missing.bin",
         ] {
             assert!(
-                resolve_relative_file_in_workspace(root, base, bad).is_err(),
+                read_relative_bytes_bounded(root, base, bad, 1024, "1 KiB").is_err(),
                 "expected rejection for {bad:?}"
             );
         }
@@ -1010,7 +999,7 @@ mod tests {
                 root.join("api/users/link.bin"),
             )
             .unwrap();
-            assert!(resolve_relative_file_in_workspace(root, base, "./link.bin").is_err());
+            assert!(read_relative_bytes_bounded(root, base, "./link.bin", 1024, "1 KiB").is_err());
         }
     }
 
@@ -1197,7 +1186,9 @@ mod tests {
         let file = dir.path().join("sample.txt");
         fs::write(&file, b"hello bounded").unwrap();
 
-        let bytes = read_bytes_bounded(&file, u64::MAX, "sample.txt", "max limit").unwrap();
+        let bytes = read_bytes_bounded_optional(&file, u64::MAX, "sample.txt", "max limit")
+            .unwrap()
+            .unwrap();
         assert_eq!(bytes, b"hello bounded");
     }
 
