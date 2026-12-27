@@ -782,7 +782,7 @@ Content-Type: image/png
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         assert_eq!(outcome3.response.unwrap().status, 200);
-        assert_eq!(server3.join().unwrap(), b"< ../fixtures/data.bin\n");
+        assert_eq!(server3.join().unwrap(), b"< ../fixtures/data.bin");
 
         // 4. Multipart with inline text, `<@` template, and `<` binary file.
         let (url4, server4) = capture_raw_body_server();

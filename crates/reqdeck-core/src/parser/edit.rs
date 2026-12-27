@@ -1,4 +1,6 @@
-use super::{HttpBlockFormat, Preamble, Request, RequestBlock, parse_document};
+use super::{
+    HttpBlockFormat, Preamble, Request, RequestBlock, parse_document, trim_trailing_body_whitespace,
+};
 use std::ops::Range;
 
 /// A single byte-range patch into a `.http` document source string.
@@ -206,24 +208,13 @@ pub(super) fn token_ranges(line: &str, base_offset: usize) -> Vec<(Range<usize>,
     out
 }
 
-/// Return the editable body text slice for a valid request block and whether a single
-/// trailing newline separating a following `###` block was stripped for display.
-pub fn editable_request_body<'a>(source: &'a str, block: &RequestBlock) -> Option<(&'a str, bool)> {
+/// Return the editable inline body text slice for a valid request block. Trailing blank
+/// lines and the final line terminator before a following `###` block (or EOF) are not
+/// part of the body.
+pub fn editable_request_body<'a>(source: &'a str, block: &RequestBlock) -> Option<&'a str> {
     let layout = block.layout.as_ref()?;
     let range = layout.body_bytes.as_ref()?;
-    let raw = source.get(range.clone())?;
-    let has_following = block.body_bytes.end < source.len();
-    if has_following {
-        if let Some(stripped) = raw.strip_suffix("\r\n") {
-            Some((stripped, true))
-        } else if let Some(stripped) = raw.strip_suffix('\n') {
-            Some((stripped, true))
-        } else {
-            Some((raw, false))
-        }
-    } else {
-        Some((raw, false))
-    }
+    source.get(range.clone())
 }
 
 /// Compute a [`TextEdit`] updating the HTTP method of a valid request block in place.
@@ -422,31 +413,32 @@ fn set_request_body_edit(source: &str, block: &RequestBlock, new_body: &str) -> 
     let eol = detect_eol(source);
     let has_following = block.body_bytes.end < source.len();
 
+    let new_body = trim_trailing_body_whitespace(new_body);
+
     if new_body.is_empty() {
         let body_range = layout.body_bytes.as_ref()?;
+        // Remove the body together with any trailing blank lines up to the block end so a
+        // following `###` stays cleanly separated by the original blank separator line.
         let remove_range = if has_following {
-            body_range.clone()
+            body_range.start..block.body_bytes.end
         } else if let Some(sep_range) = &layout.body_separator {
-            sep_range.start..body_range.end
+            sep_range.start..block.body_bytes.end
         } else {
-            body_range.clone()
+            body_range.start..block.body_bytes.end
         };
         return Some(TextEdit::new(remove_range, ""));
     }
 
-    let needs_trailing_nl = has_following && !new_body.ends_with('\n');
+    // The final line terminator and any blank lines after the body stay outside
+    // `body_bytes`, so replacing it never disturbs block boundaries.
     if let Some(body_range) = &layout.body_bytes {
-        let mut replacement =
-            String::with_capacity(new_body.len() + if needs_trailing_nl { eol.len() } else { 0 });
-        replacement.push_str(new_body);
-        if needs_trailing_nl {
-            replacement.push_str(eol);
-        }
-        if source.get(body_range.clone())? == replacement {
+        if source.get(body_range.clone())? == new_body {
             return None;
         }
-        return Some(TextEdit::new(body_range.clone(), replacement));
+        return Some(TextEdit::new(body_range.clone(), new_body));
     }
+
+    let needs_trailing_nl = has_following;
 
     if let Some(sep_range) = &layout.body_separator {
         let needs_sep_nl = !source[..sep_range.end].ends_with('\n');

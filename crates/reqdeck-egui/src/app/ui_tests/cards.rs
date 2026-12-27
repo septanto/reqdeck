@@ -79,7 +79,7 @@ fn card_expand_collapse_send_while_collapsed_and_ctrl_enter() {
     let received = second_server.received();
     assert_eq!(received.method, "POST");
     assert_eq!(received.path, "/second");
-    assert_eq!(received.body, "payload\n");
+    assert_eq!(received.body, "payload");
     assert_eq!(
         h.state().cards.active_block(Path::new("multi.http")),
         Some(1)

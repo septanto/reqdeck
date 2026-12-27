@@ -10,7 +10,7 @@ pub use edit::{
 };
 pub use format::HttpBlockFormat;
 pub(crate) use parse::{HttpLineKind, scan_http_lines};
-pub use parse::{parse, parse_document, parse_name_directive};
+pub use parse::{parse, parse_document, parse_name_directive, trim_trailing_body_whitespace};
 
 use std::ops::Range;
 
@@ -174,7 +174,7 @@ mod tests {
         assert_eq!(get.body, None);
         assert_eq!(
             blocks[1].request.as_ref().unwrap().body.as_deref(),
-            Some("# literal body\n// also literal\n\n")
+            Some("# literal body\n// also literal")
         );
     }
 
@@ -275,7 +275,7 @@ mod tests {
         let request = ok[0].request.as_ref().unwrap();
         assert_eq!(request.url, "https://x.test/users?a=b:c&d=1");
         assert_eq!(request.headers, [("Accept".into(), "text/plain".into())]);
-        assert_eq!(request.body.as_deref(), Some("?stay=body\n"));
+        assert_eq!(request.body.as_deref(), Some("?stay=body"));
         assert_eq!(block_at_cursor(&ok, 1).unwrap().lines.start, 0);
     }
 
@@ -458,7 +458,7 @@ mod tests {
         assert!(blocks[0].request.is_ok());
         assert_eq!(
             blocks[0].request.as_ref().unwrap().body.as_deref(),
-            Some("# @name ignored-in-body\n")
+            Some("# @name ignored-in-body")
         );
 
         assert_eq!(blocks[1].request_id.as_deref(), Some("list-users_2"));
@@ -722,7 +722,7 @@ mod tests {
         let doc = parse_document(&source);
         assert_eq!(
             editable_request_body(&source, &doc.blocks[0]),
-            Some(("{\"a\":1}", true))
+            Some("{\"a\":1}")
         );
 
         // Update existing body in block 0.
@@ -750,7 +750,7 @@ mod tests {
         let doc = parse_document(&source);
         assert_eq!(
             editable_request_body(&source, &doc.blocks[1]),
-            Some(("hello", false))
+            Some("hello")
         );
         assert!(set_request_body(&mut source, &doc.blocks[1], ""));
         assert_eq!(
@@ -829,10 +829,7 @@ mod tests {
             &source[layout.headers[0].content_bytes.clone()],
             "Accept: application/json"
         );
-        assert_eq!(
-            &source[layout.body_bytes.clone().unwrap()],
-            "{\"ok\":true}\n"
-        );
+        assert_eq!(&source[layout.body_bytes.clone().unwrap()], "{\"ok\":true}");
     }
 
     #[test]
@@ -862,7 +859,7 @@ mod tests {
         assert_eq!(parsed.url, "{{baseUrl}}/users?dryRun=false");
         assert_eq!(parsed.version.as_deref(), Some("HTTP/1.1"));
         assert_eq!(parsed.headers, req.headers);
-        assert_eq!(parsed.body.as_deref(), Some("{\"name\":\"Ada\"}\n"));
+        assert_eq!(parsed.body.as_deref(), Some("{\"name\":\"Ada\"}"));
     }
 
     #[test]
@@ -918,6 +915,105 @@ mod tests {
                 "GET https://example.com\r\n\r\n### Fourth\r\nGET https://example.com\r\n"
             )
         );
+    }
+
+    #[test]
+    fn body_excludes_trailing_blank_lines_and_final_eol_before_separator_and_eof() {
+        let form = "grant_type=client_credentials&audience={{audience}}";
+        for eol in ["\n", "\r\n"] {
+            let multi = format!(
+                "### A{eol}POST https://x.test/a{eol}Content-Type: application/x-www-form-urlencoded{eol}{eol}{form}{eol}{eol}### B{eol}POST https://x.test/b{eol}{eol}{form}{eol}"
+            );
+            let blocks = parse(&multi);
+            assert_eq!(
+                blocks[0].request.as_ref().unwrap().body.as_deref(),
+                Some(form)
+            );
+            assert_eq!(
+                blocks[1].request.as_ref().unwrap().body.as_deref(),
+                Some(form)
+            );
+            let no_final = format!("POST https://x.test/b{eol}{eol}{form}");
+            assert_eq!(
+                parse(&no_final)[0]
+                    .request
+                    .as_ref()
+                    .unwrap()
+                    .body
+                    .as_deref(),
+                Some(form)
+            );
+        }
+
+        // Internal blank lines and endings are preserved verbatim.
+        let internal = parse("POST https://x.test\n\na\r\n\nb\n\n\n### N\nGET https://x.test\n");
+        assert_eq!(
+            internal[0].request.as_ref().unwrap().body.as_deref(),
+            Some("a\r\n\nb")
+        );
+
+        // Bodyless request followed by blank lines has no body.
+        let bodyless = parse("GET https://x.test/a\n\n  \n\n### N\nGET https://x.test/b\n");
+        assert_eq!(bodyless[0].request.as_ref().unwrap().body, None);
+        assert!(bodyless[0].layout.as_ref().unwrap().body_bytes.is_none());
+        assert!(
+            bodyless[0]
+                .layout
+                .as_ref()
+                .unwrap()
+                .body_separator
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn trims_trailing_body_whitespace_edge_cases() {
+        assert_eq!(trim_trailing_body_whitespace(""), "");
+        assert_eq!(trim_trailing_body_whitespace(" \n\r\n "), "");
+        assert_eq!(trim_trailing_body_whitespace("a"), "a");
+        assert_eq!(trim_trailing_body_whitespace("a\n"), "a");
+        assert_eq!(trim_trailing_body_whitespace("a\r\n\r\n\n"), "a");
+        assert_eq!(trim_trailing_body_whitespace("a \n\n"), "a ");
+        assert_eq!(trim_trailing_body_whitespace("a\n\nb\n"), "a\n\nb");
+        assert_eq!(trim_trailing_body_whitespace("a\n  "), "a");
+    }
+
+    #[test]
+    fn set_request_body_keeps_blank_separator_before_next_block_and_eof_newline() {
+        let mut source =
+            "### A\nPOST https://a.test\n\nold\n\n### B\nGET https://b.test\n".to_owned();
+        let doc = parse_document(&source);
+        assert!(set_request_body(
+            &mut source,
+            &doc.blocks[0],
+            "new\nline\n\n"
+        ));
+        assert_eq!(
+            source,
+            "### A\nPOST https://a.test\n\nnew\nline\n\n### B\nGET https://b.test\n"
+        );
+        let doc = parse_document(&source);
+        assert!(!set_request_body(&mut source, &doc.blocks[0], "new\nline"));
+        assert!(set_request_body(&mut source, &doc.blocks[0], ""));
+        assert_eq!(
+            source,
+            "### A\nPOST https://a.test\n\n### B\nGET https://b.test\n"
+        );
+
+        // Adding a body to a bodyless block followed by extra blank lines keeps them.
+        let mut spaced = "POST https://a.test\n\n\n### B\nGET https://b.test".to_owned();
+        let doc = parse_document(&spaced);
+        assert!(set_request_body(&mut spaced, &doc.blocks[0], "x=1"));
+        assert_eq!(
+            spaced,
+            "POST https://a.test\n\nx=1\n\n### B\nGET https://b.test"
+        );
+
+        // EOF final newline after the body is preserved when replacing.
+        let mut eof = "POST https://a.test\n\nold\n".to_owned();
+        let doc = parse_document(&eof);
+        assert!(set_request_body(&mut eof, &doc.blocks[0], "new"));
+        assert_eq!(eof, "POST https://a.test\n\nnew\n");
     }
 
     #[test]

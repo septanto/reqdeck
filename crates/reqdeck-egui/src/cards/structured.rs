@@ -37,6 +37,9 @@ pub(super) struct BlockEditDraft {
     pub focus_pending_header: bool,
     /// Request focus on the request Body field right after clicking `+ Body`.
     pub focus_body: bool,
+    /// Transient body text carrying trailing newlines/whitespace while the Body field is
+    /// being edited (the saved body never includes them).
+    pub body: Option<String>,
 }
 
 impl BlockEditDraft {
@@ -463,7 +466,13 @@ fn show_request_body(
     let json_content_type = headers_json_content_type(&req.headers);
 
     if show_body {
-        let (initial_body, trimmed_nl) = editable_body.unwrap_or(("", false));
+        let initial_body = state
+            .file_state
+            .drafts
+            .get(&block_id)
+            .and_then(|d| d.body.as_deref())
+            .or(editable_body)
+            .unwrap_or("");
         let multipart_boundary = reqdeck_core::body::extract_multipart_boundary(&req.headers);
         let body_kind = reqdeck_core::body::classify_body(&req.headers, Some(initial_body));
 
@@ -523,16 +532,23 @@ fn show_request_body(
             state.activate_block(env, block_id, block_byte_start);
         }
 
-        if let Some(mut body_text) = body_out.changed {
-            if body_text.is_empty() {
+        if output.response.lost_focus()
+            && let Some(draft) = state.file_state.drafts.get_mut(&block_id)
+        {
+            draft.body = None;
+        }
+
+        if let Some(body_text) = body_out.changed {
+            let trimmed = parser::trim_trailing_body_whitespace(&body_text);
+            if trimmed.is_empty() {
                 state.file_state.set_id_body_shown(block_id);
-            } else if trimmed_nl {
-                body_text.push('\n');
             }
-            state.pending_edits.push(PendingEdit::SetBody {
-                block_id,
-                new_body: body_text,
-            });
+            let new_body = trimmed.to_owned();
+            let draft = state.file_state.drafts.entry(block_id).or_default();
+            draft.body = (body_text != new_body).then_some(body_text);
+            state
+                .pending_edits
+                .push(PendingEdit::SetBody { block_id, new_body });
         }
     } else {
         ui.horizontal(|ui| {

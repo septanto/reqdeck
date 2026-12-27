@@ -215,6 +215,30 @@ fn extract_preamble_variables(lines: &[&str]) -> Vec<String> {
     names
 }
 
+fn strip_one_eol(line: &str) -> &str {
+    line.strip_suffix("\r\n")
+        .or_else(|| line.strip_suffix('\n'))
+        .unwrap_or(line)
+}
+
+/// Trim trailing whitespace-only lines and the final line terminator (`\r\n` or `\n`)
+/// from an inline `.http` request body, keeping internal blank lines verbatim.
+pub fn trim_trailing_body_whitespace(text: &str) -> &str {
+    let content_end = text.trim_end().len();
+    if content_end == 0 {
+        return "";
+    }
+    let rest = &text[content_end..];
+    match rest.find('\n') {
+        Some(newline) => {
+            let same_line = &rest[..newline];
+            let same_line = same_line.strip_suffix('\r').unwrap_or(same_line);
+            &text[..content_end + same_line.len()]
+        }
+        None => text,
+    }
+}
+
 fn comment(line: &str) -> bool {
     let line = line.trim_start();
     line.starts_with('#') || line.starts_with("//")
@@ -351,10 +375,17 @@ fn parse_request(
         if line.trim().is_empty() {
             if line_start < line_end {
                 body_separator = Some(line_start..line_end);
-                if line_end < block_end {
-                    body_bytes = Some(line_end..block_end);
+                // Trailing blank lines and the final line terminator are structural
+                // (block/file separation), not payload.
+                if let Some(last_body_line) = (i + 1..range.end)
+                    .rev()
+                    .find(|&j| !lines[j].trim().is_empty())
+                {
+                    let body_end =
+                        offsets[last_body_line] + strip_one_eol(lines[last_body_line]).len();
+                    body_bytes = Some(line_end..body_end);
                     // Body bytes, including whitespace and comment-like content, are literal.
-                    body = Some(source[line_end..block_end].to_owned());
+                    body = Some(source[line_end..body_end].to_owned());
                 }
             }
             break;
