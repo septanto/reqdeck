@@ -438,3 +438,59 @@ fn parse_request(
         layout,
     ))
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    fn any_body_byte() -> u8 {
+        match kani::any::<u8>() & 0b11 {
+            0 => b'a',
+            1 => b' ',
+            2 => b'\r',
+            _ => b'\n',
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn strip_one_eol_removes_at_most_one_terminator() {
+        let mut bytes = [b'a'; 4];
+        for slot in &mut bytes {
+            *slot = any_body_byte();
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        // SAFETY: Every byte is ASCII (`'a'`, `' '`, `'\r'`, or `'\n'`).
+        let text = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+
+        let stripped = strip_one_eol(text);
+        assert!(text.starts_with(stripped));
+        if text.ends_with("\r\n") {
+            assert_eq!(stripped.len(), text.len() - 2);
+        } else if text.ends_with('\n') {
+            assert_eq!(stripped.len(), text.len() - 1);
+        } else {
+            assert_eq!(stripped, text);
+        }
+    }
+
+    #[kani::proof]
+    #[kani::unwind(7)]
+    fn trim_trailing_body_whitespace_is_idempotent_and_bounded() {
+        let mut bytes = [b'a'; 5];
+        for slot in &mut bytes {
+            *slot = any_body_byte();
+        }
+        let len: usize = kani::any();
+        kani::assume(len <= bytes.len());
+        // SAFETY: Every byte is ASCII (`'a'`, `' '`, `'\r'`, or `'\n'`).
+        let text = unsafe { std::str::from_utf8_unchecked(&bytes[..len]) };
+
+        let trimmed = trim_trailing_body_whitespace(text);
+        assert!(text.starts_with(trimmed));
+        assert_eq!(trim_trailing_body_whitespace(trimmed), trimmed);
+        assert_eq!(trimmed.is_empty(), text.trim().is_empty());
+        assert!(!trimmed.ends_with('\n'));
+    }
+}

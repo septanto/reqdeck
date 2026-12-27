@@ -998,4 +998,41 @@ Content-Type: image/png
             materialize_wire_body(None, &over_bin, root, Path::new("api/upload.http")).unwrap_err();
         assert!(format!("{err:#}").contains(REQUEST_LIMIT_DESC), "{err:#}");
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn fold_form_urlencoded_body_removes_newlines_and_is_idempotent(
+                lines in prop::collection::vec(
+                    ("[a-zA-Z0-9 _=&.:/%\u{00e9}\u{1f680}]{0,16}", prop_oneof![Just("\n"), Just("\r\n")]),
+                    0..8,
+                ),
+                tail in "[a-zA-Z0-9 _=&.:/%\u{00e9}\u{1f680}]{0,16}",
+            ) {
+                let mut input = String::new();
+                for (line, eol) in &lines {
+                    input.push_str(line);
+                    input.push_str(eol);
+                }
+                input.push_str(&tail);
+
+                let folded = fold_form_urlencoded_body(&input);
+                prop_assert!(!folded.contains('\n'));
+                prop_assert!(!folded.contains('\r'));
+                prop_assert_eq!(fold_form_urlencoded_body(&folded), folded.clone());
+
+                let expected: String = input
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                prop_assert_eq!(folded, expected);
+            }
+        }
+    }
 }

@@ -1028,4 +1028,106 @@ mod tests {
             );
         }
     }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn arb_eol() -> impl Strategy<Value = &'static str> {
+            prop_oneof![Just("\n"), Just("\r\n")]
+        }
+
+        fn arb_body_line() -> impl Strategy<Value = String> {
+            // Avoid lines starting with `###` so generated bodies stay inside block 0.
+            prop_oneof![
+                "[a-zA-Z0-9 _=&.:/\u{00e9}\u{1f680}]{0,16}",
+                Just(String::new()),
+                Just("   ".to_owned()),
+            ]
+        }
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn trim_trailing_body_whitespace_is_idempotent_and_exact(
+                lines in prop::collection::vec((arb_body_line(), arb_eol()), 0..6),
+                tail in arb_body_line(),
+            ) {
+                let mut text = String::new();
+                for (line, eol) in lines {
+                    text.push_str(&line);
+                    text.push_str(eol);
+                }
+                text.push_str(&tail);
+
+                let trimmed = trim_trailing_body_whitespace(&text);
+                prop_assert!(text.starts_with(trimmed));
+                prop_assert_eq!(trim_trailing_body_whitespace(trimmed), trimmed);
+                prop_assert_eq!(trimmed.is_empty(), text.trim().is_empty());
+                prop_assert!(!trimmed.ends_with('\n'));
+                if !trimmed.is_empty() {
+                    prop_assert_eq!(trimmed.trim_end(), text.trim_end());
+                }
+            }
+
+            #[test]
+            fn parser_and_set_request_body_preserve_trailing_separators_and_roundtrip(
+                lines in prop::collection::vec((arb_body_line(), arb_eol()), 0..5),
+                trailing_blanks in prop::collection::vec(("[ \t]{0,3}", arb_eol()), 0..4),
+                has_following in any::<bool>(),
+            ) {
+                let mut raw_body = String::new();
+                for (line, eol) in &lines {
+                    raw_body.push_str(line);
+                    raw_body.push_str(eol);
+                }
+                for (ws, eol) in &trailing_blanks {
+                    raw_body.push_str(ws);
+                    raw_body.push_str(eol);
+                }
+                let expected_body = trim_trailing_body_whitespace(&raw_body);
+                let mut source = format!("### First\nPOST https://a.test\n\n{raw_body}");
+                let suffix = if has_following {
+                    "### Second\nGET https://b.test\n"
+                } else {
+                    ""
+                };
+                source.push_str(suffix);
+
+                let doc = parse_document(&source);
+                prop_assert_eq!(doc.blocks.len(), if has_following { 2 } else { 1 });
+                let block = &doc.blocks[0];
+                let parsed_body = block.request.as_ref().unwrap().body.as_deref();
+                let editable = editable_request_body(&source, block);
+
+                if expected_body.is_empty() {
+                    prop_assert_eq!(parsed_body, None);
+                    prop_assert_eq!(editable, None);
+                } else {
+                    prop_assert_eq!(parsed_body, Some(expected_body));
+                    prop_assert_eq!(editable, Some(expected_body));
+                    prop_assert!(!expected_body.ends_with('\n'));
+
+                    // Calling set_request_body with extra trailing blanks is a no-op.
+                    let mut unchanged = source.clone();
+                    let with_blanks = format!("{expected_body}\n   \r\n");
+                    prop_assert!(!set_request_body(&mut unchanged, block, &with_blanks));
+                    prop_assert_eq!(unchanged, source.clone());
+
+                    // Replacing preserves everything outside `layout.body_bytes`.
+                    let layout = block.layout.as_ref().unwrap();
+                    let range = layout.body_bytes.clone().unwrap();
+                    let before = source[..range.start].to_owned();
+                    let after = source[range.end..].to_owned();
+                    let mut replaced = source.clone();
+                    prop_assert!(set_request_body(&mut replaced, block, "replaced-body\n\n"));
+                    prop_assert_eq!(
+                        replaced,
+                        format!("{before}replaced-body{after}")
+                    );
+                }
+            }
+        }
+    }
 }
