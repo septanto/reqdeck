@@ -924,7 +924,7 @@ mod tests {
         workspace.cursor_index = text.find("POST").unwrap();
         let prepared = workspace.prepare_request_with_scripts(true).unwrap();
         assert_eq!(prepared.request.method, "POST");
-        assert_eq!(prepared.request.body.as_deref(), Some("hello\n"));
+        assert_eq!(prepared.request.body.as_deref(), Some("hello"));
         assert_eq!(prepared.name, "Second");
         assert_eq!(fs::read_to_string(dir.path().join("a.http")).unwrap(), text);
         assert!(!workspace.buffer.as_ref().unwrap().is_dirty());
@@ -975,7 +975,7 @@ mod tests {
         let prepared = workspace.prepare_request_with_scripts(true).unwrap();
         assert_eq!(prepared.request.url, "http://dev/users");
         assert_eq!(prepared.request.headers[0].1, "Bearer private-secret");
-        assert_eq!(prepared.request.body.as_deref(), Some("file\n"));
+        assert_eq!(prepared.request.body.as_deref(), Some("file"));
         assert_eq!(
             fs::read_to_string(dir.path().join("a.http")).unwrap(),
             source
@@ -1442,7 +1442,7 @@ paths:
         assert_eq!(prepared.name, "Target");
         assert_eq!(prepared.request.method, "POST");
         assert_eq!(prepared.request.url, "http://dev.test/items/42");
-        assert_eq!(prepared.request.body.as_deref(), Some("hello\n"));
+        assert_eq!(prepared.request.body.as_deref(), Some("hello"));
         // Autosaved before returning.
         assert_eq!(
             fs::read_to_string(dir.path().join("a.http")).unwrap(),

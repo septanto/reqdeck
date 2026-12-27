@@ -138,7 +138,7 @@ fn jumping_to_pin_in_raw_view_stays_raw_moves_cursor_and_sends_pinned_request() 
     let received = second_server.received();
     assert_eq!(received.method, "POST");
     assert_eq!(received.path, "/target");
-    assert_eq!(received.body, "hi\n");
+    assert_eq!(received.body, "hi");
     drop(first_server);
 }
 

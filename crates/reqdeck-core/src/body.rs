@@ -84,6 +84,31 @@ pub enum PreparedPartContent {
     BinaryFile(String),
 }
 
+/// Returns `true` when the effective (last) `Content-Type` header media type is
+/// `application/x-www-form-urlencoded`.
+pub fn is_form_urlencoded_content_type(headers: &[(String, String)]) -> bool {
+    crate::response_format::header_content_type(headers).is_some_and(|ct| {
+        crate::response_format::media_type(ct)
+            .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+    })
+}
+
+/// Fold a multiline `application/x-www-form-urlencoded` body into a single wire-ready
+/// line by trimming each line and concatenating non-empty lines without line breaks.
+///
+/// Supports leading-`&` (`a=1\n  &b=2`), trailing-`&` (`a=1&\n  b=2`), and blank lines
+/// between parameters while preserving spaces inside parameter values.
+pub fn fold_form_urlencoded_body(body: &str) -> String {
+    let mut out = String::with_capacity(body.len());
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if !trimmed.is_empty() {
+            out.push_str(trimmed);
+        }
+    }
+    out
+}
+
 /// Extract the `boundary` parameter from a `Content-Type: multipart/...` header.
 ///
 /// Uses the last `Content-Type` header (matching `response_format::header_content_type`),
@@ -782,7 +807,7 @@ Content-Type: image/png
             .recv_timeout(std::time::Duration::from_secs(5))
             .unwrap();
         assert_eq!(outcome3.response.unwrap().status, 200);
-        assert_eq!(server3.join().unwrap(), b"< ../fixtures/data.bin\n");
+        assert_eq!(server3.join().unwrap(), b"< ../fixtures/data.bin");
 
         // 4. Multipart with inline text, `<@` template, and `<` binary file.
         let (url4, server4) = capture_raw_body_server();
@@ -845,6 +870,93 @@ Content-Type: image/png
     }
 
     #[test]
+    fn folds_multiline_form_urlencoded_bodies_and_sends_without_trailing_newlines() {
+        use crate::workspace::Workspace;
+        use std::sync::{Arc, atomic::AtomicBool};
+
+        assert!(is_form_urlencoded_content_type(&[(
+            "Content-Type".into(),
+            "APPLICATION/X-WWW-FORM-URLENCODED; charset=utf-8".into()
+        )]));
+        assert!(!is_form_urlencoded_content_type(&[(
+            "Content-Type".into(),
+            "application/json".into()
+        )]));
+        assert!(is_form_urlencoded_content_type(&[
+            ("Content-Type".into(), "application/json".into()),
+            (
+                "content-type".into(),
+                "application/x-www-form-urlencoded".into()
+            ),
+        ]));
+        assert!(!is_form_urlencoded_content_type(&[
+            (
+                "Content-Type".into(),
+                "application/x-www-form-urlencoded".into()
+            ),
+            ("Content-Type".into(), "text/plain".into()),
+        ]));
+
+        assert_eq!(
+            fold_form_urlencoded_body(
+                "grant_type=client_credentials\n  &client_id={{id}}\n\n  &audience=https://api.test/v1\n"
+            ),
+            "grant_type=client_credentials&client_id={{id}}&audience=https://api.test/v1"
+        );
+        assert_eq!(
+            fold_form_urlencoded_body("a=1&\r\n  b=hello world&\r\n  c=3"),
+            "a=1&b=hello world&c=3"
+        );
+
+        // End-to-end: two blank-line-separated form requests + multiline form folding.
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (url1, server1) = capture_raw_body_server();
+        let (url2, server2) = capture_raw_body_server();
+        fs::write(
+            root.join("oauth.http"),
+            format!(
+                "@aud = https://api.example.com/\n\
+                 ### First\n\
+                 POST {url1}\n\
+                 Content-Type: application/x-www-form-urlencoded\n\n\
+                 grant_type=client_credentials&audience={{{{aud}}}}\n\n\
+                 ### Second\n\
+                 POST {url2}\n\
+                 Content-Type: application/x-www-form-urlencoded\n\n\
+                 grant_type=client_credentials\n  &audience={{{{aud}}}}\n\n"
+            ),
+        )
+        .unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(root).unwrap();
+        ws.select(Path::new("oauth.http")).unwrap();
+
+        let p1 = ws.prepare_request_by_index_with_scripts(0, true).unwrap();
+        let o1 = crate::script::spawn(p1, Arc::new(AtomicBool::new(false)), || {})
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(o1.response.unwrap().status, 200);
+        assert_eq!(
+            server1.join().unwrap(),
+            b"grant_type=client_credentials&audience=https://api.example.com/"
+        );
+
+        let p2 = ws.prepare_request_by_index_with_scripts(1, true).unwrap();
+        let o2 = crate::script::spawn(p2, Arc::new(AtomicBool::new(false)), || {})
+            .unwrap()
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(o2.response.unwrap().status, 200);
+        assert_eq!(
+            server2.join().unwrap(),
+            b"grant_type=client_credentials&audience=https://api.example.com/"
+        );
+    }
+
+    #[test]
     fn enforces_32_mib_limit_on_multipart_text_and_binary_parts() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -885,5 +997,42 @@ Content-Type: image/png
         let err =
             materialize_wire_body(None, &over_bin, root, Path::new("api/upload.http")).unwrap_err();
         assert!(format!("{err:#}").contains(REQUEST_LIMIT_DESC), "{err:#}");
+    }
+
+    mod props {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #![proptest_config(ProptestConfig::with_cases(64))]
+
+            #[test]
+            fn fold_form_urlencoded_body_removes_newlines_and_is_idempotent(
+                lines in prop::collection::vec(
+                    ("[a-zA-Z0-9 _=&.:/%\u{00e9}\u{1f680}]{0,16}", prop_oneof![Just("\n"), Just("\r\n")]),
+                    0..8,
+                ),
+                tail in "[a-zA-Z0-9 _=&.:/%\u{00e9}\u{1f680}]{0,16}",
+            ) {
+                let mut input = String::new();
+                for (line, eol) in &lines {
+                    input.push_str(line);
+                    input.push_str(eol);
+                }
+                input.push_str(&tail);
+
+                let folded = fold_form_urlencoded_body(&input);
+                prop_assert!(!folded.contains('\n'));
+                prop_assert!(!folded.contains('\r'));
+                prop_assert_eq!(fold_form_urlencoded_body(&folded), folded.clone());
+
+                let expected: String = input
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                prop_assert_eq!(folded, expected);
+            }
+        }
     }
 }

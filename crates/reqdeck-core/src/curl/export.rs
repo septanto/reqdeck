@@ -64,6 +64,11 @@ pub fn export_request_as_curl(
                     "--data-binary {}",
                     posix_quote(&format!("@{}", directive.path))
                 ));
+            } else if let Some(raw_body) = request.body.as_deref()
+                && body::is_form_urlencoded_content_type(&request.headers)
+            {
+                let folded = body::fold_form_urlencoded_body(raw_body);
+                body_flag = format_inline_body(Some(&folded));
             } else {
                 body_flag = format_inline_body(request.body.as_deref());
             }
@@ -421,6 +426,30 @@ mod tests {
         let mixed_out = export_request_as_curl(&mixed, None, false);
         assert!(mixed_out.command.contains("multipart/mixed; boundary=M1"));
         assert!(mixed_out.command.contains("--data-raw"));
+    }
+
+    #[test]
+    fn folds_multiline_form_urlencoded_body_on_template_export() {
+        let req = Request {
+            method: "POST".into(),
+            url: "https://example.test/oauth/token".into(),
+            version: None,
+            headers: vec![(
+                "Content-Type".into(),
+                "application/x-www-form-urlencoded".into(),
+            )],
+            body: Some(
+                "grant_type=client_credentials\n  &client_id={{id}}\n\n  &audience={{aud}}".into(),
+            ),
+        };
+        let exported = export_request_as_curl(&req, None, false);
+        assert!(
+            exported.command.contains(
+                "--data-raw 'grant_type=client_credentials&client_id={{id}}&audience={{aud}}'"
+            ),
+            "{}",
+            exported.command
+        );
     }
 
     #[test]

@@ -504,10 +504,7 @@ paths:
             "Content-Type".into(),
             "application/x-www-form-urlencoded".into()
         )));
-        assert_eq!(
-            req.body.as_deref(),
-            Some("username=alice&password=secret\n")
-        );
+        assert_eq!(req.body.as_deref(), Some("username=alice&password=secret"));
     }
 
     #[test]
@@ -553,7 +550,7 @@ paths:
         // Form body values are percent-encoded.
         let blocks = parser::parse(&http.contents);
         let req = blocks[0].request.as_ref().unwrap();
-        assert_eq!(req.body.as_deref(), Some("note=a%26b%3Dc+d\n"));
+        assert_eq!(req.body.as_deref(), Some("note=a%26b%3Dc+d"));
     }
 
     #[test]

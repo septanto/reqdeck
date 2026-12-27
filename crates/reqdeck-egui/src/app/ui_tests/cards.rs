@@ -79,7 +79,7 @@ fn card_expand_collapse_send_while_collapsed_and_ctrl_enter() {
     let received = second_server.received();
     assert_eq!(received.method, "POST");
     assert_eq!(received.path, "/second");
-    assert_eq!(received.body, "payload\n");
+    assert_eq!(received.body, "payload");
     assert_eq!(
         h.state().cards.active_block(Path::new("multi.http")),
         Some(1)
@@ -1472,5 +1472,84 @@ fn vertical_split_two_row_editor_header_never_overlaps_for_http_raw_or_js_sideca
             && api_rect.max.x <= js_line_rect.min.x
             && js_line_rect.max.x <= js_wrap_rect.min.x,
         "JS Row 2 controls must cap Re-run by pixel width and never overlap line/wrap: back={back_pill_rect:?}, rerun={rerun_rect:?}, picker={picker_rect:?}, snippets={js_snippets_rect:?}, api={api_rect:?}, line={js_line_rect:?}, wrap={js_wrap_rect:?}"
+    );
+}
+
+#[test]
+fn raw_mode_form_urlencoded_folding_and_header_in_body_warning_pill() {
+    let server1 = TestServer::start(200, "application/json", r#"{"ok":1}"#).unwrap();
+    let server2 = TestServer::start(200, "application/json", r#"{"ok":2}"#).unwrap();
+    let dir = workspace(&[
+        (
+            "oauth.http",
+            &format!(
+                "@aud = https://api.example.com/\n\
+                 ### First\n\
+                 POST {}/token1\n\
+                 Content-Type: application/x-www-form-urlencoded\n\n\
+                 grant_type=client_credentials&audience={{{{aud}}}}\n\n\
+                 ### Second\n\
+                 POST {}/token2\n\
+                 Content-Type: application/x-www-form-urlencoded\n\n\
+                 grant_type=client_credentials\n  &audience={{{{aud}}}}\n\n",
+                server1.url, server2.url
+            ),
+        ),
+        (
+            "spaced.http",
+            "### Broken header gap\nPOST https://api.test/oauth/token\n\nContent-Type: application/x-www-form-urlencoded\n\na=1\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "oauth.http");
+    click(&mut h, "Raw");
+
+    click(&mut h, "Send: First");
+    wait_for_response(&mut h);
+    assert_eq!(
+        server1.received().body,
+        "grant_type=client_credentials&audience=https://api.example.com/"
+    );
+
+    click(&mut h, "Send: Second");
+    wait_for_response(&mut h);
+    assert_eq!(
+        server2.received().body,
+        "grant_type=client_credentials&audience=https://api.example.com/"
+    );
+
+    // A blank line between POST URL and Content-Type surfaces a clickable warning pill.
+    click(&mut h, "spaced.http");
+    assert!(h.query_by_label("1 warning").is_some());
+    click(&mut h, "1 warning");
+    let line = {
+        let app = h.state();
+        let st = app.code_editors.get(Path::new("spaced.http")).unwrap();
+        st.line_index.byte_to_line(st.selection.head) + 1
+    };
+    assert_eq!(line, 4, "warning jump should land on Content-Type line");
+}
+
+#[test]
+fn card_body_editor_supports_enter_and_preserves_separator_before_next_block() {
+    let dir = workspace(&[(
+        "form.http",
+        "### First\nPOST https://api.test/a\nContent-Type: text/plain\n\nline1\n\n### Second\nGET https://api.test/b\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "form.http");
+    click(&mut h, "First");
+
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    h.event(egui::Event::Text("line2".into()));
+    h.run_steps(3);
+
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "### First\nPOST https://api.test/a\nContent-Type: text/plain\n\nline1\nline2\n\n### Second\nGET https://api.test/b\n"
     );
 }
