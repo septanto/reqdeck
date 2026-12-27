@@ -30,7 +30,7 @@ pub(super) fn sanitize_single_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ").trim().to_owned()
 }
 
-pub(super) fn normalize_method(raw: &str) -> String {
+pub(crate) fn normalize_method(raw: &str) -> String {
     if parse::KNOWN_METHODS
         .iter()
         .any(|method| method.eq_ignore_ascii_case(raw))

@@ -281,40 +281,50 @@ fn percent_encode_query(value: &str) -> String {
     utf8_percent_encode(value, QUERY_ENCODE_SET).to_string()
 }
 
+fn is_form_param_segment(seg: &str) -> bool {
+    seg.split_once('=').is_some_and(|(key, _)| {
+        let k = key.trim();
+        k.eq_ignore_ascii_case("filename")
+            || k.eq_ignore_ascii_case("type")
+            || k.eq_ignore_ascii_case("headers")
+            || k.eq_ignore_ascii_case("encoder")
+    })
+}
+
 fn parse_form_params(raw: &str) -> (&str, Option<String>, Option<String>) {
-    // Split on `;` only when followed by known curl form metadata (`type=`, `filename=`, etc.)
-    // so literal semicolons inside text values stay intact.
+    // Quote-aware split on `;` that only begins metadata at known curl form params
+    // (`filename=`, `type=`, `headers=`, `encoder=`) so literal semicolons inside
+    // text values and quoted filenames stay intact, and `; charset=...` stays attached to `type=`.
+    let segments = crate::body::split_content_type_params(raw);
     let mut main_end = raw.len();
     let mut filename = None;
-    let mut content_type = None;
+    let mut content_type: Option<String> = None;
+    let mut in_type_param = false;
+    let mut offset = 0usize;
 
-    let mut idx = 0;
-    while let Some(rel) = raw[idx..].find(';') {
-        let pos = idx + rel;
-        let rest = &raw[pos + 1..];
-        let lower = rest.to_ascii_lowercase();
-        if lower.starts_with("filename=")
-            || lower.starts_with("type=")
-            || lower.starts_with("headers=")
-            || lower.starts_with("encoder=")
-        {
+    for (idx, seg) in segments.iter().enumerate() {
+        let seg_start = offset;
+        offset += seg.len() + 1;
+
+        if idx > 0 && is_form_param_segment(seg) {
             if main_end == raw.len() {
-                main_end = pos;
+                main_end = seg_start - 1;
             }
-            let next_semi = rest.find(';').unwrap_or(rest.len());
-            let param = &rest[..next_semi];
-            if let Some((k, v)) = param.split_once('=') {
+            in_type_param = false;
+            if let Some((k, v)) = seg.split_once('=') {
+                let key = k.trim();
                 let val = unquote_simple(v.trim());
-                if k.trim().eq_ignore_ascii_case("filename") && !val.is_empty() {
+                if key.eq_ignore_ascii_case("filename") && !val.is_empty() {
                     filename = Some(val);
-                } else if k.trim().eq_ignore_ascii_case("type") && !val.is_empty() {
+                } else if key.eq_ignore_ascii_case("type") && !val.is_empty() {
                     content_type = Some(val);
+                    in_type_param = true;
                 }
             }
-            idx = pos + 1 + next_semi;
-            continue;
+        } else if in_type_param && let Some(ct) = content_type.as_mut() {
+            ct.push(';');
+            ct.push_str(seg);
         }
-        idx = pos + 1;
     }
 
     (&raw[..main_end], filename, content_type)
@@ -705,8 +715,11 @@ fn finalize_request(mut state: ParseState, options: &CurlParseOptions) -> Result
             state.extra_urls
         ));
     }
-    if url.trim().is_empty() {
-        bail!("URL cannot be empty");
+    if let Some(err) = parser::validate_request_url(&url) {
+        bail!("{err}");
+    }
+    if url.chars().any(char::is_control) {
+        bail!("URL cannot contain control characters");
     }
     if !url.contains("://") && !url.starts_with("{{") {
         url = format!("http://{url}");
@@ -732,12 +745,18 @@ fn finalize_request(mut state: ParseState, options: &CurlParseOptions) -> Result
     // Apply -u / --oauth2-bearer auth flags.
     let mut contains_credentials = false;
     if let Some(user_pass) = state.basic_auth.take() {
-        contains_credentials = true;
+        contains_credentials = !user_pass.contains("{{");
         if state.has_header("Authorization") {
             state
                 .warnings
                 .push("Kept explicit Authorization header and ignored -u/--user".into());
         } else {
+            if user_pass.contains("{{") {
+                state.warnings.push(
+                    "Basic auth (-u/--user) contains '{{...}}' placeholders that were base64-encoded literally"
+                        .into(),
+                );
+            }
             let encoded = base64::engine::general_purpose::STANDARD.encode(user_pass.as_bytes());
             state
                 .headers
@@ -745,7 +764,9 @@ fn finalize_request(mut state: ParseState, options: &CurlParseOptions) -> Result
         }
     }
     if let Some(bearer) = state.bearer_token.take() {
-        contains_credentials = true;
+        if !bearer.contains("{{") {
+            contains_credentials = true;
+        }
         if state.has_header("Authorization") {
             state
                 .warnings
@@ -804,14 +825,37 @@ fn finalize_request(mut state: ParseState, options: &CurlParseOptions) -> Result
     let has_data = !body_data_entries.is_empty();
 
     let body: Option<String> = if has_form {
-        let boundary = crate::body::extract_multipart_boundary(&state.headers)
-            .unwrap_or_else(|| DEFAULT_MULTIPART_BOUNDARY.to_owned());
-        if !state.has_header("Content-Type") {
-            state.headers.push((
-                "Content-Type".into(),
-                format!("multipart/form-data; boundary={boundary}"),
-            ));
-        }
+        let boundary = match crate::body::extract_multipart_boundary(&state.headers) {
+            Some(existing) => existing,
+            None => {
+                let fallback = DEFAULT_MULTIPART_BOUNDARY.to_owned();
+                if let Some((name, value)) = state
+                    .headers
+                    .iter_mut()
+                    .rev()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+                {
+                    let media = value.split(';').next().unwrap_or(value).trim();
+                    if media.len() > "multipart/".len()
+                        && media[.."multipart/".len()].eq_ignore_ascii_case("multipart/")
+                    {
+                        let trimmed = value.trim_end().trim_end_matches(';').trim_end();
+                        *value = format!("{trimmed}; boundary={fallback}");
+                    } else {
+                        state.warnings.push(format!(
+                            "Replaced non-multipart '{name}: {value}' header with multipart/form-data for -F form fields"
+                        ));
+                        *value = format!("multipart/form-data; boundary={fallback}");
+                    }
+                } else {
+                    state.headers.push((
+                        "Content-Type".into(),
+                        format!("multipart/form-data; boundary={fallback}"),
+                    ));
+                }
+                fallback
+            }
+        };
         Some(render_multipart_body(&boundary, &state.form_parts))
     } else if let Some(upload_path) = state.upload_file {
         Some(format!("< {upload_path}"))
@@ -866,7 +910,11 @@ fn finalize_request(mut state: ParseState, options: &CurlParseOptions) -> Result
 
     // Method inference: explicit -X > -I > -G > body/form > -T > GET.
     let method = if let Some(explicit) = state.explicit_method {
-        normalize_method(&explicit)
+        let trimmed = explicit.trim();
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            bail!("Invalid HTTP method '{explicit}'");
+        }
+        parser::normalize_method(trimmed)
     } else if state.head {
         "HEAD".into()
     } else if state.get_mode {
@@ -891,17 +939,22 @@ fn finalize_request(mut state: ParseState, options: &CurlParseOptions) -> Result
             {
                 Some(pretty)
             } else {
-                if !looks_json && raw.lines().any(|line| line.trim_start().starts_with("###")) {
-                    state.warnings.push(
-                        "Request body contains a line starting with '###', which .http treats as a request separator"
-                            .into(),
-                    );
-                }
                 Some(raw)
             }
         }
         other => other,
     };
+
+    if let Some(body_text) = body.as_deref()
+        && body_text
+            .lines()
+            .any(|line| line.trim_start().starts_with("###"))
+    {
+        state.warnings.push(
+            "Request body contains a line starting with '###', which .http treats as a request separator"
+                .into(),
+        );
+    }
 
     // Detect literal credential headers.
     if !contains_credentials {
@@ -970,17 +1023,6 @@ fn render_multipart_body(boundary: &str, parts: &[FormPart]) -> String {
     out.push_str(boundary);
     out.push_str("--");
     out
-}
-
-fn normalize_method(raw: &str) -> String {
-    const KNOWN: &[&str] = &[
-        "GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT",
-    ];
-    if KNOWN.iter().any(|m| m.eq_ignore_ascii_case(raw)) {
-        raw.to_ascii_uppercase()
-    } else {
-        raw.to_owned()
-    }
 }
 
 fn derive_title_and_filename(method: &str, url: &str) -> (String, String) {
@@ -1146,11 +1188,95 @@ mod tests {
         .unwrap();
         assert!(!res.contains_credentials);
         assert!(res.warnings.iter().any(|w| w.contains("###")));
+
+        // JSON-like body with template var and multipart text field also trigger ### warning.
+        let json_like = parse_curl(
+            "curl -H 'Content-Type: application/json' --data-raw '{\"a\":\"{{v}}\"}\n### fake' https://example.test/x",
+            &CurlParseOptions { pretty_json: false },
+        )
+        .unwrap();
+        assert!(json_like.warnings.iter().any(|w| w.contains("###")));
+
+        let mp = parse_curl(
+            "curl -F 'note=hello\n### fake' https://example.test/x",
+            &CurlParseOptions::default(),
+        )
+        .unwrap();
+        assert!(mp.warnings.iter().any(|w| w.contains("###")));
+
+        // Templated --oauth2-bearer is not flagged as literal credentials;
+        // templated -u warns because base64 encodes the placeholder text literally.
+        let tpl_u = parse_curl(
+            "curl -u '{{user}}:{{pass}}' https://example.test/x",
+            &CurlParseOptions::default(),
+        )
+        .unwrap();
+        assert!(tpl_u.warnings.iter().any(|w| w.contains("base64-encoded")));
+        let tpl_b = parse_curl(
+            "curl --oauth2-bearer '{{token}}' https://example.test/x",
+            &CurlParseOptions::default(),
+        )
+        .unwrap();
+        assert!(!tpl_b.contains_credentials);
     }
 
     #[test]
-    fn rejects_non_curl_and_missing_url() {
+    fn handles_multipart_header_without_boundary_and_quoted_or_parameterized_form_metadata() {
+        let no_boundary = parse_curl(
+            "curl -H 'Content-Type: multipart/form-data' -F 'a=1' https://example.test/up",
+            &CurlParseOptions::default(),
+        )
+        .unwrap();
+        let boundary =
+            crate::body::extract_multipart_boundary(&no_boundary.request.headers).unwrap();
+        assert_eq!(boundary, DEFAULT_MULTIPART_BOUNDARY);
+        assert_eq!(no_boundary.request.headers.len(), 1);
+
+        let wrong_ct = parse_curl(
+            "curl -H 'Content-Type: application/json' -F 'a=1' https://example.test/up",
+            &CurlParseOptions::default(),
+        )
+        .unwrap();
+        assert!(crate::body::extract_multipart_boundary(&wrong_ct.request.headers).is_some());
+        assert!(wrong_ct.warnings.iter().any(|w| w.contains("Replaced")));
+
+        let rich_form = parse_curl(
+            "curl -F 'file=@a.txt;filename=\"a;b.txt\";type=text/plain; charset=utf-8' https://example.test/up",
+            &CurlParseOptions::default(),
+        )
+        .unwrap();
+        let body = rich_form.request.body.as_deref().unwrap();
+        assert!(body.contains("filename=\"a;b.txt\""), "{body}");
+        assert!(
+            body.contains("Content-Type: text/plain; charset=utf-8"),
+            "{body}"
+        );
+    }
+
+    #[test]
+    fn rejects_non_curl_missing_url_and_invalid_method_or_url() {
         assert!(parse_curl("wget https://example.test", &CurlParseOptions::default()).is_err());
         assert!(parse_curl("curl -X POST", &CurlParseOptions::default()).is_err());
+        assert!(
+            parse_curl(
+                "curl -X '' https://example.test",
+                &CurlParseOptions::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_curl(
+                "curl -X 'GET POST' https://example.test",
+                &CurlParseOptions::default()
+            )
+            .is_err()
+        );
+        assert!(
+            parse_curl(
+                "curl 'https://example.test/foo bar'",
+                &CurlParseOptions::default()
+            )
+            .is_err()
+        );
     }
 }

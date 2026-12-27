@@ -13,7 +13,7 @@ pub(crate) struct ShellTokens {
 }
 
 /// Tokenize a single- or multi-line `curl` command from POSIX (`sh`/`bash`/`zsh`),
-/// Windows `cmd`, or PowerShell clipboard text.
+/// Windows `cmd` (`^` line continuations), or PowerShell (`` ` `` line continuations) clipboard text.
 pub(crate) fn tokenize_shell_command(input: &str) -> Result<ShellTokens> {
     if input.len() > MAX_CURL_INPUT_BYTES {
         bail!("cURL command exceeds the 8 MiB limit");

@@ -105,7 +105,7 @@ impl CurlImportDialog {
         self.revalidate_path(workspace);
     }
 
-    fn revalidate_path(&mut self, workspace: &Workspace) {
+    pub(crate) fn revalidate_path(&mut self, workspace: &Workspace) {
         if !self.create_new_file {
             self.path_error = None;
             return;
@@ -125,8 +125,8 @@ impl CurlImportDialog {
             .map(|err| format!("{err:#}"));
     }
 
-    fn build_import_action(&mut self) -> Option<CurlImportAction> {
-        let parsed = self.parsed.take()?;
+    fn build_import_action(&self) -> Option<CurlImportAction> {
+        let parsed = self.parsed.as_ref()?;
         let target = if self.create_new_file {
             CurlImportTarget::CreateFile(PathBuf::from(self.new_file_path.trim()))
         } else {
@@ -134,7 +134,7 @@ impl CurlImportDialog {
         };
         Some(CurlImportAction::Import {
             target,
-            request: parsed.request,
+            request: parsed.request.clone(),
             title: self.title.trim().to_owned(),
         })
     }

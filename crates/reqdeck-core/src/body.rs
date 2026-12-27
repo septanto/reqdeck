@@ -128,7 +128,7 @@ pub(crate) fn extract_multipart_boundary_from_value(value: &str) -> Option<Strin
     None
 }
 
-fn split_content_type_params(params: &str) -> Vec<&str> {
+pub(crate) fn split_content_type_params(params: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut start = 0;
     let mut in_quotes = false;

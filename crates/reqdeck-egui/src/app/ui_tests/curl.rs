@@ -220,3 +220,57 @@ fn export_curl_from_card_and_raw_modes_reports_secret_notice() {
     assert!(copied.contains("{{baseUrl}}/me"), "{copied}");
     assert_eq!(h.state().status, "Copied as cURL");
 }
+
+#[test]
+fn import_curl_keeps_preview_and_allows_retry_after_create_error() {
+    let dir = workspace(&[("existing.http", "GET https://example.test\n")]);
+    let mut h = harness(dir.path());
+
+    click(&mut h, "Main menu");
+    click(&mut h, "Import cURL…");
+    h.event(egui::Event::Text(
+        "curl https://api.example.test/orders".into(),
+    ));
+    h.run_steps(3);
+    assert_eq!(
+        h.state().curl_import_dialog().unwrap().new_file_path,
+        "orders.http"
+    );
+    assert!(h.state().curl_import_dialog().unwrap().can_import());
+
+    // Simulate a TOCTOU collision created on disk right before clicking Import.
+    std::fs::write(dir.path().join("orders.http"), "GET https://race.test\n").unwrap();
+    click(&mut h, "Import");
+
+    let dialog = h
+        .state()
+        .curl_import_dialog()
+        .expect("dialog should remain open on error");
+    assert!(dialog.error.is_some(), "expected create error");
+    assert!(
+        dialog.path_error().is_some(),
+        "expected path to be revalidated on error"
+    );
+
+    // Fix the destination path and retry without re-pasting the cURL command.
+    let path_inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
+    let file_path_input = *path_inputs
+        .iter()
+        .max_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y))
+        .unwrap();
+    file_path_input.click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("orders-new.http".into()));
+    h.run_steps(3);
+    assert!(h.state().curl_import_dialog().unwrap().can_import());
+
+    click(&mut h, "Import");
+    assert!(h.state().curl_import_dialog().is_none());
+    assert!(dir.path().join("orders-new.http").is_file());
+    assert!(
+        std::fs::read_to_string(dir.path().join("orders-new.http"))
+            .unwrap()
+            .contains("https://api.example.test/orders")
+    );
+}

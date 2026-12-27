@@ -29,7 +29,9 @@ pub fn export_request_as_curl(
             ));
         }
         Some(PreparedBody::Multipart { boundary: _, parts }) => {
-            if let Some(flags) = try_export_prepared_multipart(&request.headers, parts) {
+            if let Some(flags) =
+                try_export_prepared_multipart(&request.headers, parts, &mut warnings)
+            {
                 omit_content_type = true;
                 form_flags = flags;
             } else {
@@ -47,7 +49,8 @@ pub fn export_request_as_curl(
                 && let Some(raw_body) = request.body.as_deref()
             {
                 if let Ok(parts) = body::parse_multipart_body(raw_body, &boundary)
-                    && let Some(flags) = try_export_raw_multipart(&request.headers, &parts)
+                    && let Some(flags) =
+                        try_export_raw_multipart(&request.headers, &parts, &mut warnings)
                 {
                     omit_content_type = true;
                     form_flags = flags;
@@ -163,6 +166,7 @@ fn is_form_data_content_type(headers: &[(String, String)]) -> bool {
 fn try_export_raw_multipart(
     headers: &[(String, String)],
     parts: &[body::MultipartPart],
+    warnings: &mut Vec<String>,
 ) -> Option<Vec<String>> {
     if !is_form_data_content_type(headers) {
         return None;
@@ -171,12 +175,19 @@ fn try_export_raw_multipart(
     for part in parts {
         let (name, filename, part_ct) = extract_simple_part_meta(&part.headers)?;
         let flag = match &part.content {
-            MultipartPartContent::BinaryFile(path) | MultipartPartContent::TemplateFile(path) => {
+            MultipartPartContent::BinaryFile(path) => {
                 format_form_file_flag(&name, path, filename.as_deref(), part_ct.as_deref())
             }
-            MultipartPartContent::Text(text) => {
-                format_form_text_flag(&name, text, part_ct.as_deref())
+            MultipartPartContent::TemplateFile(path) => {
+                format_form_template_flag(&name, path, part_ct.as_deref())
             }
+            MultipartPartContent::Text(text) => format_form_text_flag(
+                &name,
+                text,
+                filename.as_deref(),
+                part_ct.as_deref(),
+                warnings,
+            ),
         };
         flags.push(flag);
     }
@@ -186,6 +197,7 @@ fn try_export_raw_multipart(
 fn try_export_prepared_multipart(
     headers: &[(String, String)],
     parts: &[PreparedMultipartPart],
+    warnings: &mut Vec<String>,
 ) -> Option<Vec<String>> {
     if !is_form_data_content_type(headers) {
         return None;
@@ -197,9 +209,13 @@ fn try_export_prepared_multipart(
             PreparedPartContent::BinaryFile(path) => {
                 format_form_file_flag(&name, path, filename.as_deref(), part_ct.as_deref())
             }
-            PreparedPartContent::Text(text) => {
-                format_form_text_flag(&name, text, part_ct.as_deref())
-            }
+            PreparedPartContent::Text(text) => format_form_text_flag(
+                &name,
+                text,
+                filename.as_deref(),
+                part_ct.as_deref(),
+                warnings,
+            ),
         };
         flags.push(flag);
     }
@@ -221,7 +237,7 @@ fn extract_simple_part_meta(
         }
     }
     let disp = disposition?;
-    let mut segments = disp.split(';');
+    let mut segments = body::split_content_type_params(disp).into_iter();
     let first = segments.next()?.trim();
     if !first.eq_ignore_ascii_case("form-data") {
         return None;
@@ -263,7 +279,13 @@ fn format_form_file_flag(
         let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
         if fn_val != base {
             spec.push_str(";filename=");
-            spec.push_str(fn_val);
+            if fn_val.contains([';', '"', '\\', ' ']) {
+                spec.push('"');
+                spec.push_str(&fn_val.replace('\\', "\\\\").replace('"', "\\\""));
+                spec.push('"');
+            } else {
+                spec.push_str(fn_val);
+            }
         }
     }
     if let Some(ct) = content_type {
@@ -273,15 +295,36 @@ fn format_form_file_flag(
     format!("-F {}", posix_quote(&spec))
 }
 
-fn format_form_text_flag(name: &str, text: &str, content_type: Option<&str>) -> String {
-    if let Some(ct) = content_type
-        && !text.starts_with(['@', '<'])
-        && !text.contains(';')
-    {
-        format!("-F {}", posix_quote(&format!("{name}={text};type={ct}")))
-    } else {
-        format!("--form-string {}", posix_quote(&format!("{name}={text}")))
+fn format_form_template_flag(name: &str, path: &str, content_type: Option<&str>) -> String {
+    let mut spec = format!("{name}=<{path}");
+    if let Some(ct) = content_type {
+        spec.push_str(";type=");
+        spec.push_str(ct);
     }
+    format!("-F {}", posix_quote(&spec))
+}
+
+fn format_form_text_flag(
+    name: &str,
+    text: &str,
+    filename: Option<&str>,
+    content_type: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> String {
+    if filename.is_some() {
+        warnings.push(format!(
+            "Multipart text field '{name}' filename attribute was omitted in cURL export"
+        ));
+    }
+    if let Some(ct) = content_type {
+        if !text.starts_with(['@', '<']) && !text.contains(';') {
+            return format!("-F {}", posix_quote(&format!("{name}={text};type={ct}")));
+        }
+        warnings.push(format!(
+            "Multipart text field '{name}' uses --form-string; Content-Type '{ct}' was omitted"
+        ));
+    }
+    format!("--form-string {}", posix_quote(&format!("{name}={text}")))
 }
 
 #[cfg(test)]
@@ -394,5 +437,54 @@ mod tests {
             exported.command,
             "curl -X POST 'https://example.test/items' \\\n  -H 'Content-Type: application/json' \\\n  --data-raw '{\n  \"a\": \"it'\\''s\"\n}'"
         );
+    }
+
+    #[test]
+    fn exports_template_multipart_part_warns_on_dropped_ct_and_handles_quoted_filename() {
+        let mp = Request {
+            method: "POST".into(),
+            url: "https://example.test/upload".into(),
+            version: None,
+            headers: vec![(
+                "Content-Type".into(),
+                "multipart/form-data; boundary=B1".into(),
+            )],
+            body: Some(
+                "--B1\nContent-Disposition: form-data; name=\"tpl\"\nContent-Type: application/json\n\n<@ ./tpl.json\n--B1\nContent-Disposition: form-data; name=\"doc\"; filename=\"a;b.txt\"\n\n< ./a.txt\n--B1\nContent-Disposition: form-data; name=\"note\"\nContent-Type: text/plain\n\n@literal\n--B1--\n"
+                    .into(),
+            ),
+        };
+        let exported = export_request_as_curl(&mp, None, false);
+        assert!(
+            exported
+                .command
+                .contains("-F 'tpl=<./tpl.json;type=application/json'"),
+            "{}",
+            exported.command
+        );
+        assert!(
+            exported
+                .command
+                .contains("-F 'doc=@./a.txt;filename=\"a;b.txt\"'"),
+            "{}",
+            exported.command
+        );
+        assert!(
+            exported
+                .warnings
+                .iter()
+                .any(|w| w.contains("Content-Type 'text/plain' was omitted")),
+            "{:?}",
+            exported.warnings
+        );
+
+        let parsed = parse_curl(&exported.command, &CurlParseOptions::default()).unwrap();
+        let boundary = body::extract_multipart_boundary(&parsed.request.headers).unwrap();
+        let parts =
+            body::parse_multipart_body(parsed.request.body.as_deref().unwrap(), &boundary).unwrap();
+        assert!(matches!(
+            &parts[0].content,
+            MultipartPartContent::TemplateFile(p) if p == "./tpl.json"
+        ));
     }
 }

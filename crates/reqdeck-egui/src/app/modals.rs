@@ -504,6 +504,7 @@ impl ReqDeckApp {
                             ctx.request_repaint();
                         }
                         Err(error) => {
+                            dialog.revalidate_path(&self.workspace);
                             dialog.error = Some(format!("{error:#}"));
                             self.modal = Some(ActiveModal::CurlImport(dialog));
                         }

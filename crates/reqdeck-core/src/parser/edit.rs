@@ -523,7 +523,14 @@ fn append_http_block_edit(source: &str, request: &Request, fmt: &HttpBlockFormat
             prefix.push_str(eol);
         }
     }
-    let block = request.format_http_block(&HttpBlockFormat { eol, ..*fmt });
+    // Always emit a `###` separator when appending to a non-empty document so a
+    // title-less block cannot merge into the preceding request's body.
+    let title = match fmt.title {
+        Some(t) => Some(t),
+        None if !source.is_empty() => Some(""),
+        None => None,
+    };
+    let block = request.format_http_block(&HttpBlockFormat { title, eol, ..*fmt });
     prefix.push_str(&block);
     TextEdit::new(source.len()..source.len(), prefix)
 }
@@ -619,5 +626,38 @@ mod tests {
             "2"
         ));
         assert_eq!(source, "GET https://example.com\nX-{{ env }}-Key: 2\n");
+    }
+
+    #[test]
+    fn append_http_block_without_title_separates_from_previous_request() {
+        let mut source = "GET https://example.test/one\n".to_owned();
+        let req = Request {
+            method: "POST".into(),
+            url: "https://example.test/two".into(),
+            version: None,
+            headers: Vec::new(),
+            body: None,
+        };
+        let idx = append_http_block(&mut source, &req, &HttpBlockFormat::default());
+        assert_eq!(idx, 1);
+        assert_eq!(
+            source,
+            "GET https://example.test/one\n\n###\nPOST https://example.test/two\n"
+        );
+        let doc = parse_document(&source);
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(
+            doc.blocks[0].request.as_ref().unwrap().url,
+            "https://example.test/one"
+        );
+        assert_eq!(
+            doc.blocks[1].request.as_ref().unwrap().url,
+            "https://example.test/two"
+        );
+
+        let mut empty = String::new();
+        let first_idx = append_http_block(&mut empty, &req, &HttpBlockFormat::default());
+        assert_eq!(first_idx, 0);
+        assert_eq!(empty, "POST https://example.test/two\n");
     }
 }
