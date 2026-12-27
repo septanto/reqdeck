@@ -453,7 +453,14 @@ impl Variables {
             let body = request
                 .body
                 .as_deref()
-                .map(|body| interpolate(body).context("Could not resolve request body"))
+                .map(|body| {
+                    if body::is_form_urlencoded_content_type(&headers) {
+                        let folded = body::fold_form_urlencoded_body(body);
+                        interpolate(&folded).context("Could not resolve request body")
+                    } else {
+                        interpolate(body).context("Could not resolve request body")
+                    }
+                })
                 .transpose()?;
             (body, PreparedBody::Inline)
         };
