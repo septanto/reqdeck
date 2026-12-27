@@ -47,6 +47,7 @@ pub enum ToolbarAction {
     Save,
     ToggleFinder,
     Import,
+    ImportPostman,
     ImportCurl,
     ToggleSidebar,
     SetTheme(bool),
@@ -304,6 +305,21 @@ fn show_main_menu_popover(
             .clicked()
             {
                 *action = Some(ToolbarAction::Import);
+                ui.close();
+            }
+            if theme::dropdown_item(
+                ui,
+                icons::IMPORT,
+                "Import Postman…",
+                None,
+                has_workspace,
+                None,
+                p,
+            )
+            .on_hover_text("Import Postman Collection v2.1 (JSON)")
+            .clicked()
+            {
+                *action = Some(ToolbarAction::ImportPostman);
                 ui.close();
             }
             if theme::dropdown_item(

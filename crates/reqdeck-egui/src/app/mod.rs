@@ -168,6 +168,16 @@ impl ReqDeckApp {
     }
 
     #[cfg(test)]
+    pub(crate) fn postman_import_dialog(
+        &self,
+    ) -> Option<&crate::postman_import_dialog::PostmanImportDialog> {
+        match &self.modal {
+            Some(ActiveModal::PostmanImport(dialog)) => Some(dialog),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn curl_import_dialog(
         &self,
     ) -> Option<&crate::curl_import_dialog::CurlImportDialog> {

@@ -20,6 +20,7 @@ mod import_dialog;
 mod js_snippets;
 mod js_tooltip;
 mod pins;
+mod postman_import_dialog;
 mod response;
 mod theme;
 mod toolbar;

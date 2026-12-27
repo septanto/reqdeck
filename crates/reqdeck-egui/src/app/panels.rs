@@ -12,6 +12,7 @@ use crate::{
     http_snippets,
     import_dialog::ImportDialog,
     js_snippets, pins,
+    postman_import_dialog::PostmanImportDialog,
     response::{ResponseAction, SplitDirection},
     theme::{self, Palette},
     toolbar::{self, ScriptVarRow, SidebarWorkspaceContext, ToolbarAction, ToolbarContext},
@@ -136,6 +137,12 @@ impl ReqDeckApp {
             ToolbarAction::Import => {
                 self.reconcile_active_buffer();
                 self.modal = Some(ActiveModal::Import(Box::new(ImportDialog::new())));
+            }
+            ToolbarAction::ImportPostman => {
+                self.reconcile_active_buffer();
+                self.modal = Some(ActiveModal::PostmanImport(Box::new(
+                    PostmanImportDialog::new(),
+                )));
             }
             ToolbarAction::ImportCurl => {
                 self.open_curl_import_dialog();
