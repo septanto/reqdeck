@@ -4,6 +4,7 @@ use super::{
     parse::{
         ApiKeyLocation, PostmanAuth, PostmanBody, PostmanEvent, PostmanEventKind, PostmanFolder,
         PostmanFormParam, PostmanItem, PostmanRequestItem, PostmanUrl, PostmanVariable,
+        split_js_lines,
     },
 };
 use crate::{
@@ -371,20 +372,31 @@ where
             }
             PostmanAuth::Basic { username, password } => {
                 if !has_explicit_auth_header {
-                    let has_placeholder = username.contains("{{") || password.contains("{{");
+                    let safe_user = collapse_whitespace(username);
+                    let safe_pass = collapse_whitespace(password);
+                    let pass_is_placeholder = safe_pass.contains("{{");
+                    let has_placeholder = safe_user.contains("{{") || pass_is_placeholder;
                     if blank_secrets
                         || has_placeholder
-                        || (username.is_empty() && password.is_empty())
+                        || (safe_user.is_empty() && safe_pass.is_empty())
                     {
-                        if blank_secrets && !password.is_empty() && !password.contains("{{") {
+                        let redact_pass =
+                            blank_secrets && !safe_pass.is_empty() && !pass_is_placeholder;
+                        if redact_pass {
                             warnings.push(format!(
                                 "Hardcoded Basic auth credentials in {context} were replaced with {{{{basicAuth}}}}"
                             ));
                         }
                         auth_header = Some(("Authorization".into(), "Basic {{basicAuth}}".into()));
                         if has_placeholder {
-                            auth_comment =
-                                Some(format!("# Basic auth (base64 of {username}:{password})"));
+                            let comment_pass = if redact_pass {
+                                "<redacted>"
+                            } else {
+                                safe_pass.as_str()
+                            };
+                            auth_comment = Some(format!(
+                                "# Basic auth (base64 of {safe_user}:{comment_pass})"
+                            ));
                         }
                     } else {
                         let encoded = base64::engine::general_purpose::STANDARD
@@ -799,12 +811,16 @@ fn render_formdata_body(
         let escaped_name = collapse_whitespace(&param.key)
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
+        let content_type = param
+            .content_type
+            .as_deref()
+            .map(collapse_whitespace)
+            .filter(|s| !s.is_empty());
         if param.is_file {
             let fallback = format!("{}.bin", slugify(&param.key, "file"));
             let filename = file_placeholder_name(param.src.as_deref(), &fallback);
             let rel = format!("./{filename}");
-            let ct = param
-                .content_type
+            let ct = content_type
                 .as_deref()
                 .unwrap_or("application/octet-stream");
             rendered_parts.push(format!(
@@ -820,7 +836,7 @@ fn render_formdata_body(
                 context,
                 warnings,
             );
-            if let Some(ct) = &param.content_type {
+            if let Some(ct) = content_type {
                 rendered_parts.push(format!(
                     "Content-Disposition: form-data; name=\"{escaped_name}\"\n\
                      Content-Type: {ct}\n\n\
@@ -929,21 +945,28 @@ fn render_env_file(
         }
     }
 
-    // Merge collection variables and optional Postman environment variables (environment wins).
+    // Merge collection variables and optional Postman environment variables (environment wins,
+    // while preserving `is_secret` if either source marks the variable as secret).
     let mut order: Vec<String> = Vec::new();
     let mut merged: HashMap<String, PostmanVariable> = HashMap::new();
-    for var in &collection.variables {
-        if !merged.contains_key(&var.key) {
+    let merge_var = |order: &mut Vec<String>,
+                     merged: &mut HashMap<String, PostmanVariable>,
+                     var: &PostmanVariable| {
+        if let Some(prev) = merged.get(var.key.as_str()) {
+            let mut next = var.clone();
+            next.is_secret = prev.is_secret || var.is_secret;
+            merged.insert(var.key.clone(), next);
+        } else {
             order.push(var.key.clone());
+            merged.insert(var.key.clone(), var.clone());
         }
-        merged.insert(var.key.clone(), var.clone());
+    };
+    for var in &collection.variables {
+        merge_var(&mut order, &mut merged, var);
     }
     if let Some(env_doc) = environment {
         for var in &env_doc.values {
-            if !merged.contains_key(&var.key) {
-                order.push(var.key.clone());
-            }
-            merged.insert(var.key.clone(), var.clone());
+            merge_var(&mut order, &mut merged, var);
         }
     }
 
@@ -958,11 +981,14 @@ fn render_env_file(
             let should_blank =
                 blank_secrets && is_secret && !var.value.is_empty() && !var.value.contains("{{");
 
-            let rendered_val = if should_blank {
+            let (rendered_val, unrepresentable) = if should_blank {
                 blanked_secrets += 1;
-                String::new()
+                (String::new(), false)
             } else {
-                format_env_value(&var.key, &var.value, warnings)
+                match format_env_value(&var.key, &var.value, warnings) {
+                    EnvValueResult::Valid(val) => (val, false),
+                    EnvValueResult::Unrepresentable(val) => (val, true),
+                }
             };
 
             if !env::is_valid_name(&var.key) {
@@ -979,7 +1005,7 @@ fn render_env_file(
                 continue;
             }
 
-            if var.enabled {
+            if var.enabled && !unrepresentable {
                 out.push_str(&format!("{}={}\n", var.key, rendered_val));
             } else {
                 out.push_str(&format!("# {}={}\n", var.key, rendered_val));
@@ -1005,9 +1031,13 @@ fn render_env_file(
     out
 }
 
-fn format_env_value(key: &str, raw: &str, warnings: &mut Vec<String>) -> String {
-    let has_newline = raw.contains('\n') || raw.contains('\r');
-    let clean = if has_newline {
+enum EnvValueResult {
+    Valid(String),
+    Unrepresentable(String),
+}
+
+fn format_env_value(key: &str, raw: &str, warnings: &mut Vec<String>) -> EnvValueResult {
+    let mut clean = if raw.contains('\n') || raw.contains('\r') {
         warnings.push(format!(
             "Multiline variable '{key}' had newlines replaced with spaces in the generated .env file"
         ));
@@ -1015,20 +1045,30 @@ fn format_env_value(key: &str, raw: &str, warnings: &mut Vec<String>) -> String 
     } else {
         raw.to_owned()
     };
+    if clean.contains('\0') {
+        warnings.push(format!(
+            "Variable '{key}' contained NUL bytes which were removed in the generated .env file"
+        ));
+        clean.retain(|ch| ch != '\0');
+    }
 
     if clean.is_empty() {
-        return String::new();
+        return EnvValueResult::Valid(String::new());
     }
     let needs_quotes = clean.starts_with(char::is_whitespace)
         || clean.ends_with(char::is_whitespace)
-        || (clean.starts_with('"') && clean.ends_with('"'))
-        || (clean.starts_with('\'') && clean.ends_with('\''));
-    if needs_quotes && !clean.contains('"') {
-        format!("\"{clean}\"")
-    } else if needs_quotes && !clean.contains('\'') {
-        format!("'{clean}'")
+        || clean.starts_with(['"', '\'']);
+    if !needs_quotes {
+        EnvValueResult::Valid(clean)
+    } else if !clean.contains('"') {
+        EnvValueResult::Valid(format!("\"{clean}\""))
+    } else if !clean.contains('\'') {
+        EnvValueResult::Valid(format!("'{clean}'"))
     } else {
-        clean
+        warnings.push(format!(
+            "Variable '{key}' contains both single and double quotes and cannot be validly quoted in .env; commented out"
+        ));
+        EnvValueResult::Unrepresentable(clean)
     }
 }
 
@@ -1071,9 +1111,7 @@ fn render_script_stub(
                 collapse_whitespace(scope)
             ));
             for line in &ev.lines {
-                out.push_str("//   ");
-                out.push_str(line.trim_end_matches('\r'));
-                out.push('\n');
+                push_commented_js_line(&mut out, "//   ", line);
             }
         }
         out.push_str("// });\n");
@@ -1087,9 +1125,7 @@ fn render_script_stub(
                 collapse_whitespace(scope)
             ));
             for line in &ev.lines {
-                out.push_str("//   ");
-                out.push_str(line.trim_end_matches('\r'));
-                out.push('\n');
+                push_commented_js_line(&mut out, "//   ", line);
             }
         }
         out.push_str("// });\n");
@@ -1115,9 +1151,7 @@ fn render_script_stub(
             out.push_str("//   before(req) {\n");
             for ev in pre {
                 for line in &ev.lines {
-                    out.push_str("//     ");
-                    out.push_str(line.trim_end_matches('\r'));
-                    out.push('\n');
+                    push_commented_js_line(&mut out, "//     ", line);
                 }
             }
             out.push_str("//   },\n");
@@ -1126,9 +1160,7 @@ fn render_script_stub(
             out.push_str("//   after(res) {\n");
             for ev in tests {
                 for line in &ev.lines {
-                    out.push_str("//     ");
-                    out.push_str(line.trim_end_matches('\r'));
-                    out.push('\n');
+                    push_commented_js_line(&mut out, "//     ", line);
                 }
             }
             out.push_str("//   },\n");
@@ -1137,6 +1169,20 @@ fn render_script_stub(
     }
 
     out
+}
+
+fn push_commented_js_line(out: &mut String, prefix: &str, raw_line: &str) {
+    let segments = split_js_lines(raw_line);
+    if segments.is_empty() {
+        out.push_str(prefix);
+        out.push('\n');
+        return;
+    }
+    for segment in segments {
+        out.push_str(prefix);
+        out.push_str(&segment);
+        out.push('\n');
+    }
 }
 
 fn sanitize_request_id(name: &str) -> String {

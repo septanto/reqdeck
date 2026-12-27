@@ -53,10 +53,13 @@ pub struct PostmanImportDialog {
     pub generate_scripts: bool,
     collection: Option<PostmanCollection>,
     environment: Option<PostmanEnvironment>,
+    /// Cached rendered plan so changing `target_folder` or `env_path` only retargets paths.
+    base_plan: Option<PostmanImportPlan>,
     plan: Option<PostmanImportPlan>,
     path_errors: HashMap<PathBuf, String>,
     general_errors: Vec<String>,
     pub error: Option<String>,
+    plan_error: Option<String>,
     picker: Option<(PickerTarget, mpsc::Receiver<Option<PathBuf>>)>,
     loader: Option<mpsc::Receiver<LoadResult>>,
     pending_validate_at: Option<f64>,
@@ -75,10 +78,12 @@ impl PostmanImportDialog {
             generate_scripts: false,
             collection: None,
             environment: None,
+            base_plan: None,
             plan: None,
             path_errors: HashMap::new(),
             general_errors: Vec::new(),
             error: None,
+            plan_error: None,
             picker: None,
             loader: None,
             pending_validate_at: None,
@@ -108,6 +113,7 @@ impl PostmanImportDialog {
             && self.path_errors.is_empty()
             && self.general_errors.is_empty()
             && self.error.is_none()
+            && self.plan_error.is_none()
     }
 
     fn current_options(&self) -> PostmanImportOptions {
@@ -149,6 +155,7 @@ impl PostmanImportDialog {
     fn clear_environment(&mut self, workspace: &Workspace) {
         self.env_source_path.clear();
         self.environment = None;
+        self.error = None;
         if let Some(collection) = &self.collection {
             self.generate_env = collection.has_variables();
             self.env_path = PathBuf::from("env")
@@ -168,9 +175,11 @@ impl PostmanImportDialog {
             Ok(collection) => self.apply_loaded_collection(collection, workspace),
             Err(err) => {
                 self.collection = None;
+                self.base_plan = None;
                 self.plan = None;
                 self.path_errors.clear();
                 self.general_errors.clear();
+                self.plan_error = None;
                 self.error = Some(format!("{err:#}"));
             }
         }
@@ -241,9 +250,11 @@ impl PostmanImportDialog {
             Ok(LoadResult::Collection(Err(err))) => {
                 self.loader = None;
                 self.collection = None;
+                self.base_plan = None;
                 self.plan = None;
                 self.path_errors.clear();
                 self.general_errors.clear();
+                self.plan_error = None;
                 self.error = Some(err);
             }
             Ok(LoadResult::Environment(Ok(env_doc))) => {
@@ -264,15 +275,41 @@ impl PostmanImportDialog {
 
     fn rebuild_plan_without_collision_check(&mut self) -> bool {
         let Some(collection) = &self.collection else {
+            self.base_plan = None;
             self.plan = None;
             self.path_errors.clear();
             self.general_errors.clear();
+            self.plan_error = None;
             return false;
         };
         let options = self.current_options();
         match postman::plan_import(collection, self.environment.as_ref(), &options) {
             Ok(plan) => {
-                self.error = None;
+                self.plan_error = None;
+                self.base_plan = Some(plan.clone());
+                self.plan = Some(plan);
+                true
+            }
+            Err(err) => {
+                self.base_plan = None;
+                self.plan = None;
+                self.path_errors.clear();
+                self.general_errors.clear();
+                self.plan_error = Some(err.to_string());
+                false
+            }
+        }
+    }
+
+    fn retarget_plan_paths(&mut self) -> bool {
+        let Some(base_plan) = &self.base_plan else {
+            return self.rebuild_plan_without_collision_check();
+        };
+        let target_folder = PathBuf::from(self.target_folder.trim());
+        let env_path = PathBuf::from(self.env_path.trim());
+        match base_plan.retarget(&target_folder, self.generate_env, &env_path) {
+            Ok(plan) => {
+                self.plan_error = None;
                 self.plan = Some(plan);
                 true
             }
@@ -280,7 +317,7 @@ impl PostmanImportDialog {
                 self.plan = None;
                 self.path_errors.clear();
                 self.general_errors.clear();
-                self.error = Some(err.to_string());
+                self.plan_error = Some(err.to_string());
                 false
             }
         }
@@ -570,7 +607,7 @@ impl PostmanImportDialog {
                     });
                     if toggle_changed {
                         self.recompute_plan(workspace);
-                    } else if text_changed && self.rebuild_plan_without_collision_check() {
+                    } else if text_changed && self.retarget_plan_paths() {
                         self.pending_validate_at = Some(now + VALIDATE_DEBOUNCE_SECS);
                         ctx.request_repaint_after(Duration::from_secs_f64(VALIDATE_DEBOUNCE_SECS));
                     }
@@ -668,6 +705,10 @@ impl PostmanImportDialog {
                     ui.add_space(4.0);
                     ui.colored_label(p.danger, error);
                 }
+                if let Some(error) = &self.plan_error {
+                    ui.add_space(4.0);
+                    ui.colored_label(p.danger, error);
+                }
 
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -761,6 +802,24 @@ mod tests {
         dialog.load_environment_from_path(&env_path, &ws);
         assert!(dialog.can_import());
         assert_eq!(dialog.env_path, "env/dev.env");
+
+        // Retargeting updates paths without clearing an unrelated env load error.
+        let bad_env = dir.path().join("bad.postman_environment.json");
+        fs::write(&bad_env, "not json").unwrap();
+        dialog.load_environment_from_path(&bad_env, &ws);
+        assert!(!dialog.can_import());
+        dialog.target_folder = "renamed".into();
+        assert!(dialog.retarget_plan_paths());
+        assert!(dialog.error.is_some());
+        assert!(!dialog.can_import());
+        assert_eq!(
+            dialog.plan().unwrap().files[0].path,
+            Path::new("renamed/pets.http")
+        );
+        dialog.clear_environment(&ws);
+        assert!(dialog.error.is_none());
+        dialog.target_folder = "petstore".into();
+        dialog.recompute_plan(&ws);
 
         // Creating a colliding file disables Import after recomputing.
         fs::create_dir(dir.path().join("petstore")).unwrap();

@@ -344,12 +344,13 @@ pub fn load_environment_str(source: &str, hint_stem: Option<&str>) -> Result<Pos
     })
 }
 
-fn strip_postman_suffix(stem: &str) -> &str {
+pub(super) fn strip_postman_suffix(stem: &str) -> &str {
     for suffix in [".postman_collection", ".postman_environment"] {
-        if stem.len() > suffix.len()
-            && stem[stem.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
-        {
-            return &stem[..stem.len() - suffix.len()];
+        if stem.len() > suffix.len() {
+            let split = stem.len() - suffix.len();
+            if stem.is_char_boundary(split) && stem[split..].eq_ignore_ascii_case(suffix) {
+                return &stem[..split];
+            }
         }
     }
     stem
@@ -836,14 +837,39 @@ fn parse_events(raw: Option<&Value>) -> Vec<PostmanEvent> {
     out
 }
 
+/// Split JS script text on all ECMAScript line terminators (`\r\n`, `\n`, `\r`, `\u{2028}`, `\u{2029}`).
+pub(crate) fn split_js_lines(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut current = String::new();
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(std::mem::take(&mut current));
+            }
+            '\n' | '\u{2028}' | '\u{2029}' => {
+                out.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    if !current.is_empty() {
+        out.push(current);
+    }
+    out
+}
+
 fn extract_script_lines(script: &Map<String, Value>) -> Vec<String> {
     match script.get("exec") {
         Some(Value::Array(arr)) => arr
             .iter()
             .filter_map(Value::as_str)
-            .flat_map(|s| s.lines().map(str::to_owned))
+            .flat_map(split_js_lines)
             .collect(),
-        Some(Value::String(s)) => s.lines().map(str::to_owned).collect(),
+        Some(Value::String(s)) => split_js_lines(s),
         _ => Vec::new(),
     }
 }

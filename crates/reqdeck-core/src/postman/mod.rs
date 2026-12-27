@@ -580,4 +580,120 @@ mod tests {
         let blocks = parser::parse(&http.contents);
         assert_eq!(blocks.len(), 1);
     }
+
+    #[test]
+    fn sanitizes_basic_comment_script_terminators_env_quotes_and_multipart_ct() {
+        let col_json = serde_json::json!({
+            "info": { "name": "Sec" },
+            "variable": [
+                { "key": "colSecret", "value": "from-col", "type": "secret" },
+                { "key": "leadSingle", "value": "'hello" },
+                { "key": "leadDouble", "value": "\"a\" b" },
+                { "key": "bothQuotes", "value": "\"a'b" },
+                { "key": "withNul", "value": "a\0b" }
+            ],
+            "item": [
+                {
+                    "name": "Auth and multipart",
+                    "request": {
+                        "method": "POST",
+                        "url": "https://example.test/upload",
+                        "auth": {
+                            "type": "basic",
+                            "basic": {
+                                "username": "{{user}}",
+                                "password": "super-secret\nINJECTED: 1"
+                            }
+                        },
+                        "body": {
+                            "mode": "formdata",
+                            "formdata": [
+                                {
+                                    "key": "note",
+                                    "value": "ok",
+                                    "type": "text",
+                                    "contentType": "text/plain\nX-Injected: yes"
+                                }
+                            ]
+                        }
+                    },
+                    "event": [
+                        {
+                            "listen": "test",
+                            "script": {
+                                "exec": ["// a\u{2028}pwn1();\u{2029}pwn2();\rpwn3();"]
+                            }
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string();
+
+        // Environment overrides `colSecret` without `type: "secret"`; secret flag must persist.
+        let env_json = serde_json::json!({
+            "name": "Override",
+            "values": [
+                { "key": "colSecret", "value": "overridden-secret-value", "enabled": true }
+            ]
+        })
+        .to_string();
+
+        // Non-ASCII stem where `len - ".postman_collection".len()` falls mid-codepoint.
+        let tricky_stem = format!("é{}", "a".repeat(18));
+        assert!(!tricky_stem.is_char_boundary(tricky_stem.len() - ".postman_collection".len()));
+        assert_eq!(parse::strip_postman_suffix(&tricky_stem), tricky_stem);
+
+        let col = load_collection_str(&col_json, Some(&tricky_stem)).unwrap();
+        let pm_env = load_environment_str(&env_json, None).unwrap();
+        let opts = default_options(&col, Some(&pm_env));
+        let plan = plan_import(&col, Some(&pm_env), &opts).unwrap();
+
+        let http = plan
+            .files
+            .iter()
+            .find(|f| f.kind == PlannedFileKind::Http)
+            .unwrap();
+        assert!(!http.contents.contains("super-secret"));
+        assert!(!http.contents.contains("\nINJECTED: 1"));
+        assert!(
+            http.contents
+                .contains("# Basic auth (base64 of {{user}}:<redacted>)")
+        );
+        assert!(
+            !http.contents.contains("\nX-Injected: yes"),
+            "{}",
+            http.contents
+        );
+
+        let js = plan
+            .files
+            .iter()
+            .find(|f| f.kind == PlannedFileKind::Script)
+            .unwrap();
+        for segment in parse::split_js_lines(&js.contents) {
+            let trimmed = segment.trim();
+            assert!(
+                trimmed.is_empty() || trimmed.starts_with("//"),
+                "uncommented JS segment: {segment:?}"
+            );
+        }
+
+        let env_file = plan
+            .files
+            .iter()
+            .find(|f| f.kind == PlannedFileKind::Env)
+            .unwrap();
+        assert!(!env_file.contents.contains("overridden-secret-value"));
+        let parsed = env::parse_env(&env_file.contents).expect(&env_file.contents);
+        assert_eq!(parsed.get("colSecret").map(String::as_str), Some(""));
+        assert_eq!(parsed.get("leadSingle").map(String::as_str), Some("'hello"));
+        assert_eq!(
+            parsed.get("leadDouble").map(String::as_str),
+            Some("\"a\" b")
+        );
+        assert_eq!(parsed.get("withNul").map(String::as_str), Some("ab"));
+        assert!(!parsed.contains_key("bothQuotes"));
+        assert!(env_file.contents.contains("# bothQuotes=\"a'b"));
+    }
 }
