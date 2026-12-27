@@ -10,8 +10,9 @@ use crate::{
     body::{extract_multipart_boundary, parse_multipart_body, parse_whole_body_file_directive},
     code_editor::LineIndex,
     env,
+    http_lang::catalog,
     parser::{Document, HttpLineKind, parse_name_directive, scan_http_lines},
-    response_format::headers_json_content_type,
+    response_format::{ResponseFormat, header_format, headers_json_content_type},
     response_ref::ResponseRef,
     script::diagnostics::{ScriptDiagnostic, sort_and_dedup_diagnostics},
 };
@@ -98,7 +99,28 @@ fn check_blocks(
             continue;
         }
 
-        // 4. Literal JSON body syntax check (skipping file directives and `{{...}}` templates).
+        // 4. Warn when a blank/whitespace line pushes a likely HTTP header into the body.
+        if let Some(body_range) = layout.body_bytes.as_ref()
+            && let Some((line, header_name)) =
+                detect_header_in_body(source, body_range.clone(), &req.headers, line_index)
+        {
+            let between = if req.headers.is_empty() {
+                "between the request line and headers"
+            } else {
+                "between headers"
+            };
+            diags.push(HttpDiagnostic {
+                line,
+                severity: DiagnosticSeverity::Warning,
+                code: "http.header-in-body",
+                message: format!(
+                    "Header `{header_name}` is after a blank line and will be sent as the request body; remove the blank line {between}."
+                ),
+            });
+            continue;
+        }
+
+        // 5. Literal JSON body syntax check (skipping file directives and `{{...}}` templates).
         if let (Some(body_text), Some(body_range)) =
             (req.body.as_deref(), layout.body_bytes.as_ref())
         {
@@ -209,6 +231,118 @@ fn extract_parser_error_line(message: &str) -> Option<usize> {
     rest[..digits_end].parse::<usize>().ok().filter(|&n| n > 0)
 }
 
+/// Detect a flush-left HTTP header line sitting at the start of the request body
+/// (typically because a blank/whitespace-only line was inserted beneath the request line
+/// or between headers). Returns `(1-based line number, header name)` when confident.
+fn detect_header_in_body<'a>(
+    source: &'a str,
+    body_range: std::ops::Range<usize>,
+    headers: &[(String, String)],
+    line_index: &LineIndex,
+) -> Option<(usize, &'a str)> {
+    // Skip YAML, plain-text, and Markdown bodies where `Key: value` lines are normal content.
+    if !headers.is_empty() {
+        if matches!(header_format(headers), Some(ResponseFormat::Yaml)) {
+            return None;
+        }
+        if let Some(ct) = crate::response_format::header_content_type(headers) {
+            let media = crate::response_format::media_type(ct);
+            if media.eq_ignore_ascii_case("text/plain")
+                || media.eq_ignore_ascii_case("text/markdown")
+            {
+                return None;
+            }
+        }
+    }
+
+    let slice = source.get(body_range.clone())?;
+    let mut offset = body_range.start;
+    for raw_line in slice.split_inclusive('\n') {
+        let line = raw_line.trim_end_matches(['\r', '\n']);
+        if line.trim().is_empty() {
+            offset += raw_line.len();
+            continue;
+        }
+        if line.starts_with(char::is_whitespace) {
+            return None;
+        }
+        let (name, value) = line.split_once(':')?;
+        let trimmed_value = value.trim_start();
+        if trimmed_value.starts_with("//") {
+            return None;
+        }
+        let mut chars = name.chars();
+        let valid_name = chars.next().is_some_and(|c| c.is_ascii_alphabetic())
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '-');
+        if !valid_name {
+            return None;
+        }
+        let confident = is_likely_request_header(name, headers.is_empty());
+        return confident.then(|| (line_index.byte_to_line(offset) + 1, name));
+    }
+    None
+}
+
+fn is_likely_request_header(name: &str, no_existing_headers: bool) -> bool {
+    const ALWAYS_CONFIDENT: &[&str] = &[
+        "content-type",
+        "authorization",
+        "proxy-authorization",
+        "accept",
+        "accept-encoding",
+        "accept-language",
+        "cache-control",
+        "cookie",
+        "if-none-match",
+        "if-modified-since",
+        "if-match",
+        "if-unmodified-since",
+        "referer",
+        "user-agent",
+        "content-length",
+        "content-encoding",
+        "range",
+    ];
+    const NO_HEADER_EXTRA: &[&str] = &[
+        "host",
+        "origin",
+        "connection",
+        "from",
+        "via",
+        "forwarded",
+        "dnt",
+        "expect",
+        "pragma",
+        "te",
+        "upgrade-insecure-requests",
+    ];
+
+    if name.get(..2).is_some_and(|p| p.eq_ignore_ascii_case("x-"))
+        || name
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("sec-"))
+    {
+        return true;
+    }
+    if ALWAYS_CONFIDENT
+        .iter()
+        .any(|h| name.eq_ignore_ascii_case(h))
+    {
+        return true;
+    }
+    if no_existing_headers {
+        if NO_HEADER_EXTRA.iter().any(|h| name.eq_ignore_ascii_case(h)) {
+            return true;
+        }
+        if !name.eq_ignore_ascii_case("content-disposition")
+            && catalog::lookup_header(name).is_some()
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn find_name_directive_line(
     source: &str,
     body_bytes: std::ops::Range<usize>,
@@ -292,6 +426,81 @@ Content-Type: application/json
             diags.is_empty(),
             "undefined variables, uncached refs, comments, and templated JSON must not produce diagnostics: {diags:?}"
         );
+    }
+
+    #[test]
+    fn warns_when_blank_line_pushes_header_into_request_body() {
+        let cases = [
+            (
+                "POST https://api.test/oauth/token\n\nContent-Type: application/x-www-form-urlencoded\n\ngrant_type=client_credentials\n",
+                3,
+                "Content-Type",
+                "between the request line and headers",
+            ),
+            (
+                "GET https://api.test/me\n   \n\nAuthorization: Bearer {{tok}}\n",
+                4,
+                "Authorization",
+                "between the request line and headers",
+            ),
+            (
+                "POST https://api.test/items\nAccept: application/json\n\nContent-Type: application/json\n\n{}\n",
+                4,
+                "Content-Type",
+                "between headers",
+            ),
+            (
+                "GET https://api.test/data\n\nX-Api-Key: secret\n",
+                3,
+                "X-Api-Key",
+                "between the request line and headers",
+            ),
+            (
+                "GET https://api.test/home\n\nHost: api.test\n",
+                3,
+                "Host",
+                "between the request line and headers",
+            ),
+        ];
+
+        for (src, expected_line, expected_name, expected_between) in cases {
+            let doc = parse_document(src);
+            let diags = analyze(src, &doc);
+            let hit = diags
+                .iter()
+                .find(|d| d.code == "http.header-in-body")
+                .unwrap_or_else(|| {
+                    panic!("expected http.header-in-body for:\n{src}\ngot {diags:?}")
+                });
+            assert_eq!(hit.severity, DiagnosticSeverity::Warning);
+            assert_eq!(hit.line, expected_line, "src={src:?}");
+            assert!(hit.message.contains(expected_name), "{}", hit.message);
+            assert!(hit.message.contains(expected_between), "{}", hit.message);
+            assert!(
+                !diags.iter().any(|d| d.code == "http.invalid-json"),
+                "should not also emit misleading invalid-json: {diags:?}"
+            );
+        }
+
+        // No false positives on normal bodies, YAML, plain text, URLs, or indented lines.
+        let clean_cases = [
+            "POST https://api.test/oauth/token\nContent-Type: application/x-www-form-urlencoded\n\naudience=https://api.test\n",
+            "POST https://api.test/json\nContent-Type: application/json\n\n{\"ok\": true}\n",
+            "POST https://api.test/yaml\nContent-Type: application/yaml\n\nhost: localhost\nContent-Type: yaml\n",
+            "POST https://api.test/txt\nContent-Type: text/plain\n\nContent-Type: literal text\n",
+            "POST https://api.test/url\n\nhttps://example.test\n",
+            "POST https://api.test/indented\n\n  Content-Type: application/json\n",
+            "POST https://api.test/up\nContent-Type: multipart/form-data; boundary=b\n\n--b\nContent-Disposition: form-data; name=\"a\"\n\nhi\n--b--\n",
+            "POST https://api.test/xml\nContent-Type: application/xml\n\n<root/>\n",
+        ];
+        for src in clean_cases {
+            let doc = parse_document(src);
+            let diags = analyze(src, &doc);
+            assert!(
+                !diags.iter().any(|d| d.code == "http.header-in-body"),
+                "unexpected http.header-in-body for:\n{src}\ngot {diags:?}"
+            );
+        }
     }
 
     #[test]
