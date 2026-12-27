@@ -465,3 +465,92 @@ fn missing_saved_font_surfaces_warning_on_startup_and_clears_on_reset() {
     assert!(h.state().font_warning.is_none());
     assert_eq!(h.query_all_by_label(expected).count(), 0);
 }
+
+fn wait_for_postman_load(h: &mut Harness<'_, ReqDeckApp>) {
+    for _ in 0..600 {
+        if h.state()
+            .postman_import_dialog()
+            .is_some_and(|dialog| !dialog.is_loading())
+        {
+            // Let egui::Modal settle its re-centered layout after expanding with the plan.
+            h.run_steps(2);
+            return;
+        }
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(8));
+    }
+    panic!("timed out waiting for Postman collection loader");
+}
+
+#[test]
+fn postman_import_modal_loads_collection_imports_files_opens_first_and_selects_env() {
+    let dir = workspace(&[("existing.http", "GET /ping\n")]);
+    let spec_dir = tempfile::tempdir().unwrap();
+    let col_path = spec_dir.path().join("shop.postman_collection.json");
+    fs::write(
+        &col_path,
+        r#"{
+          "info": {
+            "name": "Shop",
+            "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+          },
+          "variable": [
+            { "key": "baseUrl", "value": "https://shop.test" },
+            { "key": "authToken", "value": "do-not-leak" }
+          ],
+          "item": [
+            {
+              "name": "Catalog",
+              "item": [
+                {
+                  "name": "List items",
+                  "request": { "method": "GET", "url": "{{baseUrl}}/items" },
+                  "event": [
+                    { "listen": "test", "script": { "exec": ["pm.test('200', () => {});"] } }
+                  ]
+                }
+              ]
+            }
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let mut h = harness(dir.path());
+    click(&mut h, "Main menu");
+    click(&mut h, "Import Postman…");
+    assert!(h.state().postman_import_dialog().is_some());
+
+    h.event(egui::Event::Text(col_path.display().to_string()));
+    h.run_steps(2);
+    click(&mut h, "Load");
+    wait_for_postman_load(&mut h);
+
+    {
+        let dialog = h.state().postman_import_dialog().unwrap();
+        assert!(dialog.can_import(), "expected valid Postman import plan");
+        assert_eq!(dialog.plan().unwrap().request_count, 1);
+    }
+
+    click(&mut h, "Import");
+    let state = h.state();
+    assert!(state.postman_import_dialog().is_none());
+    assert!(
+        state.status.contains("Imported 1 request into shop/"),
+        "unexpected status: {}",
+        state.status
+    );
+    assert_eq!(
+        state.workspace.buffer().unwrap().path(),
+        Path::new("shop/catalog.http")
+    );
+    assert_eq!(
+        state.workspace.selected_environment(),
+        Some(Path::new("env/shop.env"))
+    );
+    assert!(dir.path().join("shop/catalog.http").is_file());
+    assert!(dir.path().join("shop/catalog.http.js").is_file());
+    let env_contents = fs::read_to_string(dir.path().join("env/shop.env")).unwrap();
+    assert!(env_contents.contains("baseUrl=https://shop.test"));
+    assert!(!env_contents.contains("do-not-leak"));
+}

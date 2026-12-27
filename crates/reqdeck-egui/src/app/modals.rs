@@ -6,6 +6,7 @@ use crate::{
     fonts,
     fonts_dialog::FontsDialog,
     import_dialog::{ImportAction, ImportDialog},
+    postman_import_dialog::{PostmanImportAction, PostmanImportDialog},
     theme,
 };
 use eframe::egui;
@@ -250,6 +251,7 @@ pub(super) enum ActiveModal {
     Finder(Box<QuickFinder>),
     FileDialog(FileDialog),
     Import(Box<ImportDialog>),
+    PostmanImport(Box<PostmanImportDialog>),
     CurlImport(Box<CurlImportDialog>),
     Fonts(Box<FontsDialog>),
     TrustScripts(Box<TrustScriptsModal>),
@@ -312,6 +314,7 @@ impl ReqDeckApp {
             ActiveModal::Finder(finder) => self.handle_finder_modal(ctx, finder),
             ActiveModal::FileDialog(dialog) => self.handle_file_dialog_modal(ctx, dialog),
             ActiveModal::Import(dialog) => self.handle_import_modal(ctx, dialog),
+            ActiveModal::PostmanImport(dialog) => self.handle_postman_import_modal(ctx, dialog),
             ActiveModal::CurlImport(dialog) => self.handle_curl_import_modal(ctx, dialog),
             ActiveModal::Fonts(dialog) => self.handle_fonts_modal(ctx, dialog),
             ActiveModal::TrustScripts(modal) => self.handle_trust_scripts_modal(ctx, modal),
@@ -438,6 +441,80 @@ impl ReqDeckApp {
             }
             Some(ImportAction::Cancel) => self.focus_editor = true,
             None => self.modal = Some(ActiveModal::Import(dialog)),
+        }
+    }
+
+    fn handle_postman_import_modal(
+        &mut self,
+        ctx: &egui::Context,
+        mut dialog: Box<PostmanImportDialog>,
+    ) {
+        match dialog.show(ctx, &self.workspace) {
+            Some(PostmanImportAction::Import(plan)) => {
+                let target_folder = dialog.target_folder.trim().to_owned();
+                let session_gen_before = self.workspace.session_generation();
+                match self.workspace.import_postman(&plan) {
+                    Ok(summary) => {
+                        if self.workspace.session_generation() != session_gen_before {
+                            self.session.reset_for_session_change(false);
+                        }
+                        self.caches.invalidate_paired_http_meta();
+                        let req_noun = if summary.request_count == 1 {
+                            "request"
+                        } else {
+                            "requests"
+                        };
+                        let file_noun = if summary.http_file_count == 1 {
+                            "file"
+                        } else {
+                            "files"
+                        };
+                        let folder_display = if target_folder.ends_with('/') {
+                            target_folder
+                        } else {
+                            format!("{target_folder}/")
+                        };
+                        let mut extras = Vec::new();
+                        if summary.script_file_count > 0 {
+                            let s_noun = if summary.script_file_count == 1 {
+                                "script stub"
+                            } else {
+                                "script stubs"
+                            };
+                            extras.push(format!("{} {s_noun}", summary.script_file_count));
+                        }
+                        if let Some(env_path) = &summary.env_file {
+                            extras.push(env_path.display().to_string());
+                        }
+                        self.status = if extras.is_empty() {
+                            format!(
+                                "Imported {} {req_noun} into {folder_display} ({} {file_noun})",
+                                summary.request_count, summary.http_file_count
+                            )
+                        } else {
+                            format!(
+                                "Imported {} {req_noun} into {folder_display} ({} {file_noun} + {})",
+                                summary.request_count,
+                                summary.http_file_count,
+                                extras.join(" + ")
+                            )
+                        };
+                        if let Some(first) = &summary.first_http_file {
+                            self.cards.on_file_opened(first);
+                            self.pending_raw_jump = None;
+                        }
+                        self.error = summary.warning;
+                        self.focus_editor = true;
+                    }
+                    Err(error) => {
+                        dialog.recompute_plan(&self.workspace);
+                        dialog.error = Some(format!("{error:#}"));
+                        self.modal = Some(ActiveModal::PostmanImport(dialog));
+                    }
+                }
+            }
+            Some(PostmanImportAction::Cancel) => self.focus_editor = true,
+            None => self.modal = Some(ActiveModal::PostmanImport(dialog)),
         }
     }
 

@@ -12,6 +12,7 @@ use crate::{
     http::HttpResponse,
     openapi::{ImportPlan, ImportSummary},
     parser,
+    postman::{PlannedFileKind, PostmanImportPlan, PostmanImportSummary},
     response_ref::ResponseCache,
     script::{self, OverlayOp, ScriptVars},
 };
@@ -685,36 +686,35 @@ impl Workspace {
 
     /// Pre-flight check all planned import destinations against the current workspace.
     pub fn validate_import_plan(&self, plan: &ImportPlan) -> Vec<(PathBuf, String)> {
+        let paths: Vec<&Path> = plan.files.iter().map(|f| f.path.as_path()).collect();
+        self.validate_planned_paths(&paths)
+    }
+
+    /// Pre-flight check all planned Postman import destinations against the current workspace.
+    pub fn validate_postman_import_plan(&self, plan: &PostmanImportPlan) -> Vec<(PathBuf, String)> {
+        let paths: Vec<&Path> = plan.files.iter().map(|f| f.path.as_path()).collect();
+        self.validate_planned_paths(&paths)
+    }
+
+    fn validate_planned_paths(&self, paths: &[&Path]) -> Vec<(PathBuf, String)> {
         let Some(root) = &self.root else {
             return vec![(PathBuf::new(), "Open a workspace first".into())];
         };
-        if plan.files.is_empty() {
+        if paths.is_empty() {
             return vec![(PathBuf::new(), "No files to import".into())];
         }
-        let paths: Vec<&Path> = plan.files.iter().map(|f| f.path.as_path()).collect();
-        file_ops::validate_new_batch(root, &paths)
+        file_ops::validate_new_batch(root, paths)
     }
 
     /// Autosave the current buffer, validate and write all files in `plan`, refresh
     /// the workspace tree/environments, open the first `.http` file, and auto-select
     /// the generated `env/*.env` file only if no environment is currently selected.
     pub fn import_openapi(&mut self, plan: &ImportPlan) -> Result<ImportSummary> {
-        let errors = self.validate_import_plan(plan);
-        if let Some((_, first)) = errors.first() {
-            bail!("{first}");
-        }
-        let root = self.root.clone().context("Open a workspace first")?;
-        self.save()?;
-
         let batch: Vec<(&Path, &str)> = plan
             .files
             .iter()
             .map(|f| (f.path.as_path(), f.contents.as_str()))
             .collect();
-        file_ops::write_new_batch(&root, &batch)?;
-
-        let refresh_warning = self.refresh_warning("Import completed");
-
         let first_http_file = plan
             .files
             .iter()
@@ -723,7 +723,80 @@ impl Workspace {
         let env_file = plan.files.iter().find(|f| f.is_env).map(|f| f.path.clone());
         let http_file_count = plan.files.iter().filter(|f| !f.is_env).count();
 
-        let load_warning = if let Some(first_path) = &first_http_file {
+        let warning =
+            self.execute_import_batch(&batch, first_http_file.as_deref(), env_file.as_deref())?;
+
+        Ok(ImportSummary {
+            endpoint_count: plan.endpoint_count,
+            http_file_count,
+            env_file,
+            first_http_file,
+            warning,
+        })
+    }
+
+    /// Autosave the current buffer, validate and write all files in a Postman import `plan`,
+    /// refresh the workspace tree/environments, open the first `.http` file, and auto-select
+    /// the generated `env/*.env` file only if no environment is currently selected.
+    pub fn import_postman(&mut self, plan: &PostmanImportPlan) -> Result<PostmanImportSummary> {
+        let batch: Vec<(&Path, &str)> = plan
+            .files
+            .iter()
+            .map(|f| (f.path.as_path(), f.contents.as_str()))
+            .collect();
+        let first_http_file = plan
+            .files
+            .iter()
+            .find(|f| f.kind == PlannedFileKind::Http)
+            .map(|f| f.path.clone());
+        let env_file = plan
+            .files
+            .iter()
+            .find(|f| f.kind == PlannedFileKind::Env)
+            .map(|f| f.path.clone());
+        let http_file_count = plan
+            .files
+            .iter()
+            .filter(|f| f.kind == PlannedFileKind::Http)
+            .count();
+        let script_file_count = plan
+            .files
+            .iter()
+            .filter(|f| f.kind == PlannedFileKind::Script)
+            .count();
+
+        let warning =
+            self.execute_import_batch(&batch, first_http_file.as_deref(), env_file.as_deref())?;
+
+        Ok(PostmanImportSummary {
+            request_count: plan.request_count,
+            http_file_count,
+            script_file_count,
+            env_file,
+            first_http_file,
+            warning,
+        })
+    }
+
+    fn execute_import_batch(
+        &mut self,
+        batch: &[(&Path, &str)],
+        first_http_file: Option<&Path>,
+        env_file: Option<&Path>,
+    ) -> Result<Option<String>> {
+        let paths: Vec<&Path> = batch.iter().map(|(p, _)| *p).collect();
+        let errors = self.validate_planned_paths(&paths);
+        if let Some((_, first)) = errors.first() {
+            bail!("{first}");
+        }
+        let root = self.root.clone().context("Open a workspace first")?;
+        self.save()?;
+
+        file_ops::write_new_batch(&root, batch)?;
+
+        let refresh_warning = self.refresh_warning("Import completed");
+
+        let load_warning = if let Some(first_path) = first_http_file {
             match EditorBuffer::load(&root, first_path) {
                 Ok(buffer) => {
                     self.buffer = Some(buffer);
@@ -740,20 +813,14 @@ impl Workspace {
         };
 
         if self.session.selected_environment().is_none()
-            && let Some(env_path) = &env_file
-            && self.environments.contains(env_path)
+            && let Some(env_path) = env_file
+            && self.environments.iter().any(|p| p == env_path)
         {
-            self.session.reset(Some(env_path.clone()));
+            self.session.reset(Some(env_path.to_path_buf()));
             self.reload_env_names();
         }
 
-        Ok(ImportSummary {
-            endpoint_count: plan.endpoint_count,
-            http_file_count,
-            env_file,
-            first_http_file,
-            warning: load_warning.or(refresh_warning),
-        })
+        Ok(load_warning.or(refresh_warning))
     }
 }
 
@@ -1244,6 +1311,74 @@ paths:
             workspace.selected_environment(),
             Some(Path::new("env/petstore.env"))
         );
+    }
+
+    #[test]
+    fn import_postman_creates_nested_files_scripts_and_selects_env() {
+        let (dir, mut workspace) = workspace();
+        let col_json = r#"{
+          "info": {
+            "name": "Shop API",
+            "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+          },
+          "variable": [
+            { "key": "baseUrl", "value": "https://shop.test" },
+            { "key": "apiKey", "value": "super-secret" }
+          ],
+          "item": [
+            {
+              "name": "V1",
+              "item": [
+                {
+                  "name": "Orders",
+                  "item": [
+                    {
+                      "name": "List orders",
+                      "request": { "method": "GET", "url": "{{baseUrl}}/orders" },
+                      "event": [
+                        { "listen": "test", "script": { "exec": ["pm.test('ok', () => {});"] } }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          ]
+        }"#;
+        let col = crate::postman::load_collection_str(col_json, None).unwrap();
+        let opts = crate::postman::default_options(&col, None);
+        let plan = crate::postman::plan_import(&col, None, &opts).unwrap();
+
+        let summary = workspace.import_postman(&plan).unwrap();
+        assert_eq!(summary.request_count, 1);
+        assert_eq!(summary.http_file_count, 1);
+        assert_eq!(summary.script_file_count, 1);
+        assert_eq!(
+            summary.first_http_file.as_deref(),
+            Some(Path::new("shop-api/v1/orders.http"))
+        );
+        assert_eq!(
+            summary.env_file.as_deref(),
+            Some(Path::new("env/shop-api.env"))
+        );
+        assert!(summary.warning.is_none());
+        assert_eq!(
+            workspace.buffer.as_ref().unwrap().path(),
+            Path::new("shop-api/v1/orders.http")
+        );
+        assert_eq!(
+            workspace.selected_environment(),
+            Some(Path::new("env/shop-api.env"))
+        );
+        assert!(dir.path().join("shop-api/v1/orders.http").is_file());
+        assert!(dir.path().join("shop-api/v1/orders.http.js").is_file());
+        let env_text = fs::read_to_string(dir.path().join("env/shop-api.env")).unwrap();
+        assert!(env_text.contains("baseUrl=https://shop.test"));
+        assert!(!env_text.contains("super-secret"));
+
+        // Re-importing to the same destination fails collision check without overwriting.
+        assert!(!workspace.validate_postman_import_plan(&plan).is_empty());
+        assert!(workspace.import_postman(&plan).is_err());
     }
 
     #[test]
