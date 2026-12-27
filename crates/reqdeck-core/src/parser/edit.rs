@@ -511,14 +511,8 @@ pub fn replace_preamble(source: &mut String, preamble: &Preamble, new_preamble: 
     replace_preamble_edit(source, preamble, new_preamble).apply(source);
 }
 
-/// Compute a [`TextEdit`] appending a new `### <name>` starter request block at the end of `source`.
-fn append_request_edit(source: &str, name: &str) -> TextEdit {
-    let sanitized = sanitize_block_title(name);
-    let heading = if sanitized.is_empty() {
-        "New request"
-    } else {
-        sanitized.as_str()
-    };
+/// Compute a [`TextEdit`] appending a formatted [`Request`] block at the end of `source`.
+fn append_http_block_edit(source: &str, request: &Request, fmt: &HttpBlockFormat<'_>) -> TextEdit {
     let eol = detect_eol(source);
     let mut prefix = String::new();
     if !source.is_empty() {
@@ -529,6 +523,38 @@ fn append_request_edit(source: &str, name: &str) -> TextEdit {
             prefix.push_str(eol);
         }
     }
+    // Always emit a `###` separator when appending to a non-empty document so a
+    // title-less block cannot merge into the preceding request's body.
+    let title = match fmt.title {
+        Some(t) => Some(t),
+        None if !source.is_empty() => Some(""),
+        None => None,
+    };
+    let block = request.format_http_block(&HttpBlockFormat { title, eol, ..*fmt });
+    prefix.push_str(&block);
+    TextEdit::new(source.len()..source.len(), prefix)
+}
+
+/// Append a formatted [`Request`] block at the end of `source`, preserving line endings
+/// and blank-line separation, and return its zero-based block index.
+pub fn append_http_block(
+    source: &mut String,
+    request: &Request,
+    fmt: &HttpBlockFormat<'_>,
+) -> usize {
+    append_http_block_edit(source, request, fmt).apply(source);
+    parse_document(source).blocks.len().saturating_sub(1)
+}
+
+/// Append a new `### <name>` request block at the end of `source` and return its
+/// zero-based block index.
+pub fn append_request(source: &mut String, name: &str) -> usize {
+    let sanitized = sanitize_block_title(name);
+    let heading = if sanitized.is_empty() {
+        "New request"
+    } else {
+        sanitized.as_str()
+    };
     let starter_url = if source.contains("{{baseUrl}}") || source.contains("@baseUrl") {
         "{{baseUrl}}/"
     } else {
@@ -541,20 +567,14 @@ fn append_request_edit(source: &str, name: &str) -> TextEdit {
         headers: Vec::new(),
         body: None,
     };
-    let block = request.format_http_block(&HttpBlockFormat {
-        title: Some(heading),
-        eol,
-        ..HttpBlockFormat::default()
-    });
-    prefix.push_str(&block);
-    TextEdit::new(source.len()..source.len(), prefix)
-}
-
-/// Append a new `### <name>` request block at the end of `source` and return its
-/// zero-based block index.
-pub fn append_request(source: &mut String, name: &str) -> usize {
-    append_request_edit(source, name).apply(source);
-    parse_document(source).blocks.len().saturating_sub(1)
+    append_http_block(
+        source,
+        &request,
+        &HttpBlockFormat {
+            title: Some(heading),
+            ..HttpBlockFormat::default()
+        },
+    )
 }
 
 #[cfg(test)]
@@ -606,5 +626,38 @@ mod tests {
             "2"
         ));
         assert_eq!(source, "GET https://example.com\nX-{{ env }}-Key: 2\n");
+    }
+
+    #[test]
+    fn append_http_block_without_title_separates_from_previous_request() {
+        let mut source = "GET https://example.test/one\n".to_owned();
+        let req = Request {
+            method: "POST".into(),
+            url: "https://example.test/two".into(),
+            version: None,
+            headers: Vec::new(),
+            body: None,
+        };
+        let idx = append_http_block(&mut source, &req, &HttpBlockFormat::default());
+        assert_eq!(idx, 1);
+        assert_eq!(
+            source,
+            "GET https://example.test/one\n\n###\nPOST https://example.test/two\n"
+        );
+        let doc = parse_document(&source);
+        assert_eq!(doc.blocks.len(), 2);
+        assert_eq!(
+            doc.blocks[0].request.as_ref().unwrap().url,
+            "https://example.test/one"
+        );
+        assert_eq!(
+            doc.blocks[1].request.as_ref().unwrap().url,
+            "https://example.test/two"
+        );
+
+        let mut empty = String::new();
+        let first_idx = append_http_block(&mut empty, &req, &HttpBlockFormat::default());
+        assert_eq!(first_idx, 0);
+        assert_eq!(empty, "POST https://example.test/two\n");
     }
 }

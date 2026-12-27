@@ -47,6 +47,7 @@ pub enum ToolbarAction {
     Save,
     ToggleFinder,
     Import,
+    ImportCurl,
     ToggleSidebar,
     SetTheme(bool),
     OpenFonts,
@@ -290,11 +291,34 @@ fn show_main_menu_popover(
                 *action = Some(ToolbarAction::ToggleFinder);
                 ui.close();
             }
-            if theme::dropdown_item(ui, icons::IMPORT, "Import…", None, has_workspace, None, p)
-                .on_hover_text("Import OpenAPI 3.0 / 3.1 (YAML or JSON)")
-                .clicked()
+            if theme::dropdown_item(
+                ui,
+                icons::IMPORT,
+                "Import OpenAPI…",
+                None,
+                has_workspace,
+                None,
+                p,
+            )
+            .on_hover_text("Import OpenAPI 3.0 / 3.1 (YAML or JSON)")
+            .clicked()
             {
                 *action = Some(ToolbarAction::Import);
+                ui.close();
+            }
+            if theme::dropdown_item(
+                ui,
+                icons::IMPORT,
+                "Import cURL…",
+                None,
+                has_workspace,
+                None,
+                p,
+            )
+            .on_hover_text("Paste a cURL command as a .http request")
+            .clicked()
+            {
+                *action = Some(ToolbarAction::ImportCurl);
                 ui.close();
             }
 

@@ -102,6 +102,8 @@ pub struct CardViewState {
 pub enum CardAction {
     Send(usize),
     TogglePin(usize),
+    CopyCurl { index: usize, resolve: bool },
+    OpenImportCurl,
 }
 
 /// Structural request-block mutations produced by Cards view edits so `ReqDeckApp`
@@ -336,7 +338,7 @@ impl CardViewState {
 
         if file_state.raw_fallback {
             self.renaming = None;
-            show_raw_fallback(
+            let open_import_curl = show_raw_fallback(
                 ui,
                 &p,
                 file_state,
@@ -357,7 +359,10 @@ impl CardViewState {
                     raw_word_wrap,
                 },
             );
-            return CardShowOutput::default();
+            return CardShowOutput {
+                action: open_import_curl.then_some(CardAction::OpenImportCurl),
+                mutations: Vec::new(),
+            };
         }
 
         let matching = matching_block_indices(file_state, doc, buffer_rev);
@@ -382,6 +387,7 @@ impl CardViewState {
             .any(|&idx| file_state.is_block_expanded(idx))
             || file_state.preamble_expanded;
 
+        let mut toolbar_action = None;
         show_cards_toolbar(
             ui,
             &CardsToolbarCtx {
@@ -394,6 +400,7 @@ impl CardViewState {
             },
             file_state,
             &mut pending_edits,
+            &mut toolbar_action,
             &p,
         );
         ui.add_space(4.0);
@@ -507,7 +514,7 @@ impl CardViewState {
         );
 
         CardShowOutput {
-            action: frame_out.action,
+            action: frame_out.action.or(toolbar_action),
             mutations,
         }
     }
@@ -613,8 +620,9 @@ fn show_raw_fallback(
     file_state: &mut FileCardState,
     pending_focus_block: &mut Option<BlockId>,
     ctx: RawFallbackCtx<'_>,
-) {
+) -> bool {
     let mut append_clicked = false;
+    let mut import_curl_clicked = false;
     ui.horizontal(|ui| {
         if ctx.doc.blocks.is_empty() {
             ui.label(
@@ -624,11 +632,18 @@ fn show_raw_fallback(
             );
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
             if theme::accent_icon_button(ui, icons::PLUS, "+ Request", true, p)
                 .on_hover_text("Append a new request block")
                 .clicked()
             {
                 append_clicked = true;
+            }
+            if theme::icon_button(ui, icons::IMPORT, "Import cURL", false, true, p)
+                .on_hover_text("Import cURL command…")
+                .clicked()
+            {
+                import_curl_clicked = true;
             }
         });
     });
@@ -676,6 +691,7 @@ fn show_raw_fallback(
     }
     file_state.drafts.clear();
     file_state.last_cards_rev = Some(ctx.buffer.revision());
+    import_curl_clicked
 }
 
 struct CardListRenderCtx<'a> {
@@ -995,6 +1011,7 @@ fn show_cards_toolbar(
     ctx: &CardsToolbarCtx<'_>,
     file_state: &mut FileCardState,
     pending_edits: &mut Vec<PendingEdit>,
+    action: &mut Option<CardAction>,
     p: &Palette,
 ) {
     let CardsToolbarCtx {
@@ -1007,7 +1024,7 @@ fn show_cards_toolbar(
     } = *ctx;
     ui.horizontal(|ui| {
         let filter_id = egui::Id::unique(("card_filter", root, buffer_path));
-        let icons_reserve = 92.0;
+        let icons_reserve = 120.0;
         let bar_width = (ui.available_width() - icons_reserve).clamp(110.0, 340.0);
         theme::inline_filter_bar(
             ui,
@@ -1032,6 +1049,13 @@ fn show_cards_toolbar(
                 .clicked()
             {
                 pending_edits.push(PendingEdit::Append);
+            }
+
+            if theme::icon_button(ui, icons::IMPORT, "Import cURL", false, true, p)
+                .on_hover_text("Import cURL command…")
+                .clicked()
+            {
+                *action = Some(CardAction::OpenImportCurl);
             }
 
             theme::vertical_hairline(ui, 14.0, p);

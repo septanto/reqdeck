@@ -137,6 +137,9 @@ impl ReqDeckApp {
                 self.reconcile_active_buffer();
                 self.modal = Some(ActiveModal::Import(Box::new(ImportDialog::new())));
             }
+            ToolbarAction::ImportCurl => {
+                self.open_curl_import_dialog();
+            }
             ToolbarAction::ToggleSidebar => {
                 self.mutate_prefs(|prefs| prefs.sidebar_open = !prefs.sidebar_open);
             }
@@ -643,6 +646,12 @@ impl ReqDeckApp {
                                     pin_toggled = Some(pinned);
                                 }
                             }
+                            Some(CardAction::CopyCurl { index, resolve }) => {
+                                self.copy_request_as_curl(ctx, Some(index), resolve);
+                            }
+                            Some(CardAction::OpenImportCurl) => {
+                                self.open_curl_import_dialog();
+                            }
                             None => {}
                         }
                     } else {
@@ -881,6 +890,12 @@ impl ReqDeckApp {
                     ctx.request_repaint();
                 }
             }
+            Some(EditorHeaderAction::CopyCurl { resolve }) => {
+                self.copy_request_as_curl(ctx, None, resolve);
+            }
+            Some(EditorHeaderAction::OpenImportCurl) => {
+                self.open_curl_import_dialog();
+            }
             Some(EditorHeaderAction::JumpNextDiagnostic) => {
                 if !line_markers.is_empty()
                     && let Some(buffer) = self.workspace.buffer()
@@ -1019,6 +1034,8 @@ enum EditorHeaderAction {
     CancelSend,
     SendPairedBlock(PathBuf, usize),
     InsertSnippet(SnippetInsertion),
+    CopyCurl { resolve: bool },
+    OpenImportCurl,
     JumpNextDiagnostic,
 }
 
@@ -1552,6 +1569,82 @@ fn show_editor_header(
                             ) {
                                 header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
                             }
+                            let can_copy_curl = cached_doc.is_some_and(|doc| {
+                                let line = parser::cursor_line(buffer.text(), cursor_index);
+                                parser::block_at_cursor(&doc.blocks, line)
+                                    .or_else(|| (doc.blocks.len() == 1).then(|| &doc.blocks[0]))
+                                    .is_some_and(|block| block.request.is_ok())
+                            });
+                            let raw_curl_popup_id = egui::Id::unique("reqdeck_raw_curl_popup");
+                            let raw_curl_open = egui::Popup::is_id_open(ui.ctx(), raw_curl_popup_id);
+                            let raw_curl_btn = theme::labeled_icon_button(
+                                ui,
+                                crate::icons::COPY,
+                                "cURL",
+                                raw_curl_open,
+                                true,
+                                p,
+                            )
+                            .on_hover_text("Copy request as cURL or import a cURL command");
+                            egui::Popup::menu(&raw_curl_btn)
+                                .id(raw_curl_popup_id)
+                                .align(egui::RectAlign::BOTTOM_START)
+                                .gap(6.0)
+                                .width(228.0)
+                                .frame(theme::dropdown_frame(p))
+                                .show(|ui| {
+                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                                    if theme::dropdown_item(
+                                        ui,
+                                        crate::icons::COPY,
+                                        "Copy as cURL",
+                                        None,
+                                        can_copy_curl,
+                                        None,
+                                        p,
+                                    )
+                                    .on_hover_text("Keep {{variable}} placeholders as-is")
+                                    .clicked()
+                                    {
+                                        header_action =
+                                            Some(EditorHeaderAction::CopyCurl { resolve: false });
+                                        ui.close();
+                                    }
+                                    if theme::dropdown_item(
+                                        ui,
+                                        crate::icons::COPY,
+                                        "Copy as cURL (resolved)",
+                                        None,
+                                        can_copy_curl,
+                                        None,
+                                        p,
+                                    )
+                                    .on_hover_text(
+                                        "Expand variables, $env, response refs, and <@ templates",
+                                    )
+                                    .clicked()
+                                    {
+                                        header_action =
+                                            Some(EditorHeaderAction::CopyCurl { resolve: true });
+                                        ui.close();
+                                    }
+                                    theme::dropdown_divider(ui, p);
+                                    if theme::dropdown_item(
+                                        ui,
+                                        crate::icons::IMPORT,
+                                        "Import cURL…",
+                                        None,
+                                        true,
+                                        None,
+                                        p,
+                                    )
+                                    .on_hover_text("Paste a cURL command as a .http request")
+                                    .clicked()
+                                    {
+                                        header_action = Some(EditorHeaderAction::OpenImportCurl);
+                                        ui.close();
+                                    }
+                                });
                             if show_diagnostic_pill(
                                 ui,
                                 diagnostic_counts,

@@ -3,10 +3,10 @@ mod format;
 mod parse;
 
 pub use edit::{
-    add_request_header, append_request, editable_request_body, explicit_block_title,
-    remove_request_header, rename_block, replace_block_body, replace_preamble, set_request_body,
-    set_request_header, set_request_method, set_request_url, validate_header_name,
-    validate_request_url,
+    add_request_header, append_http_block, append_request, editable_request_body,
+    explicit_block_title, remove_request_header, rename_block, replace_block_body,
+    replace_preamble, set_request_body, set_request_header, set_request_method, set_request_url,
+    validate_header_name, validate_request_url,
 };
 pub use format::HttpBlockFormat;
 pub(crate) use parse::{HttpLineKind, scan_http_lines};
@@ -30,7 +30,7 @@ pub(super) fn sanitize_single_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ").trim().to_owned()
 }
 
-pub(super) fn normalize_method(raw: &str) -> String {
+pub(crate) fn normalize_method(raw: &str) -> String {
     if parse::KNOWN_METHODS
         .iter()
         .any(|method| method.eq_ignore_ascii_case(raw))

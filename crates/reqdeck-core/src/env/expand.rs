@@ -31,6 +31,17 @@ struct ExpandState<'a> {
     touched_secret: Option<&'a mut bool>,
 }
 
+/// Result of resolving a [`Request`] against layered variables, including secret-usage metadata.
+#[derive(Clone, Debug)]
+pub struct ResolvedRequest {
+    pub request: Request,
+    pub prepared_body: PreparedBody,
+    pub accessed_process_vars: BTreeSet<String>,
+    /// `true` if any secret-named variable from `env/*.env`, `Session`, or `$env.*`
+    /// was expanded (directly or transitively) while resolving this request.
+    pub used_secrets: bool,
+}
+
 impl Variables {
     /// Resolve the winning raw value and layer for `name`, honoring precedence:
     /// `script overlay (literal) → file @var → env/*.env`.
@@ -367,10 +378,30 @@ impl Variables {
         current_file: &Path,
         responses: &ResponseCache,
     ) -> Result<(Request, PreparedBody, BTreeSet<String>)> {
+        let resolved =
+            self.resolve_request_with_tracking(request, workspace_root, current_file, responses)?;
+        Ok((
+            resolved.request,
+            resolved.prepared_body,
+            resolved.accessed_process_vars,
+        ))
+    }
+
+    /// Resolve a request while tracking both accessed OS process variables and whether any
+    /// secret-named variable (`env/*.env`, `Session`, or `$env.*`) was expanded.
+    pub fn resolve_request_with_tracking(
+        &self,
+        request: Request,
+        workspace_root: &Path,
+        current_file: &Path,
+        responses: &ResponseCache,
+    ) -> Result<ResolvedRequest> {
         let mut accessed_process = BTreeSet::new();
+        let mut used_secrets = false;
         let mut state = ExpandState {
             response_ctx: Some((current_file, responses)),
             accessed_process: Some(&mut accessed_process),
+            touched_secret: Some(&mut used_secrets),
             ..ExpandState::default()
         };
         let mut interpolate = |text: &str| {
@@ -427,8 +458,8 @@ impl Variables {
             (body, PreparedBody::Inline)
         };
 
-        Ok((
-            Request {
+        Ok(ResolvedRequest {
+            request: Request {
                 method,
                 url,
                 version: request.version,
@@ -436,8 +467,9 @@ impl Variables {
                 body,
             },
             prepared_body,
-            accessed_process,
-        ))
+            accessed_process_vars: accessed_process,
+            used_secrets,
+        })
     }
 }
 
