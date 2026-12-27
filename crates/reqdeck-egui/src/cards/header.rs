@@ -110,6 +110,72 @@ pub(super) fn show_card_header(
                 out.action = Some(CardAction::TogglePin(index));
             }
 
+            let can_copy_curl = block.request.is_ok();
+            let curl_popup_id =
+                ui.make_persistent_id(("card_curl_menu", root, buffer_path, block_id));
+            let curl_open = can_copy_curl && egui::Popup::is_id_open(ui.ctx(), curl_popup_id);
+            let curl_btn = theme::toolbar_icon_button(
+                ui,
+                icons::COPY,
+                "Copy as cURL",
+                curl_open,
+                can_copy_curl,
+                None,
+                p,
+            )
+            .on_hover_text(if can_copy_curl {
+                "Copy request as cURL"
+            } else {
+                "Fix request syntax before copying as cURL"
+            });
+            if can_copy_curl {
+                egui::Popup::menu(&curl_btn)
+                    .id(curl_popup_id)
+                    .align(egui::RectAlign::BOTTOM_END)
+                    .gap(4.0)
+                    .width(220.0)
+                    .frame(theme::dropdown_frame(p))
+                    .show(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                        if theme::dropdown_item(
+                            ui,
+                            icons::COPY,
+                            "Copy as cURL",
+                            None,
+                            true,
+                            None,
+                            p,
+                        )
+                        .on_hover_text("Keep {{variable}} placeholders as-is")
+                        .clicked()
+                        {
+                            out.action = Some(CardAction::CopyCurl {
+                                index,
+                                resolve: false,
+                            });
+                            ui.close();
+                        }
+                        if theme::dropdown_item(
+                            ui,
+                            icons::COPY,
+                            "Copy as cURL (resolved)",
+                            None,
+                            true,
+                            None,
+                            p,
+                        )
+                        .on_hover_text("Expand variables, $env, response refs, and <@ templates")
+                        .clicked()
+                        {
+                            out.action = Some(CardAction::CopyCurl {
+                                index,
+                                resolve: true,
+                            });
+                            ui.close();
+                        }
+                    });
+            }
+
             ui.add_space(4.0);
 
             let header_bg_idx = ui.painter().add(egui::Shape::Noop);
@@ -151,9 +217,12 @@ pub(super) fn show_card_header(
                             }
                             attach_card_context_menu(
                                 &pill_resp,
+                                index,
                                 is_expanded,
+                                block.request.is_ok(),
                                 &mut out.toggled,
                                 &mut out.start_rename,
+                                &mut out.action,
                             );
                         }
 
@@ -189,9 +258,12 @@ pub(super) fn show_card_header(
                             }
                             attach_card_context_menu(
                                 &title_resp,
+                                index,
                                 is_expanded,
+                                block.request.is_ok(),
                                 &mut out.toggled,
                                 &mut out.start_rename,
+                                &mut out.action,
                             );
                         }
 
@@ -225,9 +297,12 @@ pub(super) fn show_card_header(
                             }
                             attach_card_context_menu(
                                 &id_resp,
+                                index,
                                 is_expanded,
+                                block.request.is_ok(),
                                 &mut out.toggled,
                                 &mut out.start_rename,
+                                &mut out.action,
                             );
                         }
 
@@ -290,9 +365,12 @@ pub(super) fn show_card_header(
                 }
                 attach_card_context_menu(
                     &header_resp,
+                    index,
                     is_expanded,
+                    block.request.is_ok(),
                     &mut out.toggled,
                     &mut out.start_rename,
+                    &mut out.action,
                 );
             }
         });
@@ -384,9 +462,12 @@ fn show_inline_rename_field(
 
 fn attach_card_context_menu(
     response: &egui::Response,
+    index: usize,
     is_expanded: bool,
+    can_copy_curl: bool,
     toggled: &mut bool,
     start_rename: &mut bool,
+    action: &mut Option<CardAction>,
 ) {
     response.context_menu(|ui| {
         if ui.button("Rename").clicked() {
@@ -397,6 +478,23 @@ fn attach_card_context_menu(
         if ui.button(toggle_label).clicked() {
             *toggled = true;
             ui.close();
+        }
+        if can_copy_curl {
+            ui.separator();
+            if ui.button("Copy as cURL").clicked() {
+                *action = Some(CardAction::CopyCurl {
+                    index,
+                    resolve: false,
+                });
+                ui.close();
+            }
+            if ui.button("Copy as cURL (resolved)").clicked() {
+                *action = Some(CardAction::CopyCurl {
+                    index,
+                    resolve: true,
+                });
+                ui.close();
+            }
         }
     });
 }

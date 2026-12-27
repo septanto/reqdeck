@@ -168,6 +168,16 @@ impl ReqDeckApp {
     }
 
     #[cfg(test)]
+    pub(crate) fn curl_import_dialog(
+        &self,
+    ) -> Option<&crate::curl_import_dialog::CurlImportDialog> {
+        match &self.modal {
+            Some(ActiveModal::CurlImport(dialog)) => Some(dialog),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn has_open_path_modal(&self) -> bool {
         matches!(self.modal, Some(ActiveModal::OpenPath(_)))
     }
@@ -1042,6 +1052,48 @@ impl ReqDeckApp {
                     "Send All stopped at {}/{total} · request not sent",
                     index + 1
                 );
+            }
+        }
+    }
+
+    pub(super) fn open_curl_import_dialog(&mut self) {
+        self.reconcile_active_buffer();
+        let active_http_path = self
+            .workspace
+            .buffer()
+            .filter(|b| b.syntax_kind() == SyntaxKind::Http)
+            .map(|b| b.path().to_path_buf());
+        self.modal = Some(ActiveModal::CurlImport(Box::new(
+            crate::curl_import_dialog::CurlImportDialog::new(active_http_path),
+        )));
+    }
+
+    pub(super) fn copy_request_as_curl(
+        &mut self,
+        ctx: &egui::Context,
+        block_index: Option<usize>,
+        resolve: bool,
+    ) {
+        self.reconcile_active_buffer();
+        match self.workspace.export_request_as_curl(block_index, resolve) {
+            Ok(exported) => {
+                ctx.copy_text(exported.command);
+                self.error = None;
+                self.status = if !resolve {
+                    "Copied as cURL".into()
+                } else if exported.used_secrets {
+                    "Copied as cURL (resolved · contains secret values)".into()
+                } else {
+                    "Copied as cURL (resolved)".into()
+                };
+                if let Some(warning) = exported.warnings.first() {
+                    self.status = format!("{} · {warning}", self.status);
+                }
+                ctx.request_repaint();
+            }
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                ctx.request_repaint();
             }
         }
     }

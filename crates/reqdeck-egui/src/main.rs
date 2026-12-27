@@ -4,6 +4,7 @@ mod app;
 mod cards;
 mod code_editor;
 mod completion_popup;
+mod curl_import_dialog;
 mod editor;
 mod editor_snippets;
 mod explorer;

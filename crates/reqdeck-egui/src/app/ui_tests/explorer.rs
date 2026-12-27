@@ -442,7 +442,8 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
     click(&mut h, "Main menu");
     assert!(h.query_by_label("Open folder…").is_some());
     assert!(h.query_by_label("Open path…").is_some());
-    assert!(h.query_by_label("Import…").is_some());
+    assert!(h.query_by_label("Import OpenAPI…").is_some());
+    assert!(h.query_by_label("Import cURL…").is_some());
     assert!(h.query_by_label("Hide sidebar").is_some());
     assert!(h.query_by_label("Vertical split").is_some());
     assert!(h.query_by_label("Light theme").is_some());

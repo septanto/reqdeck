@@ -273,7 +273,7 @@ paths:
 
     let mut h = harness(dir.path());
     click(&mut h, "Main menu");
-    click(&mut h, "Import…");
+    click(&mut h, "Import OpenAPI…");
     assert!(h.state().import_dialog().is_some());
 
     h.event(egui::Event::Text(spec_path.display().to_string()));
@@ -320,7 +320,7 @@ fn import_modal_collision_disables_import_and_escape_cancels() {
 
     let mut h = harness(dir.path());
     click(&mut h, "Main menu");
-    click(&mut h, "Import…");
+    click(&mut h, "Import OpenAPI…");
     h.event(egui::Event::Text(spec_path.display().to_string()));
     h.run_steps(2);
     click(&mut h, "Load");

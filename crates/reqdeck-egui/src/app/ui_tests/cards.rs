@@ -804,12 +804,12 @@ fn rapid_header_toggle_never_triggers_inline_rename() {
 
     // Click title "Alpha" to expand, then immediately click far right of the header bar to collapse.
     let title_rect = h.get_by_label("Alpha").rect();
-    let pin_rect = {
-        let mut pins: Vec<_> = h.get_all_by_label("Pin").collect();
-        pins.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
-        pins[0].rect()
+    let curl_rect = {
+        let mut curls: Vec<_> = h.get_all_by_label("Copy as cURL").collect();
+        curls.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
+        curls[0].rect()
     };
-    let empty_header_spot = egui::pos2(pin_rect.min.x - 24.0, title_rect.center().y);
+    let empty_header_spot = egui::pos2(curl_rect.min.x - 24.0, title_rect.center().y);
 
     h.get_by_label("Alpha").click();
     h.run_steps(2);

@@ -4,6 +4,7 @@ mod parse;
 
 pub(crate) use discover::is_env_file_path;
 pub use discover::{discover, known_names_with_overlay};
+pub use expand::ResolvedRequest;
 pub use parse::{
     file_variable_names_lossy, file_variables, file_variables_lossy, is_valid_name, parse_env,
     parse_process_env_ref,

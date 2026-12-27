@@ -3,6 +3,7 @@
 
 mod cards;
 mod code_editor;
+mod curl;
 mod explorer;
 mod modals;
 mod pins;

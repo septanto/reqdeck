@@ -595,6 +595,94 @@ impl Workspace {
         Ok(self.finish_path_mutation(PathMutation::DirDeleted(&ticket.path), "Folder deleted"))
     }
 
+    /// Export a request from the active `.http` buffer as a POSIX shell `curl` command
+    /// without autosaving to disk.
+    pub fn export_request_as_curl(
+        &self,
+        block_index: Option<usize>,
+        resolve_variables: bool,
+    ) -> Result<crate::curl::CurlExportResult> {
+        let buffer = self.buffer.as_ref().context("Select a .http file first")?;
+        if buffer.syntax_kind() != SyntaxKind::Http {
+            bail!("Requests can only be exported from .http files");
+        }
+        let source = buffer.text();
+        let blocks = parser::parse(source);
+        let block = match block_index {
+            Some(index) => blocks
+                .get(index)
+                .with_context(|| format!("Request #{} does not exist", index + 1))?,
+            None => {
+                let line = parser::cursor_line(source, self.cursor_index);
+                parser::block_at_cursor(&blocks, line)
+                    .or_else(|| (blocks.len() == 1).then(|| &blocks[0]))
+                    .context("No request under the cursor")?
+            }
+        };
+        let request = block
+            .request
+            .as_ref()
+            .map_err(|error| anyhow::anyhow!("{error}"))?
+            .clone();
+        if !resolve_variables {
+            return Ok(crate::curl::export_request_as_curl(&request, None, false));
+        }
+        let root = self.root.as_ref().context("Open a workspace first")?;
+        let variables = env::Variables::load_with_overlay(
+            root,
+            self.session.selected_environment(),
+            source,
+            self.session.script_vars().as_values_ref(),
+        )?;
+        let resolved = variables.resolve_request_with_tracking(
+            request,
+            root,
+            buffer.path(),
+            self.session.cached_responses(),
+        )?;
+        Ok(crate::curl::export_request_as_curl(
+            &resolved.request,
+            Some(&resolved.prepared_body),
+            resolved.used_secrets,
+        ))
+    }
+
+    /// Validate a destination path for creating a new `.http` file inside the workspace
+    /// (allowing missing safe parent directories and rejecting collisions, symlinks,
+    /// traversal, `.git`/`.reqdeck`, and non-`.http` extensions).
+    pub fn validate_new_http_file_path(&self, path: &Path) -> Result<()> {
+        let root = self.root.as_ref().context("Open a workspace first")?;
+        if path.as_os_str().is_empty() {
+            bail!("Enter a file path ending with .http");
+        }
+        if SyntaxKind::for_path(path) != SyntaxKind::Http {
+            bail!("File path must end with .http");
+        }
+        file_ops::check_new_file_with_parents(root, path)
+    }
+
+    /// Validate, save the current buffer, atomically create a new `.http` file (creating
+    /// missing safe parent folders if needed), open it, and refresh the explorer.
+    pub fn create_http_file_with_contents(
+        &mut self,
+        path: &Path,
+        contents: &str,
+    ) -> Result<Option<String>> {
+        self.validate_new_http_file_path(path)?;
+        let root = self.root.clone().context("Open a workspace first")?;
+        self.save()?;
+        file_ops::write_new_batch(&root, &[(path, contents)])?;
+        let load_warning = match EditorBuffer::load(&root, path) {
+            Ok(buffer) => {
+                self.buffer = Some(buffer);
+                self.cursor_index = 0;
+                None
+            }
+            Err(error) => Some(format!("File created, but could not open it: {error:#}")),
+        };
+        Ok(load_warning.or(self.refresh_warning("File created")))
+    }
+
     /// Pre-flight check all planned import destinations against the current workspace.
     pub fn validate_import_plan(&self, plan: &ImportPlan) -> Vec<(PathBuf, String)> {
         let Some(root) = &self.root else {
@@ -1761,5 +1849,166 @@ paths:
 
         assert!(ws.remove_cached_response(Path::new("api.http"), "ping"));
         assert_ne!(ws.session_generation(), gen_after_var);
+    }
+
+    #[test]
+    fn export_request_as_curl_handles_template_resolved_secrets_and_no_autosave() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("env")).unwrap();
+        fs::create_dir_all(root.join("templates")).unwrap();
+        fs::write(
+            root.join("env/dev.env"),
+            "baseUrl=https://api.example.test\napi_token=super-secret-env-tok\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("templates/body.json"),
+            r#"{"user":"{{who}}","env":"dev"}"#,
+        )
+        .unwrap();
+        let http_text = concat!(
+            "@who = Ada\n",
+            "@authHeader = Bearer {{api_token}}\n",
+            "### Public\n",
+            "POST {{baseUrl}}/items\n",
+            "Content-Type: application/json\n\n",
+            "<@ ./templates/body.json\n",
+            "### Secret\n",
+            "GET {{baseUrl}}/me\n",
+            "Authorization: {{authHeader}}\n",
+            "### Missing\n",
+            "GET {{baseUrl}}/{{nope}}\n",
+            "Authorization: Bearer {{api_token}}\n",
+        );
+        fs::write(root.join("api.http"), http_text).unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(root).unwrap();
+        ws.set_environment(Some(PathBuf::from("env/dev.env")))
+            .unwrap();
+        ws.select(Path::new("api.http")).unwrap();
+
+        // Make an unsaved edit — export must reflect it without saving to disk.
+        ws.buffer_mut()
+            .unwrap()
+            .edit_text(|t| *t = t.replace("@who = Ada", "@who = Grace"));
+
+        // Template mode preserves {{...}} and <@ template path.
+        let tpl = ws.export_request_as_curl(Some(0), false).unwrap();
+        assert!(!tpl.used_secrets);
+        assert!(tpl.command.contains("{{baseUrl}}/items"));
+        assert!(
+            tpl.command
+                .contains("--data-binary '@./templates/body.json'")
+        );
+
+        // Resolved non-secret request expands template and variables with used_secrets == false.
+        let pub_res = ws.export_request_as_curl(Some(0), true).unwrap();
+        assert!(!pub_res.used_secrets);
+        assert!(pub_res.command.contains("https://api.example.test/items"));
+        assert!(pub_res.command.contains(r#"{"user":"Grace","env":"dev"}"#));
+        // Unsaved edit was NOT written to disk.
+        assert_eq!(
+            fs::read_to_string(root.join("api.http")).unwrap(),
+            http_text
+        );
+
+        // Resolved transitive secret marks used_secrets == true.
+        let sec_res = ws.export_request_as_curl(Some(1), true).unwrap();
+        assert!(sec_res.used_secrets);
+        assert!(
+            sec_res
+                .command
+                .contains("Authorization: Bearer super-secret-env-tok")
+        );
+
+        // Resolution error never leaks secret values.
+        let err = format!(
+            "{:#}",
+            ws.export_request_as_curl(Some(2), true).unwrap_err()
+        );
+        assert!(err.contains("nope"), "{err}");
+        assert!(!err.contains("super-secret-env-tok"), "{err}");
+
+        // Direct session secret also marks used_secrets == true.
+        let session_gen = ws.session_generation();
+        let ws_root = ws.root().unwrap().to_path_buf();
+        ws.apply_script_overlay_in_session(
+            session_gen,
+            &ws_root,
+            &[OverlayOp::Set {
+                name: "api_token".into(),
+                value: "session-secret-xyz".into(),
+            }],
+        )
+        .unwrap();
+        let sess_res = ws.export_request_as_curl(Some(1), true).unwrap();
+        assert!(sess_res.used_secrets);
+        assert!(
+            sess_res
+                .command
+                .contains("Authorization: Bearer session-secret-xyz")
+        );
+    }
+
+    #[test]
+    fn create_http_file_with_contents_enforces_safety_and_creates_parents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::write(root.join("existing.http"), "GET https://example.test\n").unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(root).unwrap();
+
+        // Rejects non-.http, collisions, traversal, and .git/.reqdeck.
+        assert!(ws.validate_new_http_file_path(Path::new("")).is_err());
+        assert!(
+            ws.validate_new_http_file_path(Path::new("notes.txt"))
+                .is_err()
+        );
+        assert!(
+            ws.validate_new_http_file_path(Path::new("existing.http"))
+                .is_err()
+        );
+        assert!(
+            ws.validate_new_http_file_path(Path::new("../escape.http"))
+                .is_err()
+        );
+        assert!(
+            ws.validate_new_http_file_path(Path::new(".git/evil.http"))
+                .is_err()
+        );
+        assert!(
+            ws.validate_new_http_file_path(Path::new(".reqdeck/meta.http"))
+                .is_err()
+        );
+
+        #[cfg(unix)]
+        {
+            let outside = tempfile::tempdir().unwrap();
+            std::os::unix::fs::symlink(outside.path(), root.join("link")).unwrap();
+            assert!(
+                ws.validate_new_http_file_path(Path::new("link/new.http"))
+                    .is_err()
+            );
+        }
+
+        // Creates missing safe parent directories and opens the new buffer.
+        let warn = ws
+            .create_http_file_with_contents(
+                Path::new("imported/sub/users.http"),
+                "### List\nGET https://example.test/users\n",
+            )
+            .unwrap();
+        assert!(warn.is_none(), "{warn:?}");
+        assert_eq!(
+            ws.buffer().unwrap().path(),
+            Path::new("imported/sub/users.http")
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("imported/sub/users.http")).unwrap(),
+            "### List\nGET https://example.test/users\n"
+        );
     }
 }

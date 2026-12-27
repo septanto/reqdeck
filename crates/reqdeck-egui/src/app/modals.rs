@@ -1,5 +1,6 @@
 use super::{ReqDeckApp, response_cache::RequestIdentity};
 use crate::{
+    curl_import_dialog::{CurlImportAction, CurlImportDialog, CurlImportTarget},
     file_dialog::{DialogAction, FileDialog, FileOperation},
     finder::{FinderAction, QuickFinder},
     fonts,
@@ -249,6 +250,7 @@ pub(super) enum ActiveModal {
     Finder(Box<QuickFinder>),
     FileDialog(FileDialog),
     Import(Box<ImportDialog>),
+    CurlImport(Box<CurlImportDialog>),
     Fonts(Box<FontsDialog>),
     TrustScripts(Box<TrustScriptsModal>),
     OpenPath(OpenPathModal),
@@ -310,6 +312,7 @@ impl ReqDeckApp {
             ActiveModal::Finder(finder) => self.handle_finder_modal(ctx, finder),
             ActiveModal::FileDialog(dialog) => self.handle_file_dialog_modal(ctx, dialog),
             ActiveModal::Import(dialog) => self.handle_import_modal(ctx, dialog),
+            ActiveModal::CurlImport(dialog) => self.handle_curl_import_modal(ctx, dialog),
             ActiveModal::Fonts(dialog) => self.handle_fonts_modal(ctx, dialog),
             ActiveModal::TrustScripts(modal) => self.handle_trust_scripts_modal(ctx, modal),
             ActiveModal::OpenPath(modal) => self.handle_open_path_modal(ctx, modal),
@@ -435,6 +438,80 @@ impl ReqDeckApp {
             }
             Some(ImportAction::Cancel) => self.focus_editor = true,
             None => self.modal = Some(ActiveModal::Import(dialog)),
+        }
+    }
+
+    fn handle_curl_import_modal(&mut self, ctx: &egui::Context, mut dialog: Box<CurlImportDialog>) {
+        match dialog.show(ctx, &self.workspace) {
+            Some(CurlImportAction::Import {
+                target,
+                request,
+                title,
+            }) => match target {
+                CurlImportTarget::AppendToActive => {
+                    self.reconcile_active_buffer();
+                    let Some(buffer) = self.workspace.buffer_mut() else {
+                        dialog.error = Some("Open a .http file first".into());
+                        self.modal = Some(ActiveModal::CurlImport(dialog));
+                        return;
+                    };
+                    let path = buffer.path().to_path_buf();
+                    let trimmed = title.trim();
+                    let fmt = reqdeck_core::parser::HttpBlockFormat {
+                        title: (!trimmed.is_empty()).then_some(trimmed),
+                        ..reqdeck_core::parser::HttpBlockFormat::default()
+                    };
+                    let new_idx = buffer.edit_text(|text| {
+                        reqdeck_core::parser::append_http_block(text, &request, &fmt)
+                    });
+                    let doc = reqdeck_core::parser::parse_document(buffer.text());
+                    if let Some(block) = doc.blocks.get(new_idx) {
+                        let char_index = buffer.text()[..block.bytes.start].chars().count();
+                        self.activate_block_in_open_buffer(
+                            path.clone(),
+                            true,
+                            char_index,
+                            new_idx,
+                            block,
+                        );
+                    }
+                    self.error = None;
+                    self.status = format!(
+                        "Imported cURL request into {}",
+                        reqdeck_core::fs_safe::format_posix_path(&path)
+                    );
+                    ctx.request_repaint();
+                }
+                CurlImportTarget::CreateFile(path) => {
+                    self.reconcile_active_buffer();
+                    let contents =
+                        reqdeck_core::curl::format_imported_http_block(&request, &title, "\n");
+                    match self
+                        .workspace
+                        .create_http_file_with_contents(&path, &contents)
+                    {
+                        Ok(warning) => {
+                            self.caches.invalidate_paired_http_meta();
+                            self.cards.on_file_opened(&path);
+                            self.pending_raw_jump = None;
+                            self.error = warning;
+                            self.status = format!(
+                                "Imported cURL request into {}",
+                                reqdeck_core::fs_safe::format_posix_path(&path)
+                            );
+                            self.focus_editor = true;
+                            self.flush_state();
+                            ctx.request_repaint();
+                        }
+                        Err(error) => {
+                            dialog.error = Some(format!("{error:#}"));
+                            self.modal = Some(ActiveModal::CurlImport(dialog));
+                        }
+                    }
+                }
+            },
+            Some(CurlImportAction::Cancel) => self.focus_editor = true,
+            None => self.modal = Some(ActiveModal::CurlImport(dialog)),
         }
     }
 

@@ -85,6 +85,7 @@ impl std::io::Write for LimitedBuffer {
 pub mod body;
 pub mod code_editor;
 pub mod csv_table;
+pub mod curl;
 pub mod editor;
 pub mod env;
 pub mod explorer;
