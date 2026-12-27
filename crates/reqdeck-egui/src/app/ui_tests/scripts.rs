@@ -133,7 +133,8 @@ fn script_trust_and_revocation_persist_across_restarts() {
     .unwrap();
     {
         let mut h = harness_with_state(Some(ws.path()), Some(&state_path));
-        click(&mut h, "users.http");
+        h.get_by_role_and_label(Role::Button, "users.http").click();
+        h.run_steps(3);
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
         h.run_steps(2);
         assert!(
@@ -158,7 +159,8 @@ fn script_trust_and_revocation_persist_across_restarts() {
     // Restart again -> prompt reappears!
     {
         let mut h = harness_with_state(Some(ws.path()), Some(&state_path));
-        click(&mut h, "users.http");
+        h.get_by_role_and_label(Role::Button, "users.http").click();
+        h.run_steps(3);
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
         h.run_steps(3);
         assert!(

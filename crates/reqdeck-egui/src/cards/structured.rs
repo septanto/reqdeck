@@ -285,6 +285,9 @@ fn show_method_and_url(
                         .inner
                     })
                     .inner;
+                ui.ctx().accesskit_node_builder(combo_resp.id, |builder| {
+                    builder.set_label("HTTP method");
+                });
 
                 // Crisp 1px vertical divider between method cap and URL input.
                 let sep_h = (combo_resp.rect.height() + 4.0).max(26.0);

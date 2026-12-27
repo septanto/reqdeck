@@ -721,3 +721,357 @@ fn variables_inspector_shows_layers_overrides_masks_secrets_filters_and_unsets_s
     assert!(h.query_by_label("from-file").is_some());
     assert!(h.query_by_label("Overrides env/dev.env").is_some());
 }
+
+#[test]
+fn persists_last_env_per_workspace_across_restarts_and_switches() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    let ws_a = workspace(&[
+        ("api.http", "### Ping\nGET {{baseUrl}}/ping\n"),
+        ("env/dev.env", "baseUrl=https://dev.a.test\n"),
+        ("env/prod.env", "baseUrl=https://prod.a.test\n"),
+    ]);
+    let ws_b = workspace(&[
+        ("api.http", "### Ping\nGET {{baseUrl}}/ping\n"),
+        ("env/dev.env", "baseUrl=https://dev.b.test\n"),
+        ("env/staging.env", "baseUrl=https://staging.b.test\n"),
+    ]);
+
+    // Session 1: open ws_a and select dev.
+    {
+        let mut h = harness_with_state(Some(ws_a.path()), Some(&state_path));
+        assert_eq!(h.state().workspace.selected_environment(), None);
+        click(&mut h, "Environment");
+        click(&mut h, "dev");
+        assert_eq!(
+            h.state().workspace.selected_environment(),
+            Some(Path::new("env/dev.env"))
+        );
+    }
+
+    // Session 2: open ws_b -> starts with None (isolated from ws_a), select staging.
+    {
+        let mut h = harness_with_state(Some(ws_b.path()), Some(&state_path));
+        assert_eq!(
+            h.state().workspace.root(),
+            Some(ws_b.path().canonicalize().unwrap().as_path())
+        );
+        assert_eq!(h.state().workspace.selected_environment(), None);
+        click(&mut h, "Environment");
+        click(&mut h, "staging");
+        assert_eq!(
+            h.state().workspace.selected_environment(),
+            Some(Path::new("env/staging.env"))
+        );
+    }
+
+    // Session 3: switch back to ws_a -> restores ws_a's dev env!
+    {
+        let h = harness_with_state(Some(ws_a.path()), Some(&state_path));
+        assert_eq!(
+            h.state().workspace.selected_environment(),
+            Some(Path::new("env/dev.env"))
+        );
+    }
+
+    // Session 4: restart with NO CLI arg -> restores ws_a and env/dev.env.
+    {
+        let mut h = harness_with_state(None, Some(&state_path));
+        assert_eq!(
+            h.state().workspace.root(),
+            Some(ws_a.path().canonicalize().unwrap().as_path())
+        );
+        assert_eq!(h.state().status, "Restored last workspace");
+        assert_eq!(
+            h.state().workspace.selected_environment(),
+            Some(Path::new("env/dev.env"))
+        );
+
+        // Explicitly clear ws_a to None.
+        click(&mut h, "Environment");
+        click(&mut h, "None");
+        assert_eq!(h.state().workspace.selected_environment(), None);
+    }
+
+    // Session 5: ws_a stays None, while ws_b still remembers staging.
+    {
+        let h = harness_with_state(None, Some(&state_path));
+        assert_eq!(h.state().workspace.selected_environment(), None);
+    }
+    {
+        let h = harness_with_state(Some(ws_b.path()), Some(&state_path));
+        assert_eq!(
+            h.state().workspace.selected_environment(),
+            Some(Path::new("env/staging.env"))
+        );
+    }
+}
+
+#[test]
+fn persists_last_request_per_workspace_in_cards_and_raw_and_handles_missing_or_moved() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    let ws_a = workspace(&[
+        (
+            "users.http",
+            "### List users\nGET https://a.test/users\n\n### Create user\nPOST https://a.test/users\n",
+        ),
+        ("env/dev.env", "baseUrl=https://a.test\n"),
+    ]);
+    let ws_b = workspace(&[(
+        "orders.http",
+        "### List orders\nGET https://b.test/orders\n\n### Delete order\nDELETE https://b.test/orders/1\n",
+    )]);
+
+    // Session 1: in ws_a (Cards mode), open users.http and activate the 2nd request ("Create user").
+    {
+        let mut h = harness_with_state(Some(ws_a.path()), Some(&state_path));
+        click(&mut h, "users.http");
+        click(&mut h, "Create user");
+        assert_eq!(
+            h.state().cards.active_block(Path::new("users.http")),
+            Some(1)
+        );
+        // Viewing a non-.http file (.env) keeps last_request pointing at "Create user".
+        click(&mut h, "dev.env");
+        assert_eq!(
+            h.state().workspace.buffer().unwrap().path(),
+            Path::new("env/dev.env")
+        );
+        assert_eq!(
+            h.state().state.last_request().map(|r| r.name.as_str()),
+            Some("Create user")
+        );
+        h.state_mut().flush_state();
+    }
+
+    // Session 2: in ws_b, activate the 2nd request ("Delete order").
+    {
+        let mut h = harness_with_state(Some(ws_b.path()), Some(&state_path));
+        assert!(h.state().workspace.buffer().is_none());
+        click(&mut h, "orders.http");
+        click(&mut h, "Delete order");
+        assert_eq!(
+            h.state().cards.active_block(Path::new("orders.http")),
+            Some(1)
+        );
+        h.state_mut().flush_state();
+    }
+
+    // Shift ws_a's users.http by inserting a block above "Create user" -> still resolves it!
+    fs::write(
+        ws_a.path().join("users.http"),
+        "### Health\nGET https://a.test/health\n\n### List users\nGET https://a.test/users\n\n### Create user\nPOST https://a.test/users\n",
+    )
+    .unwrap();
+
+    // Session 3: reopen ws_a -> restores users.http and resolves shifted "Create user" at index 2.
+    {
+        let mut h = harness_with_state(Some(ws_a.path()), Some(&state_path));
+        assert_eq!(
+            h.state().workspace.buffer().unwrap().path(),
+            Path::new("users.http")
+        );
+        assert_eq!(
+            h.state().cards.active_block(Path::new("users.http")),
+            Some(2)
+        );
+        // Switch to Raw mode, verify restart in Raw mode restores cursor to the saved block.
+        h.state_mut().mutate_prefs(|p| {
+            p.editor_mode = crate::cards::EditorViewMode::Raw;
+        });
+    }
+    {
+        let h = harness_with_state(Some(ws_a.path()), Some(&state_path));
+        let buf = h.state().workspace.buffer().unwrap();
+        assert_eq!(buf.path(), Path::new("users.http"));
+        let line =
+            reqdeck_core::parser::cursor_line(buf.text(), h.state().workspace.cursor_index());
+        let doc = reqdeck_core::parser::parse_document(buf.text());
+        assert_eq!(
+            reqdeck_core::parser::block_at_cursor(&doc.blocks, line).map(|b| b.name.as_str()),
+            Some("Create user")
+        );
+    }
+
+    // Delete "Create user" externally while keeping users.http -> file stays open silently without error.
+    fs::write(
+        ws_a.path().join("users.http"),
+        "### Only left\nGET https://a.test/only\n",
+    )
+    .unwrap();
+    {
+        let h = harness_with_state(Some(ws_a.path()), Some(&state_path));
+        assert_eq!(
+            h.state().workspace.buffer().unwrap().path(),
+            Path::new("users.http")
+        );
+        assert!(h.state().error.is_none());
+    }
+
+    // Delete users.http externally -> silent fallback to empty editor without error.
+    fs::remove_file(ws_a.path().join("users.http")).unwrap();
+    {
+        let h = harness_with_state(Some(ws_a.path()), Some(&state_path));
+        assert!(h.state().workspace.buffer().is_none());
+        assert!(h.state().error.is_none());
+    }
+
+    // ws_b still remembers orders.http -> "Delete order".
+    {
+        let h = harness_with_state(Some(ws_b.path()), Some(&state_path));
+        assert_eq!(
+            h.state().workspace.buffer().unwrap().path(),
+            Path::new("orders.http")
+        );
+        assert!(h.state().error.is_none());
+    }
+}
+
+#[test]
+fn last_request_tracks_in_app_rename_and_delete() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    let ws = workspace(&[(
+        "api.http",
+        "### First\nGET https://a.test/1\n\n### Second\nGET https://a.test/2\n",
+    )]);
+
+    {
+        let mut h = harness_with_state(Some(ws.path()), Some(&state_path));
+        click(&mut h, "api.http");
+        click(&mut h, "Second");
+        context_menu(&mut h, "api.http", "Rename…");
+        h.event(egui::Event::Text("renamed.http".into()));
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        assert_eq!(
+            h.state().state.last_request().map(|r| r.path.as_path()),
+            Some(Path::new("renamed.http"))
+        );
+    }
+
+    {
+        let mut h = harness_with_state(None, Some(&state_path));
+        assert_eq!(
+            h.state().workspace.buffer().unwrap().path(),
+            Path::new("renamed.http")
+        );
+        assert_eq!(
+            h.state().cards.active_block(Path::new("renamed.http")),
+            Some(1)
+        );
+        context_menu(&mut h, "renamed.http", "Delete…");
+        click(&mut h, "Delete permanently");
+        assert!(h.state().state.last_request().is_none());
+    }
+
+    {
+        let h = harness_with_state(None, Some(&state_path));
+        assert!(h.state().workspace.buffer().is_none());
+        assert!(h.state().error.is_none());
+    }
+}
+
+#[test]
+fn last_env_tracks_rename_delete_and_silently_falls_back_when_missing_externally() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    let ws = workspace(&[
+        ("api.http", "### Ping\nGET {{baseUrl}}/ping\n"),
+        ("env/dev.env", "baseUrl=https://dev.test\n"),
+        ("env/prod.env", "baseUrl=https://prod.test\n"),
+    ]);
+
+    // Select env/dev.env and rename it to env/local.env in the Explorer.
+    {
+        let mut h = harness_with_state(Some(ws.path()), Some(&state_path));
+        click(&mut h, "Environment");
+        click(&mut h, "dev");
+        h.get_by_role_and_label(Role::Button, ".env").click();
+        h.run_steps(3);
+        context_menu(&mut h, "dev.env", "Rename…");
+        h.event(egui::Event::Text("env/local.env".into()));
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(4);
+        assert_eq!(
+            h.state().workspace.selected_environment(),
+            Some(Path::new("env/local.env"))
+        );
+    }
+
+    // Restart -> restores renamed env/local.env.
+    {
+        let h = harness_with_state(None, Some(&state_path));
+        assert_eq!(
+            h.state().workspace.selected_environment(),
+            Some(Path::new("env/local.env"))
+        );
+    }
+
+    // Delete env/local.env externally -> silent fallback to None with no error banner.
+    fs::remove_file(ws.path().join("env/local.env")).unwrap();
+    {
+        let mut h = harness_with_state(None, Some(&state_path));
+        assert_eq!(h.state().workspace.selected_environment(), None);
+        assert!(h.state().error.is_none());
+
+        // Select env/prod.env, then delete it inside the Explorer.
+        click(&mut h, "Environment");
+        click(&mut h, "prod");
+        assert_eq!(
+            h.state().workspace.selected_environment(),
+            Some(Path::new("env/prod.env"))
+        );
+        h.get_by_role_and_label(Role::Button, ".env").click();
+        h.run_steps(3);
+        context_menu(&mut h, "prod.env", "Delete…");
+        click(&mut h, "Delete permanently");
+        assert_eq!(h.state().workspace.selected_environment(), None);
+        assert_eq!(h.state().state.last_env(), None);
+    }
+
+    // Restart -> stays None.
+    {
+        let h = harness_with_state(None, Some(&state_path));
+        assert_eq!(h.state().workspace.selected_environment(), None);
+        assert!(h.state().error.is_none());
+    }
+}
+
+#[test]
+fn openapi_import_auto_selected_env_persists_across_restart() {
+    let state_dir = tempfile::tempdir().unwrap();
+    let state_path = state_dir.path().join("state.json");
+    let ws = workspace(&[("existing.http", "GET /ping\n")]);
+    let spec_dir = tempfile::tempdir().unwrap();
+    let spec_path = spec_dir.path().join("petstore.yaml");
+    fs::write(
+        &spec_path,
+        "openapi: 3.0.3\ninfo:\n  title: Petstore\n  version: 1.0.0\nservers:\n  - url: https://pets.test\npaths:\n  /pets:\n    get:\n      tags: [Pets]\n      responses:\n        '200':\n          description: ok\n",
+    )
+    .unwrap();
+
+    {
+        let mut h = harness_with_state(Some(ws.path()), Some(&state_path));
+        click(&mut h, "Main menu");
+        click(&mut h, "Import OpenAPI…");
+        h.event(egui::Event::Text(spec_path.display().to_string()));
+        h.run_steps(2);
+        click(&mut h, "Load");
+        wait_for_import_load(&mut h);
+        click(&mut h, "Import");
+        assert_eq!(
+            h.state().workspace.selected_environment(),
+            Some(Path::new("env/petstore.env"))
+        );
+    }
+
+    let h = harness_with_state(None, Some(&state_path));
+    assert_eq!(
+        h.state().workspace.selected_environment(),
+        Some(Path::new("env/petstore.env"))
+    );
+}

@@ -389,6 +389,7 @@ pub fn show(
     });
     ui.ctx().accesskit_node_builder(response.id, |builder| {
         builder.set_role(egui::accesskit::Role::MultilineTextInput);
+        builder.set_label("Code editor");
     });
     CodeEditorOutput {
         response,

@@ -326,6 +326,14 @@ impl StateStore {
                 let before = self.pins.len();
                 self.pins.retain(|pin| !mutation.matches_deleted(&pin.path));
                 changed = self.pins.len() != before;
+                if self
+                    .last_request
+                    .as_ref()
+                    .is_some_and(|req| mutation.matches_deleted(&req.path))
+                {
+                    self.last_request = None;
+                    self.last_request_dirty = true;
+                }
             }
             PathMutation::FileRenamed { .. } | PathMutation::DirRenamed { .. } => {
                 for pin in &mut self.pins {
@@ -333,6 +341,12 @@ impl StateStore {
                         pin.path = next;
                         changed = true;
                     }
+                }
+                if let Some(req) = &mut self.last_request
+                    && let Some(next) = mutation.rewrite(&req.path)
+                {
+                    req.path = next;
+                    self.last_request_dirty = true;
                 }
             }
         }
