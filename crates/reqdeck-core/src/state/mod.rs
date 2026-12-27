@@ -9,6 +9,7 @@ pub use prefs::{
     MIN_EDITOR_FONT_SIZE, SplitPreference, UiFontPreset, UiPreferences, clamp_editor_font_size,
 };
 
+use crate::finder::RequestTarget;
 use anyhow::Result;
 use disk::{
     DiskState, LoadOutcome, canonicalize_workspace_root, load_disk_state, save_disk_state,
@@ -26,10 +27,14 @@ pub struct StateStore {
     ui: UiPreferences,
     workspace_root: Option<PathBuf>,
     pins: Vec<PinnedRequest>,
+    last_env: Option<PathBuf>,
+    last_request: Option<RequestTarget>,
     trusted_workspaces: BTreeSet<String>,
     pending_trust_changes: BTreeMap<String, bool>,
     ui_dirty: bool,
     pins_dirty: bool,
+    last_env_dirty: bool,
+    last_request_dirty: bool,
     load_warning: Option<String>,
     /// Retained from `with_storage_path` so the immediate startup `open_workspace`
     /// does not re-read `state.json` a second (or third) time.
@@ -78,6 +83,40 @@ impl StateStore {
 
     pub fn last_workspace(&self) -> Option<&Path> {
         self.last_workspace.as_deref()
+    }
+
+    pub fn last_env(&self) -> Option<&Path> {
+        self.last_env.as_deref()
+    }
+
+    pub fn set_last_env(&mut self, env: Option<PathBuf>) -> bool {
+        let sanitized = env.filter(|path| {
+            crate::env::is_env_file_path(path)
+                && crate::fs_safe::encode_posix_relative(path).is_some()
+        });
+        if self.last_env != sanitized {
+            self.last_env = sanitized;
+            self.last_env_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn last_request(&self) -> Option<&RequestTarget> {
+        self.last_request.as_ref()
+    }
+
+    pub fn set_last_request(&mut self, target: Option<RequestTarget>) -> bool {
+        let sanitized =
+            target.filter(|req| crate::fs_safe::encode_posix_relative(&req.path).is_some());
+        if self.last_request != sanitized {
+            self.last_request = sanitized;
+            self.last_request_dirty = true;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn ui_preferences(&self) -> &UiPreferences {
@@ -145,7 +184,7 @@ impl StateStore {
         } else {
             None
         };
-        let next_pins = preloaded
+        let next_ws = preloaded
             .as_ref()
             .and_then(|disk| disk.workspaces.get(&key))
             .cloned()
@@ -163,8 +202,12 @@ impl StateStore {
             self.trusted_workspaces = trusted;
         }
         self.workspace_root = Some(canonical.clone());
-        self.pins = next_pins;
+        self.pins = next_ws.pins;
+        self.last_env = next_ws.last_env;
+        self.last_request = next_ws.last_request;
         self.pins_dirty = false;
+        self.last_env_dirty = false;
+        self.last_request_dirty = false;
         if last_workspace_changed {
             self.last_workspace = Some(canonical);
         }
@@ -174,12 +217,19 @@ impl StateStore {
 
     /// Persist pending changes atomically, preserving other workspaces in `state.json`.
     pub fn flush(&mut self) -> Result<()> {
-        if !self.ui_dirty && !self.pins_dirty && self.pending_trust_changes.is_empty() {
+        if !self.ui_dirty
+            && !self.pins_dirty
+            && !self.last_env_dirty
+            && !self.last_request_dirty
+            && self.pending_trust_changes.is_empty()
+        {
             return Ok(());
         }
         let Some(storage) = &self.storage_path else {
             self.ui_dirty = false;
             self.pins_dirty = false;
+            self.last_env_dirty = false;
+            self.last_request_dirty = false;
             self.pending_trust_changes.clear();
             return Ok(());
         };
@@ -190,14 +240,22 @@ impl StateStore {
         if self.ui_dirty {
             disk.ui = self.ui.clone();
         }
-        if self.pins_dirty
+        if (self.pins_dirty || self.last_env_dirty || self.last_request_dirty)
             && let Some(root) = &self.workspace_root
         {
             let key = workspace_key(root);
-            if self.pins.is_empty() {
+            let entry = disk.workspaces.entry(key.clone()).or_default();
+            if self.pins_dirty {
+                entry.pins = self.pins.clone();
+            }
+            if self.last_env_dirty {
+                entry.last_env = self.last_env.clone();
+            }
+            if self.last_request_dirty {
+                entry.last_request = self.last_request.clone();
+            }
+            if entry.is_empty() {
                 disk.workspaces.remove(&key);
-            } else {
-                disk.workspaces.insert(key, self.pins.clone());
             }
         }
         for (key, &trusted) in &self.pending_trust_changes {
@@ -211,6 +269,8 @@ impl StateStore {
         self.initial_disk = None;
         self.ui_dirty = false;
         self.pins_dirty = false;
+        self.last_env_dirty = false;
+        self.last_request_dirty = false;
         self.pending_trust_changes.clear();
         Ok(())
     }
@@ -844,5 +904,194 @@ mod tests {
         let doc = sample_doc("### Other\nGET https://api.test/other\n");
         let _ = store.reconcile_file(Path::new("api.http"), &doc);
         assert!(store.pins()[0].block_index >= doc.blocks.len());
+    }
+
+    fn sample_target(path: &str, name: &str) -> RequestTarget {
+        RequestTarget {
+            path: PathBuf::from(path),
+            block_index: 1,
+            line: 10,
+            name: name.into(),
+            request_id: Some("req_id".into()),
+            method: Some("POST".into()),
+            url: Some("https://api.test/items".into()),
+        }
+    }
+
+    #[test]
+    fn round_trips_per_workspace_last_env_and_last_request_independently() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("state.json");
+        let ws_a = Path::new("/tmp/ws-env-a");
+        let ws_b = Path::new("/tmp/ws-env-b");
+        let dev = PathBuf::from("env/dev.env");
+        let staging = PathBuf::from("env/staging.env");
+        let req_a = sample_target("auth/login.http", "Login");
+        let req_b = sample_target("orders/list.http", "List orders");
+        let doc_a = sample_doc("### A\nGET https://a.test\n");
+
+        // Configure ws_a and ws_b independently.
+        let mut store = StateStore::with_storage_path(Some(storage.clone()));
+        store.open_workspace(ws_a).unwrap();
+        assert!(store.last_env().is_none());
+        assert!(store.last_request().is_none());
+        assert!(store.set_last_env(Some(dev.clone())));
+        assert!(!store.set_last_env(Some(dev.clone())));
+        assert!(store.set_last_request(Some(req_a.clone())));
+        assert!(!store.set_last_request(Some(req_a.clone())));
+        store.flush().unwrap();
+
+        store.open_workspace(ws_b).unwrap();
+        assert!(store.last_env().is_none());
+        assert!(store.last_request().is_none());
+        assert!(store.set_last_env(Some(staging.clone())));
+        assert!(store.set_last_request(Some(req_b.clone())));
+        store.flush().unwrap();
+
+        // Independent multi-window merge: window 1 edits ws_a's pins, window 2 edits ws_a's last_env.
+        let mut win1 = StateStore::with_storage_path(Some(storage.clone()));
+        win1.open_workspace(ws_a).unwrap();
+        assert_eq!(win1.last_env(), Some(dev.as_path()));
+        assert_eq!(win1.last_request(), Some(&req_a));
+        assert!(win1.toggle(Path::new("a.http"), 0, &doc_a.blocks[0]));
+
+        let mut win2 = StateStore::with_storage_path(Some(storage.clone()));
+        win2.open_workspace(ws_a).unwrap();
+        assert!(win2.set_last_env(Some(PathBuf::from("env/local.env"))));
+        win2.flush().unwrap();
+        win1.flush().unwrap();
+
+        // Reload both workspaces and confirm neither window clobbered the other.
+        let mut reloaded = StateStore::with_storage_path(Some(storage.clone()));
+        reloaded.open_workspace(ws_a).unwrap();
+        assert_eq!(reloaded.pins().len(), 1);
+        assert_eq!(reloaded.last_env(), Some(Path::new("env/local.env")));
+        assert_eq!(reloaded.last_request(), Some(&req_a));
+
+        reloaded.open_workspace(ws_b).unwrap();
+        assert_eq!(reloaded.last_env(), Some(staging.as_path()));
+        assert_eq!(reloaded.last_request(), Some(&req_b));
+
+        // Clearing all fields on ws_b prunes its workspace entry from state.json.
+        assert!(reloaded.set_last_env(None));
+        assert!(reloaded.set_last_request(None));
+        reloaded.flush().unwrap();
+        let text = fs::read_to_string(&storage).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert!(
+            !parsed["workspaces"]
+                .as_object()
+                .unwrap()
+                .contains_key("/tmp/ws-env-b"),
+            "expected empty workspace pruned from workspaces: {text}"
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_last_env_and_last_request_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("state.json");
+        let ws = Path::new("/tmp/ws-env-check");
+
+        // Invalid paths are ignored on load; valid pins-only workspace entry loads cleanly.
+        for bad in [
+            "../env/dev.env",
+            "/etc/dev.env",
+            "api.http",
+            "env/sub/dev.env",
+            "env/dev.txt",
+        ] {
+            fs::write(
+                &storage,
+                serde_json::to_string(&json!({
+                    "workspaces": {
+                        "/tmp/ws-env-check": {
+                            "pins": [{ "path": "ok.http", "block_index": 0, "name": "Ok" }],
+                            "last_env": bad,
+                            "last_request": {
+                                "path": "../escape.http",
+                                "block_index": 0,
+                                "name": "Bad"
+                            }
+                        }
+                    }
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let mut loaded = StateStore::with_storage_path(Some(storage.clone()));
+            loaded.open_workspace(ws).unwrap();
+            assert_eq!(loaded.pins().len(), 1);
+            assert_eq!(loaded.last_env(), None, "should reject {bad:?}");
+            assert_eq!(loaded.last_request(), None);
+        }
+
+        // Invalid paths passed to setters sanitize to None.
+        let mut store = StateStore::with_storage_path(None);
+        assert!(!store.set_last_env(Some(PathBuf::from("../env/dev.env"))));
+        assert!(!store.set_last_env(Some(PathBuf::from("api.http"))));
+        assert!(!store.set_last_env(Some(PathBuf::from("env/sub/dev.env"))));
+        assert!(!store.set_last_request(Some(sample_target("../escape.http", "Bad"))));
+        assert_eq!(store.last_env(), None);
+        assert_eq!(store.last_request(), None);
+    }
+
+    #[test]
+    fn apply_path_mutation_updates_and_clears_last_request() {
+        let mut store = StateStore::with_storage_path(None);
+        assert!(store.set_last_request(Some(sample_target("auth/login.http", "Login"))));
+        store.last_request_dirty = false;
+
+        store.apply_path_mutation(PathMutation::DirRenamed {
+            old: Path::new("auth"),
+            new: Path::new("security"),
+        });
+        assert_eq!(
+            store.last_request().map(|r| r.path.as_path()),
+            Some(Path::new("security/login.http"))
+        );
+        assert!(store.last_request_dirty);
+
+        store.last_request_dirty = false;
+        store.apply_path_mutation(PathMutation::FileRenamed {
+            old: Path::new("security/login.http"),
+            new: Path::new("security/signin.http"),
+        });
+        assert_eq!(
+            store.last_request().map(|r| r.path.as_path()),
+            Some(Path::new("security/signin.http"))
+        );
+        assert!(store.last_request_dirty);
+
+        store.last_request_dirty = false;
+        store.apply_path_mutation(PathMutation::FileDeleted(Path::new("security/signin.http")));
+        assert!(store.last_request().is_none());
+        assert!(store.last_request_dirty);
+    }
+
+    #[test]
+    fn open_workspace_preserves_last_env_and_last_request_when_flush_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let bad_storage = dir.path().join("state_dir");
+        fs::create_dir(&bad_storage).unwrap();
+
+        let ws_a = dir.path().join("ws_a");
+        let ws_b = dir.path().join("ws_b");
+        fs::create_dir(&ws_a).unwrap();
+        fs::create_dir(&ws_b).unwrap();
+
+        let req = sample_target("api.http", "Ping");
+        let mut store = StateStore::with_storage_path(Some(bad_storage));
+        store.workspace_root = Some(fs::canonicalize(&ws_a).unwrap());
+        assert!(store.set_last_env(Some(PathBuf::from("env/dev.env"))));
+        assert!(store.set_last_request(Some(req.clone())));
+        assert!(store.last_env_dirty);
+        assert!(store.last_request_dirty);
+
+        assert!(store.open_workspace(&ws_b).is_err());
+        assert_eq!(store.last_env(), Some(Path::new("env/dev.env")));
+        assert_eq!(store.last_request(), Some(&req));
+        assert!(store.last_env_dirty);
+        assert!(store.last_request_dirty);
     }
 }

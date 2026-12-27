@@ -369,6 +369,11 @@ impl ReqDeckApp {
         }
     }
 
+    pub(super) fn sync_last_env(&mut self) -> bool {
+        let next_env = self.workspace.selected_environment().map(Path::to_path_buf);
+        self.state.set_last_env(next_env)
+    }
+
     fn select_environment(&mut self, selected_environment: Option<PathBuf>) {
         self.reconcile_active_buffer();
         let had_session = !self.workspace.cached_responses().is_empty()
@@ -380,6 +385,9 @@ impl ReqDeckApp {
             result.is_ok() && self.workspace.session_generation() != session_gen_before;
         if session_changed {
             self.session.reset_for_session_change(false);
+        }
+        if result.is_ok() && self.sync_last_env() {
+            self.flush_state();
         }
         let message = match (clearing, had_session && session_changed) {
             (true, true) => "Environment cleared · buffer saved · session state cleared",

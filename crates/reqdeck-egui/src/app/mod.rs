@@ -476,6 +476,20 @@ impl ReqDeckApp {
         self.session
             .last_http_block
             .insert(path.clone(), (index, block.name.clone()));
+        let (method, url) = match &block.request {
+            Ok(req) => (Some(req.method.clone()), Some(req.url.clone())),
+            Err(_) => (None, None),
+        };
+        self.state
+            .set_last_request(Some(reqdeck_core::finder::RequestTarget {
+                path: path.clone(),
+                block_index: index,
+                line: block.lines.start,
+                name: block.name.clone(),
+                request_id: block.request_id.clone(),
+                method,
+                url,
+            }));
         Some(Self::build_request_identity(
             &mut self.cards,
             path,
@@ -548,12 +562,47 @@ impl ReqDeckApp {
         self.session.reset_for_session_change(true);
         self.modal = None;
         self.focus_editor = false;
-        if let Some(root) = self.workspace.root()
-            && let Err(error) = self.state.open_workspace(root)
-        {
-            self.error = Some(format!("Could not save state: {error:#}"));
+        if let Some(root) = self.workspace.root() {
+            match self.state.open_workspace(root) {
+                Ok(()) => {
+                    if let Some(env_path) = self.state.last_env().map(Path::to_path_buf)
+                        && self.workspace.environments().contains(&env_path)
+                    {
+                        let _ = self.workspace.set_environment(Some(env_path));
+                    }
+                    self.restore_last_request();
+                }
+                Err(error) => {
+                    self.error = Some(format!("Could not save state: {error:#}"));
+                }
+            }
         }
         Ok(())
+    }
+
+    fn restore_last_request(&mut self) {
+        let Some(target) = self.state.last_request().cloned() else {
+            return;
+        };
+        if SyntaxKind::for_path(&target.path) != SyntaxKind::Http {
+            return;
+        }
+        if self.workspace.select(&target.path).is_err() {
+            return;
+        }
+        let Some(buffer) = self.workspace.buffer() else {
+            return;
+        };
+        let open_path = buffer.path().to_path_buf();
+        let doc = parser::parse_document(buffer.text());
+        self.cards.on_file_opened(&open_path);
+        self.caches.invalidate_paired_http_meta();
+        if let Some(block_index) = reqdeck_core::finder::resolve_request_block(&doc.blocks, &target)
+        {
+            let block = &doc.blocks[block_index];
+            let char_index = buffer.text()[..block.bytes.start].chars().count();
+            self.activate_block_in_open_buffer(open_path, true, char_index, block_index, block);
+        }
     }
 
     fn handle_pin_sidebar_action(&mut self, action: PinSidebarAction) {

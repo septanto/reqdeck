@@ -348,6 +348,7 @@ impl ReqDeckApp {
         match dialog.show(ctx) {
             Some(DialogAction::Apply(path)) => {
                 let session_gen_before = self.workspace.session_generation();
+                let env_before = self.workspace.selected_environment().map(Path::to_path_buf);
                 let (result, message) = match &dialog.operation {
                     FileOperation::Create => (self.workspace.create_file(&path), "File created"),
                     FileOperation::CreateDir => {
@@ -371,6 +372,9 @@ impl ReqDeckApp {
                         self.sync_file_operation_state(&dialog.operation, &path);
                         if self.workspace.session_generation() != session_gen_before {
                             self.session.reset_for_session_change(false);
+                        }
+                        if self.workspace.selected_environment() != env_before.as_deref() {
+                            self.sync_last_env();
                         }
                         self.flush_state();
                         self.status = message.into();
@@ -397,6 +401,9 @@ impl ReqDeckApp {
                     Ok(summary) => {
                         if self.workspace.session_generation() != session_gen_before {
                             self.session.reset_for_session_change(false);
+                        }
+                        if self.sync_last_env() {
+                            self.flush_state();
                         }
                         let ep_noun = if summary.endpoint_count == 1 {
                             "endpoint"
@@ -457,6 +464,9 @@ impl ReqDeckApp {
                     Ok(summary) => {
                         if self.workspace.session_generation() != session_gen_before {
                             self.session.reset_for_session_change(false);
+                        }
+                        if self.sync_last_env() {
+                            self.flush_state();
                         }
                         self.caches.invalidate_paired_http_meta();
                         let req_noun = if summary.request_count == 1 {
