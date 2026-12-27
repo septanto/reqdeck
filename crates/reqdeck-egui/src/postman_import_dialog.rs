@@ -130,7 +130,7 @@ impl PostmanImportDialog {
         let defaults = postman::default_options(&collection, self.environment.as_ref());
         self.target_folder = defaults.target_folder.display().to_string();
         self.generate_env = defaults.generate_env;
-        self.env_path = defaults.env_path.display().to_string();
+        self.env_path = reqdeck_core::fs_safe::format_posix_path(&defaults.env_path);
         self.blank_secrets = defaults.blank_secrets;
         self.generate_scripts = defaults.generate_scripts;
         self.collection = Some(collection);
@@ -142,10 +142,7 @@ impl PostmanImportDialog {
         let env_slug = env_doc.default_slug.clone();
         self.environment = Some(env_doc);
         self.generate_env = true;
-        self.env_path = PathBuf::from("env")
-            .join(format!("{env_slug}.env"))
-            .display()
-            .to_string();
+        self.env_path = format!("env/{env_slug}.env");
         self.error = None;
         if self.collection.is_some() {
             self.recompute_plan(workspace);
@@ -158,10 +155,7 @@ impl PostmanImportDialog {
         self.error = None;
         if let Some(collection) = &self.collection {
             self.generate_env = collection.has_variables();
-            self.env_path = PathBuf::from("env")
-                .join(format!("{}.env", collection.default_slug))
-                .display()
-                .to_string();
+            self.env_path = format!("env/{}.env", collection.default_slug);
             self.recompute_plan(workspace);
         }
     }

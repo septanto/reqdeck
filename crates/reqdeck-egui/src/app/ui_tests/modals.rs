@@ -467,15 +467,17 @@ fn missing_saved_font_surfaces_warning_on_startup_and_clears_on_reset() {
 }
 
 fn wait_for_postman_load(h: &mut Harness<'_, ReqDeckApp>) {
-    for _ in 0..200 {
-        h.run_steps(1);
+    for _ in 0..600 {
         if h.state()
             .postman_import_dialog()
             .is_some_and(|dialog| !dialog.is_loading())
         {
+            // Let egui::Modal settle its re-centered layout after expanding with the plan.
+            h.run_steps(2);
             return;
         }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(8));
     }
     panic!("timed out waiting for Postman collection loader");
 }
