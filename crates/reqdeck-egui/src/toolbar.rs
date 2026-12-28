@@ -81,7 +81,7 @@ pub fn show(
     let available_w = ui.available_width();
     let compact_cached = available_w < 820.0;
     let compact_env = available_w < 800.0;
-    let item_gap = if available_w < 800.0 { 4.0 } else { 6.0 };
+    let item_gap = if available_w < 800.0 { 4.0 } else { 5.0 };
 
     let shortcuts = Shortcuts {
         open: theme::shortcut_label("O"),
@@ -169,7 +169,7 @@ pub fn show(
             let search_w = if compact_search {
                 26.0
             } else {
-                (slot.width() - 20.0).clamp(146.0, 300.0)
+                (slot.width() - 20.0).clamp(146.0, 320.0)
             };
             let min_x = slot.left() + 4.0;
             let max_x = (slot.right() - 4.0 - search_w).max(min_x);

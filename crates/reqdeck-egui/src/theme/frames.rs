@@ -6,19 +6,19 @@ fn solid(fill: Color32) -> egui::Frame {
 }
 
 pub fn toolbar_frame(p: &Palette) -> egui::Frame {
-    solid(p.toolbar).inner_margin(Margin::symmetric(12, 7))
+    solid(p.toolbar).inner_margin(Margin::symmetric(10, 6))
 }
 
 pub fn panel_frame(p: &Palette) -> egui::Frame {
-    solid(p.panel).inner_margin(Margin::symmetric(10, 9))
+    solid(p.panel).inner_margin(Margin::symmetric(8, 8))
 }
 
 pub fn status_frame(p: &Palette) -> egui::Frame {
-    solid(p.toolbar).inner_margin(Margin::symmetric(12, 5))
+    solid(p.toolbar).inner_margin(Margin::symmetric(10, 4))
 }
 
 pub fn editor_frame(p: &Palette) -> egui::Frame {
-    solid(p.bg).inner_margin(Margin::symmetric(10, 8))
+    solid(p.bg).inner_margin(Margin::symmetric(12, 10))
 }
 
 /// Inner padding for a request card container whose background, border, and active
@@ -169,7 +169,7 @@ pub fn response_card_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.text_edit)
         .corner_radius(8)
-        .inner_margin(Margin::same(2))
+        .inner_margin(Margin::same(1))
         .stroke(Stroke::new(1.0, p.border))
 }
 

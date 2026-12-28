@@ -301,7 +301,7 @@ impl ReqDeckApp {
         let mut explorer_ui_action = None;
         if self.prefs.sidebar_open {
             egui::Panel::left("explorer")
-                .default_size(248.0)
+                .default_size(236.0)
                 .min_size(170.0)
                 .max_size(480.0)
                 .frame(theme::panel_frame(p))
