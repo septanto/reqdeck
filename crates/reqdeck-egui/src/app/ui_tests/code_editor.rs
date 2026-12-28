@@ -803,3 +803,249 @@ fn http_raw_auto_pairing_json_body_and_double_braces() {
             .ends_with("{\n  \"k\": \n}")
     );
 }
+
+const FOLDABLE_HTTP: &str = "\
+POST https://api.test/users
+Content-Type: application/json
+
+{
+  \"name\": \"Ada\",
+  \"profile\": {
+    \"role\": \"admin\",
+    \"team\": \"core\"
+  }
+}
+";
+
+#[test]
+fn raw_editor_gutter_chevron_badge_and_header_fold_controls() {
+    let dir = workspace(&[
+        ("fold.http", FOLDABLE_HTTP),
+        (
+            "flat.http",
+            "POST https://api.test/ping\nContent-Type: application/json\n\n{\"ok\":true}\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+
+    // Single-line JSON body exposes no header fold buttons.
+    click(&mut h, "flat.http");
+    click(&mut h, "Raw");
+    assert!(h.query_by_label("Collapse JSON").is_none());
+    assert!(h.query_by_label("Expand JSON").is_none());
+
+    // Multi-line nested JSON body exposes header controls and gutter chevrons on lines 4 & 6.
+    click(&mut h, "fold.http");
+    assert!(h.query_by_label("Collapse JSON").is_some());
+    assert!(h.query_by_label("Expand JSON").is_some());
+    assert!(h.query_by_label("Fold line 4").is_some());
+    assert!(h.query_by_label("Fold line 6").is_some());
+
+    // Clicking "Collapse JSON" collapses nested line 6 (leaving outer line 4 open).
+    click(&mut h, "Collapse JSON");
+    {
+        let ed = h.state().code_editors.get(Path::new("fold.http")).unwrap();
+        assert!(ed.collapsed_folds.contains(&5));
+        assert!(!ed.collapsed_folds.contains(&3));
+        assert!(ed.fold_map.is_line_hidden(6));
+        assert!(ed.fold_map.is_line_hidden(7));
+        assert!(!ed.fold_map.is_line_hidden(8)); // closing `}` stays visible
+    }
+    assert!(h.query_by_label("Unfold line 6").is_some());
+    assert!(h.query_by_label("Unfold 2 lines").is_some());
+    assert!(!h.state().workspace.buffer().unwrap().is_dirty());
+
+    // Clicking the inline badge unfolds line 6.
+    click(&mut h, "Unfold 2 lines");
+    assert!(
+        h.state()
+            .code_editors
+            .get(Path::new("fold.http"))
+            .unwrap()
+            .collapsed_folds
+            .is_empty()
+    );
+
+    // Gutter chevron collapses outer line 4 and hides lines 5..=8, keeping closing line 10 visible.
+    click(&mut h, "Fold line 4");
+    {
+        let ed = h.state().code_editors.get(Path::new("fold.http")).unwrap();
+        assert!(ed.collapsed_folds.contains(&3));
+        assert!(ed.fold_map.is_line_hidden(4));
+        assert!(ed.fold_map.is_line_hidden(8));
+        assert!(!ed.fold_map.is_line_hidden(9));
+    }
+
+    // Header "Expand JSON" unfolds everything.
+    click(&mut h, "Expand JSON");
+    assert!(
+        h.state()
+            .code_editors
+            .get(Path::new("fold.http"))
+            .unwrap()
+            .collapsed_folds
+            .is_empty()
+    );
+}
+
+#[test]
+fn raw_editor_fold_shortcuts_navigation_edit_shift_and_auto_reveal() {
+    let dir = workspace(&[("fold.http", FOLDABLE_HTTP)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "fold.http");
+    click(&mut h, "Raw");
+
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+
+    // Jump caret into nested `"role": "admin"` (line 7, 0-based line 6).
+    let role_byte = FOLDABLE_HTTP.find("role").unwrap();
+    {
+        let app = h.state_mut();
+        let buf = app.workspace.buffer().unwrap();
+        app.code_editors
+            .get_mut(Path::new("fold.http"))
+            .unwrap()
+            .jump_to(
+                buf,
+                role_byte,
+                None,
+                crate::code_editor::state::ScrollRequest::Minimal,
+            );
+    }
+    h.run_steps(2);
+
+    let cmd_shift = egui::Modifiers {
+        shift: true,
+        ..cmd_mod()
+    };
+    // First Ctrl+Shift+[ folds innermost nested object (line 6 -> 0-based 5) and clamps caret to line 5.
+    key_press(&mut h, egui::Key::OpenBracket, cmd_shift);
+    {
+        let ed = h.state().code_editors.get(Path::new("fold.http")).unwrap();
+        assert!(ed.collapsed_folds.contains(&5));
+        assert_eq!(ed.line_index.byte_to_line(ed.selection.head), 5);
+    }
+
+    // Pressing ArrowDown from collapsed line 5 skips hidden lines 6..=7 and lands on closing line 8.
+    key_press(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
+    {
+        let ed = h.state().code_editors.get(Path::new("fold.http")).unwrap();
+        assert_eq!(ed.line_index.byte_to_line(ed.selection.head), 8);
+    }
+
+    // Typing Enter on line 0 above shifts the collapsed fold from 5 -> 6 without unfolding.
+    key_press(&mut h, egui::Key::Home, cmd_mod());
+    key_press(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    {
+        let ed = h.state().code_editors.get(Path::new("fold.http")).unwrap();
+        assert!(ed.collapsed_folds.contains(&6));
+        assert!(!ed.collapsed_folds.contains(&5));
+    }
+
+    // Ctrl+Shift+] while caret is on line 0 does nothing; jumping into the hidden region auto-unfolds it.
+    let hidden_byte = h
+        .state()
+        .workspace
+        .buffer()
+        .unwrap()
+        .text()
+        .find("team")
+        .unwrap();
+    {
+        let app = h.state_mut();
+        let buf = app.workspace.buffer().unwrap();
+        app.code_editors
+            .get_mut(Path::new("fold.http"))
+            .unwrap()
+            .jump_to(
+                buf,
+                hidden_byte,
+                None,
+                crate::code_editor::state::ScrollRequest::Minimal,
+            );
+    }
+    h.run_steps(2);
+    assert!(
+        h.state()
+            .code_editors
+            .get(Path::new("fold.http"))
+            .unwrap()
+            .collapsed_folds
+            .is_empty()
+    );
+
+    // Folding with word wrap enabled keeps layout valid and Ctrl+Shift+] unfolds at caret.
+    click(&mut h, "Editor word wrap");
+    h.state_mut()
+        .code_editors
+        .get_mut(Path::new("fold.http"))
+        .unwrap()
+        .request_focus = true;
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::OpenBracket, cmd_shift);
+    assert!(
+        h.state()
+            .code_editors
+            .get(Path::new("fold.http"))
+            .unwrap()
+            .collapsed_folds
+            .contains(&6)
+    );
+    key_press(&mut h, egui::Key::CloseBracket, cmd_shift);
+    assert!(
+        h.state()
+            .code_editors
+            .get(Path::new("fold.http"))
+            .unwrap()
+            .collapsed_folds
+            .is_empty()
+    );
+}
+
+#[test]
+fn raw_editor_delete_across_fold_removes_hidden_bytes() {
+    let dir = workspace(&[("fold.http", FOLDABLE_HTTP)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "fold.http");
+    click(&mut h, "Raw");
+
+    // Collapse outer JSON object (line 4 -> 0-based 3).
+    click(&mut h, "Fold line 4");
+    assert!(
+        h.state()
+            .code_editors
+            .get(Path::new("fold.http"))
+            .unwrap()
+            .fold_map
+            .is_line_hidden(6)
+    );
+
+    // Select from start of line 3 (`{`) through end of closing line 9 (`}`), then Backspace.
+    let start = FOLDABLE_HTTP.find('{').unwrap();
+    let end = FOLDABLE_HTTP.rfind('}').unwrap() + 1;
+    {
+        let ed = h
+            .state_mut()
+            .code_editors
+            .get_mut(Path::new("fold.http"))
+            .unwrap();
+        ed.selection = reqdeck_core::code_editor::Selection::new(start, end);
+        ed.request_focus = true;
+    }
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::Backspace, egui::Modifiers::NONE);
+
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "POST https://api.test/users\nContent-Type: application/json\n\n\n"
+    );
+    assert!(
+        h.state()
+            .code_editors
+            .get(Path::new("fold.http"))
+            .unwrap()
+            .collapsed_folds
+            .is_empty()
+    );
+}

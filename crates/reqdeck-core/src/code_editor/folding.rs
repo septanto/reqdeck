@@ -195,7 +195,9 @@ impl FoldMap {
         if self.hidden_ranges.is_empty() {
             return line;
         }
-        let idx = self.hidden_ranges.partition_point(|range| range.end <= line);
+        let idx = self
+            .hidden_ranges
+            .partition_point(|range| range.end <= line);
         if let Some(range) = self.hidden_ranges.get(idx)
             && range.start <= line
         {
@@ -251,7 +253,9 @@ impl FoldMap {
         }
         out.reserve(end - start);
         let mut line = self.display_to_logical(start);
-        let mut range_idx = self.hidden_ranges.partition_point(|range| range.end <= line);
+        let mut range_idx = self
+            .hidden_ranges
+            .partition_point(|range| range.end <= line);
         for _ in start..end {
             while let Some(range) = self.hidden_ranges.get(range_idx) {
                 if range.start <= line && line < range.end {
@@ -744,7 +748,7 @@ POST https://api.test/wip
         ];
         let collapsed = BTreeSet::from([0, 2]);
         let map = FoldMap::build(10, &folds, &collapsed);
-        assert_eq!(map.hidden_ranges(), &[1..9]);
+        assert_eq!(map.hidden_ranges(), std::slice::from_ref(&(1..9)));
         assert_eq!(map.visible_line_count(), 2);
         let mut visible = Vec::new();
         map.visible_logical_lines(0, 10, &mut visible);

@@ -15,16 +15,17 @@ use layout::{
 };
 pub use paint::{EditorGutterAction, EditorLineMarker, MarkerSeverity};
 use paint::{ImePreedit, PaintArgs, paint_editor};
-use reqdeck_core::code_editor::{FoldMap, LineIndex};
 #[cfg(test)]
 use reqdeck_core::code_editor::Selection;
+use reqdeck_core::code_editor::{FoldMap, LineIndex};
 use reqdeck_core::{
     editor::{EditorBuffer, SyntaxKind},
     highlight::ResponseHighlightContext,
 };
 use state::{CodeEditorState, ScrollRequest};
+use std::collections::BTreeSet;
 #[cfg(test)]
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 #[cfg(test)]
 use std::ops::Range;
 use std::time::Duration;
@@ -483,9 +484,8 @@ pub fn show(
                     config.id.with(("fold_chevron", line)),
                     egui::Sense::click(),
                 );
-                btn_resp.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Button, true, &label)
-                });
+                btn_resp
+                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
                 if btn_resp.hovered() {
                     ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                 }
