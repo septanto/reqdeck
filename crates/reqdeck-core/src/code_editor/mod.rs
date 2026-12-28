@@ -5,6 +5,7 @@
 
 pub mod brackets;
 pub mod completion;
+pub mod folding;
 pub mod history;
 pub mod line_index;
 pub mod ops;
@@ -13,6 +14,10 @@ pub mod snippet;
 
 pub use brackets::find_matching_bracket;
 pub use completion::{CompletionItem, CompletionKind, CompletionList};
+pub use folding::{
+    FoldMap, FoldRegion, LineEditDelta, adjust_collapsed_lines_for_edit, collapse_all_targets,
+    compute_http_json_folds, enclosing_fold_at_line,
+};
 pub use history::{COALESCE_WINDOW_MS, EditEntry, EditHistory, EditKind};
 pub use line_index::{
     LineIndex, byte_to_char_index, char_index_to_byte, clamp_to_char_boundary, next_char_boundary,
