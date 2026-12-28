@@ -214,7 +214,7 @@ fn export_curl_from_card_and_raw_modes_reports_secret_notice() {
         }
     }
     h.run_steps(2);
-    click(&mut h, "cURL");
+    click(&mut h, "Raw actions");
     let copied =
         popup_item_capture_copy(&mut h, "Copy as cURL").expect("expected CopyText command");
     assert!(copied.contains("{{baseUrl}}/me"), "{copied}");

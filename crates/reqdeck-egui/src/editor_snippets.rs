@@ -35,11 +35,12 @@ pub struct SnippetCategoryGroup<'a> {
 /// Configuration for [`show_snippets_popover`].
 pub struct SnippetsPopoverConfig<'a> {
     pub popup_id: egui::Id,
+    pub button_label: &'a str,
     pub button_hover: &'a str,
     pub named_section_title: &'a str,
 }
 
-/// Render a `Snippets` header dropdown with an optional `# @name` section and categorized
+/// Render a snippets header dropdown with an optional `# @name` section and categorized
 /// static snippets with hover previews. `build_items` is only invoked while the popover is open.
 pub fn show_snippets_popover<'a>(
     ui: &mut egui::Ui,
@@ -48,7 +49,7 @@ pub fn show_snippets_popover<'a>(
     build_items: impl FnOnce() -> (Vec<NamedSnippetItem>, Vec<SnippetCategoryGroup<'a>>),
 ) -> Option<SnippetInsertion> {
     let open = egui::Popup::is_id_open(ui.ctx(), config.popup_id);
-    let btn = theme::labeled_icon_button(ui, icons::PLUS, "Snippets", open, true, p)
+    let btn = theme::labeled_icon_button(ui, icons::PLUS, config.button_label, open, true, p)
         .on_hover_text(config.button_hover);
 
     let mut chosen = None;

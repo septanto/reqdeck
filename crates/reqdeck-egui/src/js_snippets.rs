@@ -34,6 +34,7 @@ pub fn show_snippets_button(
         ui,
         SnippetsPopoverConfig {
             popup_id: snippets_popup_id(),
+            button_label: "Snippets",
             button_hover: "Insert a ReqDeck script snippet at the cursor",
             named_section_title: "Add hook for # @name",
         },

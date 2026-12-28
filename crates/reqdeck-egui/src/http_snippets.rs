@@ -34,6 +34,7 @@ pub fn show_snippets_button(
         ui,
         SnippetsPopoverConfig {
             popup_id: snippets_popup_id(),
+            button_label: "Insert",
             button_hover: "Insert an HTTP request, header, or directive snippet at the cursor",
             named_section_title: "Chain from # @name",
         },

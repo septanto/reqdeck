@@ -19,6 +19,7 @@ pub const CHEVRONS_UP_DOWN: &str = "\u{e211}";
 pub const CODE: &str = "\u{e093}";
 pub const COPY: &str = "\u{e09e}";
 pub const DATABASE: &str = "\u{e0ad}";
+pub const ELLIPSIS: &str = "\u{e0b9}";
 pub const FILE: &str = "\u{e0c0}";
 pub const FILE_BRACES: &str = "\u{e36b}";
 pub const FILE_KEY: &str = "\u{e31d}";
@@ -137,6 +138,7 @@ mod tests {
                 CODE,
                 COPY,
                 DATABASE,
+                ELLIPSIS,
                 FILE,
                 FILE_BRACES,
                 FILE_KEY,

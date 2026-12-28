@@ -894,6 +894,9 @@ impl ReqDeckApp {
             Some(EditorHeaderAction::SendCurrent) => {
                 self.start_request(ctx, None);
             }
+            Some(EditorHeaderAction::SendBlock(index)) => {
+                self.start_request(ctx, Some(index));
+            }
             Some(EditorHeaderAction::SendAll) => {
                 self.start_send_all(ctx);
             }
@@ -1088,6 +1091,7 @@ enum EditorHeaderAction {
     OpenFile(PathBuf),
     CreateSidecar(PathBuf),
     SendCurrent,
+    SendBlock(usize),
     SendAll,
     CancelSend,
     SendPairedBlock(PathBuf, usize),
@@ -1548,7 +1552,7 @@ fn show_editor_header(
         ui.horizontal(|ui| {
             ui.set_min_height(26.0);
             ui.spacing_mut().item_spacing.x = 6.0;
-            let show_line_label = ui.available_width() >= 340.0;
+            let show_line_label = ui.available_width() >= 420.0;
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
@@ -1556,41 +1560,180 @@ fn show_editor_header(
                 // so they stay aligned with the first row of actions even if left actions wrap.
                 ui.horizontal(|ui| {
                     ui.set_min_height(26.0);
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
-                        prefs.editor_word_wrap = !prefs.editor_word_wrap;
-                        *prefs_changed = true;
-                    }
-                    if let Some((can_collapse, can_expand)) = raw_fold_controls {
-                        if theme::icon_button(
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    if is_http {
+                        let request_count = cached_doc.map_or(0, |doc| doc.blocks.len());
+                        let can_copy_curl = cached_doc.is_some_and(|doc| {
+                            let line = parser::cursor_line(buffer.text(), cursor_index);
+                            parser::block_at_cursor(&doc.blocks, line)
+                                .or_else(|| (doc.blocks.len() == 1).then(|| &doc.blocks[0]))
+                                .is_some_and(|block| block.request.is_ok())
+                        });
+                        let raw_more_popup_id = egui::Id::unique("reqdeck_raw_more_popup");
+                        let raw_more_open = egui::Popup::is_id_open(ui.ctx(), raw_more_popup_id);
+                        let raw_more_btn = theme::icon_button(
                             ui,
-                            crate::icons::CHEVRONS_UP_DOWN,
-                            "Expand JSON",
-                            false,
-                            can_expand,
+                            crate::icons::ELLIPSIS,
+                            "Raw actions",
+                            raw_more_open,
+                            true,
                             p,
                         )
-                        .on_hover_text("Expand all JSON folds")
-                        .clicked()
-                        {
-                            header_action = Some(EditorHeaderAction::ExpandAllJson);
-                        }
-                        if theme::icon_button(
+                        .on_hover_text("More raw editor actions (Send All, cURL, JSON folds, Wrap)");
+                        egui::Popup::menu(&raw_more_btn)
+                            .id(raw_more_popup_id)
+                            .align(egui::RectAlign::BOTTOM_END)
+                            .gap(6.0)
+                            .width(236.0)
+                            .frame(theme::dropdown_frame(p))
+                            .show(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                                if request_count > 1 {
+                                    if theme::dropdown_item(
+                                        ui,
+                                        crate::icons::SEND,
+                                        &format!("Send all {request_count} requests"),
+                                        None,
+                                        !any_sending,
+                                        None,
+                                        p,
+                                    )
+                                    .on_hover_text("Send all requests in this file sequentially")
+                                    .clicked()
+                                    {
+                                        header_action = Some(EditorHeaderAction::SendAll);
+                                        ui.close();
+                                    }
+                                    theme::dropdown_divider(ui, p);
+                                }
+                                if theme::dropdown_item(
+                                    ui,
+                                    crate::icons::COPY,
+                                    "Copy as cURL",
+                                    None,
+                                    can_copy_curl,
+                                    None,
+                                    p,
+                                )
+                                .on_hover_text("Keep {{variable}} placeholders as-is")
+                                .clicked()
+                                {
+                                    header_action =
+                                        Some(EditorHeaderAction::CopyCurl { resolve: false });
+                                    ui.close();
+                                }
+                                if theme::dropdown_item(
+                                    ui,
+                                    crate::icons::COPY,
+                                    "Copy as cURL (resolved)",
+                                    None,
+                                    can_copy_curl,
+                                    None,
+                                    p,
+                                )
+                                .on_hover_text(
+                                    "Expand variables, $env, response refs, and <@ templates",
+                                )
+                                .clicked()
+                                {
+                                    header_action =
+                                        Some(EditorHeaderAction::CopyCurl { resolve: true });
+                                    ui.close();
+                                }
+                                if theme::dropdown_item(
+                                    ui,
+                                    crate::icons::IMPORT,
+                                    "Import cURL…",
+                                    None,
+                                    true,
+                                    None,
+                                    p,
+                                )
+                                .on_hover_text("Paste a cURL command as a .http request")
+                                .clicked()
+                                {
+                                    header_action = Some(EditorHeaderAction::OpenImportCurl);
+                                    ui.close();
+                                }
+                                theme::dropdown_divider(ui, p);
+                                if let Some((can_collapse, can_expand)) = raw_fold_controls {
+                                    if theme::dropdown_item(
+                                        ui,
+                                        crate::icons::CHEVRONS_DOWN_UP,
+                                        "Collapse JSON",
+                                        None,
+                                        can_collapse,
+                                        None,
+                                        p,
+                                    )
+                                    .on_hover_text("Collapse nested JSON folds")
+                                    .clicked()
+                                    {
+                                        header_action = Some(EditorHeaderAction::CollapseAllJson);
+                                        ui.close();
+                                    }
+                                    if theme::dropdown_item(
+                                        ui,
+                                        crate::icons::CHEVRONS_UP_DOWN,
+                                        "Expand JSON",
+                                        None,
+                                        can_expand,
+                                        None,
+                                        p,
+                                    )
+                                    .on_hover_text("Expand all JSON folds")
+                                    .clicked()
+                                    {
+                                        header_action = Some(EditorHeaderAction::ExpandAllJson);
+                                        ui.close();
+                                    }
+                                }
+                                let wrap_icon = if prefs.editor_word_wrap {
+                                    crate::icons::CHECK
+                                } else {
+                                    crate::icons::TEXT_WRAP
+                                };
+                                if theme::dropdown_item(
+                                    ui,
+                                    wrap_icon,
+                                    "Wrap lines",
+                                    None,
+                                    true,
+                                    prefs.editor_word_wrap.then_some(p.accent),
+                                    p,
+                                )
+                                .on_hover_text("Wrap long lines to fit editor width")
+                                .clicked()
+                                {
+                                    prefs.editor_word_wrap = !prefs.editor_word_wrap;
+                                    *prefs_changed = true;
+                                    ui.close();
+                                }
+                            });
+
+                        if let Some(insertion) = http_snippets::show_syntax_reference_button(
                             ui,
-                            crate::icons::CHEVRONS_DOWN_UP,
-                            "Collapse JSON",
-                            false,
-                            can_collapse,
+                            http_syntax_ref_filter,
                             p,
-                        )
-                        .on_hover_text("Collapse nested JSON folds")
-                        .clicked()
-                        {
-                            header_action = Some(EditorHeaderAction::CollapseAllJson);
+                        ) {
+                            header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
                         }
-                    }
-                    if show_line_label {
-                        ui.label(egui::RichText::new(&line_label).small().color(p.weak));
+                        if let Some(insertion) =
+                            http_snippets::show_snippets_button(ui, cached_doc, p)
+                        {
+                            header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
+                        }
+                        if show_line_label {
+                            ui.label(egui::RichText::new(&line_label).small().color(p.weak));
+                        }
+                    } else {
+                        if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
+                            prefs.editor_word_wrap = !prefs.editor_word_wrap;
+                            *prefs_changed = true;
+                        }
+                        if show_line_label {
+                            ui.label(egui::RichText::new(&line_label).small().color(p.weak));
+                        }
                     }
                 });
 
@@ -1601,7 +1744,14 @@ fn show_editor_header(
                     |ui| {
                         ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
                         if is_http {
-                            let request_count = cached_doc.map_or(0, |doc| doc.blocks.len());
+                            let active_block = cached_doc.and_then(|doc| {
+                                let line = parser::cursor_line(buffer.text(), cursor_index);
+                                doc.blocks
+                                    .iter()
+                                    .enumerate()
+                                    .find(|(_, b)| b.lines.contains(&line))
+                                    .or_else(|| doc.blocks.first().map(|b| (0, b)))
+                            });
                             if let Some((current, total)) = send_all_progress {
                                 if theme::accent_labeled_icon_button(
                                     ui,
@@ -1615,126 +1765,43 @@ fn show_editor_header(
                                 {
                                     header_action = Some(EditorHeaderAction::CancelSend);
                                 }
-                            } else if request_count > 1 {
+                            } else if let Some((active_idx, block)) = active_block {
                                 if theme::accent_labeled_icon_button(
                                     ui,
                                     crate::icons::SEND,
-                                    "Send All",
+                                    "Send",
                                     !any_sending,
                                     p,
                                 )
                                 .on_hover_text(format!(
-                                    "Send all {request_count} requests sequentially · saves first (use {} for request under cursor)",
+                                    "Send this request ({})",
                                     theme::shortcut_label("Enter")
                                 ))
                                 .clicked()
                                 {
-                                    header_action = Some(EditorHeaderAction::SendAll);
+                                    header_action = Some(EditorHeaderAction::SendBlock(active_idx));
                                 }
-                            } else if theme::accent_labeled_icon_button(
-                                ui,
-                                crate::icons::SEND,
-                                "Send",
-                                !any_sending,
-                                p,
-                            )
-                            .on_hover_text(format!(
-                                "Send request · {} · saves first",
-                                theme::shortcut_label("Enter")
-                            ))
-                            .clicked()
-                            {
-                                header_action = Some(EditorHeaderAction::SendAll);
-                            }
 
-                            if let Some(insertion) =
-                                http_snippets::show_snippets_button(ui, cached_doc, p)
-                            {
-                                header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
+                                let title_max_w = (ui.available_width() - 4.0).max(0.0);
+                                if title_max_w >= 48.0 {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&block.name).color(p.weak),
+                                        )
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&block.name);
+                                }
+                            } else {
+                                theme::accent_labeled_icon_button(
+                                    ui,
+                                    crate::icons::SEND,
+                                    "Send",
+                                    false,
+                                    p,
+                                )
+                                .on_hover_text("Add a request to send");
                             }
-                            if let Some(insertion) = http_snippets::show_syntax_reference_button(
-                                ui,
-                                http_syntax_ref_filter,
-                                p,
-                            ) {
-                                header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
-                            }
-                            let can_copy_curl = cached_doc.is_some_and(|doc| {
-                                let line = parser::cursor_line(buffer.text(), cursor_index);
-                                parser::block_at_cursor(&doc.blocks, line)
-                                    .or_else(|| (doc.blocks.len() == 1).then(|| &doc.blocks[0]))
-                                    .is_some_and(|block| block.request.is_ok())
-                            });
-                            let raw_curl_popup_id = egui::Id::unique("reqdeck_raw_curl_popup");
-                            let raw_curl_open = egui::Popup::is_id_open(ui.ctx(), raw_curl_popup_id);
-                            let raw_curl_btn = theme::labeled_icon_button(
-                                ui,
-                                crate::icons::COPY,
-                                "cURL",
-                                raw_curl_open,
-                                true,
-                                p,
-                            )
-                            .on_hover_text("Copy request as cURL or import a cURL command");
-                            egui::Popup::menu(&raw_curl_btn)
-                                .id(raw_curl_popup_id)
-                                .align(egui::RectAlign::BOTTOM_START)
-                                .gap(6.0)
-                                .width(228.0)
-                                .frame(theme::dropdown_frame(p))
-                                .show(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                                    if theme::dropdown_item(
-                                        ui,
-                                        crate::icons::COPY,
-                                        "Copy as cURL",
-                                        None,
-                                        can_copy_curl,
-                                        None,
-                                        p,
-                                    )
-                                    .on_hover_text("Keep {{variable}} placeholders as-is")
-                                    .clicked()
-                                    {
-                                        header_action =
-                                            Some(EditorHeaderAction::CopyCurl { resolve: false });
-                                        ui.close();
-                                    }
-                                    if theme::dropdown_item(
-                                        ui,
-                                        crate::icons::COPY,
-                                        "Copy as cURL (resolved)",
-                                        None,
-                                        can_copy_curl,
-                                        None,
-                                        p,
-                                    )
-                                    .on_hover_text(
-                                        "Expand variables, $env, response refs, and <@ templates",
-                                    )
-                                    .clicked()
-                                    {
-                                        header_action =
-                                            Some(EditorHeaderAction::CopyCurl { resolve: true });
-                                        ui.close();
-                                    }
-                                    theme::dropdown_divider(ui, p);
-                                    if theme::dropdown_item(
-                                        ui,
-                                        crate::icons::IMPORT,
-                                        "Import cURL…",
-                                        None,
-                                        true,
-                                        None,
-                                        p,
-                                    )
-                                    .on_hover_text("Paste a cURL command as a .http request")
-                                    .clicked()
-                                    {
-                                        header_action = Some(EditorHeaderAction::OpenImportCurl);
-                                        ui.close();
-                                    }
-                                });
                             if show_diagnostic_pill(
                                 ui,
                                 diagnostic_counts,

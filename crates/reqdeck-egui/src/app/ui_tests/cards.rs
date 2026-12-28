@@ -1019,17 +1019,17 @@ fn raw_mode_word_wrap_toggle_wraps_lines_and_persists() {
         let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
         click(&mut h, "long.http");
 
-        // Word wrap button is only shown in Raw mode, not Cards mode.
+        // Raw actions menu (holding Wrap lines) is only shown in Raw mode, not Cards mode.
+        assert!(h.query_by_label("Raw actions").is_none());
         assert!(h.query_by_label("Editor word wrap").is_none());
 
         click(&mut h, "Raw");
         assert!(!h.state().prefs.editor_word_wrap);
-        assert_eq!(h.query_all_by_label("Editor word wrap").count(), 1);
-
-        click(&mut h, "Editor word wrap");
+        click(&mut h, "Raw actions");
+        click(&mut h, "Wrap lines");
         assert!(h.state().prefs.editor_word_wrap);
 
-        // Non-.http files also render exactly one word wrap button.
+        // Non-.http files render a direct word wrap button.
         click(&mut h, "notes.txt");
         assert_eq!(h.query_all_by_label("Editor word wrap").count(), 1);
 
@@ -1134,8 +1134,8 @@ fn raw_mode_gutter_play_button_sends_individual_request_without_moving_cursor() 
     click(&mut h, "multi.http");
     click(&mut h, "Raw");
 
-    // Multi-request file in Raw mode shows "Send All" in the header and per-request gutter buttons.
-    assert!(h.query_by_label("Send All").is_some());
+    // Multi-request file in Raw mode shows primary "Send" in the header and per-request gutter buttons.
+    assert!(h.query_by_label("Send").is_some());
     assert!(h.query_by_label("Send: First").is_some());
     assert!(h.query_by_label("Send: Second").is_some());
 
@@ -1228,7 +1228,8 @@ fn raw_mode_send_all_executes_sequentially_and_continues_on_4xx_without_assertio
     click(&mut h, "flow.http");
     click(&mut h, "Raw");
 
-    click(&mut h, "Send All");
+    click(&mut h, "Raw actions");
+    click(&mut h, "Send all 3 requests");
     wait_for_response(&mut h);
 
     let r1 = server1.received();
@@ -1277,7 +1278,8 @@ request("step2", {
     click(&mut h, "checks.http");
     click(&mut h, "Raw");
 
-    click(&mut h, "Send All");
+    click(&mut h, "Raw actions");
+    click(&mut h, "Send all 3 requests");
     wait_for_response(&mut h);
 
     assert_eq!(server1.received().path, "/step1");
@@ -1310,7 +1312,8 @@ fn raw_mode_send_all_stops_on_pre_send_error() {
     click(&mut h, "broken.http");
     click(&mut h, "Raw");
 
-    click(&mut h, "Send All");
+    click(&mut h, "Raw actions");
+    click(&mut h, "Send all 3 requests");
     wait_for_response(&mut h);
 
     assert_eq!(server1.received().path, "/step1");
@@ -1343,24 +1346,25 @@ fn vertical_split_two_row_editor_header_never_overlaps_for_http_raw_or_js_sideca
     // 0. Toggling Cards -> Raw -> Cards updates Row 1 summary and Row 2 actions on the SAME frame
     //    (zero 1-frame desync).
     assert!(h.query_by_label("2 requests").is_some());
-    assert!(h.query_by_label("Send All").is_none());
+    assert!(h.query_by_label("Raw actions").is_none());
     h.get_by_label("Raw").click();
     h.step();
     assert!(
-        h.query_by_label("2 requests").is_none() && h.query_by_label("Send All").is_some(),
+        h.query_by_label("2 requests").is_none() && h.query_by_label("Raw actions").is_some(),
         "Switching Cards -> Raw must show Row 2 and hide card summary on the click frame"
     );
     h.get_by_label("Cards").click();
     h.step();
     assert!(
-        h.query_by_label("2 requests").is_some() && h.query_by_label("Send All").is_none(),
+        h.query_by_label("2 requests").is_some() && h.query_by_label("Raw actions").is_none(),
         "Switching Raw -> Cards must hide Row 2 and restore card summary on the click frame"
     );
     click(&mut h, "Raw");
 
     // 1. Default sidebar-open 1000x700 vertical split (~268 px inner editor width):
     //    Row 1 compacts the sidecar pill so Modified + clickable sidecar pill stay visible & inside
-    //    the pane left of Cards|Raw; Row 2 wraps left actions so Syntax & diagnostics stay reachable.
+    //    the pane left of Cards|Raw; Row 2 keeps Send, diagnostic pill, Insert, Syntax, and Raw actions
+    //    reachable without overlap.
     type_into_focused_editor(&mut h, " ");
     let cards_rect = h.get_by_label("Cards").rect();
     let modified_rect = h.get_by_label("Modified").rect();
@@ -1377,43 +1381,37 @@ fn vertical_split_two_row_editor_header_never_overlaps_for_http_raw_or_js_sideca
         "Narrow sidebar-open Row 1 must compact sidecar pill and keep Modified + sidecar pill left of Cards: modified={modified_rect:?}, pill={sidecar_pill_rect:?}, cards={cards_rect:?}"
     );
 
-    let send_rect = h.get_by_label("Send All").rect();
-    let snippets_rect = h.get_by_label("Snippets").rect();
+    let send_rect = h.get_by_label("Send").rect();
+    let insert_rect = h.get_by_label("Insert").rect();
     let syntax_rect = h.get_by_label("Syntax").rect();
     let diag_rect = h.get_by_label("1 warning").rect();
-    let wrap_rect = h.get_by_label("Editor word wrap").rect();
+    let more_rect = h.get_by_label("Raw actions").rect();
     let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
-    let row2_left = [
-        ("Send All", send_rect),
-        ("Snippets", snippets_rect),
-        ("Syntax", syntax_rect),
+    let row2_items = [
+        ("Send", send_rect),
         ("1 warning", diag_rect),
+        ("Insert", insert_rect),
+        ("Syntax", syntax_rect),
+        ("Raw actions", more_rect),
     ];
-    for (name, rect) in &row2_left {
+    for (name, rect) in &row2_items {
         assert!(
-            rect.min.y >= cards_rect.max.y
-                && rect.max.y <= editor_rect.min.y
-                && rect.max.x <= wrap_rect.min.x
-                && !rect.intersects(wrap_rect),
-            "Narrow sidebar-open Row 2 `{name}` must stay reachable between Row 1 and editor without overlapping wrap: rect={rect:?}, wrap={wrap_rect:?}, cards={cards_rect:?}, editor={editor_rect:?}"
+            rect.min.y >= cards_rect.max.y && rect.max.y <= editor_rect.min.y,
+            "Narrow sidebar-open Row 2 `{name}` must stay reachable between Row 1 and editor: rect={rect:?}, cards={cards_rect:?}, editor={editor_rect:?}"
         );
     }
-    for i in 0..row2_left.len() {
-        for j in (i + 1)..row2_left.len() {
+    for i in 0..row2_items.len() {
+        for j in (i + 1)..row2_items.len() {
             assert!(
-                !row2_left[i].1.intersects(row2_left[j].1),
+                !row2_items[i].1.intersects(row2_items[j].1),
                 "Narrow sidebar-open Row 2 `{}` ({:?}) must not overlap `{}` ({:?})",
-                row2_left[i].0,
-                row2_left[i].1,
-                row2_left[j].0,
-                row2_left[j].1
+                row2_items[i].0,
+                row2_items[i].1,
+                row2_items[j].0,
+                row2_items[j].1
             );
         }
     }
-    assert!(
-        syntax_rect.min.y >= send_rect.max.y || diag_rect.min.y >= send_rect.max.y,
-        "Narrow sidebar-open Row 2 should wrap overflow actions onto a second sub-row: send={send_rect:?}, syntax={syntax_rect:?}, diag={diag_rect:?}"
-    );
 
     // 2. Hide sidebar (~540 px editor pane): Row 1 expands full sidecar pill while collapsing
     //    the long parent folder to `…/get-token.http`; Row 2 fits cleanly on one line.
@@ -1432,21 +1430,21 @@ fn vertical_split_two_row_editor_header_never_overlaps_for_http_raw_or_js_sideca
         "Row 1 dirty state must collapse parent dir and keep Modified + sidecar pill left of Cards: path={collapsed_path_rect:?}, modified={modified_rect:?}, pill={sidecar_pill_rect:?}, cards={cards_rect:?}"
     );
 
-    let send_rect = h.get_by_label("Send All").rect();
-    let snippets_rect = h.get_by_label("Snippets").rect();
-    let syntax_rect = h.get_by_label("Syntax").rect();
+    let send_rect = h.get_by_label("Send").rect();
     let line_rect = h.get_by_label("line 12").rect();
-    let wrap_rect = h.get_by_label("Editor word wrap").rect();
+    let insert_rect = h.get_by_label("Insert").rect();
+    let syntax_rect = h.get_by_label("Syntax").rect();
+    let more_rect = h.get_by_label("Raw actions").rect();
     let editor_rect = h.get_by_role(Role::MultilineTextInput).rect();
     assert!(
         send_rect.min.y >= cards_rect.max.y
             && send_rect.max.y <= editor_rect.min.y
-            && send_rect.max.x <= snippets_rect.min.x
-            && snippets_rect.max.x <= syntax_rect.min.x
-            && syntax_rect.max.x <= line_rect.min.x
-            && line_rect.max.x <= wrap_rect.min.x
-            && (wrap_rect.max.x - (raw_rect.max.x + 2.0)).abs() <= 1.0,
-        "Row 2 controls must sit cleanly below Row 1 with zero overlap: send={send_rect:?}, snippets={snippets_rect:?}, syntax={syntax_rect:?}, line={line_rect:?}, wrap={wrap_rect:?}, cards={cards_rect:?}, raw={raw_rect:?}"
+            && send_rect.max.x <= line_rect.min.x
+            && line_rect.max.x <= insert_rect.min.x
+            && insert_rect.max.x <= syntax_rect.min.x
+            && syntax_rect.max.x <= more_rect.min.x
+            && (more_rect.max.x - (raw_rect.max.x + 2.0)).abs() <= 2.0,
+        "Row 2 controls must sit cleanly below Row 1 with zero overlap: send={send_rect:?}, line={line_rect:?}, insert={insert_rect:?}, syntax={syntax_rect:?}, more={more_rect:?}, cards={cards_rect:?}, raw={raw_rect:?}"
     );
 
     // 3. Switch to paired `.http.js` via the 1-click pill: Row 2 caps wide-glyph Re-run by

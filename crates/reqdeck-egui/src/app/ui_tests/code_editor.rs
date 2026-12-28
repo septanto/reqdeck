@@ -178,8 +178,9 @@ fn raw_editor_word_wrap_toggle_and_hover_tooltips() {
         "Raw editor should show variable hover tooltip when unwrapped"
     );
 
-    // Toggle word wrap on and verify variable tooltip still works.
-    click(&mut h, "Editor word wrap");
+    // Toggle word wrap on via Raw actions menu and verify variable tooltip still works.
+    click(&mut h, "Raw actions");
+    click(&mut h, "Wrap lines");
     assert!(h.state().prefs.editor_word_wrap);
     let input_rect = h.get_by_role(Role::MultilineTextInput).rect();
     h.hover_at(egui::pos2(input_rect.min.x + 55.0, input_rect.min.y + 24.0));
@@ -516,8 +517,8 @@ fn http_raw_snippets_menu_and_syntax_reference_insert_and_undo() {
     }
     h.run_steps(2);
 
-    // Open Snippets dropdown -> dynamic `# @name login` response-chaining item appears.
-    click(&mut h, "Snippets");
+    // Open Insert dropdown -> dynamic `# @name login` response-chaining item appears.
+    click(&mut h, "Insert");
     assert!(
         h.query_by_label("{{login.response.body.…}}").is_some(),
         "named request should appear in .http Snippets menu"
@@ -828,20 +829,23 @@ fn raw_editor_gutter_chevron_badge_and_header_fold_controls() {
     ]);
     let mut h = harness(dir.path());
 
-    // Single-line JSON body exposes no header fold buttons.
+    // Single-line JSON body exposes no fold items in Raw actions.
     click(&mut h, "flat.http");
     click(&mut h, "Raw");
+    click(&mut h, "Raw actions");
     assert!(h.query_by_label("Collapse JSON").is_none());
     assert!(h.query_by_label("Expand JSON").is_none());
+    click(&mut h, "Raw actions");
 
-    // Multi-line nested JSON body exposes header controls and gutter chevrons on lines 4 & 6.
+    // Multi-line nested JSON body exposes fold controls in Raw actions and gutter chevrons on lines 4 & 6.
     click(&mut h, "fold.http");
-    assert!(h.query_by_label("Collapse JSON").is_some());
-    assert!(h.query_by_label("Expand JSON").is_some());
     assert!(h.query_by_label("Fold line 4").is_some());
     assert!(h.query_by_label("Fold line 6").is_some());
 
-    // Clicking "Collapse JSON" collapses nested line 6 (leaving outer line 4 open).
+    // Clicking "Collapse JSON" in Raw actions collapses nested line 6 (leaving outer line 4 open).
+    click(&mut h, "Raw actions");
+    assert!(h.query_by_label("Collapse JSON").is_some());
+    assert!(h.query_by_label("Expand JSON").is_some());
     click(&mut h, "Collapse JSON");
     {
         let ed = h.state().code_editors.get(Path::new("fold.http")).unwrap();
@@ -876,7 +880,8 @@ fn raw_editor_gutter_chevron_badge_and_header_fold_controls() {
         assert!(!ed.fold_map.is_line_hidden(9));
     }
 
-    // Header "Expand JSON" unfolds everything.
+    // Raw actions "Expand JSON" unfolds everything.
+    click(&mut h, "Raw actions");
     click(&mut h, "Expand JSON");
     assert!(
         h.state()
@@ -976,7 +981,8 @@ fn raw_editor_fold_shortcuts_navigation_edit_shift_and_auto_reveal() {
     );
 
     // Folding with word wrap enabled keeps layout valid and Ctrl+Shift+] unfolds at caret.
-    click(&mut h, "Editor word wrap");
+    click(&mut h, "Raw actions");
+    click(&mut h, "Wrap lines");
     h.state_mut()
         .code_editors
         .get_mut(Path::new("fold.http"))
