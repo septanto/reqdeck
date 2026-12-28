@@ -1046,15 +1046,11 @@ fn show_cards_toolbar(
 
             let more_popup_id = ui.make_persistent_id(("cards_more_menu", root, buffer_path));
             let more_open = egui::Popup::is_id_open(ui.ctx(), more_popup_id);
-            let more_btn = theme::icon_button(
-                ui,
-                icons::ELLIPSIS,
-                "Request actions",
-                more_open,
-                true,
-                p,
-            )
-            .on_hover_text("More request bar actions (Expand all, Collapse all, Import cURL)");
+            let more_btn =
+                theme::icon_button(ui, icons::ELLIPSIS, "Request actions", more_open, true, p)
+                    .on_hover_text(
+                        "More request bar actions (Expand all, Collapse all, Import cURL)",
+                    );
             egui::Popup::menu(&more_btn)
                 .id(more_popup_id)
                 .align(egui::RectAlign::BOTTOM_END)
@@ -1102,17 +1098,9 @@ fn show_cards_toolbar(
                         ui.close();
                     }
                     theme::dropdown_divider(ui, p);
-                    if theme::dropdown_item(
-                        ui,
-                        icons::IMPORT,
-                        "Import cURL…",
-                        None,
-                        true,
-                        None,
-                        p,
-                    )
-                    .on_hover_text("Paste a cURL command as a .http request")
-                    .clicked()
+                    if theme::dropdown_item(ui, icons::IMPORT, "Import cURL…", None, true, None, p)
+                        .on_hover_text("Paste a cURL command as a .http request")
+                        .clicked()
                     {
                         *action = Some(CardAction::OpenImportCurl);
                         ui.close();

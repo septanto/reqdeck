@@ -542,7 +542,8 @@ impl ResponseView {
         };
 
         let has_script_report = self.state.script_report.is_some();
-        let has_content = !self.state.pending && (self.state.response.is_some() || has_script_report);
+        let has_content =
+            !self.state.pending && (self.state.response.is_some() || has_script_report);
 
         // 1. Idle / pending / full-error state: simple single-row header + origin strip + card.
         if !has_content {

@@ -469,7 +469,9 @@ impl ResponseView {
                     *copy_text = view.state.copy_text();
                 }
 
-                if view.state.tab == ResponseTab::Body && view.state.response.is_some() && can_filter
+                if view.state.tab == ResponseTab::Body
+                    && view.state.response.is_some()
+                    && can_filter
                 {
                     let filter_active =
                         view.body_filter_open || !view.body_filter_query.trim().is_empty();

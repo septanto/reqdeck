@@ -54,10 +54,7 @@ pub fn sidebar_workspace_button(
             Stroke::new(1.0, p.border),
         )
     } else {
-        (
-            Color32::TRANSPARENT,
-            Stroke::new(1.0, Color32::TRANSPARENT),
-        )
+        (Color32::TRANSPARENT, Stroke::new(1.0, Color32::TRANSPARENT))
     };
     let painter = ui.painter();
     if bg != Color32::TRANSPARENT || stroke.color != Color32::TRANSPARENT {

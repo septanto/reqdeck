@@ -1579,7 +1579,9 @@ fn show_editor_header(
                             true,
                             p,
                         )
-                        .on_hover_text("More raw editor actions (Send All, cURL, JSON folds, Wrap)");
+                        .on_hover_text(
+                            "More raw editor actions (Send All, cURL, JSON folds, Wrap)",
+                        );
                         egui::Popup::menu(&raw_more_btn)
                             .id(raw_more_popup_id)
                             .align(egui::RectAlign::BOTTOM_END)
@@ -1816,7 +1818,8 @@ fn show_editor_header(
                             {
                                 let accessible_label = format!("Re-run {rerun_name}");
                                 let btn_font = egui::FontId::proportional(12.0);
-                                let short_name = truncate_to_width(ui, rerun_name, &btn_font, 110.0);
+                                let short_name =
+                                    truncate_to_width(ui, rerun_name, &btn_font, 110.0);
                                 let display_label = format!("Re-run {short_name}");
                                 if theme::accent_labeled_icon_button_accessible(
                                     ui,
@@ -1875,7 +1878,10 @@ fn show_editor_header(
                                                             &block.request_id,
                                                         ) {
                                                             (Some(m), Some(id)) => {
-                                                                format!("{m} {} (#{id})", block.name)
+                                                                format!(
+                                                                    "{m} {} (#{id})",
+                                                                    block.name
+                                                                )
                                                             }
                                                             (Some(m), None) => {
                                                                 format!("{m} {}", block.name)
@@ -1919,11 +1925,9 @@ fn show_editor_header(
                                     header_action =
                                         Some(EditorHeaderAction::InsertSnippet(insertion));
                                 }
-                                if let Some(insertion) = js_snippets::show_api_reference_button(
-                                    ui,
-                                    js_api_ref_filter,
-                                    p,
-                                ) {
+                                if let Some(insertion) =
+                                    js_snippets::show_api_reference_button(ui, js_api_ref_filter, p)
+                                {
                                     header_action =
                                         Some(EditorHeaderAction::InsertSnippet(insertion));
                                 }
