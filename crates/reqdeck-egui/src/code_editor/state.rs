@@ -1,9 +1,14 @@
 use crate::code_editor::{galley_cache::LineGalleyCache, layout::LineHeightTable};
 use reqdeck_core::{
-    code_editor::{EditCtx, EditHistory, LineIndex, Selection, clamp_to_char_boundary},
-    editor::EditorBuffer,
+    code_editor::{
+        EditCtx, EditHistory, FoldMap, FoldRegion, LineEditDelta, LineIndex, Selection,
+        adjust_collapsed_lines_for_edit, clamp_to_char_boundary, collapse_all_targets,
+        compute_http_json_folds,
+    },
+    editor::{EditorBuffer, SyntaxKind},
 };
 use std::{
+    collections::{BTreeSet, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
 };
@@ -46,6 +51,14 @@ pub struct CodeEditorState {
     pub scroll_request: Option<ScrollRequest>,
     pub request_focus: bool,
     pub last_activity_time: f64,
+    pub collapsed_folds: BTreeSet<usize>,
+    pub folds: Vec<FoldRegion>,
+    pub folds_by_open: HashMap<usize, FoldRegion>,
+    pub fold_map: FoldMap,
+    pending_line_edits: Vec<LineEditDelta>,
+    pending_reveal_byte: Option<usize>,
+    last_folds_key: Option<(u64, SyntaxKind, usize)>,
+    fold_map_dirty: bool,
     last_buffer_rev: Option<u64>,
     last_text_hash: Option<u64>,
     cached_head_char: Option<(u64, usize, usize)>,
@@ -107,11 +120,195 @@ impl CodeEditorState {
         self.line_index = LineIndex::from_text(text);
         self.selection = self.selection.clamp(text);
         self.history.clear();
+        self.collapsed_folds.clear();
+        self.folds.clear();
+        self.folds_by_open.clear();
+        self.fold_map = FoldMap::empty(self.line_index.line_count());
+        self.pending_line_edits.clear();
+        self.pending_reveal_byte = None;
+        self.last_folds_key = None;
+        self.fold_map_dirty = false;
         self.ime_preedit = None;
         self.preferred_x = None;
         self.max_unwrapped_width = 0.0;
         self.last_buffer_rev = Some(rev);
         self.last_text_hash = Some(text_hash);
+    }
+
+    /// Recompute foldable JSON body regions when `(buffer_rev, syntax, line_count)` changes,
+    /// prune stale collapsed openers, rebuild `fold_map` when dirty, and honor any pending
+    /// caret reveal request.
+    pub fn sync_folds(&mut self, text: &str, buffer_rev: u64, syntax: SyntaxKind) {
+        let line_count = self.line_index.line_count();
+        let key = (buffer_rev, syntax, line_count);
+        if self.last_folds_key != Some(key) {
+            self.folds = if syntax == SyntaxKind::Http {
+                compute_http_json_folds(text, &self.line_index, self.cache.spans())
+            } else {
+                Vec::new()
+            };
+            self.folds_by_open.clear();
+            self.folds_by_open.reserve(self.folds.len());
+            for &fold in &self.folds {
+                self.folds_by_open.insert(fold.open_line, fold);
+            }
+            self.collapsed_folds
+                .retain(|open| self.folds_by_open.contains_key(open));
+            self.last_folds_key = Some(key);
+            self.fold_map_dirty = true;
+        }
+        if self.fold_map_dirty || self.fold_map.line_count() != line_count {
+            self.rebuild_fold_map();
+        }
+        if let Some(byte) = self.pending_reveal_byte.take() {
+            self.reveal_byte(byte);
+        }
+    }
+
+    fn rebuild_fold_map(&mut self) {
+        self.fold_map =
+            FoldMap::build(self.line_index.line_count(), &self.folds, &self.collapsed_folds);
+        self.fold_map_dirty = false;
+    }
+
+    /// Record a line-edit delta (e.g. from undo/redo) to apply against the pre-edit folds.
+    pub(crate) fn record_fold_edit(&mut self, delta: LineEditDelta) {
+        self.pending_line_edits.push(delta);
+    }
+
+    /// Shift or unfold `collapsed_folds` for all edits accumulated since the last sync,
+    /// using the pre-edit `self.folds`.
+    pub(crate) fn apply_pending_fold_edits(&mut self) {
+        if self.pending_line_edits.is_empty() {
+            return;
+        }
+        let edits = std::mem::take(&mut self.pending_line_edits);
+        if self.collapsed_folds.is_empty() {
+            return;
+        }
+        let prev = self.collapsed_folds.clone();
+        for delta in edits {
+            adjust_collapsed_lines_for_edit(&mut self.collapsed_folds, &self.folds, delta);
+        }
+        if self.collapsed_folds != prev {
+            self.fold_map_dirty = true;
+        }
+    }
+
+    /// Request that `byte` be unfolded into view once folds reflect the current buffer.
+    pub(crate) fn request_reveal_byte(&mut self, byte: usize) {
+        self.pending_reveal_byte = Some(byte);
+    }
+
+    /// Toggle the fold opening at `open_line`, returning `true` if it is now collapsed.
+    pub fn toggle_fold(&mut self, open_line: usize) -> bool {
+        if !self.folds_by_open.contains_key(&open_line) {
+            return false;
+        }
+        let collapsed = if self.collapsed_folds.remove(&open_line) {
+            false
+        } else {
+            self.collapsed_folds.insert(open_line);
+            true
+        };
+        self.rebuild_fold_map();
+        collapsed
+    }
+
+    /// Collapse the fold opening at `open_line`. Returns `true` if state changed.
+    pub fn collapse_fold(&mut self, open_line: usize) -> bool {
+        if !self.folds_by_open.contains_key(&open_line) {
+            return false;
+        }
+        if self.collapsed_folds.insert(open_line) {
+            self.rebuild_fold_map();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Expand the fold opening at `open_line`. Returns `true` if state changed.
+    pub fn expand_fold(&mut self, open_line: usize) -> bool {
+        if self.collapsed_folds.remove(&open_line) {
+            self.rebuild_fold_map();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Ensure `line` is visible by unfolding any enclosing collapsed ancestor folds.
+    pub fn reveal_line(&mut self, line: usize) -> bool {
+        let mut changed = false;
+        while let Some(opener) = self.fold_map.enclosing_collapsed_opener(line) {
+            if self.collapsed_folds.remove(&opener) {
+                changed = true;
+                self.rebuild_fold_map();
+            } else {
+                break;
+            }
+        }
+        changed
+    }
+
+    /// Ensure the line containing `byte` is visible by unfolding any enclosing collapsed folds.
+    pub fn reveal_byte(&mut self, byte: usize) -> bool {
+        let line = self.line_index.byte_to_line(byte);
+        self.reveal_line(line)
+    }
+
+    /// Clamp caret to the end of the enclosing collapsed opener line when collapsing hides it.
+    pub fn clamp_caret_out_of_fold(&mut self, text: &str) {
+        let caret_line = self.line_index.byte_to_line(self.selection.head);
+        if let Some(opener) = self.fold_map.enclosing_collapsed_opener(caret_line) {
+            let end = self.line_index.line_content_range(text, opener).end;
+            self.selection = Selection::collapsed(end);
+            self.preferred_x = None;
+        }
+    }
+
+    /// Returns `true` when the active buffer has at least one foldable JSON region.
+    pub fn has_folds(&self) -> bool {
+        !self.folds.is_empty()
+    }
+
+    /// Returns `true` when at least one "Collapse JSON" target fold is currently expanded.
+    pub fn can_collapse_all(&self) -> bool {
+        collapse_all_targets(&self.folds)
+            .into_iter()
+            .any(|open| !self.collapsed_folds.contains(&open))
+    }
+
+    /// Returns `true` when at least one fold is currently collapsed.
+    pub fn can_expand_all(&self) -> bool {
+        !self.collapsed_folds.is_empty()
+    }
+
+    /// Collapse nested JSON folds (or top-level folds when none are nested), matching
+    /// the response viewer's "Collapse JSON" action.
+    pub fn collapse_all_folds(&mut self, text: &str) {
+        let targets = collapse_all_targets(&self.folds);
+        if targets.is_empty() {
+            return;
+        }
+        let mut changed = false;
+        for open in targets {
+            changed |= self.collapsed_folds.insert(open);
+        }
+        if changed {
+            self.rebuild_fold_map();
+            self.clamp_caret_out_of_fold(text);
+        }
+    }
+
+    /// Expand every collapsed JSON fold in the active buffer.
+    pub fn expand_all_folds(&mut self) {
+        if self.collapsed_folds.is_empty() {
+            return;
+        }
+        self.collapsed_folds.clear();
+        self.rebuild_fold_map();
     }
 
     /// Record that `self` just mutated `buffer` in place so `sync_buffer` won't treat
@@ -147,6 +344,11 @@ impl CodeEditorState {
         self.ime_preedit = None;
         self.ime_interrupt = true;
         self.scroll_request = Some(align);
+        if self.fold_map.line_count() == self.line_index.line_count() {
+            self.reveal_byte(start);
+        } else {
+            self.pending_reveal_byte = Some(start);
+        }
     }
 
     /// Build an [`EditCtx`] borrowing `buffer` alongside this state's index, selection, and history.
@@ -157,6 +359,7 @@ impl CodeEditorState {
             &mut self.selection,
             &mut self.history,
         )
+        .with_line_edits(&mut self.pending_line_edits)
     }
 
     /// Replace `range` with `replacement` and set `new_selection` as a single undo group
@@ -176,9 +379,11 @@ impl CodeEditorState {
             new_selection,
             now_ms,
         );
+        self.apply_pending_fold_edits();
         if changed {
             self.record_internal_rev(buffer);
         }
+        self.pending_reveal_byte = Some(self.selection.head);
         self.preferred_x = None;
         self.ime_preedit = None;
         self.scroll_request = Some(ScrollRequest::Center);

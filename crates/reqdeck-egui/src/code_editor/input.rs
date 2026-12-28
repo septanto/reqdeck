@@ -5,7 +5,8 @@ use crate::code_editor::{
 use eframe::egui::{self, Event, FontId, ImeEvent, Key, Modifiers};
 use reqdeck_core::{
     code_editor::{
-        PairAction, PairPolicy, Selection, next_char_boundary, ops, prev_char_boundary,
+        FoldMap, LineEditDelta, PairAction, PairPolicy, Selection, next_char_boundary, ops,
+        prev_char_boundary,
         selection::{
             line_range_at, move_doc_end, move_doc_start, move_left, move_line_end, move_line_start,
             move_right, move_word_left, move_word_right, select_all, word_range_at,
@@ -42,6 +43,7 @@ impl<'a> InputContext<'a> {
         &self,
         text: &'b str,
         line_index: &'b reqdeck_core::code_editor::LineIndex,
+        fold_map: &'b FoldMap,
     ) -> LayoutQuery<'b>
     where
         'a: 'b,
@@ -49,6 +51,7 @@ impl<'a> InputContext<'a> {
         LayoutQuery {
             text,
             line_index,
+            fold_map,
             font: self.font,
             dark: self.dark,
             syntax: self.syntax,
@@ -313,20 +316,79 @@ fn handle_key_event(
 
     match key {
         Key::Z if cmd && !alt => {
+            let pending_delta = if shift {
+                state.history.peek_redo().map(|entry| {
+                    LineEditDelta::from_edit(
+                        &state.line_index,
+                        entry.range.clone(),
+                        &entry.inserted,
+                    )
+                })
+            } else {
+                state.history.peek_undo().and_then(|entry| {
+                    let post_end = entry.range.start.checked_add(entry.inserted.len())?;
+                    Some(LineEditDelta::from_edit(
+                        &state.line_index,
+                        entry.range.start..post_end,
+                        &entry.removed,
+                    ))
+                })
+            };
             let restored = if shift {
                 state.history.redo(buffer, &mut state.line_index)
             } else {
                 state.history.undo(buffer, &mut state.line_index)
             };
             if let Some(sel) = restored {
+                if let Some(delta) = pending_delta {
+                    state.record_fold_edit(delta);
+                }
                 state.selection = sel;
                 finish_edit(state, buffer, now, changed);
             }
         }
         Key::Y if cmd && !shift && !alt => {
+            let pending_delta = state.history.peek_redo().map(|entry| {
+                LineEditDelta::from_edit(&state.line_index, entry.range.clone(), &entry.inserted)
+            });
             if let Some(sel) = state.history.redo(buffer, &mut state.line_index) {
+                if let Some(delta) = pending_delta {
+                    state.record_fold_edit(delta);
+                }
                 state.selection = sel;
                 finish_edit(state, buffer, now, changed);
+            }
+        }
+        Key::OpenBracket if cmd && shift && !alt && !ctx.suppress_completion_keys => {
+            let caret_line = state.line_index.byte_to_line(state.selection.head);
+            if let Some(fold) = state
+                .folds
+                .iter()
+                .copied()
+                .filter(|fold| {
+                    fold.open_line <= caret_line
+                        && caret_line <= fold.close_line
+                        && !state.collapsed_folds.contains(&fold.open_line)
+                })
+                .min_by_key(|fold| fold.close_line - fold.open_line)
+            {
+                state.collapse_fold(fold.open_line);
+                state.clamp_caret_out_of_fold(buffer.text());
+                state.last_activity_time = now;
+                ui.ctx().request_repaint();
+            }
+        }
+        Key::CloseBracket if cmd && shift && !alt && !ctx.suppress_completion_keys => {
+            let caret_line = state.line_index.byte_to_line(state.selection.head);
+            let target = if state.collapsed_folds.contains(&caret_line) {
+                Some(caret_line)
+            } else {
+                state.fold_map.enclosing_collapsed_opener(caret_line)
+            };
+            if let Some(open_line) = target {
+                state.expand_fold(open_line);
+                state.last_activity_time = now;
+                ui.ctx().request_repaint();
             }
         }
         Key::A if cmd && !shift && !alt => {
@@ -469,7 +531,9 @@ fn pair_policy(syntax: SyntaxKind, text: &str, cursor_byte: usize) -> Option<Pai
 }
 
 fn finish_edit(state: &mut CodeEditorState, buffer: &EditorBuffer, now: f64, changed: &mut bool) {
+    state.apply_pending_fold_edits();
     state.record_internal_rev(buffer);
+    state.request_reveal_byte(state.selection.head);
     state.preferred_x = None;
     state.last_activity_time = now;
     state.scroll_request = Some(ScrollRequest::Minimal);
@@ -478,6 +542,7 @@ fn finish_edit(state: &mut CodeEditorState, buffer: &EditorBuffer, now: f64, cha
 
 fn mark_nav_activity(state: &mut CodeEditorState, now: f64, clear_preferred_x: bool) {
     state.history.break_group();
+    state.reveal_byte(state.selection.head);
     if clear_preferred_x {
         state.preferred_x = None;
     }
@@ -500,7 +565,7 @@ fn pos_to_byte_from_state(
     ctx: &InputContext<'_>,
     pos: egui::Pos2,
 ) -> usize {
-    let query = ctx.layout_query(text, &state.line_index);
+    let query = ctx.layout_query(text, &state.line_index, &state.fold_map);
     let table = ctx.metrics.wrap_width.map(|_| &mut state.height_table);
     pos_to_byte(ui, &query, &mut state.cache, table, pos)
 }
@@ -514,7 +579,7 @@ fn move_vertical(
     extend: bool,
 ) {
     let caret_rect = {
-        let query = ctx.layout_query(text, &state.line_index);
+        let query = ctx.layout_query(text, &state.line_index, &state.fold_map);
         let table = ctx.metrics.wrap_width.map(|_| &mut state.height_table);
         byte_to_rect(ui, &query, &mut state.cache, table, state.selection.head)
     };
