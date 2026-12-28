@@ -541,37 +541,18 @@ impl ResponseView {
             None => false,
         };
 
-        // 1. Single-row Explorer-style panel header.
-        self.show_header(ui, split, &p);
-
-        // 2. Optional compact origin metadata strip.
-        if !self.state.origin.is_empty() {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(icons::rich(ui.ctx(), icons::GLOBE).size(11.0).color(p.weak));
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(self.state.origin.as_str())
-                            .small()
-                            .color(p.weak),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(&self.state.origin);
-            });
-        }
-
         let has_script_report = self.state.script_report.is_some();
+        let has_content = !self.state.pending && (self.state.response.is_some() || has_script_report);
 
-        // 3. Pending state (with immediate Cancel button).
-        if self.state.pending {
-            return self
-                .show_idle_card(ui, &p)
-                .then_some(ResponseAction::Cancel);
-        }
-
-        // 4. Full error card when there is neither a response nor a script report.
-        if self.state.response.is_none() && !has_script_report {
+        // 1. Idle / pending / full-error state: simple single-row header + origin strip + card.
+        if !has_content {
+            self.show_empty_header(ui, split, &p);
+            self.show_origin_strip(ui, &p);
+            if self.state.pending {
+                return self
+                    .show_idle_card(ui, &p)
+                    .then_some(ResponseAction::Cancel);
+            }
             if let Some(error) = self.state.error.clone() {
                 self.show_full_error_card(ui, error, copied_recently, now, &p);
             } else {
@@ -580,15 +561,7 @@ impl ResponseView {
             return None;
         }
 
-        // 4b. Non-destructive pre-send error banner above a preserved response (only when a response exists).
-        if self.state.response.is_some()
-            && let Some(error) = self.state.error.clone()
-        {
-            self.show_error_banner(ui, error, copied_recently, now, &p);
-        }
-
-        // 5. Sub-toolbar: Body | Headers | Scripts tabs + Explorer-style icon actions.
-        ui.add_space(4.0);
+        // 2. Unified single-row Response header (tabs + status + Filter/Copy/Split/More).
         let renderer = self.active_body_renderer();
         let has_formatted = self.has_formatted_view();
         let filter_target = match self.state.tab {
@@ -612,12 +585,23 @@ impl ResponseView {
         };
         let can_filter = filter_target.is_some();
 
-        let copy_text = self.show_sub_toolbar(ui, &p, copied_recently, has_formatted, can_filter);
+        let copy_text =
+            self.show_unified_header(ui, split, &p, copied_recently, has_formatted, can_filter);
         if let Some(text) = copy_text {
             self.copy_to_clipboard(ui.ctx(), text, now);
         }
 
-        // 6. Optional Explorer-style inline filter bar (independent per tab).
+        // 3. Compact 1-line Request context strip (origin + cached-as badge).
+        self.show_origin_strip(ui, &p);
+
+        // 4. Non-destructive pre-send error banner above a preserved response (only when a response exists).
+        if self.state.response.is_some()
+            && let Some(error) = self.state.error.clone()
+        {
+            self.show_error_banner(ui, error, copied_recently, now, &p);
+        }
+
+        // 5. Optional Explorer-style inline filter bar (independent per tab).
         let active_filter_open = match self.state.tab {
             ResponseTab::Body => self.body_filter_open,
             ResponseTab::Headers => self.headers_filter_open,

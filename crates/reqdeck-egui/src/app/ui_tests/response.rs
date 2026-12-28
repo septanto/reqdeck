@@ -1,5 +1,10 @@
 use super::*;
 
+fn click_response_action(h: &mut Harness<'_, ReqDeckApp>, label: &str) {
+    click(h, "Response actions");
+    click(h, label);
+}
+
 #[test]
 fn named_request_caches_response_for_cross_file_bearer_token_and_clears_via_popover() {
     let auth_server =
@@ -158,12 +163,11 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
             click(&mut h, label);
         }
         click(&mut h, "Body");
-        let header_rect = h.get_by_label("RESPONSE").rect();
         let body_tab_rect = h.get_by_label("Body").rect();
         let body_rect = h.get_by_label("\"hello\": \"world\"").rect();
         assert!(
-            body_rect.min.x >= header_rect.min.x + 12.0,
-            "body should have horizontal card padding ({split_label:?}): header={header_rect:?}, body={body_rect:?}"
+            body_rect.min.x >= body_tab_rect.min.x + 10.0,
+            "body should have horizontal card padding ({split_label:?}): tab={body_tab_rect:?}, body={body_rect:?}"
         );
         assert!(
             body_rect.min.y >= body_tab_rect.max.y + 10.0,
@@ -203,16 +207,13 @@ fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
     wait_for_response(&mut h);
     let _ = server.received();
 
-    // Header and sub-toolbar icon buttons match Explorer's compact 22x22 geometry.
+    // Unified response header icon buttons match Explorer's compact 22x22 geometry.
     for label in [
         "Horizontal",
         "Vertical",
         "Filter response",
-        "Expand JSON",
-        "Collapse JSON",
-        "Word wrap",
-        "Raw body",
         "Copy",
+        "Response actions",
     ] {
         let rect = h.get_by_label(label).rect();
         assert!(
@@ -239,7 +240,7 @@ fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
     assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
 
     // Collapse JSON folds nested containers while keeping root keys visible.
-    click(&mut h, "Collapse JSON");
+    click_response_action(&mut h, "Collapse JSON");
     assert!(h.query_by_label("\"user\": { … 2 keys },").is_some());
     assert!(h.query_by_label("\"tags\": [ … 2 items ]").is_some());
     assert!(h.query_by_label("\"name\": \"Ada\",").is_none());
@@ -260,18 +261,18 @@ fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
     assert!(h.state().session.response.body_filter_query.is_empty());
 
     // Expand JSON unfolds everything back.
-    click(&mut h, "Expand JSON");
+    click_response_action(&mut h, "Expand JSON");
     assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
     assert!(h.query_by_label("\"rust\",").is_some());
 
     // Toggling Raw body switches to the exact received text and hides fold controls.
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(h.state().session.response.raw);
     assert!(h.query_by_label(payload).is_some());
     assert!(h.query_by_label("Collapse JSON").is_none());
 
     // Switching back restores foldable JSON.
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(!h.state().session.response.raw);
     assert!(h.query_by_label("\"user\": {").is_some());
 
@@ -315,7 +316,7 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     );
 
     // Enable Word wrap: long JSON string wraps onto multiple lines inside the panel width.
-    click(&mut h, "Word wrap");
+    click_response_action(&mut h, "Word wrap");
     assert!(h.state().session.response.word_wrap);
     let wrapped_rect = h.get_by_label(&row_label).rect();
     assert!(
@@ -328,7 +329,7 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     );
 
     // Raw body mode also respects Word wrap and fits within the panel width.
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     let raw_wrapped = h.get_by_label(&payload).rect();
     assert!(
         raw_wrapped.height() > 40.0 && raw_wrapped.max.x <= 1000.0,
@@ -336,8 +337,8 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     );
 
     // Disabling Word wrap restores single-line JSON rows.
-    click(&mut h, "Raw body");
-    click(&mut h, "Word wrap");
+    click_response_action(&mut h, "Raw body");
+    click_response_action(&mut h, "Word wrap");
     assert!(!h.state().session.response.word_wrap);
     let restored_rect = h.get_by_label(&row_label).rect();
     assert!(
@@ -367,7 +368,7 @@ fn pre_send_error_preserves_same_request_response_and_rerun_keeps_tab_and_raw() 
     wait_for_response(&mut h);
     let _ = server1.received();
 
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(h.state().session.response.raw);
     click(&mut h, "Headers");
     assert_eq!(
@@ -391,7 +392,7 @@ fn pre_send_error_preserves_same_request_response_and_rerun_keeps_tab_and_raw() 
     assert!(h.state().session.response.response.is_some());
     assert!(h.state().session.response.error.is_none());
 
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     click(&mut h, "Headers");
 
     // Re-running the same request preserves Headers tab and Raw body preference!
@@ -877,18 +878,18 @@ fn response_panel_renders_xml_with_highlighting_folding_and_raw_toggle() {
     assert!(h.query_by_label("<name>Ada</name>").is_some());
 
     // Collapse/expand all keeps the top-level element visible.
-    click(&mut h, "Collapse markup");
+    click_response_action(&mut h, "Collapse markup");
     assert!(h.query_by_label("<root>").is_some());
     assert!(h.query_by_label("<user id=\"1\">").is_none());
-    click(&mut h, "Expand markup");
+    click_response_action(&mut h, "Expand markup");
     assert!(h.query_by_label("<name>Ada</name>").is_some());
 
     // The raw toggle shows the exact received text without fold controls.
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(h.state().session.response.raw);
     assert!(h.query_by_label(payload).is_some());
     assert!(h.query_by_label("Collapse markup").is_none());
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(h.query_by_label("<root>").is_some());
 }
 
@@ -920,11 +921,11 @@ fn response_panel_renders_csv_as_a_table_with_headers_and_raw_toggle() {
     assert!(h.query_all_by_label("2").count() >= 2);
 
     // The raw toggle shows the exact received CSV text, one label per line.
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(h.state().session.response.raw);
     assert!(h.query_by_label("id,name,note").is_some());
     assert!(h.query_by_label("1,Ada,\"says \"\"hi\"\"\"").is_some());
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(h.query_by_label("Ada").is_some());
 }
 
@@ -964,9 +965,9 @@ fn response_panel_renders_server_sent_events_as_a_list() {
     assert!(h.query_by_label("plain text").is_some());
 
     // The raw toggle shows the exact event-stream text.
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(h.query_by_label("event: update").is_some());
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(h.query_by_label("2 events").is_some());
 }
 
@@ -1010,13 +1011,13 @@ fn response_panel_previews_png_and_svg_images_and_falls_back_to_hex() {
     assert!(h.query_by_label("1:1").is_some());
 
     // Raw view shows the hex preview of the binary body.
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(h.state().session.response.raw);
     assert!(
         h.query_by_label("Binary/non-UTF-8 body · hex preview (first 4096 bytes)")
             .is_some()
     );
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(h.query_by_label("PNG · 1×1").is_some());
 
     click(&mut h, "vector.http");
@@ -1028,7 +1029,7 @@ fn response_panel_previews_png_and_svg_images_and_falls_back_to_hex() {
     // SVG bodies are rasterized for preview and remain readable as source in raw view.
     assert!(h.query_by_label("SVG").is_some());
     assert!(h.query_by_label("SVG · 40×20").is_some());
-    click(&mut h, "Raw body");
+    click_response_action(&mut h, "Raw body");
     assert!(h.query_by_label(svg).is_some());
 }
 
@@ -1134,7 +1135,7 @@ fn response_panel_renders_yaml_as_a_tree_and_highlights_unparseable_bodies() {
     click(&mut h, "\"user\": {");
     assert!(h.query_by_label("\"user\": { … 2 keys }").is_some());
     assert!(h.query_by_label("\"name\": \"Ada\",").is_none());
-    click(&mut h, "Expand JSON");
+    click_response_action(&mut h, "Expand JSON");
     assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
 
     // Malformed XML keeps its exact text with syntax highlighting instead of a tree.
@@ -1196,7 +1197,7 @@ fn sse_word_wrap_recomputes_event_heights_and_yaml_response_refs_chain_end_to_en
         (event_step_y - unwrapped_first_h).abs() < 0.5,
         "expected SSE event step ({event_step_y}) to match prefix_y[1] ({unwrapped_first_h})"
     );
-    click(&mut h, "Word wrap");
+    click_response_action(&mut h, "Word wrap");
     h.run_steps(2);
     let wrapped_total = h
         .state()
@@ -1427,23 +1428,14 @@ fn narrow_vertical_split_response_header_and_sub_toolbar_never_overlap() {
     wait_for_response(&mut h);
     let _ = server.received();
 
-    // 1. Response header: `Cached as @get_token` compacts visually to `@get_token` (width < 95 px)
-    //    and never overlaps the Horizontal/Vertical icons or escapes the 760 px window.
+    // 1. Unified response header: wraps cleanly onto two rows (status + action icons below tabs)
+    //    with zero 2D overlap and all items within the 760 px window, and the Request context strip
+    //    compacts `Cached as @get_token` cleanly below.
     let status_rect = h.get_by_label("200 OK").rect();
     let cached_rect = h.get_by_label("Cached as @get_token").rect();
     let horiz_rect = h.get_by_label("Horizontal").rect();
     let vert_rect = h.get_by_label("Vertical").rect();
-    assert!(
-        status_rect.max.x <= cached_rect.min.x
-            && cached_rect.max.x <= horiz_rect.min.x
-            && cached_rect.width() < 95.0
-            && horiz_rect.max.x <= vert_rect.min.x
-            && vert_rect.max.x <= 760.0,
-        "Response header must compact Cached pill and keep split buttons non-overlapping inside window: status={status_rect:?}, cached={cached_rect:?}, horiz={horiz_rect:?}, vert={vert_rect:?}"
-    );
-
-    // 2. Response sub-toolbar: wraps cleanly onto two rows (right action icons below left tabs)
-    //    with zero 2D overlap and all items within the response panel bounds.
+    let more_rect = h.get_by_label("Response actions").rect();
     let scripts_tab_rect = h
         .get_all_by_label("Scripts")
         .map(|node| node.rect())
@@ -1459,25 +1451,35 @@ fn narrow_vertical_split_response_header_and_sub_toolbar_never_overlap() {
         ("JSON", h.get_by_label("JSON").rect()),
     ];
     let right_rects = [
+        ("200 OK", status_rect),
         ("Filter response", h.get_by_label("Filter response").rect()),
-        ("Collapse JSON", h.get_by_label("Collapse JSON").rect()),
-        ("Word wrap", h.get_by_label("Word wrap").rect()),
-        ("Raw body", h.get_by_label("Raw body").rect()),
         ("Copy", copy_rect),
+        ("Horizontal", horiz_rect),
+        ("Vertical", vert_rect),
+        ("Response actions", more_rect),
     ];
     assert!(
+        status_rect.max.x <= copy_rect.min.x
+            && horiz_rect.max.x <= vert_rect.min.x
+            && vert_rect.max.x <= more_rect.min.x
+            && more_rect.max.x <= 760.0
+            && cached_rect.max.x <= 760.0
+            && cached_rect.min.y >= copy_rect.max.y,
+        "Response header and context strip must stay non-overlapping inside window: status={status_rect:?}, copy={copy_rect:?}, horiz={horiz_rect:?}, vert={vert_rect:?}, more={more_rect:?}, cached={cached_rect:?}"
+    );
+    assert!(
         copy_rect.min.y >= body_rect.max.y,
-        "Narrow response sub-toolbar must wrap action icons onto Row 2: body={body_rect:?}, copy={copy_rect:?}"
+        "Narrow unified response header must wrap right controls onto Row 2: body={body_rect:?}, copy={copy_rect:?}"
     );
     for (left_name, l) in &left_rects {
         assert!(
             l.max.x <= 760.0,
-            "Response sub-toolbar `{left_name}` must fit inside window: {l:?}"
+            "Response header `{left_name}` must fit inside window: {l:?}"
         );
         for (right_name, r) in &right_rects {
             assert!(
                 r.max.x <= 760.0 && !l.intersects(*r),
-                "Response sub-toolbar `{left_name}` ({l:?}) must not overlap `{right_name}` ({r:?})"
+                "Response header `{left_name}` ({l:?}) must not overlap `{right_name}` ({r:?})"
             );
         }
     }
