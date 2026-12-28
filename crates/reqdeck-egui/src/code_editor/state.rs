@@ -166,8 +166,11 @@ impl CodeEditorState {
     }
 
     fn rebuild_fold_map(&mut self) {
-        self.fold_map =
-            FoldMap::build(self.line_index.line_count(), &self.folds, &self.collapsed_folds);
+        self.fold_map = FoldMap::build(
+            self.line_index.line_count(),
+            &self.folds,
+            &self.collapsed_folds,
+        );
         self.fold_map_dirty = false;
     }
 

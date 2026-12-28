@@ -433,8 +433,7 @@ impl EditorMetrics {
         }
         let start = ((local_y_min.max(0.0) / self.row_height).floor() as usize)
             .min(visible_count.saturating_sub(1));
-        let end =
-            ((local_y_max.max(0.0) / self.row_height).ceil() as usize + 1).min(visible_count);
+        let end = ((local_y_max.max(0.0) / self.row_height).ceil() as usize + 1).min(visible_count);
         fold_map.visible_logical_lines(start, end, out);
     }
 }
@@ -557,7 +556,10 @@ pub fn byte_to_rect(
 ) -> egui::Rect {
     let raw_line = query.line_index.byte_to_line(byte);
     let (line, byte) = if let Some(opener) = query.fold_map.enclosing_collapsed_opener(raw_line) {
-        (opener, query.line_index.line_content_range(query.text, opener).end)
+        (
+            opener,
+            query.line_index.line_content_range(query.text, opener).end,
+        )
     } else {
         (raw_line, byte)
     };

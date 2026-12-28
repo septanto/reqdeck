@@ -381,11 +381,7 @@ pub fn paint_editor(
                 line_y + last_center_y - pill_size.y * 0.5,
             );
             let pill_rect = egui::Rect::from_min_size(pill_min, pill_size);
-            painter.rect_filled(
-                pill_rect,
-                3.0,
-                palette.adaptive_tint(palette.text, 18, 22),
-            );
+            painter.rect_filled(pill_rect, 3.0, palette.adaptive_tint(palette.text, 18, 22));
             painter.galley(
                 egui::pos2(
                     pill_rect.left() + pad_x,
@@ -394,8 +390,7 @@ pub fn paint_editor(
                 badge_galley,
                 palette.weak,
             );
-            max_visible_line_width =
-                max_visible_line_width.max(last_right + 6.0 + pill_size.x);
+            max_visible_line_width = max_visible_line_width.max(last_right + 6.0 + pill_size.x);
             fold_badges.push(FoldBadgeHit {
                 open_line: line,
                 rect: pill_rect,
