@@ -352,11 +352,9 @@ fn show_process_env(ui: &mut egui::Ui, expr: &str, env_name: &str, variables: &V
     });
     if info.value.is_none() {
         ui.label(
-            egui::RichText::new(
-                "Secret-named process environment values are never shown in hover previews.",
-            )
-            .small()
-            .color(p.weak),
+            egui::RichText::new("Hidden secret · never shown in hover previews.")
+                .small()
+                .color(p.weak),
         );
     }
 }
@@ -366,15 +364,15 @@ fn show_variable(ui: &mut egui::Ui, name: &str, variables: &Variables) {
     tooltip_frame(ui, "{{", name, "}}");
     let Some(info) = variables.inspect(name) else {
         ui.label(
-            egui::RichText::new("Undefined variable")
+            egui::RichText::new(format!("{name} is not defined"))
                 .small()
                 .strong()
                 .color(p.danger),
         );
         ui.label(
-            egui::RichText::new(
-                "Checked session vars, file @vars, and the selected env/*.env. Use {{$env.NAME}} for OS env.",
-            )
+            egui::RichText::new(format!(
+                "Select an environment, add @{name} = … to this file, or use {{{{$env.NAME}}}} for OS env."
+            ))
             .small()
             .color(p.weak),
         );
@@ -460,7 +458,7 @@ fn show_response_reference(
         );
     } else {
         ui.label(
-            egui::RichText::new("Not cached yet · run this request first")
+            egui::RichText::new("Not cached yet · send the source request first")
                 .small()
                 .color(p.warning),
         );

@@ -46,7 +46,7 @@ impl SyntaxPalette {
         } else {
             Self {
                 plain: Color32::from_rgb(35, 40, 45),
-                comment: Color32::from_rgb(105, 115, 105),
+                comment: Color32::from_rgb(90, 102, 92),
                 separator: Color32::from_rgb(145, 75, 15),
                 method: Color32::from_rgb(15, 120, 75),
                 url: Color32::from_rgb(25, 90, 165),
@@ -133,7 +133,7 @@ impl Palette {
                 widget_active: rgb(0xebeff8),
                 border: rgb(0xd6dbe6),
                 text: rgb(0x1e2330),
-                weak: rgb(0x7a8293),
+                weak: rgb(0x5d6577),
                 accent: rgb(0x635bff),
                 on_accent: rgb(0xffffff),
                 success: rgb(0x168c54),
