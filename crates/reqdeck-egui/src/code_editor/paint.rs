@@ -10,10 +10,10 @@ use crate::{
 };
 use eframe::egui::{self, Color32, FontId, Stroke};
 use reqdeck_core::{
-    code_editor::{LineIndex, Selection, find_matching_bracket},
+    code_editor::{FoldMap, FoldRegion, LineIndex, Selection, find_matching_bracket},
     editor::SyntaxKind,
 };
-use std::ops::Range;
+use std::collections::{BTreeSet, HashMap};
 
 /// Severity of a diagnostic or runtime line marker in the code editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -52,16 +52,27 @@ pub struct ImePreedit<'a> {
     pub text: &'a str,
 }
 
+/// Screen-space hit target for a collapsed fold's inline `… N lines` badge.
+#[derive(Clone, Copy, Debug)]
+pub struct FoldBadgeHit {
+    pub open_line: usize,
+    pub rect: egui::Rect,
+    pub hidden_count: usize,
+}
+
 /// Inputs for [`paint_editor`].
 pub struct PaintArgs<'a> {
     pub text: &'a str,
     pub line_index: &'a LineIndex,
+    pub fold_map: &'a FoldMap,
+    pub folds_by_open: &'a HashMap<usize, FoldRegion>,
+    pub collapsed_folds: &'a BTreeSet<usize>,
     pub font: &'a FontId,
     pub syntax: SyntaxKind,
     pub metrics: &'a EditorMetrics,
     pub viewport_rect: egui::Rect,
     pub content_origin: egui::Pos2,
-    pub visible_lines: Range<usize>,
+    pub visible_lines: &'a [usize],
     pub selection: Selection,
     pub show_line_numbers: bool,
     pub focused: bool,
@@ -74,6 +85,7 @@ pub struct PaintArgs<'a> {
 pub struct PaintResult {
     pub caret_rect: egui::Rect,
     pub max_visible_line_width: f32,
+    pub fold_badges: Vec<FoldBadgeHit>,
 }
 
 /// Paint the virtualized code editor viewport onto `ui.painter()` clipped to `args.viewport_rect`.
@@ -112,6 +124,7 @@ pub fn paint_editor(
     let query = LayoutQuery {
         text: args.text,
         line_index: args.line_index,
+        fold_map: args.fold_map,
         font: args.font,
         dark,
         syntax: args.syntax,
@@ -122,9 +135,9 @@ pub fn paint_editor(
     // 3. Active-line subtle highlight
     let caret_line = args.line_index.byte_to_line(args.selection.head);
     if args.visible_lines.contains(&caret_line) {
-        let line_top = args
-            .metrics
-            .line_top(caret_line, height_table.as_deref_mut());
+        let line_top =
+            args.metrics
+                .line_top(caret_line, height_table.as_deref_mut(), args.fold_map);
         let line_h = args
             .metrics
             .line_height(caret_line, height_table.as_deref());
@@ -141,10 +154,15 @@ pub fn paint_editor(
 
     // 3.5. Virtualized diagnostic / runtime-error line markers
     if !args.line_markers.is_empty() {
-        for line in args.visible_lines.clone() {
+        for &line in args.visible_lines {
             let mut worst: Option<MarkerSeverity> = None;
             for marker in args.line_markers {
-                if marker.line == line {
+                // Markers hidden inside a collapsed fold surface on its opener line.
+                let shown_on = args
+                    .fold_map
+                    .enclosing_collapsed_opener(marker.line)
+                    .unwrap_or(marker.line);
+                if shown_on == line {
                     worst = Some(match worst {
                         Some(prev) => prev.min(marker.severity),
                         None => marker.severity,
@@ -158,7 +176,9 @@ pub fn paint_editor(
                 MarkerSeverity::Error => palette.danger,
                 MarkerSeverity::Warning => palette.warning,
             };
-            let line_top = args.metrics.line_top(line, height_table.as_deref_mut());
+            let line_top = args
+                .metrics
+                .line_top(line, height_table.as_deref_mut(), args.fold_map);
             let line_h = args.metrics.line_height(line, height_table.as_deref());
             let y_top = args.content_origin.y + line_top;
             let y_bot = y_top + line_h;
@@ -188,7 +208,7 @@ pub fn paint_editor(
             cache,
             height_table.as_deref_mut(),
             args.selection,
-            args.visible_lines.clone(),
+            args.visible_lines,
         );
         for rect in rects {
             painter.rect_filled(rect, 2.0, sel_bg);
@@ -238,10 +258,13 @@ pub fn paint_editor(
     let gutter_color = palette.gutter_line_number();
     let active_gutter_color = palette.text;
     let mut max_visible_line_width = 0.0_f32;
+    let mut fold_badges = Vec::new();
 
-    for line in args.visible_lines.clone() {
+    for &line in args.visible_lines {
         let content = args.line_index.line_content_range(args.text, line);
-        let line_top = args.metrics.line_top(line, height_table.as_deref_mut());
+        let line_top = args
+            .metrics
+            .line_top(line, height_table.as_deref_mut(), args.fold_map);
         let cached = cache.get_or_shape(ui, args.text, content.clone(), query.shape_style());
         max_visible_line_width = max_visible_line_width.max(cached.width);
 
@@ -330,9 +353,54 @@ pub fn paint_editor(
         } else {
             painter.galley(
                 egui::pos2(text_x, line_y),
-                cached.galley,
+                cached.galley.clone(),
                 Color32::TRANSPARENT,
             );
+        }
+
+        if args.collapsed_folds.contains(&line)
+            && let Some(fold) = args.folds_by_open.get(&line)
+        {
+            let hidden = fold.hidden_line_count();
+            let badge_text = if hidden == 1 {
+                "… 1 line".to_owned()
+            } else {
+                format!("… {hidden} lines")
+            };
+            let badge_galley = ui.fonts_mut(|fonts| {
+                fonts.layout_no_wrap(badge_text, args.font.clone(), palette.weak)
+            });
+            let (last_right, last_center_y) = cached
+                .galley
+                .rows
+                .last()
+                .map(|row| (row.rect().right(), row.rect().center().y))
+                .unwrap_or((0.0, args.metrics.row_height * 0.5));
+            let pad_x = 5.0;
+            let pill_size = egui::vec2(
+                badge_galley.size().x + pad_x * 2.0,
+                (badge_galley.size().y + 1.0).min(args.metrics.row_height),
+            );
+            let pill_min = egui::pos2(
+                text_x + last_right + 6.0,
+                line_y + last_center_y - pill_size.y * 0.5,
+            );
+            let pill_rect = egui::Rect::from_min_size(pill_min, pill_size);
+            painter.rect_filled(pill_rect, 3.0, palette.adaptive_tint(palette.text, 18, 22));
+            painter.galley(
+                egui::pos2(
+                    pill_rect.left() + pad_x,
+                    pill_rect.center().y - badge_galley.size().y * 0.5,
+                ),
+                badge_galley,
+                palette.weak,
+            );
+            max_visible_line_width = max_visible_line_width.max(last_right + 6.0 + pill_size.x);
+            fold_badges.push(FoldBadgeHit {
+                open_line: line,
+                rect: pill_rect,
+                hidden_count: hidden,
+            });
         }
     }
 
@@ -347,5 +415,6 @@ pub fn paint_editor(
     PaintResult {
         caret_rect,
         max_visible_line_width,
+        fold_badges,
     }
 }

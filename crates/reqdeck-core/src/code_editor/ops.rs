@@ -1,5 +1,6 @@
 use crate::{
     code_editor::{
+        LineEditDelta,
         history::{EditEntry, EditHistory, EditKind},
         line_index::{LineIndex, clamp_to_char_boundary, next_char_boundary, prev_char_boundary},
         selection::{Selection, next_word_boundary, prev_word_boundary},
@@ -64,6 +65,7 @@ pub struct EditCtx<'a> {
     line_index: &'a mut LineIndex,
     selection: &'a mut Selection,
     history: &'a mut EditHistory,
+    line_edits: Option<&'a mut Vec<LineEditDelta>>,
 }
 
 impl<'a> EditCtx<'a> {
@@ -78,7 +80,14 @@ impl<'a> EditCtx<'a> {
             line_index,
             selection,
             history,
+            line_edits: None,
         }
+    }
+
+    /// Attach a sink that receives a [`LineEditDelta`] for every mutation applied by this context.
+    pub fn with_line_edits(mut self, out: &'a mut Vec<LineEditDelta>) -> Self {
+        self.line_edits = Some(out);
+        self
     }
 
     /// Core mutation primitive: replace `range` with `replacement`, update `line_index`,
@@ -102,6 +111,13 @@ impl<'a> EditCtx<'a> {
         }
 
         let removed = self.buffer.text()[clamped.clone()].to_owned();
+        if let Some(sink) = self.line_edits.as_deref_mut() {
+            sink.push(LineEditDelta::from_edit(
+                self.line_index,
+                clamped.clone(),
+                replacement,
+            ));
+        }
         let changed = self.buffer.replace_byte_range(clamped.clone(), replacement);
         debug_assert!(changed);
         self.line_index.apply_edit(clamped.clone(), replacement);

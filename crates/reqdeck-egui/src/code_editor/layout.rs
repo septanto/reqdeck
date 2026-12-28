@@ -1,7 +1,7 @@
 use crate::code_editor::galley_cache::{LineGalleyCache, LineShapeStyle, quantize_wrap_width};
 use eframe::egui::{self, FontId};
 use reqdeck_core::{
-    code_editor::{LineIndex, Selection, byte_to_char_index, char_index_to_byte},
+    code_editor::{FoldMap, LineIndex, Selection, byte_to_char_index, char_index_to_byte},
     editor::SyntaxKind,
 };
 use std::ops::Range;
@@ -23,6 +23,10 @@ pub struct LineHeightTable {
     heights: Vec<f32>,
     prefix_y: Vec<f32>,
     prefix_dirty: bool,
+    visible_lines_cache: Vec<usize>,
+    visible_prefix_y: Vec<f32>,
+    visible_prefix_dirty: bool,
+    last_hidden_ranges: Vec<Range<usize>>,
     buffer_rev: Option<u64>,
     row_height_bits: u32,
     wrap_width_bits: u32,
@@ -88,6 +92,7 @@ impl LineHeightTable {
         self.wrap_width_bits = wrap_bits;
         self.char_width_bits = char_bits;
         self.prefix_dirty = true;
+        self.visible_prefix_dirty = true;
         self.ensure_prefix();
     }
 
@@ -99,6 +104,7 @@ impl LineHeightTable {
         if (exact_height - *slot).abs() > 0.05 {
             *slot = exact_height;
             self.prefix_dirty = true;
+            self.visible_prefix_dirty = true;
         }
     }
 
@@ -117,44 +123,133 @@ impl LineHeightTable {
         self.prefix_dirty = false;
     }
 
-    pub fn total_height(&mut self) -> f32 {
-        self.ensure_prefix();
-        self.prefix_y.last().copied().unwrap_or(0.0)
+    fn ensure_visible_prefix(&mut self, fold_map: &FoldMap) {
+        if fold_map.is_empty() {
+            if !self.visible_lines_cache.is_empty() {
+                self.visible_lines_cache.clear();
+                self.visible_prefix_y.clear();
+                self.last_hidden_ranges.clear();
+                self.visible_prefix_dirty = false;
+            }
+            self.ensure_prefix();
+            return;
+        }
+        let expected_len = fold_map.visible_line_count() + 1;
+        if !self.visible_prefix_dirty
+            && self.visible_prefix_y.len() == expected_len
+            && self.last_hidden_ranges == fold_map.hidden_ranges()
+        {
+            return;
+        }
+        fold_map.visible_logical_lines(
+            0,
+            fold_map.visible_line_count(),
+            &mut self.visible_lines_cache,
+        );
+        self.visible_prefix_y.clear();
+        self.visible_prefix_y
+            .reserve(self.visible_lines_cache.len() + 1);
+        let mut acc = 0.0_f32;
+        self.visible_prefix_y.push(0.0);
+        for &line in &self.visible_lines_cache {
+            acc += self.heights.get(line).copied().unwrap_or(0.0);
+            self.visible_prefix_y.push(acc);
+        }
+        self.last_hidden_ranges.clear();
+        self.last_hidden_ranges
+            .extend(fold_map.hidden_ranges().iter().cloned());
+        self.visible_prefix_dirty = false;
     }
 
-    pub fn line_top(&mut self, line: usize) -> f32 {
-        self.ensure_prefix();
-        self.prefix_y
-            .get(line)
+    pub fn total_height(&mut self, fold_map: &FoldMap) -> f32 {
+        if fold_map.is_empty() {
+            self.ensure_prefix();
+            self.prefix_y.last().copied().unwrap_or(0.0)
+        } else {
+            self.ensure_visible_prefix(fold_map);
+            self.visible_prefix_y.last().copied().unwrap_or(0.0)
+        }
+    }
+
+    pub fn line_top(&mut self, line: usize, fold_map: &FoldMap) -> f32 {
+        if fold_map.is_empty() {
+            self.ensure_prefix();
+            return self
+                .prefix_y
+                .get(line)
+                .copied()
+                .unwrap_or_else(|| self.prefix_y.last().copied().unwrap_or(0.0));
+        }
+        self.ensure_visible_prefix(fold_map);
+        let display_row = fold_map.logical_to_display(line);
+        self.visible_prefix_y
+            .get(display_row)
             .copied()
-            .unwrap_or_else(|| self.prefix_y.last().copied().unwrap_or(0.0))
+            .unwrap_or_else(|| self.visible_prefix_y.last().copied().unwrap_or(0.0))
     }
 
     pub fn line_height(&self, line: usize) -> f32 {
         self.heights.get(line).copied().unwrap_or(0.0)
     }
 
-    /// Map a local Y coordinate (`0.0` = top of line 0) to its 0-based line index in `O(log L)`.
-    pub fn line_at_y(&mut self, y: f32) -> usize {
-        self.ensure_prefix();
-        let line_count = self.heights.len();
-        if line_count == 0 || y <= 0.0 {
+    /// Map a local Y coordinate (`0.0` = top of display row 0) to its 0-based logical line index.
+    pub fn line_at_y(&mut self, y: f32, fold_map: &FoldMap) -> usize {
+        if fold_map.is_empty() {
+            self.ensure_prefix();
+            let line_count = self.heights.len();
+            if line_count == 0 || y <= 0.0 {
+                return 0;
+            }
+            let idx = self.prefix_y.partition_point(|&top| top <= y);
+            return idx.saturating_sub(1).min(line_count - 1);
+        }
+        self.ensure_visible_prefix(fold_map);
+        let vis_count = self.visible_lines_cache.len();
+        if vis_count == 0 || y <= 0.0 {
             return 0;
         }
-        let idx = self.prefix_y.partition_point(|&top| top <= y);
-        idx.saturating_sub(1).min(line_count - 1)
+        let idx = self.visible_prefix_y.partition_point(|&top| top <= y);
+        let display_row = idx.saturating_sub(1).min(vis_count - 1);
+        self.visible_lines_cache[display_row]
     }
 
-    /// Compute the half-open range of logical lines overlapping `[y_min, y_max]`.
-    pub fn visible_lines(&mut self, y_min: f32, y_max: f32) -> Range<usize> {
-        self.ensure_prefix();
-        let line_count = self.heights.len();
-        if line_count == 0 || y_max <= 0.0 {
-            return 0..0;
+    /// Fill `out` with the logical lines overlapping `[y_min, y_max]` in display order.
+    pub fn visible_lines(
+        &mut self,
+        y_min: f32,
+        y_max: f32,
+        fold_map: &FoldMap,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        if fold_map.is_empty() {
+            self.ensure_prefix();
+            let line_count = self.heights.len();
+            if line_count == 0 || y_max <= 0.0 {
+                return;
+            }
+            let start = self.line_at_y(y_min.max(0.0), fold_map);
+            let end_inclusive = self.line_at_y(y_max.max(0.0), fold_map);
+            out.extend(start..(end_inclusive + 1).min(line_count));
+            return;
         }
-        let start = self.line_at_y(y_min.max(0.0));
-        let end_inclusive = self.line_at_y(y_max.max(0.0));
-        start..(end_inclusive + 1).min(line_count)
+        self.ensure_visible_prefix(fold_map);
+        let vis_count = self.visible_lines_cache.len();
+        if vis_count == 0 || y_max <= 0.0 {
+            return;
+        }
+        let start_idx = self
+            .visible_prefix_y
+            .partition_point(|&top| top <= y_min.max(0.0))
+            .saturating_sub(1)
+            .min(vis_count - 1);
+        let end_idx = (self
+            .visible_prefix_y
+            .partition_point(|&top| top <= y_max.max(0.0))
+            .saturating_sub(1)
+            .min(vis_count - 1))
+            + 1;
+        out.extend_from_slice(&self.visible_lines_cache[start_idx..end_idx.min(vis_count)]);
     }
 }
 
@@ -192,6 +287,7 @@ impl EditorMetrics {
         ui: &egui::Ui,
         input: &EditorMetricsInput<'_>,
         height_table: Option<&mut LineHeightTable>,
+        fold_map: &FoldMap,
     ) -> Self {
         let &EditorMetricsInput {
             font,
@@ -228,10 +324,15 @@ impl EditorMetrics {
         let text_viewport_width = (available_width - text_x_offset - TEXT_LEFT_PAD).max(40.0);
         let wrap_width = word_wrap.then(|| quantize_wrap_width(text_viewport_width));
 
-        let total_height = if let Some(table) = height_table.filter(|_| word_wrap) {
-            table.total_height().max(row_height)
+        let visible_count = if fold_map.is_empty() {
+            line_count
         } else {
-            (line_count.max(1) as f32) * row_height
+            fold_map.visible_line_count()
+        };
+        let total_height = if let Some(table) = height_table.filter(|_| word_wrap) {
+            table.total_height(fold_map).max(row_height)
+        } else {
+            (visible_count.max(1) as f32) * row_height
         };
 
         let content_width = if word_wrap {
@@ -254,13 +355,20 @@ impl EditorMetrics {
         }
     }
 
-    pub fn line_top(&self, line: usize, height_table: Option<&mut LineHeightTable>) -> f32 {
+    pub fn line_top(
+        &self,
+        line: usize,
+        height_table: Option<&mut LineHeightTable>,
+        fold_map: &FoldMap,
+    ) -> f32 {
         if self.wrap_width.is_some()
             && let Some(table) = height_table
         {
-            table.line_top(line)
-        } else {
+            table.line_top(line, fold_map)
+        } else if fold_map.is_empty() {
             line as f32 * self.row_height
+        } else {
+            fold_map.logical_to_display(line) as f32 * self.row_height
         }
     }
 
@@ -274,16 +382,26 @@ impl EditorMetrics {
         }
     }
 
-    pub fn line_at_y(&self, local_y: f32, height_table: Option<&mut LineHeightTable>) -> usize {
+    pub fn line_at_y(
+        &self,
+        local_y: f32,
+        height_table: Option<&mut LineHeightTable>,
+        fold_map: &FoldMap,
+    ) -> usize {
         if self.line_count == 0 || local_y <= 0.0 {
             return 0;
         }
         if self.wrap_width.is_some()
             && let Some(table) = height_table
         {
-            table.line_at_y(local_y)
-        } else {
+            table.line_at_y(local_y, fold_map)
+        } else if fold_map.is_empty() {
             ((local_y / self.row_height).floor() as usize).min(self.line_count - 1)
+        } else {
+            let visible_count = fold_map.visible_line_count();
+            let display_row =
+                ((local_y / self.row_height).floor() as usize).min(visible_count.saturating_sub(1));
+            fold_map.display_to_logical(display_row)
         }
     }
 
@@ -292,20 +410,31 @@ impl EditorMetrics {
         local_y_min: f32,
         local_y_max: f32,
         height_table: Option<&mut LineHeightTable>,
-    ) -> Range<usize> {
+        fold_map: &FoldMap,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
         if self.line_count == 0 || local_y_max <= 0.0 {
-            return 0..0;
+            return;
         }
         if self.wrap_width.is_some()
             && let Some(table) = height_table
         {
-            return table.visible_lines(local_y_min, local_y_max);
+            table.visible_lines(local_y_min, local_y_max, fold_map, out);
+            return;
+        }
+        let visible_count = if fold_map.is_empty() {
+            self.line_count
+        } else {
+            fold_map.visible_line_count()
+        };
+        if visible_count == 0 {
+            return;
         }
         let start = ((local_y_min.max(0.0) / self.row_height).floor() as usize)
-            .min(self.line_count.saturating_sub(1));
-        let end =
-            ((local_y_max.max(0.0) / self.row_height).ceil() as usize + 1).min(self.line_count);
-        start..end
+            .min(visible_count.saturating_sub(1));
+        let end = ((local_y_max.max(0.0) / self.row_height).ceil() as usize + 1).min(visible_count);
+        fold_map.visible_logical_lines(start, end, out);
     }
 }
 
@@ -313,6 +442,7 @@ impl EditorMetrics {
 pub struct LayoutQuery<'a> {
     pub text: &'a str,
     pub line_index: &'a LineIndex,
+    pub fold_map: &'a FoldMap,
     pub font: &'a FontId,
     pub dark: bool,
     pub syntax: SyntaxKind,
@@ -346,8 +476,8 @@ pub fn pos_to_byte(
     let local_y = pos.y - query.origin.y;
     let line = query
         .metrics
-        .line_at_y(local_y, height_table.as_deref_mut());
-    let line_top = query.metrics.line_top(line, height_table);
+        .line_at_y(local_y, height_table.as_deref_mut(), query.fold_map);
+    let line_top = query.metrics.line_top(line, height_table, query.fold_map);
     let content = query.line_index.line_content_range(query.text, line);
     if content.is_empty() {
         return content.start;
@@ -382,8 +512,8 @@ pub fn hovered_byte_at_pos(
     }
     let line = query
         .metrics
-        .line_at_y(local_y, height_table.as_deref_mut());
-    let line_top = query.metrics.line_top(line, height_table);
+        .line_at_y(local_y, height_table.as_deref_mut(), query.fold_map);
+    let line_top = query.metrics.line_top(line, height_table, query.fold_map);
     let content = query.line_index.line_content_range(query.text, line);
     if content.is_empty() {
         return None;
@@ -424,8 +554,16 @@ pub fn byte_to_rect(
     height_table: Option<&mut LineHeightTable>,
     byte: usize,
 ) -> egui::Rect {
-    let line = query.line_index.byte_to_line(byte);
-    let line_top = query.metrics.line_top(line, height_table);
+    let raw_line = query.line_index.byte_to_line(byte);
+    let (line, byte) = if let Some(opener) = query.fold_map.enclosing_collapsed_opener(raw_line) {
+        (
+            opener,
+            query.line_index.line_content_range(query.text, opener).end,
+        )
+    } else {
+        (raw_line, byte)
+    };
+    let line_top = query.metrics.line_top(line, height_table, query.fold_map);
     let text_x = query.origin.x + query.metrics.text_x_offset;
     let content = query.line_index.line_content_range(query.text, line);
 
@@ -457,7 +595,7 @@ pub fn selection_rects(
     cache: &mut LineGalleyCache,
     mut height_table: Option<&mut LineHeightTable>,
     selection: Selection,
-    visible_lines: Range<usize>,
+    visible_lines: &[usize],
 ) -> Vec<egui::Rect> {
     let sel = selection.clamp(query.text);
     if sel.is_empty() || visible_lines.is_empty() {
@@ -467,18 +605,17 @@ pub fn selection_rects(
     let sel_start_line = query.line_index.byte_to_line(sel_range.start);
     let sel_end_line = query.line_index.byte_to_line(sel_range.end);
 
-    let first = visible_lines.start.max(sel_start_line);
-    let last_exclusive = visible_lines.end.min(sel_end_line + 1);
-    if first >= last_exclusive {
-        return Vec::new();
-    }
-
     let text_x = query.origin.x + query.metrics.text_x_offset;
     let mut rects = Vec::new();
 
-    for line in first..last_exclusive {
+    for &line in visible_lines {
+        if line < sel_start_line || line > sel_end_line {
+            continue;
+        }
         let content = query.line_index.line_content_range(query.text, line);
-        let line_top = query.metrics.line_top(line, height_table.as_deref_mut());
+        let line_top = query
+            .metrics
+            .line_top(line, height_table.as_deref_mut(), query.fold_map);
         let line_origin = egui::pos2(text_x, query.origin.y + line_top);
 
         let local_start_byte = sel_range
