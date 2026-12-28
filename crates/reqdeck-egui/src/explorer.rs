@@ -23,8 +23,8 @@ pub enum Action {
     DeleteDir(PathBuf),
 }
 
-const ROW_HEIGHT: f32 = 24.0;
-const ROW_GAP: f32 = 1.5;
+const ROW_HEIGHT: f32 = 23.0;
+const ROW_GAP: f32 = 1.0;
 const INDENT: f32 = 14.0;
 const CHEVRON_SLOT: f32 = 14.0;
 const ICON_SLOT: f32 = 16.0;
@@ -373,7 +373,7 @@ pub fn show_panel(
         state.ensure_rows(ctx.entries, ctx.tree_revision);
 
         // Row 2: responsive single-row file-type filter chips with dynamic search-matched counts.
-        ui.add_space(5.0);
+        ui.add_space(4.0);
         let type_before = state.type_filter;
         show_type_filter_chips(ui, &mut state.type_filter, state.cached_counts, &p);
         needs_repaint |= state.type_filter != type_before;
@@ -512,7 +512,14 @@ fn explorer_menu_button(ui: &mut egui::Ui, open: bool, p: &Palette) -> egui::Res
         .rect(rect, radius, bg, stroke, egui::StrokeKind::Inside);
     theme::paint_focus_ring(ui.painter(), rect, radius, &response, p);
     let icon_font = icons::font(ui.ctx(), 13.5);
-    paint_centered_glyph(ui, ui.painter(), icons::MENU, &icon_font, fg, rect.center());
+    paint_centered_glyph(
+        ui,
+        ui.painter(),
+        icons::ELLIPSIS,
+        &icon_font,
+        fg,
+        rect.center(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), "Explorer menu")
     });

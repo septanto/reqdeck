@@ -12,19 +12,17 @@ pub fn sidebar_workspace_button(
     open: bool,
     p: &Palette,
 ) -> egui::Response {
-    let icon_font = crate::icons::font(ui.ctx(), 13.5);
+    let icon_font = crate::icons::font(ui.ctx(), 13.0);
     let chevron_font = crate::icons::font(ui.ctx(), 12.0);
-    let name_font = FontId::proportional(12.5);
-    let sub_font = FontId::proportional(10.5);
+    let name_font = FontId::proportional(13.0);
 
     let has_workspace = root.is_some();
-    let (icon, name, subtitle, display_path, accessible, hint) = match root {
+    let (icon, name, display_path, accessible, hint) = match root {
         Some(root) => {
             let info = format_workspace_path(root);
             (
                 crate::icons::FOLDER,
                 info.folder_name,
-                info.subtitle,
                 info.display_path,
                 root.display().to_string(),
                 "Click for workspace actions".to_owned(),
@@ -33,7 +31,6 @@ pub fn sidebar_workspace_button(
         None => (
             crate::icons::FOLDER_PLUS,
             "Open workspace…".to_owned(),
-            Some(format!("Choose a folder ({})", shortcut_label("O"))),
             "No workspace open".to_owned(),
             "Open workspace…".to_owned(),
             format!("Click to open a workspace folder ({})", shortcut_label("O")),
@@ -41,7 +38,7 @@ pub fn sidebar_workspace_button(
     };
 
     let width = ui.available_width().max(120.0);
-    let height = 42.0;
+    let height = 30.0;
     let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
 
     let (bg, stroke) = if open {
@@ -58,37 +55,29 @@ pub fn sidebar_workspace_button(
         )
     } else {
         (
-            p.tint(p.weak, if p.dark { 16 } else { 12 }),
-            Stroke::new(1.0, p.tint(p.border, if p.dark { 150 } else { 185 })),
+            Color32::TRANSPARENT,
+            Stroke::new(1.0, Color32::TRANSPARENT),
         )
     };
     let painter = ui.painter();
-    painter.rect(
-        rect,
-        CornerRadius::same(8),
-        bg,
-        stroke,
-        egui::StrokeKind::Inside,
-    );
-    paint_focus_ring(painter, rect, CornerRadius::same(8), &response, p);
+    if bg != Color32::TRANSPARENT || stroke.color != Color32::TRANSPARENT {
+        painter.rect(
+            rect,
+            CornerRadius::same(6),
+            bg,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+    }
+    paint_focus_ring(painter, rect, CornerRadius::same(6), &response, p);
 
-    // Leading 26x26 icon badge.
-    let pad_x = 8.0;
-    let icon_box_size = 26.0;
-    let icon_box = egui::Rect::from_min_size(
-        egui::pos2(rect.left() + pad_x, rect.center().y - icon_box_size / 2.0),
-        Vec2::splat(icon_box_size),
-    );
-    let (icon_box_bg, icon_color) = if has_workspace {
-        (p.pill_bg(p.accent), p.accent)
-    } else {
-        (p.subtle_pill_bg(), p.weak)
-    };
-    painter.rect_filled(icon_box, CornerRadius::same(6), icon_box_bg);
+    let pad_x = 6.0;
+    let icon_color = if has_workspace { p.accent } else { p.weak };
     let icon_galley = galley(ui, icon, &icon_font, icon_color);
+    let icon_x = rect.left() + pad_x;
     painter.galley(
-        icon_box.center() - icon_galley.size() / 2.0,
-        icon_galley,
+        egui::pos2(icon_x, rect.center().y - icon_galley.size().y / 2.0),
+        icon_galley.clone(),
         icon_color,
     );
 
@@ -105,33 +94,16 @@ pub fn sidebar_workspace_button(
         .as_ref()
         .map_or(pad_x, |g| pad_x + g.size().x + 6.0);
 
-    // Text stack (workspace name + subtle location subtitle).
-    let text_x = icon_box.right() + 8.0;
+    // Single-line workspace name (full path is shown in hover tooltip and popover).
+    let text_x = icon_x + icon_galley.size().x + 7.0;
     let text_max_w = (rect.right() - trailing_w - text_x).max(20.0);
     let name_color = if has_workspace { p.text } else { p.weak };
     let name_galley = galley_truncated(ui, &name, text_max_w, &name_font, name_color);
-    let sub_galley = subtitle
-        .as_deref()
-        .map(|sub| galley_truncated(ui, sub, text_max_w, &sub_font, p.weak));
-
-    if let Some(sub_galley) = sub_galley {
-        let gap_y = 1.0;
-        let total_h = name_galley.size().y + gap_y + sub_galley.size().y;
-        let top_y = rect.center().y - total_h / 2.0;
-        let name_h = name_galley.size().y;
-        painter.galley(egui::pos2(text_x, top_y), name_galley, name_color);
-        painter.galley(
-            egui::pos2(text_x, top_y + name_h + gap_y),
-            sub_galley,
-            p.weak,
-        );
-    } else {
-        painter.galley(
-            egui::pos2(text_x, rect.center().y - name_galley.size().y / 2.0),
-            name_galley,
-            name_color,
-        );
-    }
+    painter.galley(
+        egui::pos2(text_x, rect.center().y - name_galley.size().y / 2.0),
+        name_galley,
+        name_color,
+    );
 
     if let Some(chevron_galley) = chevron_galley {
         let chevron_color = if open {

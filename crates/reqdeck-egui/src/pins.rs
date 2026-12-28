@@ -88,13 +88,13 @@ pub fn show(
     }
 
     if is_open {
-        ui.add_space(3.0);
+        ui.add_space(2.0);
         egui::ScrollArea::vertical()
             .id_salt("pinned_requests_scroll")
             .max_height(180.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = 1.0;
                 let count = pins.len();
                 for (index, pin) in pins.iter().enumerate() {
                     let is_active = active == Some((pin.path.as_path(), pin.block_index));
@@ -123,8 +123,8 @@ pub fn show(
                                 .inner_margin(egui::Margin {
                                     left: 6,
                                     right: 5,
-                                    top: 3,
-                                    bottom: 3,
+                                    top: 2,
+                                    bottom: 2,
                                 })
                                 .show(ui, |ui| {
                                     let inner_w = (ui.available_width() - 11.0).max(1.0);
