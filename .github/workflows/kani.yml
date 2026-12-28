@@ -44,9 +44,37 @@ jobs:
         if: github.event_name != 'pull_request' || steps.filter.outputs.core == 'true'
         uses: actions/checkout@v4
 
-      - name: Run Kani Rust Verifier
+      - name: Install Kani Rust Verifier
         if: github.event_name != 'pull_request' || steps.filter.outputs.core == 'true'
         uses: model-checking/kani-github-action@v1
         with:
           kani-version: '0.69.0'
-          args: '-p reqdeck-core --output-format terse -j 2'
+          command: 'cargo-kani'
+          args: '--version'
+
+      - name: Run Kani Rust Verifier
+        if: github.event_name != 'pull_request' || steps.filter.outputs.core == 'true'
+        run: |
+          set -o pipefail
+          cargo kani -p reqdeck-core --output-format terse -j 2 2>&1 | tee kani-report.txt
+
+      - name: Write Kani summary
+        if: always() && (github.event_name != 'pull_request' || steps.filter.outputs.core == 'true')
+        run: |
+          if [ -f kani-report.txt ]; then
+            {
+              echo "## Kani Verification Report"
+              echo ""
+              echo '```text'
+              tail -n 200 kani-report.txt
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload Kani report artifact
+        if: always() && (github.event_name != 'pull_request' || steps.filter.outputs.core == 'true')
+        uses: actions/upload-artifact@v4
+        with:
+          name: kani-report
+          path: kani-report.txt
+          if-no-files-found: warn
