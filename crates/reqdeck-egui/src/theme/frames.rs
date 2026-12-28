@@ -25,10 +25,10 @@ pub fn editor_frame(p: &Palette) -> egui::Frame {
 /// left accent bar are painted via [`paint_card_surface`].
 pub fn card_container_frame() -> egui::Frame {
     egui::Frame::new().inner_margin(Margin {
-        left: 13,
-        right: 10,
-        top: 6,
-        bottom: 6,
+        left: 11,
+        right: 8,
+        top: 4,
+        bottom: 4,
     })
 }
 
@@ -71,7 +71,7 @@ pub fn paint_card_surface(
 /// Inner padding for the file preamble card whose background and hover border are painted via
 /// [`paint_preamble_surface`].
 pub fn preamble_container_frame() -> egui::Frame {
-    egui::Frame::new().inner_margin(Margin::symmetric(12, 6))
+    egui::Frame::new().inner_margin(Margin::symmetric(10, 4))
 }
 
 /// Paint the surface for the file preamble card with subtle hover border brightening.

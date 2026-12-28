@@ -101,11 +101,13 @@ fn card_expand_collapse_send_while_collapsed_and_ctrl_enter() {
     assert_eq!(received.path, "/first");
 
     // Click Expand all -> both cards expanded (POST card also renders its Body multiline editor).
+    click(&mut h, "Request actions");
     click(&mut h, "Expand all");
     assert_eq!(h.query_all_by_label("HEADERS").count(), 2);
     assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 1);
 
     // Click Collapse all -> both cards collapsed.
+    click(&mut h, "Request actions");
     click(&mut h, "Collapse all");
     assert_eq!(h.query_all_by_label("HEADERS").count(), 0);
     assert_eq!(h.query_all_by_role(Role::MultilineTextInput).count(), 0);
@@ -607,25 +609,19 @@ fn request_panel_and_cards_follow_explorer_icon_layout_and_filter_escape() {
     );
 
     let filter_rect = editor_text_inputs(&h)[0].rect();
-    let expand_rect = h.get_by_label("Expand all").rect();
-    let collapse_rect = h.get_by_label("Collapse all").rect();
     let add_rect = h.get_by_label("+ Request").rect();
-    for (name, rect) in [
-        ("Expand all", expand_rect),
-        ("Collapse all", collapse_rect),
-        ("+ Request", add_rect),
-    ] {
+    let more_rect = h.get_by_label("Request actions").rect();
+    for (name, rect) in [("+ Request", add_rect), ("Request actions", more_rect)] {
         assert!(
             (rect.width() - 22.0).abs() <= 1.0 && (rect.height() - 22.0).abs() <= 1.0,
             "{name} should be a compact 22x22 Explorer-style icon button: {rect:?}"
         );
     }
     assert!(
-        filter_rect.max.x < expand_rect.min.x
-            && expand_rect.max.x < collapse_rect.min.x
-            && collapse_rect.max.x < add_rect.min.x
-            && add_rect.max.x <= 1000.0,
-        "action bar should place filter on left and icon buttons on right: filter={filter_rect:?}, expand={expand_rect:?}, collapse={collapse_rect:?}, add={add_rect:?}"
+        filter_rect.max.x < add_rect.min.x
+            && add_rect.max.x < more_rect.min.x
+            && more_rect.max.x <= 1000.0,
+        "action bar should place filter on left and icon buttons on right: filter={filter_rect:?}, add={add_rect:?}, more={more_rect:?}"
     );
 
     // Per-card Pin uses a compact 26x26 icon button and Send uses a labeled 26px-high pill.
@@ -663,12 +659,12 @@ fn request_panel_and_cards_follow_explorer_icon_layout_and_filter_escape() {
     // Vertical split keeps panel header and card action bar cleanly separated.
     click(&mut h, "Vertical");
     let v_filter = editor_text_inputs(&h)[0].rect();
-    let v_expand = h.get_by_label("Expand all").rect();
     let v_add = h.get_by_label("+ Request").rect();
+    let v_more = h.get_by_label("Request actions").rect();
     let v_resp = h.get_by_label("RESPONSE").rect();
     assert!(
-        v_filter.max.x < v_expand.min.x && v_add.max.x < v_resp.min.x,
-        "vertical split action bar should stay inside request pane: filter={v_filter:?}, expand={v_expand:?}, add={v_add:?}, resp={v_resp:?}"
+        v_filter.max.x < v_add.min.x && v_more.max.x < v_resp.min.x,
+        "vertical split action bar should stay inside request pane: filter={v_filter:?}, add={v_add:?}, more={v_more:?}, resp={v_resp:?}"
     );
 }
 

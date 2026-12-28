@@ -58,7 +58,8 @@ fn import_curl_appends_to_active_http_file_and_expands_new_card() {
     let mut h = harness(dir.path());
     click(&mut h, "api.http");
 
-    click(&mut h, "Import cURL");
+    click(&mut h, "Request actions");
+    click(&mut h, "Import cURL…");
     assert!(h.state().curl_import_dialog().is_some());
     h.event(egui::Event::Text(
         "curl -X POST https://api.example.test/users -H 'Content-Type: application/json' --data-raw '{\"name\":\"Ada\"}'"

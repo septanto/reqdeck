@@ -180,5 +180,5 @@ pub(super) fn show_preamble_card(
         preamble_resp.hovered(),
         p,
     );
-    ui.add_space(5.0);
+    ui.add_space(4.0);
 }

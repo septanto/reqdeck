@@ -786,7 +786,7 @@ fn show_card_item(
             let default_h = if state.file_state.collapsed_card_height > 0.0 {
                 state.file_state.collapsed_card_height
             } else {
-                44.0
+                38.0
             };
             state
                 .file_state
@@ -860,7 +860,7 @@ fn show_card_item(
                 }
 
                 if is_expanded {
-                    ui.add_space(3.0);
+                    ui.add_space(2.0);
                     theme::hairline(ui, p);
                     ui.add_space(4.0);
                     let card = CardBlockView {
@@ -889,7 +889,7 @@ fn show_card_item(
         card_resp.hovered(),
         p,
     );
-    let measured_h = card_resp.rect.height() + 5.0;
+    let measured_h = card_resp.rect.height() + 4.0;
     if is_expanded {
         state
             .file_state
@@ -904,7 +904,7 @@ fn show_card_item(
         card_resp.scroll_to_me(Some(egui::Align::Center));
         *pending_scroll_block = None;
     }
-    ui.add_space(5.0);
+    ui.add_space(4.0);
 }
 
 struct FrameEditsState<'a> {
@@ -1024,7 +1024,7 @@ fn show_cards_toolbar(
     } = *ctx;
     ui.horizontal(|ui| {
         let filter_id = egui::Id::unique(("card_filter", root, buffer_path));
-        let icons_reserve = 120.0;
+        let icons_reserve = 60.0;
         let bar_width = (ui.available_width() - icons_reserve).clamp(110.0, 340.0);
         theme::inline_filter_bar(
             ui,
@@ -1044,56 +1044,86 @@ fn show_cards_toolbar(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 3.0;
 
+            let more_popup_id = ui.make_persistent_id(("cards_more_menu", root, buffer_path));
+            let more_open = egui::Popup::is_id_open(ui.ctx(), more_popup_id);
+            let more_btn = theme::icon_button(
+                ui,
+                icons::ELLIPSIS,
+                "Request actions",
+                more_open,
+                true,
+                p,
+            )
+            .on_hover_text("More request bar actions (Expand all, Collapse all, Import cURL)");
+            egui::Popup::menu(&more_btn)
+                .id(more_popup_id)
+                .align(egui::RectAlign::BOTTOM_END)
+                .gap(6.0)
+                .width(196.0)
+                .frame(theme::dropdown_frame(p))
+                .show(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+                    if theme::dropdown_item(
+                        ui,
+                        icons::CHEVRONS_UP_DOWN,
+                        "Expand all",
+                        None,
+                        can_expand,
+                        None,
+                        p,
+                    )
+                    .on_hover_text("Expand all shown request cards")
+                    .clicked()
+                    {
+                        for &index in matching {
+                            file_state.set_block_expanded(index, true);
+                        }
+                        if file_state.filter.trim().is_empty() && has_preamble {
+                            file_state.preamble_expanded = true;
+                        }
+                        ui.close();
+                    }
+                    if theme::dropdown_item(
+                        ui,
+                        icons::CHEVRONS_DOWN_UP,
+                        "Collapse all",
+                        None,
+                        can_collapse,
+                        None,
+                        p,
+                    )
+                    .on_hover_text("Collapse all shown request cards")
+                    .clicked()
+                    {
+                        for &index in matching {
+                            file_state.set_block_expanded(index, false);
+                        }
+                        file_state.preamble_expanded = false;
+                        ui.close();
+                    }
+                    theme::dropdown_divider(ui, p);
+                    if theme::dropdown_item(
+                        ui,
+                        icons::IMPORT,
+                        "Import cURL…",
+                        None,
+                        true,
+                        None,
+                        p,
+                    )
+                    .on_hover_text("Paste a cURL command as a .http request")
+                    .clicked()
+                    {
+                        *action = Some(CardAction::OpenImportCurl);
+                        ui.close();
+                    }
+                });
+
             if theme::accent_icon_button(ui, icons::PLUS, "+ Request", true, p)
                 .on_hover_text("Append a new request block")
                 .clicked()
             {
                 pending_edits.push(PendingEdit::Append);
-            }
-
-            if theme::icon_button(ui, icons::IMPORT, "Import cURL", false, true, p)
-                .on_hover_text("Import cURL command…")
-                .clicked()
-            {
-                *action = Some(CardAction::OpenImportCurl);
-            }
-
-            theme::vertical_hairline(ui, 14.0, p);
-
-            if theme::icon_button(
-                ui,
-                icons::CHEVRONS_DOWN_UP,
-                "Collapse all",
-                false,
-                can_collapse,
-                p,
-            )
-            .on_hover_text("Collapse all shown request cards")
-            .clicked()
-            {
-                for &index in matching {
-                    file_state.set_block_expanded(index, false);
-                }
-                file_state.preamble_expanded = false;
-            }
-
-            if theme::icon_button(
-                ui,
-                icons::CHEVRONS_UP_DOWN,
-                "Expand all",
-                false,
-                can_expand,
-                p,
-            )
-            .on_hover_text("Expand all shown request cards")
-            .clicked()
-            {
-                for &index in matching {
-                    file_state.set_block_expanded(index, true);
-                }
-                if file_state.filter.trim().is_empty() && has_preamble {
-                    file_state.preamble_expanded = true;
-                }
             }
         });
     });
