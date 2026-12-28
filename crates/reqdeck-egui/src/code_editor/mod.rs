@@ -129,6 +129,34 @@ fn sync_lex_and_folds(
     state.sync_folds(buffer.text(), buffer.revision(), config.syntax);
 }
 
+/// Synchronize syntax spans and JSON fold regions for `buffer` ahead of rendering the Raw
+/// mode header so Collapse/Expand JSON buttons stay in sync with zero 1-frame lag.
+pub fn sync_folds(
+    buffer: &EditorBuffer,
+    state: &mut CodeEditorState,
+    highlight: crate::editor::EditorHighlightContext<'_>,
+) {
+    state.sync_buffer(buffer);
+    let syntax = buffer.syntax_kind();
+    let current_file = buffer.path().to_path_buf();
+    let responses = highlight
+        .cached_responses
+        .map(|cached_responses| ResponseHighlightContext {
+            current_file: &current_file,
+            cached_responses,
+        });
+    state.cache.sync_lex(LexRequest {
+        text: buffer.text(),
+        buffer_rev: buffer.revision(),
+        syntax,
+        known: highlight.known,
+        known_rev: highlight.known_rev,
+        responses,
+        responses_rev: highlight.responses_rev,
+    });
+    state.sync_folds(buffer.text(), buffer.revision(), syntax);
+}
+
 /// Render the interactive retained code editor over `buffer` and `state`.
 pub fn show(
     ui: &mut egui::Ui,
