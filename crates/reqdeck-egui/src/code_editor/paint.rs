@@ -157,7 +157,12 @@ pub fn paint_editor(
         for &line in args.visible_lines {
             let mut worst: Option<MarkerSeverity> = None;
             for marker in args.line_markers {
-                if marker.line == line {
+                // Markers hidden inside a collapsed fold surface on its opener line.
+                let shown_on = args
+                    .fold_map
+                    .enclosing_collapsed_opener(marker.line)
+                    .unwrap_or(marker.line);
+                if shown_on == line {
                     worst = Some(match worst {
                         Some(prev) => prev.min(marker.severity),
                         None => marker.severity,

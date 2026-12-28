@@ -88,6 +88,7 @@ pub(crate) fn handle_input(
 
     let events = ui.input(|i| i.events.clone());
     for event in events {
+        state.refresh_stale_folds(buffer);
         match event {
             Event::Copy => {
                 if !state.selection.is_empty() {
@@ -359,7 +360,10 @@ fn handle_key_event(
                 finish_edit(state, buffer, now, changed);
             }
         }
-        Key::OpenBracket if cmd && shift && !alt && !ctx.suppress_completion_keys => {
+        // Shift turns `[` / `]` into `{` / `}` as the logical key on US layouts.
+        Key::OpenBracket | Key::OpenCurlyBracket
+            if cmd && shift && !alt && !ctx.suppress_completion_keys =>
+        {
             let caret_line = state.line_index.byte_to_line(state.selection.head);
             if let Some(fold) = state
                 .folds
@@ -378,12 +382,27 @@ fn handle_key_event(
                 ui.ctx().request_repaint();
             }
         }
-        Key::CloseBracket if cmd && shift && !alt && !ctx.suppress_completion_keys => {
+        Key::CloseBracket | Key::CloseCurlyBracket
+            if cmd && shift && !alt && !ctx.suppress_completion_keys =>
+        {
             let caret_line = state.line_index.byte_to_line(state.selection.head);
             let target = if state.collapsed_folds.contains(&caret_line) {
                 Some(caret_line)
             } else {
-                state.fold_map.enclosing_collapsed_opener(caret_line)
+                state
+                    .fold_map
+                    .enclosing_collapsed_opener(caret_line)
+                    .or_else(|| {
+                        // Collapsing from the closing line leaves the caret there.
+                        state
+                            .folds
+                            .iter()
+                            .find(|fold| {
+                                fold.close_line == caret_line
+                                    && state.collapsed_folds.contains(&fold.open_line)
+                            })
+                            .map(|fold| fold.open_line)
+                    })
             };
             if let Some(open_line) = target {
                 state.expand_fold(open_line);
@@ -532,6 +551,7 @@ fn pair_policy(syntax: SyntaxKind, text: &str, cursor_byte: usize) -> Option<Pai
 
 fn finish_edit(state: &mut CodeEditorState, buffer: &EditorBuffer, now: f64, changed: &mut bool) {
     state.apply_pending_fold_edits();
+    state.mark_folds_stale();
     state.record_internal_rev(buffer);
     state.request_reveal_byte(state.selection.head);
     state.preferred_x = None;

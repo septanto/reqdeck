@@ -6,6 +6,7 @@ use reqdeck_core::{
         compute_http_json_folds,
     },
     editor::{EditorBuffer, SyntaxKind},
+    highlight::http_spans_with_responses,
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -59,6 +60,7 @@ pub struct CodeEditorState {
     pending_reveal_byte: Option<usize>,
     last_folds_key: Option<(u64, SyntaxKind, usize)>,
     fold_map_dirty: bool,
+    folds_stale: bool,
     last_buffer_rev: Option<u64>,
     last_text_hash: Option<u64>,
     cached_head_char: Option<(u64, usize, usize)>,
@@ -128,6 +130,7 @@ impl CodeEditorState {
         self.pending_reveal_byte = None;
         self.last_folds_key = None;
         self.fold_map_dirty = false;
+        self.folds_stale = false;
         self.ime_preedit = None;
         self.preferred_x = None;
         self.max_unwrapped_width = 0.0;
@@ -142,22 +145,60 @@ impl CodeEditorState {
         let line_count = self.line_index.line_count();
         let key = (buffer_rev, syntax, line_count);
         if self.last_folds_key != Some(key) {
-            self.folds = if syntax == SyntaxKind::Http {
+            let folds = if syntax == SyntaxKind::Http {
                 compute_http_json_folds(text, &self.line_index, self.cache.spans())
             } else {
                 Vec::new()
             };
-            self.folds_by_open.clear();
-            self.folds_by_open.reserve(self.folds.len());
-            for &fold in &self.folds {
-                self.folds_by_open.insert(fold.open_line, fold);
-            }
-            self.collapsed_folds
-                .retain(|open| self.folds_by_open.contains_key(open));
-            self.last_folds_key = Some(key);
-            self.fold_map_dirty = true;
+            self.install_folds(folds, key);
         }
-        if self.fold_map_dirty || self.fold_map.line_count() != line_count {
+        self.finish_fold_sync();
+    }
+
+    /// Mark fold regions as out of date after an in-editor buffer mutation.
+    pub(crate) fn mark_folds_stale(&mut self) {
+        self.folds_stale = true;
+    }
+
+    /// Bring folds up to date between two input events of the same frame, so the next edit or
+    /// caret movement never reads line numbers from before the previous edit.
+    ///
+    /// Lexes independently of `cache`, which is only synced once per frame. Fold detection
+    /// does not depend on known variables or cached responses.
+    pub(crate) fn refresh_stale_folds(&mut self, buffer: &EditorBuffer) {
+        if !std::mem::take(&mut self.folds_stale) {
+            return;
+        }
+        let Some((_, syntax, _)) = self.last_folds_key else {
+            return;
+        };
+        let text = buffer.text();
+        let folds = if syntax == SyntaxKind::Http {
+            let spans = http_spans_with_responses(text, None, None);
+            compute_http_json_folds(text, &self.line_index, &spans)
+        } else {
+            Vec::new()
+        };
+        let key = (buffer.revision(), syntax, self.line_index.line_count());
+        self.install_folds(folds, key);
+        self.finish_fold_sync();
+    }
+
+    fn install_folds(&mut self, folds: Vec<FoldRegion>, key: (u64, SyntaxKind, usize)) {
+        self.folds = folds;
+        self.folds_by_open.clear();
+        self.folds_by_open.reserve(self.folds.len());
+        for &fold in &self.folds {
+            self.folds_by_open.insert(fold.open_line, fold);
+        }
+        self.collapsed_folds
+            .retain(|open| self.folds_by_open.contains_key(open));
+        self.last_folds_key = Some(key);
+        self.fold_map_dirty = true;
+    }
+
+    fn finish_fold_sync(&mut self) {
+        if self.fold_map_dirty || self.fold_map.line_count() != self.line_index.line_count() {
             self.rebuild_fold_map();
         }
         if let Some(byte) = self.pending_reveal_byte.take() {

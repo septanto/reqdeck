@@ -442,14 +442,24 @@ pub fn enclosing_fold_at_line(folds: &[FoldRegion], line: usize) -> Option<FoldR
 }
 
 /// Determine the "Collapse JSON" target opener lines, reusing [`partition_folds`]:
-/// collapses nested folds when any exist, otherwise collapses all top-level folds.
+/// for each top-level fold, collapses its nested folds when any exist, otherwise the
+/// top-level fold itself, so one request body's nesting never affects another's.
 pub fn collapse_all_targets(folds: &[FoldRegion]) -> Vec<usize> {
     let map: HashMap<usize, usize> = folds
         .iter()
         .map(|fold| (fold.open_line, fold.close_line))
         .collect();
     let (top, nested) = partition_folds(&map);
-    if nested.is_empty() { top } else { nested }
+    let mut targets: Vec<usize> = top
+        .into_iter()
+        .filter(|open| {
+            let close = map[open];
+            !nested.iter().any(|inner| open < inner && *inner < close)
+        })
+        .collect();
+    targets.extend(nested);
+    targets.sort_unstable();
+    targets
 }
 
 /// Shift or unfold `collapsed` opener lines in response to `delta`.
@@ -567,6 +577,15 @@ Content-Type: application/json
                 close_line: 13
             })
         );
+    }
+
+    #[test]
+    fn collapse_targets_are_chosen_per_top_level_fold() {
+        let folds = [(0, 6), (1, 4), (10, 14)].map(|(open_line, close_line)| FoldRegion {
+            open_line,
+            close_line,
+        });
+        assert_eq!(collapse_all_targets(&folds), vec![1, 10]);
     }
 
     #[test]

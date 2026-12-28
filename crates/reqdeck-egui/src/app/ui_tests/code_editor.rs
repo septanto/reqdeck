@@ -1004,6 +1004,94 @@ fn raw_editor_fold_shortcuts_navigation_edit_shift_and_auto_reveal() {
 }
 
 #[test]
+fn raw_editor_fold_shortcuts_accept_shifted_logical_keys_and_closing_line() {
+    let dir = workspace(&[("fold.http", FOLDABLE_HTTP)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "fold.http");
+    click(&mut h, "Raw");
+    h.get_by_role(Role::MultilineTextInput).click();
+    h.run_steps(2);
+
+    let closing_byte = FOLDABLE_HTTP.rfind('}').unwrap();
+    {
+        let app = h.state_mut();
+        let buf = app.workspace.buffer().unwrap();
+        app.code_editors
+            .get_mut(Path::new("fold.http"))
+            .unwrap()
+            .jump_to(
+                buf,
+                closing_byte,
+                None,
+                crate::code_editor::state::ScrollRequest::Minimal,
+            );
+    }
+    h.run_steps(2);
+
+    let cmd_shift = egui::Modifiers {
+        shift: true,
+        ..cmd_mod()
+    };
+    key_press(&mut h, egui::Key::OpenCurlyBracket, cmd_shift);
+    assert!(
+        h.state()
+            .code_editors
+            .get(Path::new("fold.http"))
+            .unwrap()
+            .collapsed_folds
+            .contains(&3)
+    );
+    key_press(&mut h, egui::Key::CloseCurlyBracket, cmd_shift);
+    assert!(
+        h.state()
+            .code_editors
+            .get(Path::new("fold.http"))
+            .unwrap()
+            .collapsed_folds
+            .is_empty()
+    );
+}
+
+#[test]
+fn raw_editor_keeps_folds_across_multiple_edits_in_one_frame() {
+    let dir = workspace(&[("fold.http", FOLDABLE_HTTP)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "fold.http");
+    click(&mut h, "Raw");
+    click(&mut h, "Fold line 4");
+
+    {
+        let ed = h
+            .state_mut()
+            .code_editors
+            .get_mut(Path::new("fold.http"))
+            .unwrap();
+        ed.selection = reqdeck_core::code_editor::Selection::new(0, 0);
+        ed.request_focus = true;
+    }
+    h.run_steps(2);
+
+    for _ in 0..3 {
+        // `Harness::event` runs one frame per event, so push raw input directly.
+        h.input_mut().events.push(egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+    }
+    h.run_steps(2);
+
+    let ed = h.state().code_editors.get(Path::new("fold.http")).unwrap();
+    assert_eq!(
+        ed.collapsed_folds.iter().copied().collect::<Vec<_>>(),
+        vec![6]
+    );
+    assert!(ed.fold_map.is_line_hidden(7));
+}
+
+#[test]
 fn raw_editor_delete_across_fold_removes_hidden_bytes() {
     let dir = workspace(&[("fold.http", FOLDABLE_HTTP)]);
     let mut h = harness(dir.path());
