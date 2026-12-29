@@ -389,7 +389,7 @@ fn fonts_modal_adjusts_ui_preset_and_editor_size_and_persists_across_restarts() 
         assert!(h.query_by_label("Editor font").is_some());
         assert!(h.query_all_by_label("Editor size").next().is_some());
 
-        // Switch bundled UI font preset to IBM Plex and increase editor size twice (13.5 -> 14.5).
+        // Switch bundled UI font preset to IBM Plex and increase editor size twice (13 -> 14).
         click(&mut h, "IBM Plex");
         assert_eq!(
             h.state().prefs.fonts.ui_font,
@@ -397,11 +397,11 @@ fn fonts_modal_adjusts_ui_preset_and_editor_size_and_persists_across_restarts() 
         );
         click(&mut h, "+");
         click(&mut h, "+");
-        assert_eq!(h.state().prefs.fonts.editor_font_size, 14.5);
+        assert_eq!(h.state().prefs.fonts.editor_font_size, 14.0);
 
         let style = h.ctx.global_style();
-        assert_eq!(egui::TextStyle::Monospace.resolve(&style).size, 14.5);
-        assert_eq!(egui::TextStyle::Body.resolve(&style).size, 13.5);
+        assert_eq!(egui::TextStyle::Monospace.resolve(&style).size, 14.0);
+        assert_eq!(egui::TextStyle::Body.resolve(&style).size, 13.0);
 
         click(&mut h, "Done");
         assert!(h.query_by_label("Interface font").is_none());
@@ -413,11 +413,11 @@ fn fonts_modal_adjusts_ui_preset_and_editor_size_and_persists_across_restarts() 
         h.state().prefs.fonts.ui_font,
         reqdeck_core::state::UiFontPreset::IbmPlexSans
     );
-    assert_eq!(h.state().prefs.fonts.editor_font_size, 14.5);
+    assert_eq!(h.state().prefs.fonts.editor_font_size, 14.0);
     let mono_size = egui::TextStyle::Monospace
         .resolve(&h.ctx.global_style())
         .size;
-    assert_eq!(mono_size, 14.5);
+    assert_eq!(mono_size, 14.0);
 
     // Reset defaults restores Geist and the default editor font size.
     click(&mut h, "Main menu");
@@ -553,4 +553,34 @@ fn postman_import_modal_loads_collection_imports_files_opens_first_and_selects_e
     let env_contents = fs::read_to_string(dir.path().join("env/shop.env")).unwrap();
     assert!(env_contents.contains("baseUrl=https://shop.test"));
     assert!(!env_contents.contains("do-not-leak"));
+}
+
+#[test]
+fn finder_reports_matches_and_grows_back_after_an_empty_result() {
+    let requests: String = (0..20)
+        .map(|i| format!("### Item {i}\nGET {{{{baseUrl}}}}/items/{i}\n\n"))
+        .collect();
+    let dir = workspace(&[("api/items.http", &requests), ("notes.md", "# Notes\n")]);
+    let mut h = harness(dir.path());
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::P);
+    h.run_steps(3);
+    assert!(h.query_by_label("22 results").is_some());
+    let footer_y = h.get_by_label("Switch tab").rect().min.y;
+
+    h.event(egui::Event::Text("zzzz".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("No matching files or requests").is_some());
+    assert!(h.query_by_label("0 results").is_none());
+    assert!(h.get_by_label("Switch tab").rect().min.y < footer_y);
+
+    click(&mut h, "Clear search");
+    let restored_y = h.get_by_label("Switch tab").rect().min.y;
+    assert!(
+        (restored_y - footer_y).abs() <= 1.0,
+        "results should regain their full height: before={footer_y}, after={restored_y}"
+    );
+
+    h.event(egui::Event::Text("notes".into()));
+    h.run_steps(3);
+    assert!(h.query_by_label("1 result").is_some());
 }

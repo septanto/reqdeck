@@ -46,7 +46,8 @@ pub struct ReqDeckApp {
     prefs: UiPreferences,
     code_editors: HashMap<PathBuf, CodeEditorState>,
     completion_popup: crate::completion_popup::CompletionPopupState,
-    diagnostic_jump_index: usize,
+    problems: panels::EditorProblems,
+    problem_jump: Option<panels::ProblemJump>,
     cards: CardViewState,
     explorer_ui: ExplorerState,
     request_index: RequestIndex,
@@ -98,7 +99,8 @@ impl ReqDeckApp {
             prefs,
             code_editors: HashMap::new(),
             completion_popup: crate::completion_popup::CompletionPopupState::default(),
-            diagnostic_jump_index: 0,
+            problems: panels::EditorProblems::default(),
+            problem_jump: None,
             cards: CardViewState::default(),
             explorer_ui: ExplorerState::default(),
             request_index: RequestIndex::default(),
@@ -1141,9 +1143,9 @@ impl ReqDeckApp {
                 self.status = if !resolve {
                     "Copied as cURL".into()
                 } else if exported.used_secrets {
-                    "Copied as cURL (resolved · contains secret values)".into()
+                    "Copied as cURL with values · contains secrets".into()
                 } else {
-                    "Copied as cURL (resolved)".into()
+                    "Copied as cURL with values".into()
                 };
                 if let Some(warning) = exported.warnings.first() {
                     self.status = format!("{} · {warning}", self.status);
@@ -1482,7 +1484,7 @@ impl ReqDeckApp {
         let modal_open = self.modal.is_some();
         let buffer_dirty = self.workspace.buffer().is_some_and(EditorBuffer::is_dirty);
 
-        self.show_toolbar(ui, &ctx, modal_open, buffer_dirty, &p);
+        self.show_toolbar(ui, &ctx, modal_open, &p);
         self.show_status_bar(ui, buffer_dirty, &p);
         self.show_sidebar(ui, &ctx, modal_open, buffer_dirty, &p);
         let active_before = self.sync_response_panel();

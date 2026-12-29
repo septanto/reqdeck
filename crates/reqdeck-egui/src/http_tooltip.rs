@@ -8,7 +8,10 @@ use crate::editor_snippets::{DocTooltipCard, show_doc_tooltip};
 use eframe::egui;
 use reqdeck_core::{
     highlight::Span,
-    http_lang::hover::{HttpHoverDoc, resolve_hover_doc},
+    http_lang::{
+        catalog::HttpRefSection,
+        hover::{HttpHoverDoc, resolve_hover_doc},
+    },
 };
 
 /// Show a `.http` syntax/method/header tooltip for a precomputed hovered byte offset.
@@ -31,7 +34,11 @@ pub fn show_for_byte(
     };
     let card = match doc {
         HttpHoverDoc::Syntax(syntax) => DocTooltipCard {
-            title: syntax.signature,
+            title: if syntax.section == HttpRefSection::Methods {
+                syntax.name
+            } else {
+                syntax.signature
+            },
             return_type: None,
             summary: syntax.summary,
             footer: syntax.note,

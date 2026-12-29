@@ -31,7 +31,7 @@ impl ResponseView {
         let wrapped_scroll_id = self.scoped_id("response_content_raw_wrapped");
         let raw_scroll_id = self.scoped_id("response_content_raw");
 
-        theme::response_card_frame(p).show(ui, |ui| {
+        theme::response_card_frame(p, self.flat).show(ui, |ui| {
             if self.state.body_text.is_empty() {
                 egui::ScrollArea::vertical()
                     .id_salt(empty_scroll_id)

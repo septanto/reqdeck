@@ -1,10 +1,10 @@
 use crate::{
     icons,
-    theme::{self, Palette},
+    theme::{self, Palette, Tip},
 };
-use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, Sense, Stroke, Vec2};
+use eframe::egui::{self, Color32, FontId, Margin, Sense, Stroke, Vec2};
 use reqdeck_core::finder::{
-    FileEntry, FinderItem, FinderMatch, FinderScope, MatchHighlights, RequestEntry, RequestTarget,
+    FileEntry, FinderItem, FinderScope, MatchHighlights, RequestEntry, RequestTarget,
     WorkspaceFinder,
 };
 use std::{
@@ -14,9 +14,14 @@ use std::{
 
 const PALETTE_MAX_WIDTH: f32 = 620.0;
 const PALETTE_MIN_WIDTH: f32 = 320.0;
-const REQUEST_ROW_HEIGHT: f32 = 46.0;
-const FILE_ROW_HEIGHT: f32 = 34.0;
-const METHOD_PILL_WIDTH: f32 = 52.0;
+const PAD_X: f32 = 16.0;
+const LIST_PAD: f32 = 6.0;
+/// Aligns row text with the search field and tabs above the list.
+const ROW_PAD_X: f32 = PAD_X - LIST_PAD;
+const ROW_HEIGHT: f32 = 32.0;
+/// Method (or `File`) column in front of titles.
+const KIND_SLOT_WIDTH: f32 = 56.0;
+const MIN_TEXT_WIDTH: f32 = 32.0;
 const PAGE_JUMP_ROWS: isize = 8;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -98,7 +103,7 @@ impl QuickFinder {
         let modal_id = egui::Id::unique("quick_finder");
         let palette_frame = egui::Frame::new()
             .fill(p.window)
-            .corner_radius(12)
+            .corner_radius(8)
             .inner_margin(Margin::same(0))
             .stroke(Stroke::new(1.0, p.border))
             .shadow(p.modal_shadow());
@@ -114,7 +119,7 @@ impl QuickFinder {
                 ui.set_width(width);
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 0.0);
 
-                // Zone 1: Integrated search input header
+                // Search field
                 let query_changed = self.show_search_header(ui, &p);
                 if query_changed {
                     self.error = None;
@@ -137,23 +142,14 @@ impl QuickFinder {
                 if let Some(error) = &self.error {
                     egui::Frame::new()
                         .fill(p.active_tint(p.danger))
-                        .inner_margin(Margin::symmetric(14, 7))
+                        .inner_margin(Margin::symmetric(PAD_X as i8, 7))
                         .show(ui, |ui| {
-                            ui.set_width((width - 28.0).max(100.0));
-                            ui.horizontal_wrapped(|ui| {
-                                ui.label(
-                                    icons::rich(ui.ctx(), icons::ALERT_CIRCLE)
-                                        .size(13.0)
-                                        .color(p.danger),
-                                );
-                                ui.label(egui::RichText::new(error).small().color(p.danger));
-                            });
+                            ui.set_width((width - PAD_X * 2.0).max(100.0));
+                            ui.label(egui::RichText::new(error).small().color(p.danger));
                         });
                 }
 
-                theme::hairline(ui, &p);
-
-                // Zone 2: Scope filter bar
+                // Scope tabs
                 if self.show_scope_bar(ui, &p) {
                     scope_changed = true;
                     self.focus_query = true;
@@ -161,7 +157,7 @@ impl QuickFinder {
 
                 theme::hairline(ui, &p);
 
-                // Zone 3: Results list
+                // Results
                 let nav_moved = up || down || page_up || page_down;
                 let reset_scroll = initial || query_changed || scope_changed;
                 if let Some(clicked) = self.show_results(
@@ -176,8 +172,8 @@ impl QuickFinder {
 
                 theme::hairline(ui, &p);
 
-                // Zone 4: Compact keyboard + count footer
-                self.show_footer(ui, width, &p);
+                // Keyboard hints
+                self.show_footer(ui, &p);
             });
 
         let should_close = modal.should_close()
@@ -197,111 +193,95 @@ impl QuickFinder {
     fn show_search_header(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
         let mut changed = false;
         let query_id = ui.make_persistent_id("quick_finder_query");
-        let focused = ui.ctx().memory(|m| m.has_focus(query_id));
 
         egui::Frame::new()
-            .inner_margin(Margin::symmetric(14, 10))
+            .inner_margin(Margin::symmetric(PAD_X as i8, 8))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.set_min_height(theme::CONTROL_HEIGHT);
+                    ui.spacing_mut().item_spacing.x = 10.0;
                     ui.label(
                         icons::rich(ui.ctx(), icons::SEARCH)
-                            .size(15.0)
-                            .color(if focused { p.accent } else { p.weak }),
+                            .size(16.0)
+                            .color(p.weak),
                     );
 
-                    let has_query = !self.inner.query().is_empty();
-                    let right_reserve = if has_query { 62.0 } else { 36.0 };
-                    let edit_w = (ui.available_width() - right_reserve).max(80.0);
-
+                    let clear_width = theme::CONTROL_HEIGHT + 10.0;
                     let mut query = self.inner.query().to_owned();
                     let response = ui.add(
                         egui::TextEdit::singleline(&mut query)
                             .id(query_id)
                             .frame(egui::Frame::NONE)
-                            .font(FontId::proportional(14.5))
+                            .font(FontId::proportional(15.0))
+                            .align(egui::Align2::LEFT_CENTER)
                             .hint_text(
-                                egui::RichText::new("Search files and requests…").color(p.weak),
+                                egui::RichText::new("Find files and requests")
+                                    .size(15.0)
+                                    .color(p.weak),
                             )
-                            .desired_width(edit_w),
+                            .desired_width((ui.available_width() - clear_width).max(80.0)),
                     );
                     if self.focus_query {
                         response.request_focus();
                         self.focus_query = false;
                     }
-                    if response.changed() {
-                        changed = true;
-                    }
+                    changed = response.changed();
                     self.inner.set_query(query);
 
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        theme::kbd_chip(ui, "Esc", p);
-                        if has_query {
-                            let clear = theme::danger_icon_button(
-                                ui,
-                                icons::X,
-                                "Clear search",
-                                Vec2::splat(20.0),
-                                p,
-                            )
-                            .on_hover_text("Clear search");
-                            if clear.clicked() {
-                                self.inner.set_query(String::new());
-                                self.focus_query = true;
-                                changed = true;
-                            }
-                        }
-                    });
+                    if !self.inner.query().is_empty()
+                        && theme::quiet_icon_button(
+                            ui,
+                            icons::X,
+                            "Clear search",
+                            false,
+                            true,
+                            true,
+                            p,
+                        )
+                        .tip("Clear search", None)
+                        .clicked()
+                    {
+                        self.inner.set_query(String::new());
+                        self.focus_query = true;
+                        changed = true;
+                    }
                 });
             });
 
         changed
     }
 
+    /// Scope tabs with the result count on the right.
     fn show_scope_bar(&mut self, ui: &mut egui::Ui, p: &Palette) -> bool {
         let mut changed = false;
         let active = self.inner.scope();
-        let req_count = self.inner.total_requests();
-        let file_count = self.inner.total_files();
 
         egui::Frame::new()
-            .inner_margin(Margin::symmetric(12, 6))
+            .inner_margin(Margin::symmetric(PAD_X as i8, 2))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if scope_tab(ui, "All", None, active == FinderScope::All, p).clicked()
-                        && active != FinderScope::All
-                    {
-                        self.inner.set_scope(FinderScope::All);
-                        changed = true;
+                    ui.spacing_mut().item_spacing.x = 16.0;
+                    for (label, scope) in [
+                        ("All", FinderScope::All),
+                        ("Requests", FinderScope::Requests),
+                        ("Files", FinderScope::Files),
+                    ] {
+                        if theme::tab(ui, label, active == scope, p).clicked() && active != scope {
+                            self.inner.set_scope(scope);
+                            changed = true;
+                        }
                     }
-                    if scope_tab(
-                        ui,
-                        "Requests",
-                        Some(req_count),
-                        active == FinderScope::Requests,
-                        p,
-                    )
-                    .clicked()
-                        && active != FinderScope::Requests
-                    {
-                        self.inner.set_scope(FinderScope::Requests);
-                        changed = true;
-                    }
-                    if scope_tab(
-                        ui,
-                        "Files",
-                        Some(file_count),
-                        active == FinderScope::Files,
-                        p,
-                    )
-                    .clicked()
-                        && active != FinderScope::Files
-                    {
-                        self.inner.set_scope(FinderScope::Files);
-                        changed = true;
-                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let shown = self.inner.matched_items().len();
+                        let total = self.inner.total_matches();
+                        let count = match total {
+                            0 => return,
+                            1 => "1 result".to_owned(),
+                            _ if total > shown => format!("{shown} of {total} results"),
+                            _ => format!("{total} results"),
+                        };
+                        ui.label(egui::RichText::new(count).size(11.0).color(p.weak));
+                    });
                 });
             });
 
@@ -317,38 +297,25 @@ impl QuickFinder {
         p: &Palette,
     ) -> Option<FinderAction> {
         let mut action = None;
-        let match_count = self.inner.matched_items().len();
 
-        if match_count == 0 {
-            egui::Frame::new()
-                .inner_margin(Margin::symmetric(16, 28))
-                .show(ui, |ui| {
-                    let message =
-                        if self.inner.total_files() == 0 && self.inner.total_requests() == 0 {
-                            "No visible files or requests in this workspace."
-                        } else {
-                            match self.inner.scope() {
-                                FinderScope::All => "No matching files or requests.",
-                                FinderScope::Requests => "No matching requests.",
-                                FinderScope::Files => "No matching files.",
-                            }
-                        };
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            icons::rich(ui.ctx(), icons::SEARCH)
-                                .size(18.0)
-                                .color(p.tint(p.weak, 150)),
-                        );
-                        ui.add_space(6.0);
-                        ui.label(egui::RichText::new(message).color(p.weak));
-                    });
-                });
+        if self.inner.matched_items().len() == 0 {
+            let title = if self.inner.total_files() == 0 && self.inner.total_requests() == 0 {
+                "No files or requests in this workspace"
+            } else {
+                match self.inner.scope() {
+                    FinderScope::All => "No matching files or requests",
+                    FinderScope::Requests => "No matching requests",
+                    FinderScope::Files => "No matching files",
+                }
+            };
+            theme::empty_state(ui, title, None, None, p);
+            ui.add_space(20.0);
             return None;
         }
 
-        let show_empty_sections =
-            self.inner.is_query_empty() && self.inner.scope() == FinderScope::All;
-        let has_current_file_requests = show_empty_sections
+        let scope = self.inner.scope();
+        let has_sections = self.inner.is_query_empty()
+            && scope == FinderScope::All
             && self
                 .inner
                 .matched_items()
@@ -358,6 +325,8 @@ impl QuickFinder {
         let mut scroll = egui::ScrollArea::vertical()
             .id_salt("quick_finder_results")
             .max_height(max_height)
+            // Grow back right away after a short result list.
+            .min_scrolled_height(max_height)
             .auto_shrink([false, true]);
         if reset_scroll {
             scroll = scroll.vertical_scroll_offset(0.0);
@@ -366,25 +335,43 @@ impl QuickFinder {
         let selected = self.inner.selected_index();
         scroll.show(ui, |ui| {
             egui::Frame::new()
-                .inner_margin(Margin::symmetric(8, 6))
+                .inner_margin(Margin::same(LIST_PAD as i8))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     let mut showed_workspace_header = false;
                     for (row, entry) in self.inner.matched_items().enumerate() {
-                        if has_current_file_requests {
+                        let in_current_file = entry.item.is_current_file_request();
+                        if has_sections {
                             if row == 0 {
-                                section_label(ui, "CURRENT FILE", p);
-                            } else if !showed_workspace_header
-                                && !entry.item.is_current_file_request()
-                            {
+                                section_label(ui, "Current file", p);
+                            } else if !showed_workspace_header && !in_current_file {
                                 ui.add_space(4.0);
-                                section_label(ui, "WORKSPACE", p);
+                                section_label(ui, "Workspace", p);
                                 showed_workspace_header = true;
                             }
                         }
 
                         let is_selected = row == selected;
-                        let response = paint_result_row(ui, entry, is_selected, p);
+                        let response = match entry.item {
+                            FinderItem::Request(req) => paint_request_row(
+                                ui,
+                                req,
+                                entry.highlights,
+                                is_selected,
+                                // The section heading already names the file.
+                                !(has_sections && in_current_file),
+                                p,
+                            ),
+                            FinderItem::File(file) => paint_file_row(
+                                ui,
+                                file,
+                                entry.highlights,
+                                is_selected,
+                                // Only mixed lists need to tell files from requests.
+                                scope == FinderScope::All,
+                                p,
+                            ),
+                        };
                         if is_selected && scroll_to_selected {
                             response.scroll_to_me(Some(egui::Align::Center));
                         }
@@ -398,164 +385,138 @@ impl QuickFinder {
         action
     }
 
-    fn show_footer(&self, ui: &mut egui::Ui, width: f32, p: &Palette) {
-        let shown = self.inner.matched_items().len();
-        let total = self.inner.total_matches();
-        let skipped = self.inner.skipped_files();
-
+    fn show_footer(&self, ui: &mut egui::Ui, p: &Palette) {
         egui::Frame::new()
-            .fill(p.panel)
-            .corner_radius(CornerRadius {
-                nw: 0,
-                ne: 0,
-                sw: 12,
-                se: 12,
-            })
-            .inner_margin(Margin::symmetric(12, 7))
+            .inner_margin(Margin::symmetric(PAD_X as i8, 8))
             .show(ui, |ui| {
-                ui.set_width((width - 24.0).max(100.0));
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-                    footer_hint(ui, "↑↓", "navigate", p);
-                    ui.add_space(4.0);
-                    footer_hint(ui, "↵", "open", p);
-                    ui.add_space(4.0);
-                    footer_hint(ui, "Tab", "scope", p);
-                    ui.add_space(4.0);
-                    footer_hint(ui, "Esc", "close", p);
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        let count_text = if total > shown {
-                            format!("{shown} of {total} matches")
-                        } else if shown == 1 {
-                            "1 result".to_owned()
-                        } else {
-                            format!("{shown} results")
-                        };
-                        ui.label(egui::RichText::new(count_text).small().color(p.weak));
-
-                        if skipped > 0 {
-                            let tip = format!(
-                                "{skipped} .http {} skipped (unreadable, symlink, or > 8 MiB)",
-                                if skipped == 1 { "file" } else { "files" }
-                            );
-                            ui.label(
-                                icons::rich(ui.ctx(), icons::ALERT_CIRCLE)
-                                    .size(12.0)
-                                    .color(p.warning),
-                            )
-                            .on_hover_text(tip);
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (index, (key, label)) in [
+                        ("↑↓", "Move"),
+                        ("Enter", "Open"),
+                        ("Tab", "Switch tab"),
+                        ("Esc", "Close"),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
+                        if index > 0 {
+                            ui.add_space(12.0);
                         }
-                    });
+                        ui.label(egui::RichText::new(key).size(11.0).color(p.text));
+                        ui.label(egui::RichText::new(label).size(11.0).color(p.weak));
+                    }
+
+                    let skipped = self.inner.skipped_files();
+                    if skipped > 0 {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = if skipped == 1 {
+                                "1 file skipped".to_owned()
+                            } else {
+                                format!("{skipped} files skipped")
+                            };
+                            ui.label(egui::RichText::new(label).size(11.0).color(p.warning))
+                                .tip(
+                                    ".http files that can't be read, are symlinks, or are over 8 MiB",
+                                    None,
+                                );
+                        });
+                    }
                 });
             });
     }
 }
 
-fn scope_tab(
-    ui: &mut egui::Ui,
-    label: &str,
-    count: Option<usize>,
-    active: bool,
-    p: &Palette,
-) -> egui::Response {
-    let text_font = FontId::proportional(11.5);
-    let count_font = FontId::monospace(10.0);
-    let text_g = theme::galley(ui, label, &text_font, Color32::PLACEHOLDER);
-    let count_text = count.map(|n| n.to_string());
-    let count_g = count_text
-        .as_deref()
-        .map(|s| theme::galley(ui, s, &count_font, Color32::PLACEHOLDER));
-
-    let pad_x = 9.0;
-    let pad_y = 3.5;
-    let inner_gap = if count_g.is_some() { 5.0 } else { 0.0 };
-    let count_w = count_g.as_ref().map_or(0.0, |g| g.size().x);
-    let h = text_g.size().y.max(14.0) + pad_y * 2.0;
-    let w = pad_x * 2.0 + text_g.size().x + inner_gap + count_w;
-
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
-    let hovered = response.hovered();
-
-    let (bg, border, fg, count_fg) = if active {
-        (
-            p.pill_bg(p.accent),
-            Some(p.tint(p.accent, if p.dark { 100 } else { 85 })),
-            p.accent,
-            p.tint(p.accent, 210),
-        )
-    } else if hovered {
-        (p.hover_bg(), None, p.text, p.weak)
-    } else {
-        (Color32::TRANSPARENT, None, p.weak, p.tint(p.weak, 170))
-    };
-
-    let corner = CornerRadius::same(6);
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, corner, bg);
-    }
-    if let Some(stroke_color) = border {
-        ui.painter().rect_stroke(
-            rect,
-            corner,
-            Stroke::new(1.0, stroke_color),
-            egui::StrokeKind::Inside,
-        );
-    }
-    theme::paint_focus_ring(ui.painter(), rect, corner, &response, p);
-
-    let cy = rect.center().y;
-    let mut x = rect.left() + pad_x;
-    let text_w = text_g.size().x;
-    let text_h = text_g.size().y;
-    ui.painter()
-        .galley(egui::pos2(x, cy - text_h / 2.0), text_g, fg);
-    x += text_w + inner_gap;
-    if let Some(cg) = count_g {
-        let ch = cg.size().y;
-        ui.painter()
-            .galley(egui::pos2(x, cy - ch / 2.0), cg, count_fg);
-    }
-
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label)
-    });
-    response
-}
-
 fn section_label(ui: &mut egui::Ui, label: &str, p: &Palette) {
-    egui::Frame::new()
-        .inner_margin(Margin {
-            left: 8,
-            right: 8,
-            top: 2,
-            bottom: 3,
-        })
-        .show(ui, |ui| {
-            ui.label(
-                egui::RichText::new(label)
-                    .size(10.0)
-                    .strong()
-                    .color(p.tint(p.weak, 190)),
-            );
-        });
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 26.0), Sense::hover());
+    ui.painter().text(
+        egui::pos2(rect.left() + ROW_PAD_X, rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(11.0),
+        p.weak,
+    );
 }
 
-fn footer_hint(ui: &mut egui::Ui, key: &str, label: &str, p: &Palette) {
-    theme::kbd_chip(ui, key, p);
-    ui.label(egui::RichText::new(label).small().color(p.weak));
+/// Lays out one result row left to right from both edges, on a single line.
+struct RowPainter<'a> {
+    ui: &'a egui::Ui,
+    p: &'a Palette,
+    left: f32,
+    right: f32,
+    center_y: f32,
 }
 
-fn paint_result_row(
-    ui: &mut egui::Ui,
-    entry: FinderMatch<'_>,
-    selected: bool,
-    p: &Palette,
-) -> egui::Response {
-    match entry.item {
-        FinderItem::Request(req) => paint_request_row(ui, req, entry.highlights, selected, p),
-        FinderItem::File(file) => paint_file_row(ui, file, entry.highlights, selected, p),
+impl RowPainter<'_> {
+    /// Text whose fuzzy-matched characters are accented, truncated to `max_width`.
+    fn text(
+        &self,
+        text: &str,
+        matched: &[usize],
+        font: FontId,
+        color: Color32,
+        max_width: f32,
+    ) -> std::sync::Arc<egui::Galley> {
+        let job =
+            theme::highlighted_layout_job(text, matched, font, color, self.p.accent, max_width);
+        self.ui.fonts_mut(|fonts| fonts.layout_job(job))
+    }
+
+    fn paint(&self, x: f32, galley: std::sync::Arc<egui::Galley>) {
+        let y = self.center_y - galley.size().y / 2.0;
+        self.ui
+            .painter()
+            .galley(egui::pos2(x, y), galley, self.p.text);
+    }
+
+    /// Paint `text` at the left edge and advance past it. Skipped when no useful width is left.
+    fn push_left(&mut self, text: &str, matched: &[usize], font: FontId, color: Color32) {
+        let available = self.right - self.left;
+        if text.is_empty() || available < MIN_TEXT_WIDTH {
+            return;
+        }
+        let galley = self.text(text, matched, font, color, available);
+        let width = galley.size().x;
+        self.paint(self.left, galley);
+        self.left += width + 8.0;
+    }
+
+    /// Paint `text` against the right edge and move that edge in front of it.
+    fn push_right(&mut self, text: &str, matched: &[usize], color: Color32, max_width: f32) {
+        let galley = self.text(text, matched, FontId::proportional(11.0), color, max_width);
+        self.right -= galley.size().x;
+        self.paint(self.right, galley);
+        self.right -= 12.0;
+    }
+
+    /// Fixed-width leading column so titles line up across rows.
+    fn push_slot(&mut self, text: &str, color: Color32) {
+        let galley = self.text(
+            text,
+            &[],
+            FontId::proportional(11.0),
+            color,
+            KIND_SLOT_WIDTH,
+        );
+        self.paint(self.left, galley);
+        self.left += KIND_SLOT_WIDTH;
+    }
+}
+
+fn allocate_row(ui: &mut egui::Ui, selected: bool, p: &Palette) -> (egui::Rect, egui::Response) {
+    let width = ui.available_width().max(120.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, ROW_HEIGHT), Sense::click());
+    theme::paint_sidebar_row_bg(ui.painter(), rect, selected, response.hovered(), p);
+    (rect, response)
+}
+
+fn row_painter<'a>(ui: &'a egui::Ui, rect: egui::Rect, p: &'a Palette) -> RowPainter<'a> {
+    RowPainter {
+        ui,
+        p,
+        left: rect.left() + ROW_PAD_X,
+        right: rect.right() - ROW_PAD_X,
+        center_y: rect.center().y,
     }
 }
 
@@ -564,135 +525,49 @@ fn paint_request_row(
     req: &RequestEntry,
     highlights: &MatchHighlights,
     selected: bool,
+    show_path: bool,
     p: &Palette,
 ) -> egui::Response {
-    let width = ui.available_width().max(120.0);
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, REQUEST_ROW_HEIGHT), Sense::click());
-    let hovered = response.hovered();
-    theme::paint_sidebar_row_bg(ui.painter(), rect, selected, hovered, p);
+    let (rect, response) = allocate_row(ui, selected, p);
+    let mut row = row_painter(ui, rect, p);
 
-    let hi_bg = p.adaptive_tint(p.accent, 34, 24);
-    let painter = ui.painter();
-
-    // Left column: fixed-width HTTP method pill
-    let (method_label, method_color) = match req.method.as_deref() {
-        Some(m) => (m, theme::method_color(m, p)),
-        None => ("ERR", p.danger),
-    };
-    let pill_font = FontId::monospace(10.0);
-    let pill_g = theme::galley(ui, method_label, &pill_font, method_color);
-    let pill_h = (pill_g.size().y + 5.0).max(18.0);
-    let pill_w = (pill_g.size().x + 10.0).max(METHOD_PILL_WIDTH);
-    let pill_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.left() + 10.0, rect.center().y - pill_h / 2.0),
-        Vec2::new(pill_w, pill_h),
-    );
-    painter.rect_filled(pill_rect, CornerRadius::same(5), p.pill_bg(method_color));
-    painter.galley(
-        pill_rect.center() - pill_g.size() / 2.0,
-        pill_g,
-        method_color,
-    );
-
-    // Right column: workspace-relative POSIX path (capped at ~34% of row width)
-    let path_font = FontId::proportional(11.0);
-    let path_max_w = (width * 0.34).clamp(70.0, 210.0);
-    let path_job = theme::highlighted_layout_job(
-        &req.posix_path,
-        &highlights.posix_path,
-        path_font,
-        p.weak,
-        p.accent,
-        hi_bg,
-        path_max_w,
-    );
-    let path_g = ui.fonts_mut(|f| f.layout_job(path_job));
-    let path_w = path_g.size().x;
-    let path_x = rect.right() - 10.0 - path_w;
-
-    // Middle column bounds
-    let mid_left = pill_rect.right() + 10.0;
-    let line1_max_w = (path_x - 10.0 - mid_left).max(40.0);
-    let line2_max_w = (rect.right() - 10.0 - mid_left).max(40.0);
-
-    let line1_cy = rect.top() + 15.0;
-    let line2_cy = rect.bottom() - 13.0;
-
-    // Paint right-aligned path aligned with line 1
-    painter.galley(
-        egui::pos2(path_x, line1_cy - path_g.size().y / 2.0),
-        path_g,
-        p.weak,
-    );
-
-    // Optional @request_id chip after title on line 1
-    let id_chip = req.request_id.as_deref().map(|id| {
-        let id_text = format!("@{id}");
-        let shifted: Vec<usize> = highlights.request_id.iter().map(|&i| i + 1).collect();
-        let chip_font = FontId::monospace(10.0);
-        let job = theme::highlighted_layout_job(
-            &id_text, &shifted, chip_font, p.weak, p.accent, hi_bg, 130.0,
+    match req.method.as_deref() {
+        Some(method) => row.push_slot(method, theme::method_color(method, p)),
+        None => row.push_slot("ERR", p.danger),
+    }
+    if show_path {
+        row.push_right(
+            &req.posix_path,
+            &highlights.posix_path,
+            p.weak,
+            (rect.width() * 0.34).clamp(70.0, 220.0),
         );
-        let g = ui.fonts_mut(|f| f.layout_job(job));
-        let size = g.size() + Vec2::new(8.0, 3.0);
-        (g, size)
-    });
-    let id_reserve = id_chip.as_ref().map_or(0.0, |(_, size)| size.x + 6.0);
-    let title_max_w = (line1_max_w - id_reserve).max(40.0);
-
-    // Line 1: Request title
-    let title_font = FontId::proportional(13.0);
-    let title_job = theme::highlighted_layout_job(
+    }
+    row.push_left(
         &req.name,
         &highlights.name,
-        title_font,
-        p.text,
-        p.accent,
-        hi_bg,
-        title_max_w,
-    );
-    let title_g = ui.fonts_mut(|f| f.layout_job(title_job));
-    let title_w = title_g.size().x;
-    painter.galley(
-        egui::pos2(mid_left, line1_cy - title_g.size().y / 2.0),
-        title_g,
+        FontId::proportional(13.0),
         p.text,
     );
-
-    if let Some((chip_g, chip_size)) = id_chip {
-        let chip_x = mid_left + title_w + 6.0;
-        if chip_x + chip_size.x <= path_x - 6.0 {
-            let chip_rect = egui::Rect::from_min_size(
-                egui::pos2(chip_x, line1_cy - chip_size.y / 2.0),
-                chip_size,
-            );
-            painter.rect_filled(chip_rect, CornerRadius::same(4), p.subtle_pill_bg());
-            painter.galley(chip_rect.center() - chip_g.size() / 2.0, chip_g, p.weak);
-        }
+    // The id is only useful here as the reason a row matched.
+    if let Some(id) = req.request_id.as_deref()
+        && !highlights.request_id.is_empty()
+    {
+        let matched: Vec<usize> = highlights.request_id.iter().map(|&i| i + 1).collect();
+        row.push_left(
+            &format!("@{id}"),
+            &matched,
+            FontId::proportional(11.0),
+            p.weak,
+        );
     }
-
-    // Line 2: Raw URL (never expanded) or malformed fallback
-    let url_font = FontId::monospace(11.0);
-    let (url_text, url_color, url_hi) = match req.url.as_deref() {
-        Some(url) => (url, p.weak, highlights.url.as_slice()),
-        None => ("Invalid request block", p.tint(p.danger, 190), &[][..]),
-    };
-    let url_job = theme::highlighted_layout_job(
-        url_text,
-        url_hi,
-        url_font,
-        url_color,
-        p.accent,
-        hi_bg,
-        line2_max_w,
-    );
-    let url_g = ui.fonts_mut(|f| f.layout_job(url_job));
-    painter.galley(
-        egui::pos2(mid_left, line2_cy - url_g.size().y / 2.0),
-        url_g,
-        url_color,
-    );
+    match req.url.as_deref() {
+        Some(url) => {
+            let (url, matched) = visible_url(url, &highlights.url);
+            row.push_left(url, &matched, FontId::monospace(11.0), p.weak);
+        }
+        None => row.push_left("Invalid request", &[], FontId::proportional(11.0), p.danger),
+    }
 
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &req.name)
@@ -700,111 +575,55 @@ fn paint_request_row(
     response
 }
 
+/// The URL as cards show it, with match positions shifted to fit. Keeps the leading
+/// placeholder when the query matched inside it, so the match stays visible.
+fn visible_url<'a>(url: &'a str, matched: &[usize]) -> (&'a str, Vec<usize>) {
+    let path = theme::display_path(url);
+    let hidden = url[..url.len() - path.len()].chars().count();
+    if matched.iter().any(|&index| index < hidden) {
+        return (url, matched.to_vec());
+    }
+    (path, matched.iter().map(|&index| index - hidden).collect())
+}
+
 fn paint_file_row(
     ui: &mut egui::Ui,
     file: &FileEntry,
     highlights: &MatchHighlights,
     selected: bool,
+    show_kind: bool,
     p: &Palette,
 ) -> egui::Response {
-    let width = ui.available_width().max(120.0);
-    let (rect, response) =
-        ui.allocate_exact_size(Vec2::new(width, FILE_ROW_HEIGHT), Sense::click());
-    let hovered = response.hovered();
-    theme::paint_sidebar_row_bg(ui.painter(), rect, selected, hovered, p);
+    let (rect, response) = allocate_row(ui, selected, p);
+    let mut row = row_painter(ui, rect, p);
 
-    let hi_bg = p.adaptive_tint(p.accent, 34, 24);
-    let painter = ui.painter();
-    let cy = rect.center().y;
-
-    // Left column: file icon aligned cleanly
-    let (icon_glyph, icon_color) = theme::file_icon(&file.path, file.is_active_env, p);
-    let icon_font = icons::font(ui.ctx(), 14.0);
-    let icon_g = theme::galley(ui, icon_glyph, &icon_font, icon_color);
-    let icon_center_x = rect.left() + 20.0;
-    painter.galley(
-        egui::pos2(
-            icon_center_x - icon_g.size().x / 2.0,
-            cy - icon_g.size().y / 2.0,
-        ),
-        icon_g,
-        icon_color,
-    );
-
-    // Optional right-aligned metadata badge
-    let badge: Option<(String, Color32, Color32)> = if file.is_active_env {
-        Some(("active env".into(), p.success, p.pill_bg(p.success)))
-    } else if file.is_open {
-        Some(("open".into(), p.accent, p.pill_bg(p.accent)))
-    } else {
-        file.request_count.map(|n| {
-            let label = if n == 1 {
-                "1 req".to_owned()
-            } else {
-                format!("{n} reqs")
-            };
-            (label, p.weak, p.subtle_pill_bg())
-        })
-    };
-
-    let mut right_edge = rect.right() - 10.0;
-    if let Some((badge_text, fg, bg)) = badge {
-        let badge_font = FontId::proportional(10.5);
-        let badge_g = theme::galley(ui, &badge_text, &badge_font, fg);
-        let badge_size = badge_g.size() + Vec2::new(10.0, 4.0);
-        let badge_rect = egui::Rect::from_min_size(
-            egui::pos2(right_edge - badge_size.x, cy - badge_size.y / 2.0),
-            badge_size,
-        );
-        painter.rect_filled(badge_rect, CornerRadius::same(5), bg);
-        painter.galley(badge_rect.center() - badge_g.size() / 2.0, badge_g, fg);
-        right_edge = badge_rect.left() - 8.0;
+    if show_kind {
+        row.push_slot("File", p.weak);
     }
-
-    // Middle column: filename + muted POSIX parent dir
-    let mid_left = rect.left() + 36.0;
-    let mid_max_w = (right_edge - mid_left).max(40.0);
-
-    let name_font = FontId::proportional(13.0);
-    let name_job = theme::highlighted_layout_job(
+    if file.is_active_env {
+        row.push_right("Active environment", &[], p.success, 160.0);
+    } else if file.is_open {
+        row.push_right("Open", &[], p.weak, 160.0);
+    } else if let Some(count) = file.request_count {
+        let label = if count == 1 {
+            "1 request".to_owned()
+        } else {
+            format!("{count} requests")
+        };
+        row.push_right(&label, &[], p.weak, 160.0);
+    }
+    row.push_left(
         &file.file_name,
         &highlights.file_name,
-        name_font,
-        p.text,
-        p.accent,
-        hi_bg,
-        mid_max_w,
-    );
-    let name_g = ui.fonts_mut(|f| f.layout_job(name_job));
-    let name_w = name_g.size().x;
-    painter.galley(
-        egui::pos2(mid_left, cy - name_g.size().y / 2.0),
-        name_g,
+        FontId::proportional(13.0),
         p.text,
     );
-
-    if !file.parent_dir.is_empty() {
-        let dir_left = mid_left + name_w + 8.0;
-        let dir_max_w = right_edge - dir_left;
-        if dir_max_w > 24.0 {
-            let dir_font = FontId::proportional(11.5);
-            let dir_job = theme::highlighted_layout_job(
-                &file.parent_dir,
-                &highlights.parent_dir,
-                dir_font,
-                p.weak,
-                p.accent,
-                hi_bg,
-                dir_max_w,
-            );
-            let dir_g = ui.fonts_mut(|f| f.layout_job(dir_job));
-            painter.galley(
-                egui::pos2(dir_left, cy - dir_g.size().y / 2.0),
-                dir_g,
-                p.weak,
-            );
-        }
-    }
+    row.push_left(
+        &file.parent_dir,
+        &highlights.parent_dir,
+        FontId::proportional(11.0),
+        p.weak,
+    );
 
     response.widget_info(|| {
         egui::WidgetInfo::selected(
@@ -925,5 +744,17 @@ mod tests {
         .textures_delta
         .clear();
         assert_eq!(finder.scope(), FinderScope::All);
+    }
+
+    #[test]
+    fn visible_url_hides_the_base_placeholder_unless_it_matched() {
+        let url = "{{baseUrl}}/users";
+        assert_eq!(visible_url(url, &[]), ("/users", vec![]));
+        assert_eq!(visible_url(url, &[12, 13]), ("/users", vec![1, 2]));
+        assert_eq!(visible_url(url, &[2, 12]), (url, vec![2, 12]));
+        assert_eq!(
+            visible_url("https://a.test/x", &[8]),
+            ("https://a.test/x", vec![8])
+        );
     }
 }

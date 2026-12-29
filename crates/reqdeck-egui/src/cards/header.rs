@@ -1,7 +1,7 @@
 use super::{BlockId, CardAction, RenameState};
 use crate::{
     icons,
-    theme::{self, Palette},
+    theme::{self, ButtonTone, Palette, Tip as _},
 };
 use eframe::egui;
 use reqdeck_core::parser::RequestBlock;
@@ -22,7 +22,6 @@ pub(super) struct CardHeaderParams<'a> {
     pub any_sending: bool,
     pub is_pinned: bool,
     pub is_renaming: bool,
-    pub send_btn_size: egui::Vec2,
     pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
     pub now: f64,
     pub renaming: &'a mut Option<RenameState>,
@@ -55,7 +54,6 @@ pub(super) fn show_card_header(
         any_sending,
         is_pinned,
         is_renaming,
-        send_btn_size,
         cached_responses,
         now,
         renaming,
@@ -65,120 +63,73 @@ pub(super) fn show_card_header(
     let mut out = CardHeaderOutcome::default();
     let mut title_click_pos: Option<egui::Pos2> = None;
     let mut non_title_click_pos: Option<egui::Pos2> = None;
+    let menu_state = CardMenuState {
+        index,
+        is_expanded,
+        can_copy_curl: block.request.is_ok(),
+    };
 
     ui.horizontal(|ui| {
+        ui.set_min_height(theme::CONTROL_HEIGHT);
+        // Copy and pin stay out of the way on cards that are neither active nor under the pointer.
+        let row = egui::Rect::from_min_size(
+            ui.max_rect().min,
+            egui::vec2(ui.available_width(), theme::CONTROL_HEIGHT),
+        );
+        let revealed = is_active || is_expanded || ui.rect_contains_pointer(row.expand(8.0));
+
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.spacing_mut().item_spacing.x = 4.0;
             if is_sending {
-                ui.allocate_ui_with_layout(
-                    send_btn_size,
-                    egui::Layout::centered_and_justified(egui::Direction::LeftToRight),
-                    |ui| {
-                        ui.spinner().on_hover_text("Sending request…");
-                    },
+                let (rect, response) = ui.allocate_exact_size(
+                    theme::text_button_size(ui, "Send"),
+                    egui::Sense::hover(),
                 );
+                let spinner = egui::Rect::from_center_size(rect.center(), egui::Vec2::splat(16.0));
+                ui.put(spinner, egui::Spinner::new().size(16.0));
+                response.tip("Sending request…", None);
             } else {
-                let send_resp = if is_active || is_expanded {
-                    theme::accent_labeled_icon_button(ui, icons::SEND, "Send", !any_sending, p)
+                let tone = if is_active {
+                    ButtonTone::Primary
+                } else if is_expanded {
+                    ButtonTone::Secondary
                 } else {
-                    theme::labeled_icon_button(ui, icons::SEND, "Send", false, !any_sending, p)
+                    ButtonTone::Ghost
                 };
-                if send_resp
-                    .on_hover_text("Send this request · saves first")
+                let shortcut = theme::shortcut_label("Enter");
+                if theme::text_button(ui, "Send", tone, false, !any_sending, p)
+                    .tip("Send this request", is_active.then_some(shortcut.as_str()))
                     .clicked()
                 {
                     out.action = Some(CardAction::Send(index));
                 }
             }
 
-            if theme::toolbar_icon_button(
+            if theme::quiet_icon_button(
                 ui,
                 icons::PIN,
                 if is_pinned { "Pinned" } else { "Pin" },
                 is_pinned,
                 true,
-                None,
+                revealed,
                 p,
             )
-            .on_hover_text(if is_pinned {
-                "Unpin this request from sidebar"
-            } else {
-                "Pin this request to sidebar"
-            })
+            .tip(
+                if is_pinned {
+                    "Unpin from sidebar"
+                } else {
+                    "Pin to sidebar"
+                },
+                None,
+            )
             .clicked()
             {
                 out.action = Some(CardAction::TogglePin(index));
             }
 
-            let can_copy_curl = block.request.is_ok();
-            let curl_popup_id =
-                ui.make_persistent_id(("card_curl_menu", root, buffer_path, block_id));
-            let curl_open = can_copy_curl && egui::Popup::is_id_open(ui.ctx(), curl_popup_id);
-            let curl_btn = theme::toolbar_icon_button(
-                ui,
-                icons::COPY,
-                "Copy as cURL",
-                curl_open,
-                can_copy_curl,
-                None,
-                p,
-            )
-            .on_hover_text(if can_copy_curl {
-                "Copy request as cURL"
-            } else {
-                "Fix request syntax before copying as cURL"
-            });
-            if can_copy_curl {
-                egui::Popup::menu(&curl_btn)
-                    .id(curl_popup_id)
-                    .align(egui::RectAlign::BOTTOM_END)
-                    .gap(4.0)
-                    .width(220.0)
-                    .frame(theme::dropdown_frame(p))
-                    .show(|ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                        if theme::dropdown_item(
-                            ui,
-                            icons::COPY,
-                            "Copy as cURL",
-                            None,
-                            true,
-                            None,
-                            p,
-                        )
-                        .on_hover_text("Keep {{variable}} placeholders as-is")
-                        .clicked()
-                        {
-                            out.action = Some(CardAction::CopyCurl {
-                                index,
-                                resolve: false,
-                            });
-                            ui.close();
-                        }
-                        if theme::dropdown_item(
-                            ui,
-                            icons::COPY,
-                            "Copy as cURL (resolved)",
-                            None,
-                            true,
-                            None,
-                            p,
-                        )
-                        .on_hover_text("Expand variables, $env, response refs, and <@ templates")
-                        .clicked()
-                        {
-                            out.action = Some(CardAction::CopyCurl {
-                                index,
-                                resolve: true,
-                            });
-                            ui.close();
-                        }
-                    });
-            }
-
+            show_copy_menu(ui, &("card_curl_menu", root, buffer_path, block_id), menu_state, revealed, &mut out, p);
             ui.add_space(4.0);
 
-            let header_bg_idx = ui.painter().add(egui::Shape::Noop);
             let header_sense = if is_renaming {
                 egui::Sense::hover()
             } else {
@@ -189,9 +140,12 @@ pub(super) fn show_card_header(
                     .id_salt(("card_header", root, buffer_path, block_id))
                     .sense(header_sense),
                 |ui| {
-                    ui.set_min_size(egui::vec2(ui.available_width().max(1.0), 26.0));
+                    ui.set_min_size(egui::vec2(
+                        ui.available_width().max(1.0),
+                        theme::CONTROL_HEIGHT,
+                    ));
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 7.0;
+                        ui.spacing_mut().item_spacing.x = 8.0;
                         let chevron = if is_expanded {
                             icons::CHEVRON_DOWN
                         } else {
@@ -199,31 +153,19 @@ pub(super) fn show_card_header(
                         };
                         ui.add(
                             egui::Label::new(
-                                icons::rich(ui.ctx(), chevron).size(12.0).color(p.weak),
+                                icons::rich(ui.ctx(), chevron).size(16.0).color(p.weak),
                             )
                             .selectable(false),
                         );
 
                         if !is_expanded || block.request.is_err() {
-                            let pill_resp = match &block.request {
-                                Ok(req) => theme::method_pill(ui, &req.method, p),
-                                Err(err) => theme::error_pill(ui, p).on_hover_text(err),
-                            };
-                            if pill_resp.clicked() {
+                            let method = block.request.as_ref().ok().map(|req| req.method.as_str());
+                            let method_resp = theme::method_text(ui, method, 48.0, p);
+                            if method_resp.clicked() {
                                 out.toggled = true;
-                                non_title_click_pos = pill_resp
-                                    .interact_pointer_pos()
-                                    .or(Some(pill_resp.rect.center()));
+                                non_title_click_pos = click_pos(&method_resp);
                             }
-                            attach_card_context_menu(
-                                &pill_resp,
-                                index,
-                                is_expanded,
-                                block.request.is_ok(),
-                                &mut out.toggled,
-                                &mut out.start_rename,
-                                &mut out.action,
-                            );
+                            menu_state.attach(&method_resp, &mut out);
                         }
 
                         if is_renaming {
@@ -237,100 +179,81 @@ pub(super) fn show_card_header(
                                 }
                             }
                         } else {
+                            let size = if is_expanded { 15.0 } else { 13.0 };
                             let title_resp = ui
                                 .add(
                                     egui::Label::new(
-                                        egui::RichText::new(&block.name).strong().color(p.text),
+                                        egui::RichText::new(&block.name).size(size).color(p.text),
                                     )
                                     .selectable(false)
+                                    .truncate()
                                     .sense(egui::Sense::click()),
                                 )
-                                .on_hover_text("Double-click to rename");
+                                .tip("Double-click to rename", None);
                             if title_resp.double_clicked() || title_resp.triple_clicked() {
                                 out.toggled = true;
                                 out.start_rename = true;
                                 *last_title_click = None;
                             } else if title_resp.clicked() {
                                 out.toggled = true;
-                                title_click_pos = title_resp
-                                    .interact_pointer_pos()
-                                    .or(Some(title_resp.rect.center()));
+                                title_click_pos = click_pos(&title_resp);
                             }
-                            attach_card_context_menu(
-                                &title_resp,
-                                index,
-                                is_expanded,
-                                block.request.is_ok(),
-                                &mut out.toggled,
-                                &mut out.start_rename,
-                                &mut out.action,
-                            );
+                            menu_state.attach(&title_resp, &mut out);
                         }
 
-                        if let Some(request_id) = &block.request_id {
+                        // The path identifies a collapsed card; the @name id only matters once open.
+                        if is_expanded && let Some(request_id) = &block.request_id {
                             let is_cached = cached_responses
                                 .iter()
                                 .any(|(path, id)| path == buffer_path && id == request_id);
-                            let (fg, bg, tip) = if is_cached {
-                                (
-                                    p.success,
-                                    p.pill_bg(p.success),
-                                    format!(
-                                        "Named request @{request_id} · response cached in memory"
-                                    ),
-                                )
+                            let tip = if is_cached {
+                                "Other requests can use this response. It is cached for this session."
                             } else {
-                                (
-                                    p.weak,
-                                    p.widget,
-                                    format!("Named request @{request_id} · run to cache response"),
-                                )
+                                "Send this request to use its response in other requests."
                             };
-                            let id_resp =
-                                theme::clickable_pill(ui, format!("@{request_id}"), fg, bg)
-                                    .on_hover_text(tip);
+                            let id_resp = ui
+                                .add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!("@{request_id}"))
+                                            .small()
+                                            .color(p.weak),
+                                    )
+                                    .selectable(false)
+                                    .truncate()
+                                    .sense(egui::Sense::click()),
+                                )
+                                .tip(tip, None);
                             if id_resp.clicked() {
                                 out.toggled = true;
-                                non_title_click_pos = id_resp
-                                    .interact_pointer_pos()
-                                    .or(Some(id_resp.rect.center()));
+                                non_title_click_pos = click_pos(&id_resp);
                             }
-                            attach_card_context_menu(
-                                &id_resp,
-                                index,
-                                is_expanded,
-                                block.request.is_ok(),
-                                &mut out.toggled,
-                                &mut out.start_rename,
-                                &mut out.action,
-                            );
+                            menu_state.attach(&id_resp, &mut out);
                         }
 
-                        if !is_expanded || block.request.is_err() {
-                            match &block.request {
-                                Ok(req) => {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(&req.url)
-                                                .monospace()
-                                                .small()
-                                                .color(p.weak),
-                                        )
-                                        .selectable(false)
-                                        .truncate(),
+                        match &block.request {
+                            Ok(req) if !is_expanded => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(theme::display_path(&req.url))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(p.weak),
                                     )
-                                    .on_hover_text(&req.url);
-                                }
-                                Err(err) => {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(err).small().color(p.danger),
-                                        )
-                                        .selectable(false)
-                                        .truncate(),
+                                    .selectable(false)
+                                    .truncate(),
+                                )
+                                .tip(&req.url, None);
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(err).small().color(p.danger),
                                     )
-                                    .on_hover_text(err);
-                                }
+                                    .selectable(false)
+                                    .truncate(),
+                                )
+                                .tip(err, None);
                             }
                         }
                     });
@@ -338,40 +261,19 @@ pub(super) fn show_card_header(
             );
 
             let header_resp = header_scope.response;
-            let header_rect = header_resp.rect.expand2(egui::vec2(4.0, 1.0));
             if !is_renaming {
-                if header_resp.hovered() {
-                    ui.painter().set(
-                        header_bg_idx,
-                        egui::Shape::rect_filled(
-                            header_rect,
-                            egui::CornerRadius::same(6),
-                            p.subtle_hover_bg(),
-                        ),
-                    );
-                }
                 theme::paint_focus_ring(
                     ui.painter(),
-                    header_rect,
+                    header_resp.rect.expand2(egui::vec2(4.0, 1.0)),
                     egui::CornerRadius::same(6),
                     &header_resp,
                     p,
                 );
                 if header_resp.clicked() {
                     out.toggled = true;
-                    non_title_click_pos = header_resp
-                        .interact_pointer_pos()
-                        .or(Some(header_resp.rect.center()));
+                    non_title_click_pos = click_pos(&header_resp);
                 }
-                attach_card_context_menu(
-                    &header_resp,
-                    index,
-                    is_expanded,
-                    block.request.is_ok(),
-                    &mut out.toggled,
-                    &mut out.start_rename,
-                    &mut out.action,
-                );
+                menu_state.attach(&header_resp, &mut out);
             }
         });
     });
@@ -460,41 +362,111 @@ fn show_inline_rename_field(
     RenameOutcome::None
 }
 
-fn attach_card_context_menu(
-    response: &egui::Response,
+fn click_pos(response: &egui::Response) -> Option<egui::Pos2> {
+    response
+        .interact_pointer_pos()
+        .or(Some(response.rect.center()))
+}
+
+/// Copy button whose menu exports the request as cURL.
+fn show_copy_menu(
+    ui: &mut egui::Ui,
+    popup_salt: &(&str, Option<&Path>, &Path, BlockId),
+    state: CardMenuState,
+    revealed: bool,
+    out: &mut CardHeaderOutcome,
+    p: &Palette,
+) {
+    let popup_id = ui.make_persistent_id(popup_salt);
+    let open = state.can_copy_curl && egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let button = theme::quiet_icon_button(
+        ui,
+        icons::COPY,
+        "Copy as cURL",
+        open,
+        state.can_copy_curl,
+        revealed,
+        p,
+    )
+    .tip(
+        if state.can_copy_curl {
+            "Copy as cURL"
+        } else {
+            "Fix the request before copying it as cURL"
+        },
+        None,
+    );
+    if !state.can_copy_curl {
+        return;
+    }
+    egui::Popup::menu(&button)
+        .id(popup_id)
+        .align(egui::RectAlign::BOTTOM_END)
+        .gap(6.0)
+        .width(220.0)
+        .frame(theme::dropdown_frame(p))
+        .show(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+            for (label, tip, resolve) in [
+                ("Copy as cURL", "Keep {{variables}} as written", false),
+                (
+                    "Copy as cURL with values",
+                    "Fill in variables. The result may contain secrets.",
+                    true,
+                ),
+            ] {
+                if theme::dropdown_item(ui, label, None, true, p)
+                    .tip(tip, None)
+                    .clicked()
+                {
+                    out.action = Some(CardAction::CopyCurl {
+                        index: state.index,
+                        resolve,
+                    });
+                    ui.close();
+                }
+            }
+        });
+}
+
+/// What the right-click menu shared by every part of a card header needs to know.
+#[derive(Clone, Copy)]
+struct CardMenuState {
     index: usize,
     is_expanded: bool,
     can_copy_curl: bool,
-    toggled: &mut bool,
-    start_rename: &mut bool,
-    action: &mut Option<CardAction>,
-) {
-    response.context_menu(|ui| {
-        if ui.button("Rename").clicked() {
-            *start_rename = true;
-            ui.close();
-        }
-        let toggle_label = if is_expanded { "Collapse" } else { "Expand" };
-        if ui.button(toggle_label).clicked() {
-            *toggled = true;
-            ui.close();
-        }
-        if can_copy_curl {
-            ui.separator();
-            if ui.button("Copy as cURL").clicked() {
-                *action = Some(CardAction::CopyCurl {
-                    index,
-                    resolve: false,
-                });
+}
+
+impl CardMenuState {
+    fn attach(self, response: &egui::Response, out: &mut CardHeaderOutcome) {
+        response.context_menu(|ui| {
+            if ui.button("Rename").clicked() {
+                out.start_rename = true;
                 ui.close();
             }
-            if ui.button("Copy as cURL (resolved)").clicked() {
-                *action = Some(CardAction::CopyCurl {
-                    index,
-                    resolve: true,
-                });
+            let toggle_label = if self.is_expanded {
+                "Collapse"
+            } else {
+                "Expand"
+            };
+            if ui.button(toggle_label).clicked() {
+                out.toggled = true;
                 ui.close();
             }
-        }
-    });
+            if self.can_copy_curl {
+                ui.separator();
+                for (label, resolve) in
+                    [("Copy as cURL", false), ("Copy as cURL with values", true)]
+                {
+                    if ui.button(label).clicked() {
+                        out.action = Some(CardAction::CopyCurl {
+                            index: self.index,
+                            resolve,
+                        });
+                        ui.close();
+                    }
+                }
+            }
+        });
+    }
 }

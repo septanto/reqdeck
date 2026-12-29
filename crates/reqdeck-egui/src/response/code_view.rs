@@ -19,8 +19,6 @@ use reqdeck_core::{
 };
 use std::{ops::Range, sync::Arc};
 
-const CODE_ROW_HEIGHT: f32 = 20.0;
-
 enum CodeAction {
     Toggle(usize),
 }
@@ -33,6 +31,7 @@ struct CodeRowCtx<'a> {
     mono_font: &'a FontId,
     gutter: GutterMetrics,
     char_w: f32,
+    line_h: f32,
     row_width: f32,
     text_width: f32,
     word_wrap: bool,
@@ -72,17 +71,16 @@ fn line_job(
         job.append(
             &format!("  {badge}"),
             0.0,
-            TextFormat::simple(ctx.mono_font.clone(), ctx.palette.comment),
+            TextFormat {
+                line_height: Some(ctx.line_h),
+                ..TextFormat::simple(ctx.mono_font.clone(), ctx.palette.comment)
+            },
         );
     }
     job
 }
 
 impl ResponseView {
-    pub(super) fn has_code_folds(&self) -> bool {
-        matches!(&self.body_view, super::BodyViewState::Code(code) if !code.folds.is_empty())
-    }
-
     pub(super) fn can_collapse_code(&self) -> bool {
         let super::BodyViewState::Code(code) = &self.body_view else {
             return false;
@@ -129,6 +127,7 @@ impl ResponseView {
     }
 
     pub(super) fn show_code_body_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let flat = self.flat;
         self.ensure_code_rows();
         let word_wrap = self.word_wrap;
         let filtering = !self.body_filter_query.trim().is_empty();
@@ -149,6 +148,7 @@ impl ResponseView {
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
         let palette = SyntaxPalette::new(p.dark);
         let char_w = mono_char_width(ui, &mono_font);
+        let line_h = theme::code_line_height(&mono_font);
         let gutter = GutterMetrics::new(code.lines.len(), &mono_font, char_w);
         let content_min_w = gutter.gutter_w + (code.max_line_chars as f32) * char_w + 24.0;
         let total_rows = code.rows.len();
@@ -159,7 +159,7 @@ impl ResponseView {
         let lines = &code.lines;
         let wrapped_heights = &mut code.wrapped_heights;
 
-        theme::response_card_frame(p).show(ui, |ui| {
+        theme::response_card_frame(p, flat).show(ui, |ui| {
             if rows.is_empty() {
                 egui::ScrollArea::vertical()
                     .id_salt(empty_scroll_id)
@@ -195,6 +195,7 @@ impl ResponseView {
                 mono_font: &mono_font,
                 gutter,
                 char_w,
+                line_h,
                 row_width: 0.0,
                 text_width: f32::INFINITY,
                 word_wrap,
@@ -226,14 +227,8 @@ impl ResponseView {
                         prefix_y,
                         |ui, index, row_h, _| {
                             if let Some(row) = rows.get(index)
-                                && let Some(row_action) = show_code_row(
-                                    ui,
-                                    row,
-                                    &ctx,
-                                    lines,
-                                    row_h.max(CODE_ROW_HEIGHT),
-                                    p,
-                                )
+                                && let Some(row_action) =
+                                    show_code_row(ui, row, &ctx, lines, row_h.max(line_h), p)
                             {
                                 action = Some(row_action);
                             }
@@ -248,11 +243,11 @@ impl ResponseView {
                     VirtualizedList::new(viewport, origin_y, row_width).show_fixed(
                         ui,
                         total_rows,
-                        CODE_ROW_HEIGHT,
+                        line_h,
                         |ui, index, _| {
                             if let Some(row) = rows.get(index)
                                 && let Some(row_action) =
-                                    show_code_row(ui, row, &ctx, lines, CODE_ROW_HEIGHT, p)
+                                    show_code_row(ui, row, &ctx, lines, line_h, p)
                             {
                                 action = Some(row_action);
                             }
@@ -284,17 +279,17 @@ fn estimate_wrapped_prefix_y(
     build_prefix_y(rows.len(), |i| {
         let row = &rows[i];
         match lines.get(row.line) {
-            None => CODE_ROW_HEIGHT,
+            None => ctx.line_h,
             Some(range) => {
                 let (indent, content) = row_content_range(ctx.text, range);
                 let wrap_w = (ctx.text_width - indent as f32 * ctx.char_w).max(40.0);
                 let est_chars = content.len() + if row.collapsed { 12 } else { 0 };
                 let est_px = est_chars as f32 * ctx.char_w;
                 if est_px + 16.0 <= wrap_w {
-                    CODE_ROW_HEIGHT
+                    ctx.line_h
                 } else {
                     let wrapped = (est_px / wrap_w).ceil().max(1.0);
-                    (wrapped * (CODE_ROW_HEIGHT - 2.0) + 4.0).max(CODE_ROW_HEIGHT)
+                    wrapped * ctx.line_h
                 }
             }
         }
@@ -310,7 +305,7 @@ fn compute_wrapped_prefix_y(
     build_prefix_y(rows.len(), |i| {
         let row = &rows[i];
         match lines.get(row.line) {
-            None => CODE_ROW_HEIGHT,
+            None => ctx.line_h,
             Some(range) => {
                 let (indent, content) = row_content_range(ctx.text, range);
                 let badge = row
@@ -319,7 +314,7 @@ fn compute_wrapped_prefix_y(
                 let wrap_w = (ctx.text_width - indent as f32 * ctx.char_w).max(40.0);
                 let job = line_job(ctx, content, wrap_w, badge.as_deref());
                 let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
-                (galley.size().y + 4.0).max(CODE_ROW_HEIGHT)
+                galley.size().y.max(ctx.line_h)
             }
         }
     })
@@ -377,7 +372,7 @@ fn show_code_row(
                     },
                 )
             });
-            let first_cy = gutter_rect.top() + CODE_ROW_HEIGHT / 2.0;
+            let first_cy = gutter_rect.top() + ctx.line_h / 2.0;
             ctx.gutter.paint(
                 ui,
                 GutterRow {
@@ -472,6 +467,7 @@ mod tests {
             mono_font: &font,
             gutter: GutterMetrics::new(3, &font, 7.8),
             char_w: 7.8,
+            line_h: 20.0,
             row_width: 400.0,
             text_width: f32::INFINITY,
             word_wrap: false,

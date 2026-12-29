@@ -30,10 +30,10 @@ pub fn show(
         .ctx()
         .data(|data| data.get_temp::<bool>(open_id).unwrap_or(true));
 
-    let header_label = format!("PINNED ({})", pins.len());
+    let header_label = format!("Pinned ({})", pins.len());
     let header_width = ui.available_width().max(1.0);
     let (header_rect, header_resp) =
-        ui.allocate_exact_size(egui::vec2(header_width, 22.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(header_width, 28.0), egui::Sense::click());
     if header_resp.hovered() {
         ui.painter().rect_filled(
             header_rect,
@@ -54,26 +54,26 @@ pub fn show(
     } else {
         icons::CHEVRON_RIGHT
     };
-    let chevron_font = icons::font(ui.ctx(), 11.5);
+    let chevron_font = icons::font(ui.ctx(), 16.0);
     let chevron_galley = ui
         .ctx()
         .fonts_mut(|f| f.layout_no_wrap(chevron.to_owned(), chevron_font, p.weak));
     ui.painter().galley(
         egui::pos2(
-            header_rect.left() + 2.0,
+            header_rect.left() + 4.0,
             header_rect.center().y - chevron_galley.size().y / 2.0,
         ),
         chevron_galley,
         p.weak,
     );
 
-    let title_font = egui::FontId::proportional(11.0);
+    let title_font = egui::FontId::proportional(13.0);
     let title_galley = ui
         .ctx()
-        .fonts_mut(|f| f.layout_no_wrap(header_label.clone(), title_font, p.weak));
+        .fonts_mut(|f| f.layout_no_wrap("Pinned".to_owned(), title_font, p.weak));
     ui.painter().galley(
         egui::pos2(
-            header_rect.left() + 16.0,
+            header_rect.left() + 28.0,
             header_rect.center().y - title_galley.size().y / 2.0,
         ),
         title_galley,
@@ -88,13 +88,13 @@ pub fn show(
     }
 
     if is_open {
-        ui.add_space(3.0);
+        ui.add_space(4.0);
         egui::ScrollArea::vertical()
             .id_salt("pinned_requests_scroll")
             .max_height(180.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().item_spacing.y = 4.0;
                 let count = pins.len();
                 for (index, pin) in pins.iter().enumerate() {
                     let is_active = active == Some((pin.path.as_path(), pin.block_index));
@@ -121,21 +121,19 @@ pub fn show(
                         |ui| {
                             egui::Frame::new()
                                 .inner_margin(egui::Margin {
-                                    left: 6,
-                                    right: 5,
+                                    left: 8,
+                                    right: 8,
                                     top: 3,
                                     bottom: 3,
                                 })
                                 .show(ui, |ui| {
-                                    let inner_w = (ui.available_width() - 11.0).max(1.0);
+                                    let inner_w = (ui.available_width()).max(1.0);
                                     ui.set_min_width(inner_w);
                                     let row_inner = ui.horizontal(|ui| {
-                                        let badge = theme::compact_method_pill(
-                                            ui,
-                                            pin.method.as_deref(),
-                                            &p,
-                                        )
-                                        .on_hover_text(&tooltip);
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        let badge =
+                                            theme::method_text(ui, pin.method.as_deref(), 52.0, &p)
+                                                .on_hover_text(&tooltip);
                                         if badge.clicked() {
                                             jumped = true;
                                         }
@@ -144,13 +142,10 @@ pub fn show(
                                         let reserve_unpin = if show_unpin { 22.0 } else { 0.0 };
                                         let label_w =
                                             (ui.available_width() - reserve_unpin).max(20.0);
-                                        let name_text = if is_active {
-                                            egui::RichText::new(&pin.name).strong().color(p.text)
-                                        } else {
-                                            egui::RichText::new(&pin.name).color(p.text)
-                                        };
+                                        let name_text =
+                                            egui::RichText::new(&pin.name).color(p.text);
                                         ui.allocate_ui_with_layout(
-                                            egui::vec2(label_w, badge.rect.height()),
+                                            egui::vec2(label_w, 22.0),
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
                                                 ui.set_width(label_w);
@@ -236,9 +231,9 @@ pub fn show(
             });
     }
 
-    ui.add_space(6.0);
+    ui.add_space(12.0);
     theme::hairline(ui, &p);
-    ui.add_space(6.0);
+    ui.add_space(12.0);
     action
 }
 

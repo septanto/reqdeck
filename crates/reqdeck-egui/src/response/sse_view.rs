@@ -63,23 +63,15 @@ fn data_job(event: &SseEvent, spans: Option<&[Span]>, ctx: &EventCtx<'_>) -> Lay
     if data.is_empty() {
         return job;
     }
-    if let Some(spans) = spans {
-        highlight::append_spans(
-            &mut job,
-            data,
-            spans,
-            0..data.len(),
-            ctx.mono_font,
-            &ctx.p.syntax,
-            true,
-        );
-    } else {
-        job.append(
-            data,
-            0.0,
-            egui::TextFormat::simple(ctx.mono_font.clone(), ctx.p.syntax.plain),
-        );
-    }
+    highlight::append_spans(
+        &mut job,
+        data,
+        spans.unwrap_or_default(),
+        0..data.len(),
+        ctx.mono_font,
+        &ctx.p.syntax,
+        true,
+    );
     job
 }
 
@@ -90,6 +82,7 @@ fn comment_job(comment: &str, ctx: &EventCtx<'_>) -> LayoutJob {
     };
     let mut format = egui::TextFormat::simple(ctx.mono_font.clone(), ctx.p.syntax.comment);
     format.italics = true;
+    format.line_height = Some(ctx.line_h);
     job.append(&format!(": {comment}"), 0.0, format);
     job
 }
@@ -182,6 +175,7 @@ impl ResponseView {
     }
 
     pub(super) fn show_events_body_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
+        let flat = self.flat;
         self.ensure_events_rows();
         let word_wrap = self.word_wrap;
         let scroll_id = self.scoped_id(if word_wrap {
@@ -197,7 +191,7 @@ impl ResponseView {
         let mut copy_text: Option<String> = None;
         let mut clear_filter_clicked = false;
         let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
-        let line_h = ui.ctx().fonts_mut(|f| f.row_height(&mono_font)).max(16.0);
+        let line_h = theme::code_line_height(&mono_font);
         let char_w = mono_char_width(ui, &mono_font);
 
         let visible = &sse.visible;
@@ -206,7 +200,7 @@ impl ResponseView {
         let events_content_width = &mut sse.content_width;
         let events_data_spans = &mut sse.data_spans;
 
-        theme::response_card_frame(p).show(ui, |ui| {
+        theme::response_card_frame(p, flat).show(ui, |ui| {
             let default_item_spacing_y = ui.spacing().item_spacing.y;
             show_response_viewport(
                 ui,
@@ -440,7 +434,7 @@ mod tests {
         let ctx = EventCtx {
             p: &p,
             mono_font: &mono,
-            line_h: 16.0,
+            line_h: 20.0,
             text_width: 400.0,
             word_wrap: false,
         };

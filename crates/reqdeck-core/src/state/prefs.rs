@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 13.5;
+pub const DEFAULT_EDITOR_FONT_SIZE: f32 = 13.0;
 pub const MIN_EDITOR_FONT_SIZE: f32 = 10.0;
 pub const MAX_EDITOR_FONT_SIZE: f32 = 28.0;
 

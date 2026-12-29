@@ -34,7 +34,7 @@ fn named_request_caches_response_for_cross_file_bearer_token_and_clears_via_popo
             .unwrap_or_default()
             .contains("'getToken' in auth/login.http has not been run yet")
     );
-    assert!(h.query_by_label("Session (1)").is_none());
+    assert!(h.query_by_label("Session 1").is_none());
 
     // Run get token in auth/login.http -> response is cached in memory.
     click(&mut h, "login.http");
@@ -44,8 +44,11 @@ fn named_request_caches_response_for_cross_file_bearer_token_and_clears_via_popo
     wait_for_response(&mut h);
     let _ = auth_server.received();
     assert_eq!(h.state().workspace.cached_responses().len(), 1);
-    assert!(h.query_by_label("Session (1)").is_some());
-    assert!(h.query_by_label("Cached as @getToken").is_some());
+    assert!(h.query_by_label("Session 1").is_some());
+    assert_eq!(
+        h.state().session.response.cached_as.as_deref(),
+        Some("getToken")
+    );
 
     // Send users.http -> receives Bearer token and response header extracted from getToken.
     click(&mut h, "users.http");
@@ -57,11 +60,11 @@ fn named_request_caches_response_for_cross_file_bearer_token_and_clears_via_popo
     assert_eq!(received.header("x-from-header"), Some("yes"));
 
     // Open Session (1) popover and clear all session state.
-    click(&mut h, "Session (1)");
+    click(&mut h, "Session 1");
     assert!(h.query_by_label("auth/login.http#getToken").is_some());
     click(&mut h, "Clear all");
     assert!(h.state().workspace.cached_responses().is_empty());
-    assert!(h.query_by_label("Session (1)").is_none());
+    assert!(h.query_by_label("Session 1").is_none());
 
     // Sending users.http after clearing fails cleanly again.
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
@@ -76,7 +79,7 @@ fn named_request_caches_response_for_cross_file_bearer_token_and_clears_via_popo
 }
 
 #[test]
-fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
+fn response_panel_renders_idle_error_body_and_headers_aligned_with_title() {
     let server = TestServer::start(200, "application/json", r#"{"hello":"world"}"#).unwrap();
     let dir = workspace(&[
         ("ok.http", &format!("### Greet\nGET {}/greet\n", server.url)),
@@ -85,9 +88,9 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
     let mut h = harness(dir.path());
 
     // Idle state: placeholder sits inside the padded response card relative to the panel header.
-    let header_rect = h.get_by_label("RESPONSE").rect();
+    let header_rect = h.get_by_label("Response").rect();
     let idle_rect = h
-        .get_by_label("Place the cursor in a request and press Ctrl+Enter, or click Send.")
+        .get_by_label("Send a request to see the result here.")
         .rect();
     assert!(
         idle_rect.min.x >= header_rect.min.x + 12.0,
@@ -99,11 +102,11 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
     );
 
     // In vertical split, the empty state wraps cleanly inside the narrow response pane without clipping.
-    click(&mut h, "Vertical");
-    let v_header_rect = h.get_by_label("RESPONSE").rect();
+    click_in_menu(&mut h, RESPONSE_MENU, "Move to right");
+    let v_header_rect = h.get_by_label("Response").rect();
     let v_title_rect = h.get_by_label("No response yet").rect();
     let v_idle_rect = h
-        .get_by_label("Place the cursor in a request and press Ctrl+Enter, or click Send.")
+        .get_by_label("Send a request to see the result here.")
         .rect();
     assert!(
         v_title_rect.min.x >= v_header_rect.min.x
@@ -112,7 +115,7 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
             && v_idle_rect.max.x <= 1000.0,
         "vertical-split empty state must wrap inside response pane bounds: header={v_header_rect:?}, title={v_title_rect:?}, idle={v_idle_rect:?}"
     );
-    click(&mut h, "Horizontal");
+    click_in_menu(&mut h, RESPONSE_MENU, "Move to bottom");
 
     // Error state: error text sits inside the padded response card.
     click(&mut h, "bad.http");
@@ -125,15 +128,15 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
         .error
         .clone()
         .expect("response error");
-    let header_rect = h.get_by_label("RESPONSE").rect();
+    let header_rect = h.get_by_label("Response").rect();
     let err_rect = h
         .get_all_by_label(&err_text)
         .map(|node| node.rect())
         .min_by(|a, b| a.min.y.total_cmp(&b.min.y))
         .expect("response error label");
     assert!(
-        err_rect.min.x >= header_rect.min.x + 12.0,
-        "error text should have horizontal card padding: header={header_rect:?}, err={err_rect:?}"
+        err_rect.min.x >= header_rect.min.x - 1.0,
+        "error text should line up with the panel title: header={header_rect:?}, err={err_rect:?}"
     );
     assert!(
         err_rect.min.y >= header_rect.max.y + 10.0,
@@ -153,43 +156,41 @@ fn response_panel_renders_idle_error_body_and_headers_with_card_padding() {
     );
     let _ = server.received();
 
-    for split_label in [None, Some("Vertical")] {
-        if let Some(label) = split_label {
-            click(&mut h, label);
+    for split_change in [None, Some("Move to right")] {
+        if let Some(item) = split_change {
+            click_in_menu(&mut h, RESPONSE_MENU, item);
         }
         click(&mut h, "Body");
-        let header_rect = h.get_by_label("RESPONSE").rect();
-        let body_tab_rect = h.get_by_label("Body").rect();
+        let body_tab_rect = tab_rect(&h, "Body");
         let body_rect = h.get_by_label("\"hello\": \"world\"").rect();
         assert!(
-            body_rect.min.x >= header_rect.min.x + 12.0,
-            "body should have horizontal card padding ({split_label:?}): header={header_rect:?}, body={body_rect:?}"
-        );
-        assert!(
-            body_rect.min.y >= body_tab_rect.max.y + 10.0,
-            "body should have vertical card padding ({split_label:?}): tab={body_tab_rect:?}, body={body_rect:?}"
+            body_rect.min.x >= body_tab_rect.min.x - 1.0
+                && body_rect.min.y >= body_tab_rect.max.y + 10.0,
+            "body should line up below its tab ({split_change:?}): tab={body_tab_rect:?}, body={body_rect:?}"
         );
 
         click(&mut h, "Headers");
-        let headers_tab_rect = h.get_by_label("Headers").rect();
+        let headers_tab_rect = tab_rect(&h, "Headers");
         let url_label = format!(
             "URL: {}",
             h.state().session.response.response.as_ref().unwrap().url
         );
         let url_rect = h.get_by_label(&url_label).rect();
         assert!(
-            url_rect.min.x >= header_rect.min.x + 12.0,
-            "headers should have horizontal card padding ({split_label:?}): header={header_rect:?}, url={url_rect:?}"
-        );
-        assert!(
-            url_rect.min.y >= headers_tab_rect.max.y + 10.0,
-            "headers should have vertical card padding ({split_label:?}): tab={headers_tab_rect:?}, url={url_rect:?}"
+            url_rect.min.x >= body_tab_rect.min.x - 1.0
+                && url_rect.min.y >= headers_tab_rect.max.y + 10.0,
+            "headers should start below the tabs ({split_change:?}): tab={headers_tab_rect:?}, url={url_rect:?}"
         );
     }
 }
 
+/// Bounds of a response tab, which can share its label with a section in a card.
+fn tab_rect(h: &Harness<'_, ReqDeckApp>, label: &str) -> egui::Rect {
+    h.get_by_role_and_label(Role::Button, label).rect()
+}
+
 #[test]
-fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
+fn response_panel_folds_json_filters_and_shows_headers() {
     let payload = r#"{"user":{"name":"Ada","role":"admin"},"tags":["rust","egui"]}"#;
     let server = TestServer::start(200, "application/json", payload).unwrap();
     let dir = workspace(&[(
@@ -203,22 +204,10 @@ fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
     wait_for_response(&mut h);
     let _ = server.received();
 
-    // Header and sub-toolbar icon buttons match Explorer's compact 22x22 geometry.
-    for label in [
-        "Horizontal",
-        "Vertical",
-        "Filter response",
-        "Expand JSON",
-        "Collapse JSON",
-        "Word wrap",
-        "Raw body",
-        "Copy",
-    ] {
-        let rect = h.get_by_label(label).rect();
-        assert!(
-            (rect.width() - 22.0).abs() <= 1.0 && (rect.height() - 22.0).abs() <= 1.0,
-            "{label} should be a 22x22 Explorer-style icon button: {rect:?}"
-        );
+    // The menu holds view options and enables only what applies.
+    assert!(!menu_item_enabled(&mut h, RESPONSE_MENU, "Expand all"));
+    for item in ["Collapse all", "Wrap lines", "View raw", "Move to right"] {
+        assert!(menu_item_enabled(&mut h, RESPONSE_MENU, item), "{item}");
     }
 
     // All JSON nodes start expanded.
@@ -239,7 +228,7 @@ fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
     assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
 
     // Collapse JSON folds nested containers while keeping root keys visible.
-    click(&mut h, "Collapse JSON");
+    click_in_menu(&mut h, RESPONSE_MENU, "Collapse all");
     assert!(h.query_by_label("\"user\": { … 2 keys },").is_some());
     assert!(h.query_by_label("\"tags\": [ … 2 items ]").is_some());
     assert!(h.query_by_label("\"name\": \"Ada\",").is_none());
@@ -260,25 +249,23 @@ fn response_panel_folds_json_filters_and_follows_explorer_icon_layout() {
     assert!(h.state().session.response.body_filter_query.is_empty());
 
     // Expand JSON unfolds everything back.
-    click(&mut h, "Expand JSON");
+    click_in_menu(&mut h, RESPONSE_MENU, "Expand all");
     assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
     assert!(h.query_by_label("\"rust\",").is_some());
 
     // Toggling Raw body switches to the exact received text and hides fold controls.
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(h.state().session.response.raw);
     assert!(h.query_by_label(payload).is_some());
-    assert!(h.query_by_label("Collapse JSON").is_none());
+    assert!(!menu_item_enabled(&mut h, RESPONSE_MENU, "Collapse all"));
 
     // Switching back restores foldable JSON.
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(!h.state().session.response.raw);
     assert!(h.query_by_label("\"user\": {").is_some());
 
     // Headers tab renders the polished table and supports Explorer-style filtering.
     click(&mut h, "Headers");
-    assert!(h.query_by_label("HEADER").is_some());
-    assert!(h.query_by_label("VALUE").is_some());
     assert!(h.query_by_label("content-type").is_some());
 
     click(&mut h, "Filter response");
@@ -300,7 +287,7 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     let mut h = harness(dir.path());
     click(&mut h, "token.http");
     // Use Vertical split so the response panel is narrower and long lines clearly wrap.
-    click(&mut h, "Vertical");
+    click_in_menu(&mut h, RESPONSE_MENU, "Move to right");
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
@@ -315,7 +302,7 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     );
 
     // Enable Word wrap: long JSON string wraps onto multiple lines inside the panel width.
-    click(&mut h, "Word wrap");
+    click_in_menu(&mut h, RESPONSE_MENU, "Wrap lines");
     assert!(h.state().session.response.word_wrap);
     let wrapped_rect = h.get_by_label(&row_label).rect();
     assert!(
@@ -328,7 +315,7 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     );
 
     // Raw body mode also respects Word wrap and fits within the panel width.
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     let raw_wrapped = h.get_by_label(&payload).rect();
     assert!(
         raw_wrapped.height() > 40.0 && raw_wrapped.max.x <= 1000.0,
@@ -336,8 +323,8 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     );
 
     // Disabling Word wrap restores single-line JSON rows.
-    click(&mut h, "Raw body");
-    click(&mut h, "Word wrap");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
+    click_in_menu(&mut h, RESPONSE_MENU, "Wrap lines");
     assert!(!h.state().session.response.word_wrap);
     let restored_rect = h.get_by_label(&row_label).rect();
     assert!(
@@ -367,7 +354,7 @@ fn pre_send_error_preserves_same_request_response_and_rerun_keeps_tab_and_raw() 
     wait_for_response(&mut h);
     let _ = server1.received();
 
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(h.state().session.response.raw);
     click(&mut h, "Headers");
     assert_eq!(
@@ -391,7 +378,7 @@ fn pre_send_error_preserves_same_request_response_and_rerun_keeps_tab_and_raw() 
     assert!(h.state().session.response.response.is_some());
     assert!(h.state().session.response.error.is_none());
 
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     click(&mut h, "Headers");
 
     // Re-running the same request preserves Headers tab and Raw body preference!
@@ -403,6 +390,9 @@ fn pre_send_error_preserves_same_request_response_and_rerun_keeps_tab_and_raw() 
         reqdeck_core::response::ResponseTab::Headers
     );
     assert!(h.state().session.response.raw);
+
+    // Collapse the cards so the last title is back in view.
+    click_in_menu(&mut h, CARDS_MENU, "Collapse all");
 
     // Ok2 has never been sent, so it starts empty and receives its own response.
     click(&mut h, "Ok2");
@@ -861,7 +851,7 @@ fn response_panel_renders_xml_with_highlighting_folding_and_raw_toggle() {
     let _ = server.received();
 
     // Detected format pill and pretty-printed, indented markup.
-    assert!(h.query_by_label("XML").is_some());
+    assert!(h.state().session.response.format.label() == "XML");
     assert!(h.query_by_label("<root>").is_some());
     assert!(h.query_by_label("<user id=\"1\">").is_some());
     assert!(h.query_by_label("<name>Ada</name>").is_some());
@@ -877,18 +867,18 @@ fn response_panel_renders_xml_with_highlighting_folding_and_raw_toggle() {
     assert!(h.query_by_label("<name>Ada</name>").is_some());
 
     // Collapse/expand all keeps the top-level element visible.
-    click(&mut h, "Collapse markup");
+    click_in_menu(&mut h, RESPONSE_MENU, "Collapse all");
     assert!(h.query_by_label("<root>").is_some());
     assert!(h.query_by_label("<user id=\"1\">").is_none());
-    click(&mut h, "Expand markup");
+    click_in_menu(&mut h, RESPONSE_MENU, "Expand all");
     assert!(h.query_by_label("<name>Ada</name>").is_some());
 
     // The raw toggle shows the exact received text without fold controls.
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(h.state().session.response.raw);
     assert!(h.query_by_label(payload).is_some());
-    assert!(h.query_by_label("Collapse markup").is_none());
-    click(&mut h, "Raw body");
+    assert!(!menu_item_enabled(&mut h, RESPONSE_MENU, "Collapse all"));
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(h.query_by_label("<root>").is_some());
 }
 
@@ -907,7 +897,7 @@ fn response_panel_renders_csv_as_a_table_with_headers_and_raw_toggle() {
     wait_for_response(&mut h);
     let _ = server.received();
 
-    assert!(h.query_by_label("CSV").is_some());
+    assert!(h.state().session.response.format.label() == "CSV");
     // Header row from the first record plus row numbers and cells.
     assert!(h.query_by_label("id").is_some());
     assert!(h.query_by_label("name").is_some());
@@ -920,11 +910,11 @@ fn response_panel_renders_csv_as_a_table_with_headers_and_raw_toggle() {
     assert!(h.query_all_by_label("2").count() >= 2);
 
     // The raw toggle shows the exact received CSV text, one label per line.
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(h.state().session.response.raw);
     assert!(h.query_by_label("id,name,note").is_some());
     assert!(h.query_by_label("1,Ada,\"says \"\"hi\"\"\"").is_some());
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(h.query_by_label("Ada").is_some());
 }
 
@@ -952,7 +942,7 @@ fn response_panel_renders_server_sent_events_as_a_list() {
     wait_for_response(&mut h);
     let _ = server.received();
 
-    assert!(h.query_by_label("SSE").is_some());
+    assert!(h.state().session.response.format.label() == "SSE");
     assert!(h.query_by_label("2 events").is_some());
     // Event metadata pills, the keep-alive comment, and both payloads.
     assert!(h.query_by_label("update").is_some());
@@ -964,9 +954,9 @@ fn response_panel_renders_server_sent_events_as_a_list() {
     assert!(h.query_by_label("plain text").is_some());
 
     // The raw toggle shows the exact event-stream text.
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(h.query_by_label("event: update").is_some());
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(h.query_by_label("2 events").is_some());
 }
 
@@ -1004,19 +994,19 @@ fn response_panel_previews_png_and_svg_images_and_falls_back_to_hex() {
     let _ = png_server.received();
 
     // Format pill plus the decoded size pill, and the Fit / 1:1 toggle.
-    assert!(h.query_by_label("PNG").is_some());
+    assert!(h.state().session.response.format.label() == "PNG");
     assert!(h.query_by_label("PNG · 1×1").is_some());
     assert!(h.query_by_label("Fit").is_some());
     assert!(h.query_by_label("1:1").is_some());
 
     // Raw view shows the hex preview of the binary body.
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(h.state().session.response.raw);
     assert!(
         h.query_by_label("Binary/non-UTF-8 body · hex preview (first 4096 bytes)")
             .is_some()
     );
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(h.query_by_label("PNG · 1×1").is_some());
 
     click(&mut h, "vector.http");
@@ -1026,9 +1016,9 @@ fn response_panel_previews_png_and_svg_images_and_falls_back_to_hex() {
     let _ = svg_server.received();
 
     // SVG bodies are rasterized for preview and remain readable as source in raw view.
-    assert!(h.query_by_label("SVG").is_some());
+    assert!(h.state().session.response.format.label() == "SVG");
     assert!(h.query_by_label("SVG · 40×20").is_some());
-    click(&mut h, "Raw body");
+    click_in_menu(&mut h, RESPONSE_MENU, "View raw");
     assert!(h.query_by_label(svg).is_some());
 }
 
@@ -1127,14 +1117,14 @@ fn response_panel_renders_yaml_as_a_tree_and_highlights_unparseable_bodies() {
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = yaml_server.received();
-    assert!(h.query_by_label("YAML").is_some());
+    assert!(h.state().session.response.format.label() == "YAML");
     assert!(h.query_by_label("\"user\": {").is_some());
     assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
     assert!(h.query_by_label("\"admin\",").is_some());
     click(&mut h, "\"user\": {");
     assert!(h.query_by_label("\"user\": { … 2 keys }").is_some());
     assert!(h.query_by_label("\"name\": \"Ada\",").is_none());
-    click(&mut h, "Expand JSON");
+    click_in_menu(&mut h, RESPONSE_MENU, "Expand all");
     assert!(h.query_by_label("\"name\": \"Ada\",").is_some());
 
     // Malformed XML keeps its exact text with syntax highlighting instead of a tree.
@@ -1143,9 +1133,9 @@ fn response_panel_renders_yaml_as_a_tree_and_highlights_unparseable_bodies() {
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = xml_server.received();
-    assert!(h.query_by_label("XML").is_some());
+    assert!(h.state().session.response.format.label() == "XML");
     assert!(h.query_by_label(broken).is_some());
-    assert!(h.query_by_label("Collapse markup").is_none());
+    assert!(!menu_item_enabled(&mut h, RESPONSE_MENU, "Collapse all"));
 }
 
 #[test]
@@ -1196,7 +1186,7 @@ fn sse_word_wrap_recomputes_event_heights_and_yaml_response_refs_chain_end_to_en
         (event_step_y - unwrapped_first_h).abs() < 0.5,
         "expected SSE event step ({event_step_y}) to match prefix_y[1] ({unwrapped_first_h})"
     );
-    click(&mut h, "Word wrap");
+    click_in_menu(&mut h, RESPONSE_MENU, "Wrap lines");
     h.run_steps(2);
     let wrapped_total = h
         .state()
@@ -1368,7 +1358,7 @@ fn clear_all_session_while_sending_cancels_in_flight_request() {
     let cancel_flag = Arc::clone(&h.state().session.http_worker.as_ref().unwrap().cancel);
 
     // Clear all session state while the request is in flight: must cancel and detach the worker.
-    click(&mut h, "Session (1)");
+    click(&mut h, "Session 1");
     click(&mut h, "Clear all");
     assert!(cancel_flag.load(Ordering::Relaxed));
     assert!(h.state().session.http_worker.is_none());
@@ -1383,7 +1373,7 @@ fn clear_all_session_while_sending_cancels_in_flight_request() {
 }
 
 #[test]
-fn narrow_vertical_split_response_header_and_sub_toolbar_never_overlap() {
+fn narrow_response_header_wraps_without_overlap() {
     let server = TestServer::start(
         200,
         "application/json",
@@ -1404,9 +1394,8 @@ fn narrow_vertical_split_response_header_and_sub_toolbar_never_overlap() {
         ),
     ]);
 
-    // Compact 760x700 window with sidebar open forces a narrow (~330 px) vertical-split
-    // response pane where both header `Cached as @get_token` compaction and sub-toolbar
-    // two-row wrapping must trigger cleanly.
+    // Compact 760x700 window with sidebar open forces a response pane too
+    // narrow for its header to fit on one row.
     let root = dir.path().to_path_buf();
     let mut h = Harness::builder()
         .with_size([760.0, 700.0])
@@ -1421,64 +1410,67 @@ fn narrow_vertical_split_response_header_and_sub_toolbar_never_overlap() {
     h.state_mut().state.trust_workspace(&ws_root);
 
     click(&mut h, "get-token.http");
-    click(&mut h, "Vertical");
+    click_in_menu(&mut h, RESPONSE_MENU, "Move to right");
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
     let _ = server.received();
 
-    // 1. Response header: `Cached as @get_token` compacts visually to `@get_token` (width < 95 px)
-    //    and never overlaps the Horizontal/Vertical icons or escapes the 760 px window.
-    let status_rect = h.get_by_label("200 OK").rect();
-    let cached_rect = h.get_by_label("Cached as @get_token").rect();
-    let horiz_rect = h.get_by_label("Horizontal").rect();
-    let vert_rect = h.get_by_label("Vertical").rect();
+    // A narrow pane moves the tabs below the status without overlap, inside the window.
+    let status = h.get_by_label("200 OK").rect();
+    let filter = h.get_by_label("Filter response").rect();
+    let copy = h.get_by_label("Copy").rect();
+    let menu = h.get_by_label(RESPONSE_MENU).rect();
     assert!(
-        status_rect.max.x <= cached_rect.min.x
-            && cached_rect.max.x <= horiz_rect.min.x
-            && cached_rect.width() < 95.0
-            && horiz_rect.max.x <= vert_rect.min.x
-            && vert_rect.max.x <= 760.0,
-        "Response header must compact Cached pill and keep split buttons non-overlapping inside window: status={status_rect:?}, cached={cached_rect:?}, horiz={horiz_rect:?}, vert={vert_rect:?}"
+        status.max.x <= filter.min.x
+            && filter.max.x <= copy.min.x
+            && copy.max.x <= menu.min.x
+            && menu.max.x <= 760.0,
+        "status row should not overlap: status={status:?}, filter={filter:?}, copy={copy:?}, menu={menu:?}"
     );
-
-    // 2. Response sub-toolbar: wraps cleanly onto two rows (right action icons below left tabs)
-    //    with zero 2D overlap and all items within the response panel bounds.
-    let scripts_tab_rect = h
-        .get_all_by_label("Scripts")
-        .map(|node| node.rect())
-        .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
-        .expect("response Scripts tab");
-    let body_rect = h.get_by_label("Body").rect();
-    let copy_rect = h.get_by_label("Copy").rect();
-    let left_rects = [
-        ("Body", body_rect),
-        ("Headers", h.get_by_label("Headers").rect()),
-        ("Scripts", scripts_tab_rect),
-        ("1 passed", h.get_by_label("1 passed").rect()),
-        ("JSON", h.get_by_label("JSON").rect()),
+    let tabs = [
+        tab_rect(&h, "Body"),
+        tab_rect(&h, "Headers"),
+        tab_rect(&h, "Scripts"),
+        h.get_by_label("1 passed").rect(),
     ];
-    let right_rects = [
-        ("Filter response", h.get_by_label("Filter response").rect()),
-        ("Collapse JSON", h.get_by_label("Collapse JSON").rect()),
-        ("Word wrap", h.get_by_label("Word wrap").rect()),
-        ("Raw body", h.get_by_label("Raw body").rect()),
-        ("Copy", copy_rect),
-    ];
-    assert!(
-        copy_rect.min.y >= body_rect.max.y,
-        "Narrow response sub-toolbar must wrap action icons onto Row 2: body={body_rect:?}, copy={copy_rect:?}"
-    );
-    for (left_name, l) in &left_rects {
+    for pair in tabs.windows(2) {
+        assert!(pair[0].max.x <= pair[1].min.x, "tabs overlap: {tabs:?}");
+    }
+    for tab in &tabs {
         assert!(
-            l.max.x <= 760.0,
-            "Response sub-toolbar `{left_name}` must fit inside window: {l:?}"
+            tab.max.x <= 760.0 && !tab.intersects(status) && !tab.intersects(copy),
+            "tab should stay clear of the status row: tab={tab:?}, status={status:?}"
         );
-        for (right_name, r) in &right_rects {
-            assert!(
-                r.max.x <= 760.0 && !l.intersects(*r),
-                "Response sub-toolbar `{left_name}` ({l:?}) must not overlap `{right_name}` ({r:?})"
-            );
-        }
+    }
+
+    // The status explains where the response came from.
+    h.hover_at(status.center());
+    h.run_steps(4);
+    assert!(h.query_by_label("Cached as @get_token").is_some());
+    assert!(h.query_by_label("Format: JSON").is_some());
+}
+
+#[test]
+fn code_rows_scale_with_the_editor_font() {
+    let server =
+        TestServer::start(200, "application/xml", "<a>\n<b>1</b>\n<c>2</c>\n</a>").unwrap();
+    let dir = workspace(&[("api.http", &format!("GET {}/\n", server.url))]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Send");
+    wait_for_response(&mut h);
+    let dark = h.state().prefs.dark;
+    crate::theme::apply(&h.ctx, dark, 28.0);
+    for word_wrap in [false, true] {
+        h.state_mut().session.response.word_wrap = word_wrap;
+        h.run_steps(4);
+        let row = h.get_by_label("Line 2").rect();
+        let text = h.get_by_label("<b>1</b>").rect();
+        assert!(row.height() >= 43.0, "wrap {word_wrap}: row {row:?}");
+        assert!(
+            text.height() <= row.height() && (text.center().y - row.center().y).abs() <= 1.0,
+            "wrap {word_wrap}: text {text:?} should fit row {row:?}"
+        );
     }
 }

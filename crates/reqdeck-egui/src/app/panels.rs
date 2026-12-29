@@ -14,13 +14,16 @@ use crate::{
     js_snippets, pins,
     postman_import_dialog::PostmanImportDialog,
     response::{ResponseAction, SplitDirection},
-    theme::{self, Palette},
+    theme::{self, ButtonTone, Palette, Tip as _},
     toolbar::{self, ScriptVarRow, SidebarWorkspaceContext, ToolbarAction, ToolbarContext},
 };
 use eframe::egui;
 use reqdeck_core::{
     editor::{EditorBuffer, SyntaxKind},
-    env, parser,
+    env,
+    highlight::TokenKind,
+    parser,
+    response_ref::ResponseRef,
     script::discover,
     state::UiPreferences,
 };
@@ -35,7 +38,6 @@ impl ReqDeckApp {
         ui: &mut egui::Ui,
         ctx: &egui::Context,
         modal_open: bool,
-        buffer_dirty: bool,
         p: &Palette,
     ) {
         let session_count =
@@ -104,7 +106,6 @@ impl ReqDeckApp {
                     variables_count,
                     variables_error: variables_error.as_deref(),
                     has_buffer: workspace.buffer().is_some(),
-                    buffer_dirty,
                     folder_picker_busy: self.folder_picker.is_some(),
                     session_count,
                     cached_entries: &cached_entries,
@@ -112,7 +113,6 @@ impl ReqDeckApp {
                     scripts_enabled: self.scripts_enabled,
                     sidebar_open: self.prefs.sidebar_open,
                     dark: self.prefs.dark,
-                    split: self.prefs.split,
                 };
                 toolbar_action = toolbar::show(ui, &toolbar_ctx, &mut load_variables);
             });
@@ -178,10 +178,6 @@ impl ReqDeckApp {
                     ctx.request_repaint();
                 }
             }
-            ToolbarAction::SetSplit(split) => {
-                self.mutate_prefs(|prefs| prefs.split = split);
-                ctx.request_repaint();
-            }
             ToolbarAction::SelectEnvironment(selected_environment) => {
                 self.select_environment(selected_environment);
             }
@@ -235,47 +231,48 @@ impl ReqDeckApp {
             .frame(theme::status_frame(p))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    if let Some(error) = &self.error {
-                        theme::status_dot(ui, p.danger);
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(error.as_str()).color(p.danger))
-                                .truncate(),
-                        )
-                        .on_hover_text(error);
-                        if ui.small_button("Dismiss").clicked() {
-                            self.error = None;
-                        }
-                    } else if self.folder_picker.is_some() {
-                        ui.spinner();
-                        ui.label(egui::RichText::new("Choose a workspace folder…").color(p.weak));
-                    } else {
-                        theme::status_dot(
-                            ui,
-                            if self.session.is_sending() {
-                                p.accent
-                            } else {
-                                p.success
-                            },
-                        );
-                        ui.label(&self.status);
-                        if buffer_dirty {
-                            theme::pill(
-                                ui,
-                                "Modified · saves on switch or close",
-                                p.warning,
-                                p.pill_bg(p.warning),
-                            );
-                        }
-                    }
+                    ui.set_min_height(22.0);
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    let small = |text: &str, color| egui::RichText::new(text).small().color(color);
+                    let sending = self.session.is_sending();
                     let mut cancel_clicked = false;
+                    let mut dismiss_clicked = false;
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if self.session.is_sending() {
-                            if ui.small_button("Cancel").clicked() {
-                                cancel_clicked = true;
-                            }
-                            theme::pill(ui, "Sending", p.accent, p.tint(p.accent, 40));
+                        if sending {
+                            cancel_clicked =
+                                theme::text_link(ui, "Cancel", 11.0, p.text, p).clicked();
+                            ui.label(small("Sending", p.accent));
+                        } else if self.error.is_some() {
+                            dismiss_clicked =
+                                theme::text_link(ui, "Dismiss", 11.0, p.text, p).clicked();
                         }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if let Some(error) = &self.error {
+                                theme::status_dot(ui, p.danger);
+                                ui.add(egui::Label::new(small(error, p.danger)).truncate())
+                                    .on_hover_text(error);
+                                return;
+                            }
+                            if self.folder_picker.is_some() {
+                                ui.add(egui::Spinner::new().size(12.0));
+                                ui.label(small("Choose a workspace folder…", p.weak));
+                                return;
+                            }
+                            theme::status_dot(ui, if sending { p.accent } else { p.success });
+                            ui.add(egui::Label::new(small(&self.status, p.weak)).truncate());
+                            if buffer_dirty {
+                                ui.label(small("· Unsaved changes", p.weak))
+                                    .tip("Saves when you send, switch files, or close.", None);
+                            }
+                            if let Some(jump) = show_problems(ui, self.problems, p) {
+                                self.problem_jump = Some(jump);
+                                ui.ctx().request_repaint();
+                            }
+                        });
                     });
+                    if dismiss_clicked {
+                        self.error = None;
+                    }
                     if cancel_clicked {
                         self.cancel_in_flight();
                     }
@@ -304,11 +301,12 @@ impl ReqDeckApp {
                 .default_size(248.0)
                 .min_size(170.0)
                 .max_size(480.0)
-                .frame(theme::panel_frame(p))
+                .frame(theme::sidebar_frame(p))
                 .show(ui, |ui| {
                     if modal_open {
                         ui.disable();
                     }
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     let ws_ctx = SidebarWorkspaceContext {
                         workspace_root: self.workspace.root(),
                         folder_picker_busy: self.folder_picker.is_some(),
@@ -317,18 +315,11 @@ impl ReqDeckApp {
                     if let Some(action) = toolbar::show_sidebar_workspace(ui, &ws_ctx) {
                         workspace_action = Some(action);
                     }
-                    ui.add_space(6.0);
-                    theme::hairline(ui, p);
-                    ui.add_space(6.0);
-                    if let Some(action) = pins::show(
-                        ui,
-                        self.state.pins(),
-                        active_pin
-                            .as_ref()
-                            .map(|(path, idx)| (path.as_path(), *idx)),
-                    ) {
-                        pin_action = Some(action);
-                    }
+                    ui.add_space(12.0);
+                    let pins = self.state.pins();
+                    let active_pin = active_pin
+                        .as_ref()
+                        .map(|(path, idx)| (path.as_path(), *idx));
                     let explorer_ctx = ExplorerContext {
                         has_workspace: self.workspace.root().is_some(),
                         entries: self.workspace.tree(),
@@ -338,9 +329,12 @@ impl ReqDeckApp {
                         selected_env: self.workspace.selected_environment(),
                         environments: self.workspace.environments(),
                     };
-                    if let Some(action) =
-                        crate::explorer::show_panel(ui, &mut self.explorer_ui, &explorer_ctx)
-                    {
+                    if let Some(action) = crate::explorer::show_panel(
+                        ui,
+                        &mut self.explorer_ui,
+                        &explorer_ctx,
+                        |ui| pin_action = pins::show(ui, pins, active_pin),
+                    ) {
                         explorer_ui_action = Some(action);
                     }
                 });
@@ -409,7 +403,7 @@ impl ReqDeckApp {
                     .default_size(260.0)
                     .min_size(100.0)
                     .max_size(max_height)
-                    .frame(theme::panel_frame(p))
+                    .frame(theme::response_frame(p))
                     .show(ui, |ui| {
                         if modal_open {
                             ui.disable();
@@ -422,10 +416,10 @@ impl ReqDeckApp {
                 let max_width = (ui.available_width() - 180.0).max(220.0);
                 egui::Panel::right("response_right")
                     .resizable(true)
-                    .default_size(460.0)
+                    .default_size(480.0)
                     .min_size(220.0)
                     .max_size(max_width)
-                    .frame(theme::panel_frame(p))
+                    .frame(theme::response_frame(p))
                     .show(ui, |ui| {
                         if modal_open {
                             ui.disable();
@@ -459,7 +453,6 @@ impl ReqDeckApp {
         p: &Palette,
     ) -> Option<usize> {
         let root = self.workspace.root().map(Path::to_path_buf);
-        let selected_env = self.workspace.selected_environment().map(Path::to_path_buf);
         let (known_vars, known_rev) = self.caches.cached_known_variables(&self.workspace);
         let mut prepared_variables = self.caches.prepare_variables(&self.workspace);
         let (has_sidecar, paired_http) = self.caches.sidecar_status(&self.workspace);
@@ -543,7 +536,13 @@ impl ReqDeckApp {
             }
             _ => Vec::new(),
         };
-        let diagnostic_counts = count_marker_severities(&line_markers);
+        let (errors, warnings) = count_marker_severities(&line_markers);
+        let mut problems = EditorProblems {
+            errors,
+            warnings,
+            undefined_variables: 0,
+        };
+        let mut undefined_lines: Vec<usize> = Vec::new();
         let http_request_ids: Vec<String> = cached_doc
             .as_deref()
             .map(reqdeck_core::http_lang::catalog::named_request_ids)
@@ -559,9 +558,9 @@ impl ReqDeckApp {
                 let (buffer_opt, cached_responses_ref) =
                     self.workspace.buffer_and_cached_responses_mut();
                 if let Some(buffer) = buffer_opt {
+                    ui.spacing_mut().item_spacing.y = 0.0;
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
                     let is_js = buffer.syntax_kind() == SyntaxKind::Js;
-                    let is_active_env = selected_env.as_deref() == Some(buffer.path());
                     let active_path = buffer.path().to_path_buf();
                     // Release render caches on inactive files and cap retained per-file editor states.
                     if self.code_editors.len() > 1 {
@@ -575,10 +574,7 @@ impl ReqDeckApp {
                         }
                     }
                     let editor_state = self.code_editors.entry(active_path.clone()).or_default();
-                    let showing_http_raw = is_http
-                        && (self.prefs.editor_mode == EditorViewMode::Raw
-                            || self.cards.is_raw_fallback(buffer.path()));
-                    let raw_fold_controls = if showing_http_raw {
+                    if is_http && self.prefs.editor_mode == EditorViewMode::Raw {
                         crate::code_editor::sync_folds(
                             buffer,
                             editor_state,
@@ -590,15 +586,17 @@ impl ReqDeckApp {
                                 word_wrap: self.prefs.editor_word_wrap,
                             },
                         );
-                        editor_state.has_folds().then(|| {
-                            (
-                                editor_state.can_collapse_all(),
-                                editor_state.can_expand_all(),
-                            )
-                        })
-                    } else {
-                        None
-                    };
+                        let count;
+                        (undefined_lines, count) = undefined_variables(buffer.text(), editor_state);
+                        problems.undefined_variables = count;
+                    }
+                    let folds = (
+                        editor_state.can_collapse_all(),
+                        editor_state.can_expand_all(),
+                    );
+                    let raw_target = cached_doc.as_deref().and_then(|doc| {
+                        raw_target(doc, parser::cursor_line(buffer.text(), cursor_index))
+                    });
                     let paired_blocks = paired_meta
                         .as_deref()
                         .map(|m| m.blocks.as_slice())
@@ -607,46 +605,55 @@ impl ReqDeckApp {
                         .as_deref()
                         .map(|m| m.request_ids.as_slice())
                         .unwrap_or(&[]);
-                    let header_out = show_editor_header(
-                        ui,
-                        EditorHeaderCtx {
-                            is_http,
-                            is_js,
-                            is_active_env,
-                            buffer_dirty,
-                            cursor_index,
-                            cached_doc: cached_doc.as_deref(),
-                            scripts_enabled: self.scripts_enabled,
-                            workspace_trusted,
-                            has_sidecar,
-                            paired_http: paired_http.as_deref(),
-                            paired_rerun_label: paired_rerun_label.as_deref(),
-                            paired_rerun_index,
-                            paired_blocks,
-                            paired_request_ids,
-                            diagnostic_counts,
-                            any_sending,
-                            send_all_progress,
-                            raw_fold_controls,
-                        },
-                        buffer,
-                        EditorHeaderState {
-                            cards: &mut self.cards,
-                            prefs: &mut self.prefs,
-                            js_api_ref_filter: &mut self.js_api_ref_filter,
-                            http_syntax_ref_filter: &mut self.http_syntax_ref_filter,
-                        },
-                        p,
-                    );
+                    let header_ctx = EditorHeaderCtx {
+                        is_http,
+                        is_js,
+                        buffer_dirty,
+                        cached_doc: cached_doc.as_deref(),
+                        raw_target,
+                        scripts_enabled: self.scripts_enabled,
+                        workspace_trusted,
+                        has_sidecar,
+                        paired_http: paired_http.as_deref(),
+                        paired_rerun_label: paired_rerun_label.as_deref(),
+                        paired_rerun_index,
+                        paired_blocks,
+                        paired_request_ids,
+                        any_sending,
+                        send_all_progress,
+                        folds,
+                    };
+                    let header_out = egui::Frame::new()
+                        .inner_margin(egui::Margin {
+                            left: theme::EDITOR_PAD_X,
+                            right: theme::EDITOR_PAD_X,
+                            top: 16,
+                            bottom: 12,
+                        })
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            let out = show_editor_header(
+                                ui,
+                                &header_ctx,
+                                buffer,
+                                EditorHeaderState {
+                                    cards: &mut self.cards,
+                                    prefs: &mut self.prefs,
+                                    js_api_ref_filter: &mut self.js_api_ref_filter,
+                                    http_syntax_ref_filter: &mut self.http_syntax_ref_filter,
+                                },
+                                p,
+                            );
+                            if let Some(error) = &env_names_error {
+                                ui.add_space(8.0);
+                                ui.colored_label(p.danger, error);
+                            }
+                            out
+                        })
+                        .inner;
                     header_action = header_out.action;
                     prefs_dirty = header_out.prefs_changed;
                     block_mutations.extend(header_out.mutations);
-                    if let Some(error) = &env_names_error {
-                        ui.colored_label(p.danger, error);
-                    }
-                    ui.add_space(2.0);
-                    theme::hairline(ui, p);
-                    ui.add_space(4.0);
                     if is_http && self.prefs.editor_mode == EditorViewMode::Cards {
                         let doc = cached_doc
                             .unwrap_or_else(|| Arc::new(parser::parse_document(buffer.text())));
@@ -655,26 +662,31 @@ impl ReqDeckApp {
                             .as_ref()
                             .filter(|(path, _)| path.as_path() == buffer.path())
                             .map(|(_, idx)| *idx);
-                        let card_output = self.cards.show(
-                            ui,
-                            CardShowContext {
-                                root: root.as_deref(),
-                                buffer,
-                                doc: &doc,
-                                raw_editor: editor_state,
-                                known: known_vars.as_deref(),
-                                known_rev,
-                                variables: variable_inspector,
-                                cached_responses: &cached_keys,
-                                responses_rev,
-                                cursor_index: &mut cursor_index,
-                                focus_editor: &mut self.focus_editor,
-                                any_sending,
-                                sending_block,
-                                pinned_blocks: &pinned_blocks,
-                                raw_word_wrap: self.prefs.editor_word_wrap,
-                            },
-                        );
+                        let card_ctx = CardShowContext {
+                            root: root.as_deref(),
+                            buffer,
+                            doc: &doc,
+                            raw_editor: editor_state,
+                            known: known_vars.as_deref(),
+                            known_rev,
+                            variables: variable_inspector,
+                            cached_responses: &cached_keys,
+                            responses_rev,
+                            cursor_index: &mut cursor_index,
+                            focus_editor: &mut self.focus_editor,
+                            any_sending,
+                            sending_block,
+                            pinned_blocks: &pinned_blocks,
+                            can_create_script: !has_sidecar,
+                            raw_word_wrap: self.prefs.editor_word_wrap,
+                        };
+                        let card_output = egui::Frame::new()
+                            .inner_margin(egui::Margin::symmetric(theme::EDITOR_PAD_X, 0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                self.cards.show(ui, card_ctx)
+                            })
+                            .inner;
                         block_mutations.extend(card_output.mutations);
                         match card_output.action {
                             Some(CardAction::Send(index)) => {
@@ -689,12 +701,21 @@ impl ReqDeckApp {
                             Some(CardAction::CopyCurl { index, resolve }) => {
                                 self.copy_request_as_curl(ctx, Some(index), resolve);
                             }
+                            Some(CardAction::CreateScript) => {
+                                header_action = Some(EditorHeaderAction::CreateSidecar(
+                                    buffer.path().to_path_buf(),
+                                ));
+                            }
                             Some(CardAction::OpenImportCurl) => {
                                 self.open_curl_import_dialog();
                             }
                             None => {}
                         }
                     } else {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        theme::hairline(ui, p);
+                        ui.painter()
+                            .rect_filled(ui.available_rect_before_wrap(), 0.0, p.text_edit);
                         let scroll = if self.prefs.editor_word_wrap {
                             egui::ScrollArea::vertical()
                         } else {
@@ -704,6 +725,7 @@ impl ReqDeckApp {
                             .id_salt((&root, buffer.path()))
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
+                                ui.add_space(12.0);
                                 let id = egui::Id::unique((&root, buffer.path()));
                                 let raw_jump = self
                                     .pending_raw_jump
@@ -791,6 +813,9 @@ impl ReqDeckApp {
                                                     index,
                                                     tooltip: format!("Send: {}", block.name),
                                                     active,
+                                                    current: raw_target.is_some_and(|target| {
+                                                        target.index == index
+                                                    }),
                                                     enabled: !any_sending,
                                                 })
                                             })
@@ -798,6 +823,21 @@ impl ReqDeckApp {
                                     } else {
                                         Vec::new()
                                     };
+                                let active_lines = if is_http
+                                    && let Some(target) = raw_target.filter(|t| t.at_cursor)
+                                    && let Some(block) = cached_doc
+                                        .as_deref()
+                                        .and_then(|doc| doc.blocks.get(target.index))
+                                {
+                                    editor_state.sync_buffer(buffer);
+                                    Some(block_content_lines(
+                                        buffer.text(),
+                                        &editor_state.line_index,
+                                        block,
+                                    ))
+                                } else {
+                                    None
+                                };
                                 let output = crate::code_editor::show_with_options(
                                     ui,
                                     buffer,
@@ -814,6 +854,7 @@ impl ReqDeckApp {
                                         variables: variable_inspector,
                                         line_markers: &line_markers,
                                         gutter_actions: &gutter_actions,
+                                        active_lines,
                                         suppress_completion_keys,
                                     },
                                 );
@@ -894,6 +935,9 @@ impl ReqDeckApp {
             Some(EditorHeaderAction::SendCurrent) => {
                 self.start_request(ctx, None);
             }
+            Some(EditorHeaderAction::SendBlock(index)) => {
+                card_send_index = Some(index);
+            }
             Some(EditorHeaderAction::SendAll) => {
                 self.start_send_all(ctx);
             }
@@ -930,13 +974,13 @@ impl ReqDeckApp {
                     ctx.request_repaint();
                 }
             }
-            Some(EditorHeaderAction::CopyCurl { resolve }) => {
-                self.copy_request_as_curl(ctx, None, resolve);
+            Some(EditorHeaderAction::CopyCurl { index, resolve }) => {
+                self.copy_request_as_curl(ctx, Some(index), resolve);
             }
             Some(EditorHeaderAction::OpenImportCurl) => {
                 self.open_curl_import_dialog();
             }
-            Some(EditorHeaderAction::CollapseAllJson) => {
+            Some(EditorHeaderAction::CollapseAllFolds) => {
                 if let Some(buffer) = self.workspace.buffer() {
                     let path = buffer.path().to_path_buf();
                     if let Some(editor_state) = self.code_editors.get_mut(&path) {
@@ -945,7 +989,7 @@ impl ReqDeckApp {
                     }
                 }
             }
-            Some(EditorHeaderAction::ExpandAllJson) => {
+            Some(EditorHeaderAction::ExpandAllFolds) => {
                 if let Some(buffer) = self.workspace.buffer() {
                     let path = buffer.path().to_path_buf();
                     if let Some(editor_state) = self.code_editors.get_mut(&path) {
@@ -954,26 +998,41 @@ impl ReqDeckApp {
                     }
                 }
             }
-            Some(EditorHeaderAction::JumpNextDiagnostic) => {
-                if !line_markers.is_empty()
-                    && let Some(buffer) = self.workspace.buffer()
-                {
+            None => {}
+        }
+
+        if self.problems != problems {
+            self.problems = problems;
+            ctx.request_repaint();
+        }
+        if let Some(jump) = self.problem_jump.take() {
+            let lines = match jump {
+                ProblemJump::Diagnostic => {
                     let mut lines: Vec<usize> = line_markers.iter().map(|m| m.line).collect();
                     lines.dedup();
-                    let idx = self.diagnostic_jump_index % lines.len();
-                    let target_line = lines[idx];
-                    self.diagnostic_jump_index = (idx + 1) % lines.len();
-                    let char_index =
-                        reqdeck_core::editor::line_start_char_index(buffer.text(), target_line);
-                    self.pending_raw_jump = Some(super::RawJump {
-                        path: buffer.path().to_path_buf(),
-                        char_index,
-                    });
-                    self.focus_editor = true;
-                    ctx.request_repaint();
+                    lines
                 }
+                ProblemJump::UndefinedVariable => undefined_lines,
+            };
+            if let Some(buffer) = self.workspace.buffer()
+                && let Some(&first) = lines.first()
+            {
+                let cursor_line = parser::cursor_line(buffer.text(), self.workspace.cursor_index());
+                let target_line = lines
+                    .iter()
+                    .copied()
+                    .find(|&line| line > cursor_line)
+                    .unwrap_or(first);
+                self.pending_raw_jump = Some(super::RawJump {
+                    path: buffer.path().to_path_buf(),
+                    char_index: reqdeck_core::editor::line_start_char_index(
+                        buffer.text(),
+                        target_line,
+                    ),
+                });
+                self.focus_editor = true;
+                ctx.request_repaint();
             }
-            None => {}
         }
 
         card_send_index
@@ -1084,28 +1143,159 @@ fn count_marker_severities(markers: &[crate::code_editor::EditorLineMarker]) -> 
     (errors, warnings)
 }
 
+/// Status bar entries for problems in the open file. Returns the one that was clicked.
+fn show_problems(ui: &mut egui::Ui, problems: EditorProblems, p: &Palette) -> Option<ProblemJump> {
+    let EditorProblems {
+        errors,
+        warnings,
+        undefined_variables,
+    } = problems;
+    let mut clicked = None;
+    if errors + warnings > 0 {
+        let mut parts = Vec::new();
+        if errors > 0 {
+            parts.push(count_label(errors, "error", "errors"));
+        }
+        if warnings > 0 {
+            parts.push(count_label(warnings, "warning", "warnings"));
+        }
+        let color = if errors > 0 { p.danger } else { p.warning };
+        ui.add_space(8.0);
+        theme::status_dot(ui, color);
+        if theme::text_link(ui, &parts.join(" · "), 11.0, p.text, p)
+            .tip("Go to the next problem", None)
+            .clicked()
+        {
+            clicked = Some(ProblemJump::Diagnostic);
+        }
+    }
+    if undefined_variables > 0 {
+        let label = count_label(
+            undefined_variables,
+            "undefined variable",
+            "undefined variables",
+        );
+        ui.add_space(8.0);
+        theme::status_dot(ui, p.danger);
+        if theme::text_link(ui, &label, 11.0, p.text, p)
+            .tip("Go to the next undefined variable", None)
+            .clicked()
+        {
+            clicked = Some(ProblemJump::UndefinedVariable);
+        }
+    }
+    clicked
+}
+
+/// Lines holding undefined `{{variables}}` in the lexed editor buffer, and how many
+/// distinct ones there are. Other error spans (malformed syntax, which diagnostics already
+/// report, and references to responses that are not cached yet) are left out.
+fn undefined_variables(
+    text: &str,
+    editor_state: &crate::code_editor::state::CodeEditorState,
+) -> (Vec<usize>, usize) {
+    let mut names = std::collections::BTreeSet::new();
+    let mut lines = Vec::new();
+    for span in editor_state.cache.spans() {
+        if span.kind == TokenKind::MissingVariable
+            && let Some(name) = text
+                .get(span.range.clone())
+                .and_then(|span| span.strip_prefix("{{")?.strip_suffix("}}"))
+                .map(str::trim)
+            && !name.is_empty()
+            && reqdeck_core::env::parse_process_env_ref(name).is_ok()
+            && matches!(ResponseRef::parse(name), Ok(None))
+        {
+            names.insert(name);
+            lines.push(editor_state.line_index.byte_to_line(span.range.start));
+        }
+    }
+    lines.dedup();
+    (lines, names.len())
+}
+
+/// Logical lines of `block`, without the blank lines that separate it from the next one.
+fn block_content_lines(
+    text: &str,
+    line_index: &reqdeck_core::code_editor::LineIndex,
+    block: &parser::RequestBlock,
+) -> std::ops::Range<usize> {
+    let start = block.lines.start;
+    let mut end = block.lines.end.min(line_index.line_count());
+    while end > start + 1
+        && text[line_index.line_content_range(text, end - 1)]
+            .trim()
+            .is_empty()
+    {
+        end -= 1;
+    }
+    start..end
+}
+
 enum EditorHeaderAction {
     OpenFile(PathBuf),
     CreateSidecar(PathBuf),
+    /// Re-run the paired request of the open `.http.js` file.
     SendCurrent,
+    SendBlock(usize),
     SendAll,
     CancelSend,
     SendPairedBlock(PathBuf, usize),
     InsertSnippet(SnippetInsertion),
-    CopyCurl { resolve: bool },
+    CopyCurl {
+        index: usize,
+        resolve: bool,
+    },
     OpenImportCurl,
-    CollapseAllJson,
-    ExpandAllJson,
-    JumpNextDiagnostic,
+    CollapseAllFolds,
+    ExpandAllFolds,
+}
+
+/// What the `N errors` / `N undefined variables` entries in the status bar report.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct EditorProblems {
+    pub errors: usize,
+    pub warnings: usize,
+    pub undefined_variables: usize,
+}
+
+/// Status bar entry the user clicked to visit the next matching line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProblemJump {
+    Diagnostic,
+    UndefinedVariable,
+}
+
+/// Request that Raw mode's `Send` targets.
+#[derive(Clone, Copy)]
+struct RawTarget {
+    index: usize,
+    /// Whether the cursor is inside this request, as opposed to it merely being the nearest.
+    at_cursor: bool,
+}
+
+/// The request under the cursor, or the nearest one when the cursor sits outside every block.
+fn raw_target(doc: &parser::Document, line: usize) -> Option<RawTarget> {
+    if let Some(index) = doc.blocks.iter().position(|b| b.lines.contains(&line)) {
+        return Some(RawTarget {
+            index,
+            at_cursor: true,
+        });
+    }
+    let next = doc.blocks.iter().position(|b| b.lines.start > line);
+    next.or_else(|| doc.blocks.len().checked_sub(1))
+        .map(|index| RawTarget {
+            index,
+            at_cursor: false,
+        })
 }
 
 struct EditorHeaderCtx<'a> {
     is_http: bool,
     is_js: bool,
-    is_active_env: bool,
     buffer_dirty: bool,
-    cursor_index: usize,
     cached_doc: Option<&'a parser::Document>,
+    raw_target: Option<RawTarget>,
     scripts_enabled: bool,
     workspace_trusted: bool,
     has_sidecar: bool,
@@ -1114,10 +1304,10 @@ struct EditorHeaderCtx<'a> {
     paired_rerun_index: Option<usize>,
     paired_blocks: &'a [PairedRequestSummary],
     paired_request_ids: &'a [String],
-    diagnostic_counts: (usize, usize),
     any_sending: bool,
     send_all_progress: Option<(usize, usize)>,
-    raw_fold_controls: Option<(bool, bool)>,
+    /// `(can_collapse, can_expand)` for the open code editor.
+    folds: (bool, bool),
 }
 
 #[derive(Default)]
@@ -1127,148 +1317,63 @@ struct EditorHeaderOutput {
     mutations: Vec<BlockMutation>,
 }
 
-fn show_word_wrap_button(ui: &mut egui::Ui, active: bool, p: &Palette) -> bool {
-    let tip = if active {
-        "Disable word wrap"
-    } else {
-        "Wrap long lines to fit editor width"
-    };
-    theme::icon_button(
-        ui,
-        crate::icons::TEXT_WRAP,
-        "Editor word wrap",
-        active,
-        true,
-        p,
-    )
-    .on_hover_text(tip)
-    .clicked()
+fn count_label(count: usize, singular: &str, plural: &str) -> String {
+    format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
-fn show_diagnostic_pill(
-    ui: &mut egui::Ui,
-    diagnostic_counts: (usize, usize),
-    hover_text: &str,
-    p: &Palette,
-) -> bool {
-    let (err_count, warn_count) = diagnostic_counts;
-    if err_count == 0 && warn_count == 0 {
-        return false;
-    }
-    let label = match (err_count, warn_count) {
-        (e, 0) => format!("{e} {}", if e == 1 { "error" } else { "errors" }),
-        (0, w) => format!("{w} {}", if w == 1 { "warning" } else { "warnings" }),
-        (e, w) => format!(
-            "{e} {} · {w} {}",
-            if e == 1 { "error" } else { "errors" },
-            if w == 1 { "warning" } else { "warnings" }
-        ),
-    };
-    let pill_color = if err_count > 0 { p.danger } else { p.warning };
-    let pill = egui::Button::new(
-        egui::RichText::new(label)
-            .small()
-            .strong()
-            .color(pill_color),
-    )
-    .fill(p.adaptive_tint(pill_color, 32, 26))
-    .stroke(egui::Stroke::new(1.0, p.adaptive_tint(pill_color, 95, 80)))
-    .corner_radius(10.0);
-    ui.add(pill).on_hover_text(hover_text).clicked()
-}
-
-/// Truncate `text` with a trailing `…` so its rendered width in `font` stays within `max_width`.
-fn truncate_to_width(ui: &egui::Ui, text: &str, font: &egui::FontId, max_width: f32) -> String {
-    let measure = |s: &str| {
-        ui.fonts_mut(|fonts| {
-            fonts
-                .layout_no_wrap(s.to_owned(), font.clone(), egui::Color32::PLACEHOLDER)
-                .size()
-                .x
-        })
-    };
-    if measure(text) <= max_width {
-        return text.to_owned();
-    }
-    let ellipsis_w = measure("…");
-    let budget = (max_width - ellipsis_w).max(0.0);
-    let ends: Vec<usize> = text
-        .char_indices()
-        .map(|(idx, ch)| idx + ch.len_utf8())
-        .collect();
-    let fit_count = ends.partition_point(|&end| measure(&text[..end]) <= budget);
-    let best_end = fit_count.checked_sub(1).map_or(0, |i| ends[i]);
-    let mut out = text[..best_end].trim_end().to_owned();
-    out.push('…');
-    out
-}
-
-/// Build the editor header file path [`LayoutJob`], collapsing the parent directory to `…/`
-/// when the full path would overflow `max_width` so the filename remains readable.
-fn build_editor_path_job(
-    ui: &egui::Ui,
-    posix_path: &str,
-    max_width: f32,
-    p: &Palette,
-) -> (egui::text::LayoutJob, f32) {
-    let body_font = egui::TextStyle::Body.resolve(ui.style());
-    let parent_and_name = posix_path
-        .rsplit_once('/')
-        .filter(|(parent, _)| !parent.is_empty());
-
-    let mut full_job = egui::text::LayoutJob::default();
-    if let Some((parent, file_name)) = parent_and_name {
-        full_job.append(
-            &format!("{parent}/"),
-            0.0,
-            egui::TextFormat::simple(body_font.clone(), p.weak),
-        );
-        full_job.append(
-            file_name,
-            0.0,
-            egui::TextFormat::simple(body_font.clone(), p.text),
-        );
-    } else {
-        full_job.append(
-            posix_path,
-            0.0,
-            egui::TextFormat::simple(body_font.clone(), p.text),
-        );
-    }
-
-    let full_w = ui
-        .fonts_mut(|fonts| fonts.layout_job(full_job.clone()))
-        .size()
-        .x;
-    if full_w <= max_width {
-        return (full_job, full_w);
-    }
-
-    if let Some((_, file_name)) = parent_and_name {
-        let mut collapsed_job = egui::text::LayoutJob::default();
-        collapsed_job.append(
-            "…/",
-            0.0,
-            egui::TextFormat::simple(body_font.clone(), p.weak),
-        );
-        collapsed_job.append(file_name, 0.0, egui::TextFormat::simple(body_font, p.text));
-        let collapsed_w = ui
-            .fonts_mut(|fonts| fonts.layout_job(collapsed_job.clone()))
-            .size()
-            .x;
-        return (collapsed_job, collapsed_w);
-    }
-
-    (full_job, full_w)
-}
-
-struct SidecarPill {
+/// Short link next to the file name that explains the paired script and opens it.
+struct ScriptLink {
     label: String,
-    compact_label: String,
-    fg: egui::Color32,
-    bg: egui::Color32,
+    color: egui::Color32,
     tip: String,
     action: EditorHeaderAction,
+}
+
+fn script_link(ctx: &EditorHeaderCtx<'_>, buffer_path: &Path, p: &Palette) -> Option<ScriptLink> {
+    if ctx.is_http {
+        if !ctx.has_sidecar {
+            return None;
+        }
+        let sidecar = discover::sidecar_path(buffer_path);
+        let name = sidecar
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        let (label, color, tip) = if !ctx.scripts_enabled {
+            (
+                "Script off",
+                p.weak,
+                format!("Open {name}. Scripts are turned off in the main menu."),
+            )
+        } else if ctx.workspace_trusted {
+            ("Script on", p.accent, format!("Open {name}"))
+        } else {
+            (
+                "Script not trusted",
+                p.warning,
+                format!("Open {name}. You are asked to trust it on the next send."),
+            )
+        };
+        return Some(ScriptLink {
+            label: label.to_owned(),
+            color,
+            tip,
+            action: EditorHeaderAction::OpenFile(sidecar),
+        });
+    }
+    ctx.paired_http.map(|http_path| ScriptLink {
+        label: format!(
+            "← {}",
+            http_path.file_name().unwrap_or_default().to_string_lossy()
+        ),
+        color: p.accent,
+        tip: format!(
+            "Back to {}",
+            reqdeck_core::fs_safe::format_posix_path(http_path)
+        ),
+        action: EditorHeaderAction::OpenFile(http_path.to_path_buf()),
+    })
 }
 
 struct EditorHeaderState<'a> {
@@ -1280,7 +1385,7 @@ struct EditorHeaderState<'a> {
 
 fn show_editor_header(
     ui: &mut egui::Ui,
-    ctx: EditorHeaderCtx<'_>,
+    ctx: &EditorHeaderCtx<'_>,
     buffer: &mut EditorBuffer,
     state: EditorHeaderState<'_>,
     p: &Palette,
@@ -1291,593 +1396,371 @@ fn show_editor_header(
         js_api_ref_filter,
         http_syntax_ref_filter,
     } = state;
-    let EditorHeaderCtx {
-        is_http,
-        is_js,
-        is_active_env,
-        buffer_dirty,
-        cursor_index,
-        cached_doc,
-        scripts_enabled,
-        workspace_trusted,
-        has_sidecar,
-        paired_http,
-        paired_rerun_label,
-        paired_rerun_index,
-        paired_blocks,
-        paired_request_ids,
-        diagnostic_counts,
-        any_sending,
-        send_all_progress,
-        raw_fold_controls,
-    } = ctx;
     let mut out = EditorHeaderOutput::default();
-    let prefs_changed = &mut out.prefs_changed;
-    let mutations = &mut out.mutations;
-    let mut header_action = None;
 
-    let line_label = format!(
-        "line {}",
-        parser::cursor_line(buffer.text(), cursor_index) + 1
-    );
-    let mut has_action_row = is_js;
-
-    // Row 1: File identity (icon, smart path, Modified & sidecar pills) + Cards|Raw toggle
-    // (or compact line/wrap controls for plain/.env files that do not need Row 2).
+    // Row 1: file name and script state, with the Cards | Raw toggle on the right.
     ui.horizontal(|ui| {
-        ui.set_min_height(24.0);
-        ui.spacing_mut().item_spacing.x = 6.0;
-        let row1_width = ui.available_width();
+        ui.set_min_height(32.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            if is_http {
-                let prev_mode = prefs.editor_mode;
-                let (cards_resp, raw_resp) = theme::segmented_toggle(
-                    ui,
-                    (
-                        crate::icons::LAYOUT_LIST,
-                        "Cards",
-                        prefs.editor_mode == EditorViewMode::Cards,
-                    ),
-                    (
-                        crate::icons::CODE,
-                        "Raw",
-                        prefs.editor_mode == EditorViewMode::Raw,
-                    ),
-                    p,
-                );
-                let cards_clicked = cards_resp
-                    .on_hover_text("Show collapsible per-request cards")
-                    .clicked();
-                let raw_clicked = raw_resp
-                    .on_hover_text("Edit full .http file as plain text")
-                    .clicked();
-                if cards_clicked {
-                    prefs.editor_mode = EditorViewMode::Cards;
-                    cards.exit_raw_fallback(buffer.path());
-                } else if raw_clicked {
-                    prefs.editor_mode = EditorViewMode::Raw;
-                }
-                if (raw_clicked || cards_clicked) && prefs.editor_mode != prev_mode {
-                    *prefs_changed = true;
-                    if prefs.editor_mode == EditorViewMode::Raw
-                        && let Some(index) = buffer.edit_text_if_changed(|path, text| {
-                            let renamed = cards.commit_active_rename(path, text);
-                            let changed = renamed.is_some();
-                            (renamed, changed)
-                        })
-                    {
-                        mutations.push(BlockMutation::Renamed { index });
-                    }
-                    ui.ctx().request_repaint();
-                }
-
-                let showing_raw = prefs.editor_mode == EditorViewMode::Raw
-                    || cards.is_raw_fallback(buffer.path());
-                has_action_row = showing_raw;
-                if !showing_raw
-                    && let Some(summary) =
-                        cached_doc.and_then(|doc| cards.header_summary(buffer.path(), doc))
-                {
-                    ui.label(egui::RichText::new(summary).small().color(p.weak));
-                }
-            } else if !is_js {
-                if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
-                    prefs.editor_word_wrap = !prefs.editor_word_wrap;
-                    *prefs_changed = true;
-                }
-                if row1_width >= 240.0 {
-                    ui.label(egui::RichText::new(&line_label).small().color(p.weak));
-                }
+            if ctx.is_http {
+                show_mode_toggle(ui, buffer, cards, prefs, &mut out, p);
+            } else if !ctx.is_js {
+                show_editor_menu(ui, ctx, buffer.path(), prefs, &mut out, p);
             }
-
-            let sidecar_pill = if is_http {
-                if has_sidecar {
-                    let sidecar = discover::sidecar_path(buffer.path());
-                    let pill_name = sidecar
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    let (fg, tip) = if !scripts_enabled {
-                        (
-                            p.weak,
-                            format!("Open {pill_name} (scripts currently disabled)"),
-                        )
-                    } else if workspace_trusted {
-                        (p.accent, format!("Open paired script {pill_name}"))
-                    } else {
-                        (
-                            p.warning,
-                            format!("Open paired script {pill_name} (not yet trusted)"),
-                        )
-                    };
-                    Some(SidecarPill {
-                        label: pill_name,
-                        compact_label: "JS".to_owned(),
-                        fg,
-                        bg: p.pill_bg(fg),
-                        tip,
-                        action: EditorHeaderAction::OpenFile(sidecar),
-                    })
-                } else {
-                    Some(SidecarPill {
-                        label: "+ Script".to_owned(),
-                        compact_label: "+ JS".to_owned(),
-                        fg: p.weak,
-                        bg: p.surface_hover(),
-                        tip: format!(
-                            "Create paired script {}",
-                            reqdeck_core::fs_safe::format_posix_path(&discover::sidecar_path(
-                                buffer.path()
-                            ))
-                        ),
-                        action: EditorHeaderAction::CreateSidecar(buffer.path().to_path_buf()),
-                    })
-                }
-            } else {
-                paired_http.map(|http_path| {
-                    let http_name = http_path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned();
-                    SidecarPill {
-                        label: format!("← {http_name}"),
-                        compact_label: "← .http".to_owned(),
-                        fg: p.accent,
-                        bg: p.pill_bg(p.accent),
-                        tip: format!(
-                            "Switch back to {}",
-                            reqdeck_core::fs_safe::format_posix_path(http_path)
-                        ),
-                        action: EditorHeaderAction::OpenFile(http_path.to_path_buf()),
-                    }
-                })
-            };
-
-            let left_rect = ui.available_rect_before_wrap();
-            ui.allocate_ui_with_layout(
-                egui::vec2(left_rect.width().max(1.0), left_rect.height().max(24.0)),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let item_gap = ui.spacing().item_spacing.x;
-
-                    let (file_glyph, file_color) =
-                        theme::file_icon(buffer.path(), is_active_env, p);
-                    ui.label(
-                        crate::icons::rich(ui.ctx(), file_glyph)
-                            .size(14.0)
-                            .color(file_color),
-                    );
-
-                    // Reserve space for trailing badges so the file path collapses/truncates
-                    // before pills can spill over right-aligned controls. When narrow, switch
-                    // the sidecar pill to its compact display text while preserving its full
-                    // accessible label and tooltip.
-                    let avail_after_icon = ui.available_width();
-                    let modified_w = if buffer_dirty {
-                        item_gap + theme::pill_size(ui, "Modified").x
-                    } else {
-                        0.0
-                    };
-                    let (use_compact_sidecar, sidecar_w) = if let Some(pill) = &sidecar_pill {
-                        let full_w = item_gap + theme::pill_size(ui, &pill.label).x;
-                        if avail_after_icon - modified_w - full_w >= 64.0 {
-                            (false, full_w)
-                        } else {
-                            let compact_w = item_gap + theme::pill_size(ui, &pill.compact_label).x;
-                            (true, compact_w)
-                        }
-                    } else {
-                        (false, 0.0)
-                    };
-
-                    let trailing_w = modified_w + sidecar_w;
-                    let path_max_w = (avail_after_icon - trailing_w).max(0.0);
-                    let posix_path = reqdeck_core::fs_safe::format_posix_path(buffer.path());
-                    if path_max_w >= 24.0 {
-                        let (path_job, path_w) =
-                            build_editor_path_job(ui, &posix_path, path_max_w, p);
-                        let label_w = (path_w + 1.0).min(path_max_w).max(1.0);
-                        ui.allocate_ui_with_layout(
-                            egui::vec2(label_w, ui.available_height()),
-                            egui::Layout::left_to_right(egui::Align::Center),
-                            |ui| {
-                                ui.add(egui::Label::new(path_job).truncate())
-                                    .on_hover_text(&posix_path);
-                            },
-                        );
-                    }
-
-                    if buffer_dirty {
-                        theme::pill(ui, "Modified", p.warning, p.pill_bg(p.warning))
-                            .on_hover_text("Saves when switching files or closing the window");
-                    }
-                    if let Some(pill) = sidecar_pill {
-                        let display_text = if use_compact_sidecar {
-                            pill.compact_label.as_str()
-                        } else {
-                            pill.label.as_str()
-                        };
-                        if theme::clickable_pill_accessible(
-                            ui,
-                            display_text,
-                            &pill.label,
-                            pill.fg,
-                            pill.bg,
-                        )
-                        .on_hover_text(&pill.tip)
-                        .clicked()
-                        {
-                            header_action = Some(pill.action);
-                        }
-                    }
-                },
-            );
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                show_file_identity(ui, ctx, buffer.path(), &mut out, p);
+            });
         });
     });
 
-    // Row 2: Editor actions & tools for `.http` Raw mode and `.http.js` scripts.
-    // Left actions wrap cleanly onto a second sub-row on very narrow panes so no button
-    // or diagnostic pill is ever clipped out of reach.
-    if has_action_row {
-        ui.add_space(4.0);
+    // Row 2: actions for the code editor. Cards view renders its own.
+    if ctx.is_js || (ctx.is_http && prefs.editor_mode == EditorViewMode::Raw) {
+        ui.add_space(12.0);
         ui.horizontal(|ui| {
-            ui.set_min_height(26.0);
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let show_line_label = ui.available_width() >= 340.0;
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                // Anchor right-side controls vertically centered in a 26px strip at the top-right
-                // so they stay aligned with the first row of actions even if left actions wrap.
-                ui.horizontal(|ui| {
-                    ui.set_min_height(26.0);
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
-                        prefs.editor_word_wrap = !prefs.editor_word_wrap;
-                        *prefs_changed = true;
-                    }
-                    if let Some((can_collapse, can_expand)) = raw_fold_controls {
-                        if theme::icon_button(
-                            ui,
-                            crate::icons::CHEVRONS_UP_DOWN,
-                            "Expand JSON",
-                            false,
-                            can_expand,
-                            p,
-                        )
-                        .on_hover_text("Expand all JSON folds")
-                        .clicked()
-                        {
-                            header_action = Some(EditorHeaderAction::ExpandAllJson);
-                        }
-                        if theme::icon_button(
-                            ui,
-                            crate::icons::CHEVRONS_DOWN_UP,
-                            "Collapse JSON",
-                            false,
-                            can_collapse,
-                            p,
-                        )
-                        .on_hover_text("Collapse nested JSON folds")
-                        .clicked()
-                        {
-                            header_action = Some(EditorHeaderAction::CollapseAllJson);
-                        }
-                    }
-                    if show_line_label {
-                        ui.label(egui::RichText::new(&line_label).small().color(p.weak));
+            ui.set_min_height(theme::CONTROL_HEIGHT);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                show_editor_menu(ui, ctx, buffer.path(), prefs, &mut out, p);
+                let insertion = if ctx.is_js {
+                    js_snippets::show_insert_button(
+                        ui,
+                        buffer.text(),
+                        ctx.paired_request_ids,
+                        js_api_ref_filter,
+                        p,
+                    )
+                } else {
+                    http_snippets::show_insert_button(ui, ctx.cached_doc, http_syntax_ref_filter, p)
+                };
+                if let Some(insertion) = insertion {
+                    out.action = Some(EditorHeaderAction::InsertSnippet(insertion));
+                }
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    if ctx.is_js {
+                        show_rerun_controls(ui, ctx, &mut out, p);
+                    } else {
+                        show_raw_send(ui, ctx, &mut out, p);
                     }
                 });
-
-                let left_rect = ui.available_rect_before_wrap();
-                ui.allocate_ui_with_layout(
-                    egui::vec2(left_rect.width().max(1.0), 26.0),
-                    egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true),
-                    |ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
-                        if is_http {
-                            let request_count = cached_doc.map_or(0, |doc| doc.blocks.len());
-                            if let Some((current, total)) = send_all_progress {
-                                if theme::accent_labeled_icon_button(
-                                    ui,
-                                    crate::icons::X,
-                                    &format!("Cancel ({current}/{total})"),
-                                    true,
-                                    p,
-                                )
-                                .on_hover_text("Cancel Send All")
-                                .clicked()
-                                {
-                                    header_action = Some(EditorHeaderAction::CancelSend);
-                                }
-                            } else if request_count > 1 {
-                                if theme::accent_labeled_icon_button(
-                                    ui,
-                                    crate::icons::SEND,
-                                    "Send All",
-                                    !any_sending,
-                                    p,
-                                )
-                                .on_hover_text(format!(
-                                    "Send all {request_count} requests sequentially · saves first (use {} for request under cursor)",
-                                    theme::shortcut_label("Enter")
-                                ))
-                                .clicked()
-                                {
-                                    header_action = Some(EditorHeaderAction::SendAll);
-                                }
-                            } else if theme::accent_labeled_icon_button(
-                                ui,
-                                crate::icons::SEND,
-                                "Send",
-                                !any_sending,
-                                p,
-                            )
-                            .on_hover_text(format!(
-                                "Send request · {} · saves first",
-                                theme::shortcut_label("Enter")
-                            ))
-                            .clicked()
-                            {
-                                header_action = Some(EditorHeaderAction::SendAll);
-                            }
-
-                            if let Some(insertion) =
-                                http_snippets::show_snippets_button(ui, cached_doc, p)
-                            {
-                                header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
-                            }
-                            if let Some(insertion) = http_snippets::show_syntax_reference_button(
-                                ui,
-                                http_syntax_ref_filter,
-                                p,
-                            ) {
-                                header_action = Some(EditorHeaderAction::InsertSnippet(insertion));
-                            }
-                            let can_copy_curl = cached_doc.is_some_and(|doc| {
-                                let line = parser::cursor_line(buffer.text(), cursor_index);
-                                parser::block_at_cursor(&doc.blocks, line)
-                                    .or_else(|| (doc.blocks.len() == 1).then(|| &doc.blocks[0]))
-                                    .is_some_and(|block| block.request.is_ok())
-                            });
-                            let raw_curl_popup_id = egui::Id::unique("reqdeck_raw_curl_popup");
-                            let raw_curl_open = egui::Popup::is_id_open(ui.ctx(), raw_curl_popup_id);
-                            let raw_curl_btn = theme::labeled_icon_button(
-                                ui,
-                                crate::icons::COPY,
-                                "cURL",
-                                raw_curl_open,
-                                true,
-                                p,
-                            )
-                            .on_hover_text("Copy request as cURL or import a cURL command");
-                            egui::Popup::menu(&raw_curl_btn)
-                                .id(raw_curl_popup_id)
-                                .align(egui::RectAlign::BOTTOM_START)
-                                .gap(6.0)
-                                .width(228.0)
-                                .frame(theme::dropdown_frame(p))
-                                .show(|ui| {
-                                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                                    if theme::dropdown_item(
-                                        ui,
-                                        crate::icons::COPY,
-                                        "Copy as cURL",
-                                        None,
-                                        can_copy_curl,
-                                        None,
-                                        p,
-                                    )
-                                    .on_hover_text("Keep {{variable}} placeholders as-is")
-                                    .clicked()
-                                    {
-                                        header_action =
-                                            Some(EditorHeaderAction::CopyCurl { resolve: false });
-                                        ui.close();
-                                    }
-                                    if theme::dropdown_item(
-                                        ui,
-                                        crate::icons::COPY,
-                                        "Copy as cURL (resolved)",
-                                        None,
-                                        can_copy_curl,
-                                        None,
-                                        p,
-                                    )
-                                    .on_hover_text(
-                                        "Expand variables, $env, response refs, and <@ templates",
-                                    )
-                                    .clicked()
-                                    {
-                                        header_action =
-                                            Some(EditorHeaderAction::CopyCurl { resolve: true });
-                                        ui.close();
-                                    }
-                                    theme::dropdown_divider(ui, p);
-                                    if theme::dropdown_item(
-                                        ui,
-                                        crate::icons::IMPORT,
-                                        "Import cURL…",
-                                        None,
-                                        true,
-                                        None,
-                                        p,
-                                    )
-                                    .on_hover_text("Paste a cURL command as a .http request")
-                                    .clicked()
-                                    {
-                                        header_action = Some(EditorHeaderAction::OpenImportCurl);
-                                        ui.close();
-                                    }
-                                });
-                            if show_diagnostic_pill(
-                                ui,
-                                diagnostic_counts,
-                                "Click to jump to next HTTP diagnostic",
-                                p,
-                            ) {
-                                header_action = Some(EditorHeaderAction::JumpNextDiagnostic);
-                            }
-                        } else {
-                            if let (Some(http_path), Some(rerun_name)) =
-                                (paired_http, paired_rerun_label)
-                            {
-                                let accessible_label = format!("Re-run {rerun_name}");
-                                let btn_font = egui::FontId::proportional(12.0);
-                                let short_name = truncate_to_width(ui, rerun_name, &btn_font, 110.0);
-                                let display_label = format!("Re-run {short_name}");
-                                if theme::accent_labeled_icon_button_accessible(
-                                    ui,
-                                    crate::icons::SEND,
-                                    &display_label,
-                                    &accessible_label,
-                                    !any_sending,
-                                    p,
-                                )
-                                .on_hover_text(format!(
-                                    "Save script & re-run `{rerun_name}` ({})",
-                                    theme::shortcut_label("Enter")
-                                ))
-                                .clicked()
-                                {
-                                    header_action = Some(EditorHeaderAction::SendCurrent);
-                                }
-
-                                if paired_blocks.len() > 1 {
-                                    let picker_id =
-                                        egui::Id::unique("reqdeck_rerun_request_picker");
-                                    let picker_open = egui::Popup::is_id_open(ui.ctx(), picker_id);
-                                    let picker_btn = theme::icon_button(
-                                        ui,
-                                        crate::icons::CHEVRON_DOWN,
-                                        "Choose request to re-run",
-                                        picker_open,
-                                        !any_sending,
-                                        p,
-                                    )
-                                    .on_hover_text(
-                                        "Choose which request in the paired .http file to run",
-                                    );
-                                    egui::Popup::menu(&picker_btn)
-                                        .id(picker_id)
-                                        .align(egui::RectAlign::BOTTOM_START)
-                                        .gap(6.0)
-                                        .width(260.0)
-                                        .frame(theme::dropdown_frame(p))
-                                        .show(|ui| {
-                                            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
-                                            theme::dropdown_section(
-                                                ui,
-                                                "Run request from paired .http",
-                                                p,
-                                            );
-                                            egui::ScrollArea::vertical()
-                                                .max_height(300.0)
-                                                .auto_shrink([false, true])
-                                                .show(ui, |ui| {
-                                                    for block in paired_blocks {
-                                                        let selected =
-                                                            paired_rerun_index == Some(block.index);
-                                                        let label = match (
-                                                            &block.method,
-                                                            &block.request_id,
-                                                        ) {
-                                                            (Some(m), Some(id)) => {
-                                                                format!("{m} {} (#{id})", block.name)
-                                                            }
-                                                            (Some(m), None) => {
-                                                                format!("{m} {}", block.name)
-                                                            }
-                                                            (None, Some(id)) => {
-                                                                format!("{} (#{id})", block.name)
-                                                            }
-                                                            (None, None) => block.name.clone(),
-                                                        };
-                                                        if theme::dropdown_check_item(
-                                                            ui,
-                                                            Some(crate::icons::SEND),
-                                                            None,
-                                                            &label,
-                                                            selected,
-                                                            p,
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            header_action = Some(
-                                                                EditorHeaderAction::SendPairedBlock(
-                                                                    http_path.to_path_buf(),
-                                                                    block.index,
-                                                                ),
-                                                            );
-                                                            ui.close();
-                                                        }
-                                                    }
-                                                });
-                                        });
-                                }
-                            }
-
-                            if is_js {
-                                if let Some(insertion) = js_snippets::show_snippets_button(
-                                    ui,
-                                    buffer.text(),
-                                    paired_request_ids,
-                                    p,
-                                ) {
-                                    header_action =
-                                        Some(EditorHeaderAction::InsertSnippet(insertion));
-                                }
-                                if let Some(insertion) = js_snippets::show_api_reference_button(
-                                    ui,
-                                    js_api_ref_filter,
-                                    p,
-                                ) {
-                                    header_action =
-                                        Some(EditorHeaderAction::InsertSnippet(insertion));
-                                }
-                                if show_diagnostic_pill(
-                                    ui,
-                                    diagnostic_counts,
-                                    "Click to jump to next script diagnostic",
-                                    p,
-                                ) {
-                                    header_action = Some(EditorHeaderAction::JumpNextDiagnostic);
-                                }
-                            }
-                        }
-                    },
-                );
             });
         });
     }
-
-    out.action = header_action;
     out
+}
+
+fn show_mode_toggle(
+    ui: &mut egui::Ui,
+    buffer: &mut EditorBuffer,
+    cards: &mut CardViewState,
+    prefs: &mut UiPreferences,
+    out: &mut EditorHeaderOutput,
+    p: &Palette,
+) {
+    let prev_mode = prefs.editor_mode;
+    let (cards_resp, raw_resp) = theme::segmented_toggle(
+        ui,
+        ("Cards", prev_mode == EditorViewMode::Cards),
+        ("Raw", prev_mode == EditorViewMode::Raw),
+        p,
+    );
+    if cards_resp.tip("Edit requests as cards", None).clicked() {
+        prefs.editor_mode = EditorViewMode::Cards;
+        cards.exit_raw_fallback(buffer.path());
+    } else if raw_resp.tip("Edit the file as text", None).clicked() {
+        prefs.editor_mode = EditorViewMode::Raw;
+    }
+    if prefs.editor_mode == prev_mode {
+        return;
+    }
+    out.prefs_changed = true;
+    if prefs.editor_mode == EditorViewMode::Raw
+        && let Some(index) = buffer.edit_text_if_changed(|path, text| {
+            let renamed = cards.commit_active_rename(path, text);
+            let changed = renamed.is_some();
+            (renamed, changed)
+        })
+    {
+        out.mutations.push(BlockMutation::Renamed { index });
+    }
+    ui.ctx().request_repaint();
+}
+
+fn show_file_identity(
+    ui: &mut egui::Ui,
+    ctx: &EditorHeaderCtx<'_>,
+    path: &Path,
+    out: &mut EditorHeaderOutput,
+    p: &Palette,
+) {
+    ui.spacing_mut().item_spacing.x = 12.0;
+    let link = script_link(ctx, path, p);
+    let small = egui::FontId::proportional(11.0);
+    let link_w = link.as_ref().map_or(0.0, |link| {
+        12.0 + theme::text_size(ui, &link.label, &small).x
+    });
+    let dirty_w = if ctx.buffer_dirty { 20.0 } else { 0.0 };
+    // The script state gives way first, so a narrow pane still names the file.
+    let available = ui.available_width();
+    let show_link = available - link_w - dirty_w >= 72.0;
+    let name_max_w = (available - dirty_w - if show_link { link_w } else { 0.0 }).max(24.0);
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let name = theme::galley_truncated(
+        ui,
+        &name,
+        name_max_w,
+        &egui::FontId::proportional(15.0),
+        p.text,
+    );
+    ui.add(egui::Label::new(name).selectable(false))
+        .tip(reqdeck_core::fs_safe::format_posix_path(path), None);
+    if ctx.buffer_dirty {
+        let dot = theme::status_dot(ui, p.warning);
+        dot.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, "Modified"));
+        dot.tip(
+            "Unsaved. Saves when you send, switch files, or close.",
+            None,
+        );
+    }
+    if show_link
+        && let Some(link) = link
+        && theme::text_link(ui, &link.label, 11.0, link.color, p)
+            .tip(link.tip, None)
+            .clicked()
+    {
+        out.action = Some(link.action);
+    }
+}
+
+/// `Send` for the request under the cursor and its name, or `Cancel` while sending all.
+fn show_raw_send(
+    ui: &mut egui::Ui,
+    ctx: &EditorHeaderCtx<'_>,
+    out: &mut EditorHeaderOutput,
+    p: &Palette,
+) {
+    if let Some((current, total)) = ctx.send_all_progress {
+        let label = format!("Cancel ({current}/{total})");
+        if theme::text_button(ui, &label, ButtonTone::Primary, false, true, p)
+            .tip("Stop sending", None)
+            .clicked()
+        {
+            out.action = Some(EditorHeaderAction::CancelSend);
+        }
+    } else {
+        let enabled = ctx.raw_target.is_some() && !ctx.any_sending;
+        let shortcut = theme::shortcut_label("Enter");
+        let shortcut = ctx
+            .raw_target
+            .is_some_and(|target| target.at_cursor)
+            .then_some(shortcut.as_str());
+        if theme::text_button(ui, "Send", ButtonTone::Primary, false, enabled, p)
+            .tip("Send this request", shortcut)
+            .clicked()
+            && let Some(target) = ctx.raw_target
+        {
+            out.action = Some(EditorHeaderAction::SendBlock(target.index));
+        }
+    }
+    let block = ctx
+        .raw_target
+        .and_then(|target| ctx.cached_doc?.blocks.get(target.index));
+    let name = block.map_or("No requests in this file", |block| block.name.as_str());
+    ui.add(
+        egui::Label::new(egui::RichText::new(name).color(p.weak))
+            .selectable(false)
+            .truncate(),
+    );
+}
+
+/// `Re-run` for the request paired with the open script, with a picker when there are several.
+fn show_rerun_controls(
+    ui: &mut egui::Ui,
+    ctx: &EditorHeaderCtx<'_>,
+    out: &mut EditorHeaderOutput,
+    p: &Palette,
+) {
+    let (Some(http_path), Some(name)) = (ctx.paired_http, ctx.paired_rerun_label) else {
+        ui.label(egui::RichText::new("No paired .http file").color(p.weak));
+        return;
+    };
+    if theme::text_button_accessible(
+        ui,
+        "Re-run",
+        &format!("Re-run {name}"),
+        ButtonTone::Primary,
+        false,
+        !ctx.any_sending,
+        p,
+    )
+    .tip(
+        "Save the script and send this request",
+        Some(&theme::shortcut_label("Enter")),
+    )
+    .clicked()
+    {
+        out.action = Some(EditorHeaderAction::SendCurrent);
+    }
+
+    if ctx.paired_blocks.len() < 2 {
+        ui.add(
+            egui::Label::new(egui::RichText::new(name).color(p.weak))
+                .selectable(false)
+                .truncate(),
+        );
+        return;
+    }
+    ui.spacing_mut().item_spacing.x = 4.0;
+    let picker_id = egui::Id::unique("reqdeck_rerun_request_picker");
+    let picker_open = egui::Popup::is_id_open(ui.ctx(), picker_id);
+    let picker = theme::picker_button(
+        ui,
+        name,
+        "Choose request to re-run",
+        picker_open,
+        !ctx.any_sending,
+        p,
+    )
+    .tip("Choose which request to run", None);
+    egui::Popup::menu(&picker)
+        .id(picker_id)
+        .align(egui::RectAlign::BOTTOM_START)
+        .gap(6.0)
+        .width(280.0)
+        .frame(theme::dropdown_frame(p))
+        .show(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for block in ctx.paired_blocks {
+                        let mut label = match &block.method {
+                            Some(method) => format!("{method} {}", block.name),
+                            None => block.name.clone(),
+                        };
+                        if let Some(id) = &block.request_id {
+                            label.push_str(&format!(" (#{id})"));
+                        }
+                        let selected = ctx.paired_rerun_index == Some(block.index);
+                        if theme::dropdown_check_item(ui, &label, selected, p).clicked() {
+                            out.action = Some(EditorHeaderAction::SendPairedBlock(
+                                http_path.to_path_buf(),
+                                block.index,
+                            ));
+                            ui.close();
+                        }
+                    }
+                });
+        });
+}
+
+/// `⋯` menu of the code editor: sending all requests, cURL, the paired script, and view options.
+fn show_editor_menu(
+    ui: &mut egui::Ui,
+    ctx: &EditorHeaderCtx<'_>,
+    path: &Path,
+    prefs: &mut UiPreferences,
+    out: &mut EditorHeaderOutput,
+    p: &Palette,
+) {
+    let popup_id = egui::Id::unique("reqdeck_editor_menu");
+    theme::more_menu(ui, popup_id, "More editor actions", false, p, |ui| {
+        let mut item =
+            |ui: &mut egui::Ui, label: &str, enabled: bool, tip: Option<&str>, action| {
+                let mut response = theme::dropdown_item(ui, label, None, enabled, p);
+                if let Some(tip) = tip {
+                    response = response.tip(tip, None);
+                }
+                if response.clicked() {
+                    out.action = Some(action);
+                    ui.close();
+                }
+            };
+        if ctx.is_http {
+            let count = ctx.cached_doc.map_or(0, |doc| doc.blocks.len());
+            let label = if count > 1 {
+                format!("Send all {count} requests")
+            } else {
+                "Send all requests".to_owned()
+            };
+            item(
+                ui,
+                &label,
+                count > 1 && !ctx.any_sending,
+                Some("Send every request in order, stopping at the first failure"),
+                EditorHeaderAction::SendAll,
+            );
+            theme::dropdown_divider(ui, p);
+            let index = ctx.raw_target.map_or(0, |target| target.index);
+            let can_copy = ctx
+                .cached_doc
+                .and_then(|doc| doc.blocks.get(index))
+                .is_some_and(|block| block.request.is_ok());
+            item(
+                ui,
+                "Copy as cURL",
+                can_copy,
+                Some("Keep {{variables}} as written"),
+                EditorHeaderAction::CopyCurl {
+                    index,
+                    resolve: false,
+                },
+            );
+            item(
+                ui,
+                "Copy as cURL with values",
+                can_copy,
+                Some("Fill in variables. The result may contain secrets."),
+                EditorHeaderAction::CopyCurl {
+                    index,
+                    resolve: true,
+                },
+            );
+            item(
+                ui,
+                "Import cURL…",
+                true,
+                Some("Paste a cURL command as a request"),
+                EditorHeaderAction::OpenImportCurl,
+            );
+            if !ctx.has_sidecar {
+                theme::dropdown_divider(ui, p);
+                item(
+                    ui,
+                    "Create script…",
+                    true,
+                    Some("Add a paired .http.js file with hooks and checks"),
+                    EditorHeaderAction::CreateSidecar(path.to_path_buf()),
+                );
+            }
+            theme::dropdown_divider(ui, p);
+        }
+        if ctx.is_http {
+            let (can_collapse, can_expand) = ctx.folds;
+            item(
+                ui,
+                "Fold all",
+                can_collapse,
+                None,
+                EditorHeaderAction::CollapseAllFolds,
+            );
+            item(
+                ui,
+                "Unfold all",
+                can_expand,
+                None,
+                EditorHeaderAction::ExpandAllFolds,
+            );
+        }
+        if theme::dropdown_check_item(ui, "Wrap lines", prefs.editor_word_wrap, p).clicked() {
+            prefs.editor_word_wrap = !prefs.editor_word_wrap;
+            out.prefs_changed = true;
+            ui.close();
+        }
+    });
 }
 
 fn show_welcome_state(ui: &mut egui::Ui, p: &Palette) {

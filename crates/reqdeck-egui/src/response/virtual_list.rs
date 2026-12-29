@@ -19,14 +19,7 @@ pub(super) fn show_filtered_empty_state(
     subtitle: Option<&str>,
     p: &Palette,
 ) -> bool {
-    theme::empty_state(
-        ui,
-        Some(icons::SEARCH),
-        heading,
-        subtitle,
-        Some("Clear filter"),
-        p,
-    )
+    theme::empty_state(ui, heading, subtitle, Some("Clear filter"), p)
 }
 
 /// Build a cumulative vertical offset table (`prefix_y[i]` = Y offset of row `i`, length `count + 1`).

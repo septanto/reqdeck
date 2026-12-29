@@ -101,18 +101,18 @@ fn split_direction_switches_between_horizontal_and_vertical_layout() {
     click(&mut h, "a.http");
     assert_eq!(h.state().prefs.split, SplitDirection::Horizontal);
 
-    let editor_rect = h.get_by_label("HEADERS").rect();
-    let response_rect = h.get_by_label("RESPONSE").rect();
+    let editor_rect = h.get_by_label("Add header").rect();
+    let response_rect = h.get_by_label("Response").rect();
     assert!(
         editor_rect.center().y < response_rect.min.y,
         "horizontal split should place request above response: editor={editor_rect:?}, response={response_rect:?}"
     );
 
-    click(&mut h, "Vertical");
+    click_in_menu(&mut h, RESPONSE_MENU, "Move to right");
     assert_eq!(h.state().prefs.split, SplitDirection::Vertical);
 
-    let editor_rect = h.get_by_label("HEADERS").rect();
-    let response_rect = h.get_by_label("RESPONSE").rect();
+    let editor_rect = h.get_by_label("Add header").rect();
+    let response_rect = h.get_by_label("Response").rect();
     assert!(
         editor_rect.max.x < response_rect.min.x,
         "vertical split should place request to the left of response: editor={editor_rect:?}, response={response_rect:?}"
@@ -122,11 +122,11 @@ fn split_direction_switches_between_horizontal_and_vertical_layout() {
         "vertical split response header should be at the top of the right pane: {response_rect:?}"
     );
 
-    click(&mut h, "Horizontal");
+    click_in_menu(&mut h, RESPONSE_MENU, "Move to bottom");
     assert_eq!(h.state().prefs.split, SplitDirection::Horizontal);
 
-    let editor_rect = h.get_by_label("HEADERS").rect();
-    let response_rect = h.get_by_label("RESPONSE").rect();
+    let editor_rect = h.get_by_label("Add header").rect();
+    let response_rect = h.get_by_label("Response").rect();
     assert!(
         editor_rect.center().y < response_rect.min.y,
         "switching back to horizontal should place request above response: editor={editor_rect:?}, response={response_rect:?}"
@@ -142,7 +142,7 @@ fn workspace_chip_keeps_name_and_offers_path_actions() {
 
     let root = h.state().workspace.root().unwrap().display().to_string();
     let sidebar_ws = h.get_by_label(&root).rect();
-    let explorer_menu = h.get_by_label("Explorer menu").rect();
+    let explorer_menu = h.get_by_label(FILES_MENU).rect();
     assert!(
         sidebar_ws.max.y < explorer_menu.min.y,
         "workspace switcher should sit above the explorer bar in the sidebar: ws={sidebar_ws:?} menu={explorer_menu:?}"
@@ -188,8 +188,8 @@ fn explorer_collapse_expand_header_actions_and_filter_bar() {
     click(&mut h, "auth");
     assert!(h.query_by_label("login.http").is_some());
 
-    // Collapse all folders via the burger menu hides nested files and toggles to Expand all folders.
-    click(&mut h, "Explorer menu");
+    // Collapse all folders via the menu hides nested files and toggles to Expand all folders.
+    click(&mut h, FILES_MENU);
     click(&mut h, "Collapse all folders");
     assert!(h.query_by_label("login.http").is_none());
     assert!(h.query_by_label("dev.env").is_none());
@@ -220,15 +220,15 @@ fn explorer_collapse_expand_header_actions_and_filter_bar() {
     assert!(h.state().explorer_ui.filter_query.is_empty());
     assert!(h.query_by_label("users.http").is_some());
 
-    // Expand all folders via the burger menu restores nested files.
-    click(&mut h, "Explorer menu");
+    // Expand all folders via the menu restores nested files.
+    click(&mut h, FILES_MENU);
     assert!(h.query_by_label("Expand all folders").is_some());
     click(&mut h, "Expand all folders");
     assert!(h.query_by_label("login.http").is_some());
     assert!(h.query_by_label("dev.env").is_some());
 
-    // Burger menu New folder… creates a folder at workspace root.
-    click(&mut h, "Explorer menu");
+    // Menu New folder… creates a folder at workspace root.
+    click(&mut h, FILES_MENU);
     click(&mut h, "New folder…");
     h.event(egui::Event::Text("billing".into()));
     h.run_steps(2);
@@ -239,7 +239,7 @@ fn explorer_collapse_expand_header_actions_and_filter_bar() {
 }
 
 #[test]
-fn explorer_type_filter_chips_dynamic_counts_and_env_context_menu() {
+fn explorer_type_filter_dynamic_counts_and_env_context_menu() {
     use reqdeck_core::explorer::{FileTypeCounts, FileTypeFilter};
 
     let dir = workspace(&[
@@ -253,17 +253,6 @@ fn explorer_type_filter_chips_dynamic_counts_and_env_context_menu() {
     ]);
     let mut h = harness(dir.path());
 
-    // All 4 chips render on a single row with full workspace counts.
-    let all_rect = h.get_by_role_and_label(Role::Button, "All").rect();
-    let http_rect = h.get_by_role_and_label(Role::Button, ".http").rect();
-    let env_rect = h.get_by_role_and_label(Role::Button, ".env").rect();
-    let js_rect = h.get_by_role_and_label(Role::Button, ".js").rect();
-    for (name, rect) in [(".http", http_rect), (".env", env_rect), (".js", js_rect)] {
-        assert!(
-            (rect.center().y - all_rect.center().y).abs() <= 1.0,
-            "{name} chip should stay on the same row as All: all={all_rect:?} {name}={rect:?}"
-        );
-    }
     assert_eq!(
         h.state().explorer_ui.counts(),
         FileTypeCounts {
@@ -274,13 +263,12 @@ fn explorer_type_filter_chips_dynamic_counts_and_env_context_menu() {
         }
     );
 
-    // Collapse all folders, then click `.env` chip -> auto-expands `env/` and hides non-env files.
-    click(&mut h, "Explorer menu");
+    // Collapse all folders, then show only .env -> auto-expands `env/` and hides non-env files.
+    click(&mut h, FILES_MENU);
     click(&mut h, "Collapse all folders");
     assert!(h.query_by_label("dev.env").is_none());
 
-    h.get_by_role_and_label(Role::Button, ".env").click();
-    h.run_steps(3);
+    click_in_menu(&mut h, FILES_MENU, "Show only .env");
     assert_eq!(h.state().explorer_ui.type_filter, FileTypeFilter::Env);
     assert!(h.query_by_label("dev.env").is_some());
     assert!(h.query_by_label("prod.env").is_some());
@@ -314,13 +302,12 @@ fn explorer_type_filter_chips_dynamic_counts_and_env_context_menu() {
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
 
-    // Clicking the active `.env` chip again toggles back to `All`.
-    h.get_by_role_and_label(Role::Button, ".env").click();
-    h.run_steps(3);
+    // Choosing the active filter again shows all files.
+    click_in_menu(&mut h, FILES_MENU, "Show only .env");
     assert_eq!(h.state().explorer_ui.type_filter, FileTypeFilter::All);
     assert!(h.query_by_label("README.md").is_some());
 
-    // Typing a search query updates chip counts dynamically to match the search text.
+    // Typing a search query updates the counts dynamically to match the search text.
     h.get_by_role(Role::TextInput).click();
     h.run_steps(2);
     h.event(egui::Event::Text("token".into()));
@@ -339,9 +326,8 @@ fn explorer_type_filter_chips_dynamic_counts_and_env_context_menu() {
     assert!(h.query_by_label("get-token.http.js").is_some());
     assert!(h.query_by_label("login.http").is_none());
 
-    // Combining `.js` chip with the `"token"` query narrows to `get-token.http.js` while keeping search counts.
-    h.get_by_role_and_label(Role::Button, ".js").click();
-    h.run_steps(3);
+    // Combining the `.js` filter with the `"token"` query narrows to `get-token.http.js` while keeping search counts.
+    click_in_menu(&mut h, FILES_MENU, "Show only .js");
     assert!(h.query_by_label("get-token.http.js").is_some());
     assert!(h.query_by_label("get-token.http").is_none());
     assert!(h.query_by_role_and_label(Role::Label, "1").is_some());
@@ -356,9 +342,8 @@ fn explorer_type_filter_chips_dynamic_counts_and_env_context_menu() {
         }
     );
 
-    // Combining `.env` chip (0 matches for `"token"`) shows empty state; Clear filters resets both.
-    h.get_by_role_and_label(Role::Button, ".env").click();
-    h.run_steps(3);
+    // Combining the `.env` filter (0 matches for `"token"`) shows empty state; Clear filters resets both.
+    click_in_menu(&mut h, FILES_MENU, "Show only .env");
     assert!(h.query_by_role_and_label(Role::Label, "0").is_some());
     assert!(h.query_by_label("No matching files").is_some());
     click(&mut h, "Clear filters");
@@ -389,7 +374,7 @@ fn sidebar_toggles_via_ctrl_b_and_toolbar_button() {
 }
 
 #[test]
-fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
+fn toolbar_controls_align_and_main_menu_dispatches_actions() {
     let dir = workspace(&[
         ("api.http", "### Ping\nGET https://example.test/ping\n"),
         ("env/dev.env", "baseUrl=https://dev.test\n"),
@@ -397,79 +382,51 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
     ]);
     let mut h = harness(dir.path());
 
-    // All primary toolbar items share a crisp height and sit left-to-right without overlap.
-    assert!(
-        h.query_by_label("Send").is_none(),
-        "top toolbar should not render a Send button"
-    );
-    let menu_rect = h.get_by_label("Main menu").rect();
-    let sidebar_rect = h.get_by_label("Toggle sidebar").rect();
-    let save_rect = h.get_by_label("Save").rect();
-    let env_rect = h.get_by_label("Environment").rect();
-    let vars_rect = h.get_by_label("Variables").rect();
-    let scripts_rect = h.get_by_label("Scripts").rect();
-    let find_rect = h.get_by_label("Find…").rect();
-    let light_rect = h.get_by_label("Light").rect();
-    let dark_rect = h.get_by_label("Dark").rect();
-    for (name, rect) in [
-        ("Main menu", menu_rect),
-        ("Toggle sidebar", sidebar_rect),
-        ("Save", save_rect),
-        ("Environment", env_rect),
-        ("Variables", vars_rect),
-        ("Scripts", scripts_rect),
-        ("Find…", find_rect),
-    ] {
+    // Toolbar controls share a height and sit left to right without overlap.
+    let labels = [
+        "Toggle sidebar",
+        "Main menu",
+        "Environment",
+        "Find…",
+        "Variables",
+    ];
+    let rects: Vec<_> = labels.iter().map(|l| h.get_by_label(l).rect()).collect();
+    for (label, rect) in labels.iter().zip(&rects) {
         assert!(
-            (rect.height() - 26.0).abs() <= 1.0,
-            "{name} should match the 26px toolbar grid: {rect:?}"
+            (rect.height() - theme::CONTROL_HEIGHT).abs() <= 1.0 && rect.max.x <= 1000.0,
+            "{label} should use the shared control height inside the window: {rect:?}"
         );
     }
-    assert!(
-        sidebar_rect.max.x < menu_rect.min.x
-            && menu_rect.max.x < save_rect.min.x
-            && save_rect.max.x < env_rect.min.x
-            && env_rect.max.x < vars_rect.min.x
-            && vars_rect.max.x < scripts_rect.min.x
-            && scripts_rect.max.x < find_rect.min.x
-            && find_rect.max.x < light_rect.min.x
-            && light_rect.max.x < dark_rect.min.x
-            && dark_rect.max.x <= 1000.0,
-        "toolbar items should lay out left-to-right inside 1000px: sidebar={sidebar_rect:?}, menu={menu_rect:?}, save={save_rect:?}, env={env_rect:?}, vars={vars_rect:?}, scripts={scripts_rect:?}, find={find_rect:?}, light={light_rect:?}, dark={dark_rect:?}"
-    );
+    for pair in rects.windows(2) {
+        assert!(pair[0].max.x < pair[1].min.x, "toolbar overlap: {rects:?}");
+    }
 
-    // Main menu dropdown opens on click, shows grouped items + version footer, and toggles View actions.
+    // The menu lists every global action and closes after one is chosen.
     click(&mut h, "Main menu");
-    assert!(h.query_by_label("Open folder…").is_some());
-    assert!(h.query_by_label("Open path…").is_some());
-    assert!(h.query_by_label("Import OpenAPI…").is_some());
-    assert!(h.query_by_label("Import cURL…").is_some());
-    assert!(h.query_by_label("Hide sidebar").is_some());
-    assert!(h.query_by_label("Vertical split").is_some());
-    assert!(h.query_by_label("Light theme").is_some());
-    assert!(
-        h.query_by_label(&format!("v{}", env!("CARGO_PKG_VERSION")))
-            .is_some()
-    );
-
-    // Clicking a menu item performs the action and closes the dropdown.
+    for item in [
+        "Open folder…",
+        "Open path…",
+        "Save",
+        "Import OpenAPI…",
+        "Import Postman…",
+        "Import cURL…",
+        "Run scripts",
+        "Hide sidebar",
+        "Light theme",
+        "Fonts…",
+    ] {
+        assert!(h.query_by_label(item).is_some(), "missing {item}");
+    }
     click(&mut h, "Hide sidebar");
     assert!(!h.state().prefs.sidebar_open);
     assert!(h.query_by_label("Open folder…").is_none());
 
-    click(&mut h, "Main menu");
-    click(&mut h, "Show sidebar");
+    click_in_menu(&mut h, "Main menu", "Show sidebar");
     assert!(h.state().prefs.sidebar_open);
 
-    click(&mut h, "Main menu");
-    click(&mut h, "Vertical split");
-    assert_eq!(h.state().prefs.split, SplitDirection::Vertical);
-
-    click(&mut h, "Main menu");
-    click(&mut h, "Light theme");
+    click_in_menu(&mut h, "Main menu", "Light theme");
     assert!(!h.state().prefs.dark);
-    // Toolbar theme button updates to Dark and toggles back cleanly.
-    click(&mut h, "Dark");
+    click_in_menu(&mut h, "Main menu", "Dark theme");
     assert!(h.state().prefs.dark);
 
     // Open path… modal launches from the Main menu dropdown.
@@ -506,12 +463,12 @@ fn main_menu_dropdown_and_toolbar_controls_align_and_dispatch_actions() {
     click(&mut h, "None");
     assert_eq!(h.state().workspace.selected_environment(), None);
 
-    // Quick-save toolbar button saves dirty changes cleanly.
+    // Save in the menu saves dirty changes cleanly.
     click(&mut h, "api.http");
     h.event(egui::Event::Text("/v2".into()));
     h.run_steps(3);
     assert!(h.state().workspace.buffer().unwrap().is_dirty());
-    click(&mut h, "Save");
+    click_in_menu(&mut h, "Main menu", "Save");
     assert!(!h.state().workspace.buffer().unwrap().is_dirty());
     assert!(
         fs::read_to_string(dir.path().join("api.http"))
@@ -530,8 +487,8 @@ fn persists_ui_preferences_across_restarts() {
         let mut h = harness_with_state(Some(dir.path()), Some(&state_path));
         click(&mut h, "api.http");
         // Toggle theme -> Light, split -> Vertical, sidebar -> Hidden, editor mode -> Raw.
-        click(&mut h, "Light");
-        click(&mut h, "Vertical");
+        click_in_menu(&mut h, "Main menu", "Light theme");
+        click_in_menu(&mut h, RESPONSE_MENU, "Move to right");
         click(&mut h, "Raw");
         click(&mut h, "Toggle sidebar");
         assert!(!h.state().prefs.dark);
@@ -582,18 +539,18 @@ fn compact_toolbar_fits_at_720px_and_cached_popover_closes_on_outside_click() {
     let _ = server.received();
 
     // Every toolbar control must fit cleanly inside 720px without overlapping.
-    let scripts_rect = h.get_by_label("Scripts").rect();
+    let env_rect = h.get_by_label("Environment").rect();
+    let vars_rect = h.get_by_label("Variables").rect();
     let find_rect = h.get_by_label("Find…").rect();
-    let session_rect = h.get_by_label("Session (1)").rect();
+    let session_rect = h.get_by_label("Session 1").rect();
     let root_label = h.state().workspace.root().unwrap().display().to_string();
     let chip_rect = h.get_by_label(&root_label).rect();
-    let dark_rect = h.get_by_label("Dark").rect();
     assert!(
-        scripts_rect.max.x < find_rect.min.x
-            && find_rect.max.x < session_rect.min.x
-            && session_rect.max.x < dark_rect.min.x
-            && dark_rect.max.x <= 720.0,
-        "compact 720px toolbar must not overflow or overlap: scripts={scripts_rect:?}, find={find_rect:?}, session={session_rect:?}, dark={dark_rect:?}"
+        env_rect.max.x < find_rect.min.x
+            && find_rect.max.x < vars_rect.min.x
+            && vars_rect.max.x < session_rect.min.x
+            && session_rect.max.x <= 720.0,
+        "compact toolbar must not overflow or overlap: env={env_rect:?}, find={find_rect:?}, vars={vars_rect:?}, session={session_rect:?}"
     );
     assert!(
         chip_rect.min.y > session_rect.max.y,
@@ -601,7 +558,7 @@ fn compact_toolbar_fits_at_720px_and_cached_popover_closes_on_outside_click() {
     );
 
     // Open anchored Session (1) popover -> verify it sits below Session (1) button and closes on outside click.
-    click(&mut h, "Session (1)");
+    click(&mut h, "Session 1");
     let entry_rect = h.get_by_label("auth.http#auth").rect();
     assert!(
         entry_rect.min.y >= session_rect.max.y,
@@ -989,8 +946,7 @@ fn last_env_tracks_rename_delete_and_silently_falls_back_when_missing_externally
         let mut h = harness_with_state(Some(ws.path()), Some(&state_path));
         click(&mut h, "Environment");
         click(&mut h, "dev");
-        h.get_by_role_and_label(Role::Button, ".env").click();
-        h.run_steps(3);
+        click_in_menu(&mut h, FILES_MENU, "Show only .env");
         context_menu(&mut h, "dev.env", "Rename…");
         h.event(egui::Event::Text("env/local.env".into()));
         h.run_steps(2);
@@ -1025,8 +981,7 @@ fn last_env_tracks_rename_delete_and_silently_falls_back_when_missing_externally
             h.state().workspace.selected_environment(),
             Some(Path::new("env/prod.env"))
         );
-        h.get_by_role_and_label(Role::Button, ".env").click();
-        h.run_steps(3);
+        click_in_menu(&mut h, FILES_MENU, "Show only .env");
         context_menu(&mut h, "prod.env", "Delete…");
         click(&mut h, "Delete permanently");
         assert_eq!(h.state().workspace.selected_environment(), None);

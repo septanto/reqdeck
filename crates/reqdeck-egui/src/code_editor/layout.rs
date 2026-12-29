@@ -1,4 +1,5 @@
 use crate::code_editor::galley_cache::{LineGalleyCache, LineShapeStyle, quantize_wrap_width};
+use crate::theme::code_line_height;
 use eframe::egui::{self, FontId};
 use reqdeck_core::{
     code_editor::{FoldMap, LineIndex, Selection, byte_to_char_index, char_index_to_byte},
@@ -7,13 +8,18 @@ use reqdeck_core::{
 use std::ops::Range;
 
 /// Horizontal padding inside the editor text area (left of first character).
-pub const TEXT_LEFT_PAD: f32 = 6.0;
-/// Right padding inside the gutter before the divider line.
+pub const TEXT_LEFT_PAD: f32 = 4.0;
+/// Right padding inside the gutter before the text.
 pub const GUTTER_RIGHT_PAD: f32 = 8.0;
 /// Left padding inside the gutter.
-pub const GUTTER_LEFT_PAD: f32 = 8.0;
+pub const GUTTER_LEFT_PAD: f32 = 22.0;
 /// Extra width reserved inside the gutter for per-line clickable action icons.
-pub const GUTTER_ACTION_WIDTH: f32 = 18.0;
+pub const GUTTER_ACTION_WIDTH: f32 = 20.0;
+
+/// Line numbers are set slightly smaller than the code they label.
+pub fn gutter_number_font(font: &FontId) -> FontId {
+    FontId::new((font.size - 2.0).max(9.0), font.family.clone())
+}
 
 /// Per-line height table with prefix sums for wrapped virtualized scrolling.
 ///
@@ -300,10 +306,12 @@ impl EditorMetrics {
             available_width,
             max_unwrapped_width,
         } = input;
-        let (row_height, char_width) = ui.fonts_mut(|fonts| {
+        let row_height = code_line_height(font).max(14.0);
+        let number_font = gutter_number_font(font);
+        let (char_width, digit_width) = ui.fonts_mut(|fonts| {
             (
-                fonts.row_height(font).max(14.0),
                 fonts.glyph_width(font, '0').max(6.0),
+                fonts.glyph_width(&number_font, '0').max(5.0),
             )
         });
 
@@ -315,7 +323,7 @@ impl EditorMetrics {
         let gutter_width = if show_line_numbers {
             let max_line = first_line_number + line_count.saturating_sub(1);
             let digits = (max_line.max(1).ilog10() as usize + 1).max(min_gutter_digits);
-            char_width * digits as f32 + GUTTER_LEFT_PAD + GUTTER_RIGHT_PAD + gutter_action_width
+            digit_width * digits as f32 + GUTTER_LEFT_PAD + GUTTER_RIGHT_PAD + gutter_action_width
         } else {
             0.0
         };

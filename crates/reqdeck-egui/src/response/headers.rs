@@ -3,7 +3,7 @@ use crate::{
     highlight, icons,
     theme::{self, Palette},
 };
-use eframe::egui::{self, CornerRadius, Sense, Stroke, Vec2};
+use eframe::egui::{self, CornerRadius, Sense, Vec2};
 use reqdeck_core::contains_ascii_case_insensitive;
 
 impl ResponseView {
@@ -35,6 +35,7 @@ impl ResponseView {
     }
 
     pub(super) fn show_headers_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
+        let flat = self.flat;
         self.ensure_headers_rows();
         let key_color = highlight::json_colors(p.dark).key;
         let mut copy_text: Option<String> = None;
@@ -47,7 +48,7 @@ impl ResponseView {
             let headers = response.headers.as_slice();
             let visible = self.headers_visible.as_slice();
 
-            theme::response_card_frame(p).show(ui, |ui| {
+            theme::response_card_frame(p, flat).show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt(scroll_id)
                     .auto_shrink([false, false])
@@ -112,37 +113,34 @@ impl ResponseView {
                                 return;
                             }
 
-                            let cols = theme::KvTableColumns::compute(
+                            let cols = theme::KvColumns::compute(
                                 ui.available_width(),
-                                ui.spacing().item_spacing.x,
-                                90.0,
-                                50.0,
-                                22.0,
+                                theme::CONTROL_HEIGHT,
                             );
-                            let name_w = cols.left_width;
-                            let val_w = cols.right_width;
-                            let sep_w = cols.sep_width;
+                            let name_w = cols.name;
+                            let val_w = cols.value;
 
                             theme::card_table_frame(p).show(ui, |ui| {
                                 ui.spacing_mut().item_spacing.y = 0.0;
-
-                                theme::kv_table_header(ui, "HEADER", "VALUE", cols, p);
 
                                 for (row_idx, &header_idx) in visible.iter().enumerate() {
                                     let Some((name, value)) = headers.get(header_idx) else {
                                         continue;
                                     };
-                                    theme::hairline(ui, p);
+                                    if row_idx > 0 {
+                                        theme::hairline(ui, p);
+                                    }
                                     let row_bg_idx = ui.painter().add(egui::Shape::Noop);
-                                    let row_h = ui.spacing().interact_size.y;
-                                    let mut sep_x = 0.0_f32;
+                                    let row_h = theme::CONTROL_HEIGHT;
                                     let row_scope = ui.scope_builder(
                                         egui::UiBuilder::new()
                                             .id_salt((row_salt, row_idx))
                                             .sense(Sense::hover()),
                                         |ui| {
-                                            theme::table_row_frame().show(ui, |ui| {
+                                            theme::kv_row_frame().show(ui, |ui| {
                                                 ui.horizontal(|ui| {
+                                                    ui.spacing_mut().item_spacing.x =
+                                                        theme::KvColumns::GAP;
                                                     ui.allocate_ui_with_layout(
                                                         Vec2::new(name_w, row_h),
                                                         egui::Layout::left_to_right(
@@ -163,12 +161,6 @@ impl ResponseView {
                                                         },
                                                     );
 
-                                                    let (sep_rect, _) = ui.allocate_exact_size(
-                                                        Vec2::new(sep_w, row_h),
-                                                        Sense::hover(),
-                                                    );
-                                                    sep_x = sep_rect.center().x;
-
                                                     ui.allocate_ui_with_layout(
                                                         Vec2::new(val_w, row_h),
                                                         egui::Layout::left_to_right(
@@ -188,7 +180,7 @@ impl ResponseView {
                                                         },
                                                     );
 
-                                                    if theme::icon_button(
+                                                    if theme::toolbar_icon_button(
                                                         ui,
                                                         icons::COPY,
                                                         &format!("Copy {name}"),
@@ -207,11 +199,6 @@ impl ResponseView {
                                     );
 
                                     let row_rect = row_scope.response.rect;
-                                    ui.painter().vline(
-                                        sep_x,
-                                        row_rect.y_range(),
-                                        Stroke::new(1.0, p.border),
-                                    );
 
                                     if row_scope.response.hovered() {
                                         ui.painter().set(
