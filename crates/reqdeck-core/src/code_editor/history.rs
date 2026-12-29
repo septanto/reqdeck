@@ -106,6 +106,16 @@ impl EditHistory {
         self.enforce_limits();
     }
 
+    /// Peek at the next edit to be undone without mutating the stack.
+    pub fn peek_undo(&self) -> Option<&EditEntry> {
+        self.undo_stack.back()
+    }
+
+    /// Peek at the next edit to be redone without mutating the stack.
+    pub fn peek_redo(&self) -> Option<&EditEntry> {
+        self.redo_stack.last()
+    }
+
     /// Undo the latest edit, updating `buffer` and `line_index`, and returning the restored selection.
     ///
     /// Defensively verifies that the recorded post-edit range and text still match `buffer`

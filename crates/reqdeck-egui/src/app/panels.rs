@@ -562,6 +562,43 @@ impl ReqDeckApp {
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
                     let is_js = buffer.syntax_kind() == SyntaxKind::Js;
                     let is_active_env = selected_env.as_deref() == Some(buffer.path());
+                    let active_path = buffer.path().to_path_buf();
+                    // Release render caches on inactive files and cap retained per-file editor states.
+                    if self.code_editors.len() > 1 {
+                        for (path, state) in &mut self.code_editors {
+                            if path != &active_path {
+                                state.clear_render_caches();
+                            }
+                        }
+                        if self.code_editors.len() > 32 {
+                            self.code_editors.retain(|path, _| path == &active_path);
+                        }
+                    }
+                    let editor_state = self.code_editors.entry(active_path.clone()).or_default();
+                    let showing_http_raw = is_http
+                        && (self.prefs.editor_mode == EditorViewMode::Raw
+                            || self.cards.is_raw_fallback(buffer.path()));
+                    let raw_fold_controls = if showing_http_raw {
+                        crate::code_editor::sync_folds(
+                            buffer,
+                            editor_state,
+                            editor::EditorHighlightContext {
+                                known: known_vars.as_deref(),
+                                known_rev: Some(known_rev),
+                                cached_responses: Some(&cached_keys),
+                                responses_rev: Some(responses_rev),
+                                word_wrap: self.prefs.editor_word_wrap,
+                            },
+                        );
+                        editor_state.has_folds().then(|| {
+                            (
+                                editor_state.can_collapse_all(),
+                                editor_state.can_expand_all(),
+                            )
+                        })
+                    } else {
+                        None
+                    };
                     let paired_blocks = paired_meta
                         .as_deref()
                         .map(|m| m.blocks.as_slice())
@@ -590,6 +627,7 @@ impl ReqDeckApp {
                             diagnostic_counts,
                             any_sending,
                             send_all_progress,
+                            raw_fold_controls,
                         },
                         buffer,
                         EditorHeaderState {
@@ -609,19 +647,6 @@ impl ReqDeckApp {
                     ui.add_space(2.0);
                     theme::hairline(ui, p);
                     ui.add_space(4.0);
-                    let active_path = buffer.path().to_path_buf();
-                    // Release render caches on inactive files and cap retained per-file editor states.
-                    if self.code_editors.len() > 1 {
-                        for (path, state) in &mut self.code_editors {
-                            if path != &active_path {
-                                state.clear_render_caches();
-                            }
-                        }
-                        if self.code_editors.len() > 32 {
-                            self.code_editors.retain(|path, _| path == &active_path);
-                        }
-                    }
-                    let editor_state = self.code_editors.entry(active_path.clone()).or_default();
                     if is_http && self.prefs.editor_mode == EditorViewMode::Cards {
                         let doc = cached_doc
                             .unwrap_or_else(|| Arc::new(parser::parse_document(buffer.text())));
@@ -911,6 +936,24 @@ impl ReqDeckApp {
             Some(EditorHeaderAction::OpenImportCurl) => {
                 self.open_curl_import_dialog();
             }
+            Some(EditorHeaderAction::CollapseAllJson) => {
+                if let Some(buffer) = self.workspace.buffer() {
+                    let path = buffer.path().to_path_buf();
+                    if let Some(editor_state) = self.code_editors.get_mut(&path) {
+                        editor_state.collapse_all_folds(buffer.text());
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            Some(EditorHeaderAction::ExpandAllJson) => {
+                if let Some(buffer) = self.workspace.buffer() {
+                    let path = buffer.path().to_path_buf();
+                    if let Some(editor_state) = self.code_editors.get_mut(&path) {
+                        editor_state.expand_all_folds();
+                        ctx.request_repaint();
+                    }
+                }
+            }
             Some(EditorHeaderAction::JumpNextDiagnostic) => {
                 if !line_markers.is_empty()
                     && let Some(buffer) = self.workspace.buffer()
@@ -1051,6 +1094,8 @@ enum EditorHeaderAction {
     InsertSnippet(SnippetInsertion),
     CopyCurl { resolve: bool },
     OpenImportCurl,
+    CollapseAllJson,
+    ExpandAllJson,
     JumpNextDiagnostic,
 }
 
@@ -1072,6 +1117,7 @@ struct EditorHeaderCtx<'a> {
     diagnostic_counts: (usize, usize),
     any_sending: bool,
     send_all_progress: Option<(usize, usize)>,
+    raw_fold_controls: Option<(bool, bool)>,
 }
 
 #[derive(Default)]
@@ -1263,6 +1309,7 @@ fn show_editor_header(
         diagnostic_counts,
         any_sending,
         send_all_progress,
+        raw_fold_controls,
     } = ctx;
     let mut out = EditorHeaderOutput::default();
     let prefs_changed = &mut out.prefs_changed;
@@ -1513,6 +1560,34 @@ fn show_editor_header(
                     if show_word_wrap_button(ui, prefs.editor_word_wrap, p) {
                         prefs.editor_word_wrap = !prefs.editor_word_wrap;
                         *prefs_changed = true;
+                    }
+                    if let Some((can_collapse, can_expand)) = raw_fold_controls {
+                        if theme::icon_button(
+                            ui,
+                            crate::icons::CHEVRONS_UP_DOWN,
+                            "Expand JSON",
+                            false,
+                            can_expand,
+                            p,
+                        )
+                        .on_hover_text("Expand all JSON folds")
+                        .clicked()
+                        {
+                            header_action = Some(EditorHeaderAction::ExpandAllJson);
+                        }
+                        if theme::icon_button(
+                            ui,
+                            crate::icons::CHEVRONS_DOWN_UP,
+                            "Collapse JSON",
+                            false,
+                            can_collapse,
+                            p,
+                        )
+                        .on_hover_text("Collapse nested JSON folds")
+                        .clicked()
+                        {
+                            header_action = Some(EditorHeaderAction::CollapseAllJson);
+                        }
                     }
                     if show_line_label {
                         ui.label(egui::RichText::new(&line_label).small().color(p.weak));
