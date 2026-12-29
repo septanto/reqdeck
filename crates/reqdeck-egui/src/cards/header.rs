@@ -234,7 +234,7 @@ pub(super) fn show_card_header(
                             Ok(req) if !is_expanded => {
                                 ui.add(
                                     egui::Label::new(
-                                        egui::RichText::new(display_path(&req.url))
+                                        egui::RichText::new(theme::display_path(&req.url))
                                             .monospace()
                                             .size(11.0)
                                             .color(p.weak),
@@ -368,15 +368,6 @@ fn click_pos(response: &egui::Response) -> Option<egui::Pos2> {
         .or(Some(response.rect.center()))
 }
 
-/// URL without a leading `{{baseUrl}}`-style placeholder, which is the same on every card.
-fn display_path(url: &str) -> &str {
-    url.strip_prefix("{{")
-        .and_then(|rest| rest.split_once("}}"))
-        .map(|(_, path)| path)
-        .filter(|path| path.starts_with('/'))
-        .unwrap_or(url)
-}
-
 /// Copy button whose menu exports the request as cURL.
 fn show_copy_menu(
     ui: &mut egui::Ui,
@@ -477,18 +468,5 @@ impl CardMenuState {
                 }
             }
         });
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::display_path;
-
-    #[test]
-    fn display_path_drops_only_a_leading_placeholder_followed_by_a_path() {
-        assert_eq!(display_path("{{baseUrl}}/groups/{{id}}"), "/groups/{{id}}");
-        assert_eq!(display_path("https://{{host}}/a"), "https://{{host}}/a");
-        assert_eq!(display_path("{{url}}"), "{{url}}");
-        assert_eq!(display_path("{{host}}:80/a"), "{{host}}:80/a");
     }
 }

@@ -48,3 +48,25 @@ pub(crate) fn galley_truncated(
 pub fn code_line_height(font: &FontId) -> f32 {
     (font.size * 20.0 / 13.0).round()
 }
+
+/// URL without a leading `{{baseUrl}}`-style placeholder, which is the same on every request.
+pub fn display_path(url: &str) -> &str {
+    url.strip_prefix("{{")
+        .and_then(|rest| rest.split_once("}}"))
+        .map(|(_, path)| path)
+        .filter(|path| path.starts_with('/'))
+        .unwrap_or(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::display_path;
+
+    #[test]
+    fn display_path_drops_only_a_leading_placeholder_followed_by_a_path() {
+        assert_eq!(display_path("{{baseUrl}}/groups/{{id}}"), "/groups/{{id}}");
+        assert_eq!(display_path("https://{{host}}/a"), "https://{{host}}/a");
+        assert_eq!(display_path("{{url}}"), "{{url}}");
+        assert_eq!(display_path("{{host}}:80/a"), "{{host}}:80/a");
+    }
+}

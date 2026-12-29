@@ -2,7 +2,6 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Margin, Shadow, Stroke, Vec2, Visuals,
     style::WidgetVisuals,
 };
-use std::path::Path;
 
 /// `0xrrggbb` palette literal helper.
 pub(crate) const fn rgb(hex: u32) -> Color32 {
@@ -188,15 +187,6 @@ impl Palette {
         self.adaptive_tint(color, 34, 22)
     }
 
-    /// Mode-adaptive icon color for `.env` files (bright emerald when active, softer emerald otherwise).
-    pub fn env_icon_color(&self, active: bool) -> Color32 {
-        if active {
-            self.success
-        } else {
-            self.adaptive_tint(self.success, 175, 190)
-        }
-    }
-
     /// Muted gutter line-number color shared by editors and response viewers.
     pub fn gutter_line_number(&self) -> Color32 {
         self.adaptive_tint(self.weak, 140, 165)
@@ -312,31 +302,6 @@ fn visuals(p: &Palette) -> Visuals {
     v
 }
 
-/// Explorer-consistent file-type Lucide icon and tint color for a workspace file path.
-pub fn file_icon(path: &Path, is_active_env: bool, p: &Palette) -> (&'static str, Color32) {
-    match reqdeck_core::editor::SyntaxKind::for_path(path) {
-        reqdeck_core::editor::SyntaxKind::Http => (crate::icons::GLOBE, p.accent),
-        reqdeck_core::editor::SyntaxKind::Env => {
-            (crate::icons::FILE_KEY, p.env_icon_color(is_active_env))
-        }
-        reqdeck_core::editor::SyntaxKind::Js => (crate::icons::CODE, p.warning),
-        reqdeck_core::editor::SyntaxKind::Plain => {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if matches!(ext.as_str(), "json" | "yaml" | "yml" | "toml") {
-                (crate::icons::FILE_BRACES, p.weak)
-            } else if matches!(ext.as_str(), "md" | "txt") {
-                (crate::icons::FILE_TEXT, p.weak)
-            } else {
-                (crate::icons::FILE, p.weak)
-            }
-        }
-    }
-}
-
 /// Color for a response status code class.
 pub fn status_color(status: u16, p: &Palette) -> Color32 {
     match status / 100 {
@@ -372,38 +337,5 @@ mod tests {
             assert_eq!(status_color(404, &p), p.warning);
             assert_eq!(status_color(500, &p), p.danger);
         }
-    }
-
-    #[test]
-    fn file_icon_delegates_to_syntax_kind_and_covers_js_sidecars() {
-        let p = Palette::new(true);
-        assert_eq!(
-            file_icon(Path::new("api/users.http"), false, &p),
-            (crate::icons::GLOBE, p.accent)
-        );
-        assert_eq!(
-            file_icon(Path::new("env/prod.env"), true, &p),
-            (crate::icons::FILE_KEY, p.success)
-        );
-        assert_eq!(
-            file_icon(Path::new(".env.local"), false, &p),
-            (crate::icons::FILE_KEY, p.env_icon_color(false))
-        );
-        assert_eq!(
-            file_icon(Path::new("api/users.http.js"), false, &p),
-            (crate::icons::CODE, p.warning)
-        );
-        assert_eq!(
-            file_icon(Path::new("schema.yaml"), false, &p),
-            (crate::icons::FILE_BRACES, p.weak)
-        );
-        assert_eq!(
-            file_icon(Path::new("README.md"), false, &p),
-            (crate::icons::FILE_TEXT, p.weak)
-        );
-        assert_eq!(
-            file_icon(Path::new("notes.bin"), false, &p),
-            (crate::icons::FILE, p.weak)
-        );
     }
 }

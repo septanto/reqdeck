@@ -826,14 +826,13 @@ pub fn section(ui: &mut egui::Ui, text: &str) -> egui::Response {
 }
 
 /// Build a single-line truncated [`LayoutJob`] where characters at sorted 0-based char indices
-/// in `matched_indices` are highlighted with `highlight_color` and a subtle tint background.
+/// in `matched_indices` are highlighted with `highlight_color`.
 pub fn highlighted_layout_job(
     text: &str,
     matched_indices: &[usize],
     font: FontId,
     base_color: Color32,
     highlight_color: Color32,
-    highlight_bg: Color32,
     max_width: f32,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
@@ -855,7 +854,6 @@ pub fn highlighted_layout_job(
     let hi_fmt = egui::TextFormat {
         font_id: font,
         color: highlight_color,
-        background: highlight_bg,
         ..Default::default()
     };
 
@@ -892,24 +890,6 @@ pub fn highlighted_layout_job(
         );
     }
     job
-}
-
-/// Compact monospace keyboard shortcut chip (e.g. `Esc`, `↑↓`, `Tab`) for modals and footers.
-pub fn kbd_chip(ui: &mut egui::Ui, label: &str, p: &Palette) -> egui::Response {
-    let font = FontId::monospace(10.0);
-    let g = galley(ui, label, &font, p.weak);
-    let pad = Vec2::new(5.0, 2.0);
-    let size = g.size() + pad * 2.0;
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(4),
-        p.subtle_pill_bg(),
-        Stroke::new(1.0, p.tint(p.border, if p.dark { 170 } else { 200 })),
-        egui::StrokeKind::Inside,
-    );
-    ui.painter().galley(rect.left_top() + pad, g, p.weak);
-    response
 }
 
 /// Muted value with a chevron that opens a list of alternatives, truncated to the space left.

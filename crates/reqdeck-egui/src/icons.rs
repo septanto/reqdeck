@@ -15,10 +15,6 @@ pub const CHEVRON_DOWN: &str = "\u{e06d}";
 pub const CHEVRON_RIGHT: &str = "\u{e06f}";
 pub const CODE: &str = "\u{e093}";
 pub const COPY: &str = "\u{e09e}";
-pub const FILE: &str = "\u{e0c0}";
-pub const FILE_BRACES: &str = "\u{e36b}";
-pub const FILE_KEY: &str = "\u{e31d}";
-pub const FILE_TEXT: &str = "\u{e0cc}";
 pub const GLOBE: &str = "\u{e0e8}";
 pub const MENU: &str = "\u{e115}";
 pub const PANEL_LEFT_CLOSE: &str = "\u{e21c}";
@@ -110,10 +106,6 @@ mod tests {
                 CHEVRON_RIGHT,
                 CODE,
                 COPY,
-                FILE,
-                FILE_BRACES,
-                FILE_KEY,
-                FILE_TEXT,
                 GLOBE,
                 MENU,
                 PANEL_LEFT_CLOSE,
