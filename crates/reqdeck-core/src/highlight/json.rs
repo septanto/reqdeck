@@ -134,7 +134,7 @@ pub(super) fn push_json(
                 continue;
             }
             if let Some(len) = json_keyword_len(&bytes[pos..]) {
-                push_span(spans, offset + pos, offset + pos + len, TokenKind::Method);
+                push_span(spans, offset + pos, offset + pos + len, TokenKind::Number);
                 pos += len;
                 continue;
             }

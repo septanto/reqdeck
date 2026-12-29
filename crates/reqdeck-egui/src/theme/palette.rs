@@ -2,7 +2,6 @@ use eframe::egui::{
     self, Color32, CornerRadius, CursorIcon, FontId, Margin, Shadow, Stroke, Vec2, Visuals,
     style::WidgetVisuals,
 };
-use std::path::Path;
 
 /// `0xrrggbb` palette literal helper.
 pub(crate) const fn rgb(hex: u32) -> Color32 {
@@ -23,6 +22,7 @@ pub struct SyntaxPalette {
     pub url: Color32,
     pub header: Color32,
     pub variable: Color32,
+    /// Underline below a variable that is not defined.
     pub missing: Color32,
     pub string: Color32,
     pub number: Color32,
@@ -33,24 +33,24 @@ impl SyntaxPalette {
         if dark {
             Self {
                 plain: Color32::from_rgb(215, 215, 220),
-                comment: Color32::from_rgb(135, 150, 135),
-                separator: Color32::from_rgb(235, 175, 95),
-                method: Color32::from_rgb(100, 210, 165),
+                comment: rgb(0x7b8496),
+                separator: rgb(0xffffff),
+                method: rgb(0xa99bf8),
                 url: Color32::from_rgb(120, 185, 245),
-                header: Color32::from_rgb(190, 155, 240),
+                header: rgb(0x9db0d6),
                 variable: Color32::from_rgb(245, 205, 100),
-                missing: Color32::from_rgb(244, 71, 71),
+                missing: rgb(0xf87171),
                 string: Color32::from_rgb(155, 205, 145),
                 number: Color32::from_rgb(235, 165, 115),
             }
         } else {
             Self {
                 plain: Color32::from_rgb(35, 40, 45),
-                comment: Color32::from_rgb(105, 115, 105),
-                separator: Color32::from_rgb(145, 75, 15),
-                method: Color32::from_rgb(15, 120, 75),
+                comment: rgb(0x6b7385),
+                separator: rgb(0x0c101a),
+                method: rgb(0x5a4fd6),
                 url: Color32::from_rgb(25, 90, 165),
-                header: Color32::from_rgb(110, 50, 155),
+                header: rgb(0x3d5a94),
                 variable: Color32::from_rgb(150, 100, 0),
                 missing: Color32::from_rgb(205, 49, 49),
                 string: Color32::from_rgb(60, 120, 40),
@@ -187,20 +187,6 @@ impl Palette {
         self.adaptive_tint(color, 34, 22)
     }
 
-    /// Stronger tinted fill for hovered accent controls.
-    pub fn hover_tint(&self, color: Color32) -> Color32 {
-        self.adaptive_tint(color, 62, 44)
-    }
-
-    /// Mode-adaptive icon color for `.env` files (bright emerald when active, softer emerald otherwise).
-    pub fn env_icon_color(&self, active: bool) -> Color32 {
-        if active {
-            self.success
-        } else {
-            self.adaptive_tint(self.success, 175, 190)
-        }
-    }
-
     /// Muted gutter line-number color shared by editors and response viewers.
     pub fn gutter_line_number(&self) -> Color32 {
         self.adaptive_tint(self.weak, 140, 165)
@@ -252,8 +238,8 @@ pub fn apply(ctx: &egui::Context, dark: bool, editor_font_size: f32) {
     let mono_size = reqdeck_core::state::clamp_editor_font_size(editor_font_size);
     style.text_styles = [
         (egui::TextStyle::Heading, FontId::proportional(18.0)),
-        (egui::TextStyle::Body, FontId::proportional(13.5)),
-        (egui::TextStyle::Button, FontId::proportional(13.5)),
+        (egui::TextStyle::Body, FontId::proportional(13.0)),
+        (egui::TextStyle::Button, FontId::proportional(13.0)),
         (egui::TextStyle::Monospace, FontId::monospace(mono_size)),
         (egui::TextStyle::Small, FontId::proportional(11.0)),
     ]
@@ -261,7 +247,7 @@ pub fn apply(ctx: &egui::Context, dark: bool, editor_font_size: f32) {
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     style.spacing.window_margin = Margin::same(14);
-    style.spacing.menu_margin = Margin::same(10);
+    style.spacing.menu_margin = Margin::symmetric(10, 7);
     style.spacing.indent = 18.0;
     style.spacing.interact_size.y = 22.0;
     ctx.set_style_of(theme, style);
@@ -285,9 +271,15 @@ fn visuals(p: &Palette) -> Visuals {
     v.weak_text_color = Some(p.weak);
     v.window_stroke = Stroke::new(1.0, p.border);
     v.window_corner_radius = CornerRadius::same(12);
-    v.menu_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(6);
     v.window_shadow = p.modal_shadow();
-    v.popup_shadow = p.popup_shadow();
+    // Tooltips use this one; menus bring their own, deeper shadow.
+    v.popup_shadow = Shadow {
+        offset: [0, 2],
+        blur: 8,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 90 } else { 40 }),
+    };
     v.interact_cursor = Some(CursorIcon::PointingHand);
     v.disabled_alpha = 0.45;
     v.window_highlight_topmost = false;
@@ -308,31 +300,6 @@ fn visuals(p: &Palette) -> Visuals {
     v.selection.bg_fill = p.tint(p.accent, 64);
     v.selection.stroke = Stroke::new(1.0, p.accent);
     v
-}
-
-/// Explorer-consistent file-type Lucide icon and tint color for a workspace file path.
-pub fn file_icon(path: &Path, is_active_env: bool, p: &Palette) -> (&'static str, Color32) {
-    match reqdeck_core::editor::SyntaxKind::for_path(path) {
-        reqdeck_core::editor::SyntaxKind::Http => (crate::icons::GLOBE, p.accent),
-        reqdeck_core::editor::SyntaxKind::Env => {
-            (crate::icons::FILE_KEY, p.env_icon_color(is_active_env))
-        }
-        reqdeck_core::editor::SyntaxKind::Js => (crate::icons::CODE, p.warning),
-        reqdeck_core::editor::SyntaxKind::Plain => {
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if matches!(ext.as_str(), "json" | "yaml" | "yml" | "toml") {
-                (crate::icons::FILE_BRACES, p.weak)
-            } else if matches!(ext.as_str(), "md" | "txt") {
-                (crate::icons::FILE_TEXT, p.weak)
-            } else {
-                (crate::icons::FILE, p.weak)
-            }
-        }
-    }
 }
 
 /// Color for a response status code class.
@@ -370,38 +337,5 @@ mod tests {
             assert_eq!(status_color(404, &p), p.warning);
             assert_eq!(status_color(500, &p), p.danger);
         }
-    }
-
-    #[test]
-    fn file_icon_delegates_to_syntax_kind_and_covers_js_sidecars() {
-        let p = Palette::new(true);
-        assert_eq!(
-            file_icon(Path::new("api/users.http"), false, &p),
-            (crate::icons::GLOBE, p.accent)
-        );
-        assert_eq!(
-            file_icon(Path::new("env/prod.env"), true, &p),
-            (crate::icons::FILE_KEY, p.success)
-        );
-        assert_eq!(
-            file_icon(Path::new(".env.local"), false, &p),
-            (crate::icons::FILE_KEY, p.env_icon_color(false))
-        );
-        assert_eq!(
-            file_icon(Path::new("api/users.http.js"), false, &p),
-            (crate::icons::CODE, p.warning)
-        );
-        assert_eq!(
-            file_icon(Path::new("schema.yaml"), false, &p),
-            (crate::icons::FILE_BRACES, p.weak)
-        );
-        assert_eq!(
-            file_icon(Path::new("README.md"), false, &p),
-            (crate::icons::FILE_TEXT, p.weak)
-        );
-        assert_eq!(
-            file_icon(Path::new("notes.bin"), false, &p),
-            (crate::icons::FILE, p.weak)
-        );
     }
 }

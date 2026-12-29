@@ -3,7 +3,7 @@ use crate::{
         galley_cache::LineGalleyCache,
         layout::{
             EditorMetrics, GUTTER_RIGHT_PAD, LayoutQuery, LineHeightTable, byte_to_rect,
-            selection_rects,
+            gutter_number_font, selection_rects,
         },
     },
     theme::Palette,
@@ -13,7 +13,10 @@ use reqdeck_core::{
     code_editor::{FoldMap, FoldRegion, LineIndex, Selection, find_matching_bracket},
     editor::SyntaxKind,
 };
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::{BTreeSet, HashMap},
+    ops::Range,
+};
 
 /// Severity of a diagnostic or runtime line marker in the code editor.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,6 +45,8 @@ pub struct EditorGutterAction {
     pub tooltip: String,
     /// Whether this action is currently running/in-flight.
     pub active: bool,
+    /// Whether this is the request under the cursor.
+    pub current: bool,
     /// Whether clicking is enabled.
     pub enabled: bool,
 }
@@ -79,6 +84,8 @@ pub struct PaintArgs<'a> {
     pub show_caret: bool,
     pub ime_preedit: Option<ImePreedit<'a>>,
     pub line_markers: &'a [EditorLineMarker],
+    /// Logical lines of the request under the cursor, marked with a bar at the left edge.
+    pub active_lines: Option<Range<usize>>,
 }
 
 /// Result of a single paint pass.
@@ -105,22 +112,6 @@ pub fn paint_editor(
     let text_x = args.content_origin.x + args.metrics.text_x_offset;
     let gutter_right = args.content_origin.x + args.metrics.gutter_width;
 
-    // 2. Gutter background & divider
-    if args.show_line_numbers && args.metrics.gutter_width > 0.0 {
-        let gutter_rect = egui::Rect::from_min_max(
-            egui::pos2(args.viewport_rect.left(), args.viewport_rect.top()),
-            egui::pos2(gutter_right, args.viewport_rect.bottom()),
-        );
-        painter.rect_filled(gutter_rect, 0.0, palette.panel);
-        painter.line_segment(
-            [
-                egui::pos2(gutter_right, args.viewport_rect.top()),
-                egui::pos2(gutter_right, args.viewport_rect.bottom()),
-            ],
-            Stroke::new(1.0, palette.border),
-        );
-    }
-
     let query = LayoutQuery {
         text: args.text,
         line_index: args.line_index,
@@ -132,7 +123,7 @@ pub fn paint_editor(
         origin: args.content_origin,
     };
 
-    // 3. Active-line subtle highlight
+    // 2. Active-line subtle highlight
     let caret_line = args.line_index.byte_to_line(args.selection.head);
     if args.visible_lines.contains(&caret_line) {
         let line_top =
@@ -142,17 +133,37 @@ pub fn paint_editor(
             .metrics
             .line_height(caret_line, height_table.as_deref());
         let active_rect = egui::Rect::from_min_max(
-            egui::pos2(gutter_right, args.content_origin.y + line_top),
+            egui::pos2(args.viewport_rect.left(), args.content_origin.y + line_top),
             egui::pos2(
                 args.viewport_rect.right(),
                 args.content_origin.y + line_top + line_h,
             ),
         );
-        let active_bg = palette.adaptive_tint(palette.text, 10, 12);
+        let active_bg = palette.tint(palette.weak, 16);
         painter.rect_filled(active_rect, 0.0, active_bg);
     }
 
+    // 3. Bar along the request under the cursor
+    if let Some(active) = &args.active_lines {
+        for &line in args.visible_lines.iter().filter(|l| active.contains(l)) {
+            let top = args.content_origin.y
+                + args
+                    .metrics
+                    .line_top(line, height_table.as_deref_mut(), args.fold_map);
+            let height = args.metrics.line_height(line, height_table.as_deref());
+            painter.rect_filled(
+                egui::Rect::from_min_size(
+                    egui::pos2(args.viewport_rect.left(), top),
+                    egui::vec2(2.0, height),
+                ),
+                0.0,
+                palette.accent,
+            );
+        }
+    }
+
     // 3.5. Virtualized diagnostic / runtime-error line markers
+    let mut marked_lines: HashMap<usize, Color32> = HashMap::new();
     if !args.line_markers.is_empty() {
         for &line in args.visible_lines {
             let mut worst: Option<MarkerSeverity> = None;
@@ -184,18 +195,12 @@ pub fn paint_editor(
             let y_bot = y_top + line_h;
 
             let wash_rect = egui::Rect::from_min_max(
-                egui::pos2(gutter_right, y_top),
+                egui::pos2(args.viewport_rect.left(), y_top),
                 egui::pos2(args.viewport_rect.right(), y_bot),
             );
             painter.rect_filled(wash_rect, 0.0, palette.adaptive_tint(base_color, 26, 22));
 
-            if args.show_line_numbers && args.metrics.gutter_width > 0.0 {
-                let bar_rect = egui::Rect::from_min_max(
-                    egui::pos2(args.viewport_rect.left(), y_top + 1.0),
-                    egui::pos2(args.viewport_rect.left() + 3.0, y_bot - 1.0),
-                );
-                painter.rect_filled(bar_rect, 1.0, base_color);
-            }
+            marked_lines.insert(line, base_color);
         }
     }
 
@@ -256,7 +261,7 @@ pub fn paint_editor(
 
     // 5. Visible lines: gutter numbers + shaped galleys
     let gutter_color = palette.gutter_line_number();
-    let active_gutter_color = palette.text;
+    let number_font = gutter_number_font(args.font);
     let mut max_visible_line_width = 0.0_f32;
     let mut fold_badges = Vec::new();
 
@@ -283,11 +288,7 @@ pub fn paint_editor(
                 .first()
                 .map(|row| line_y + row.rect().center().y)
                 .unwrap_or(line_y + args.metrics.row_height * 0.5);
-            let num_color = if line == caret_line {
-                active_gutter_color
-            } else {
-                gutter_color
-            };
+            let num_color = marked_lines.get(&line).copied().unwrap_or(gutter_color);
             painter.text(
                 egui::pos2(
                     gutter_right - GUTTER_RIGHT_PAD - args.metrics.gutter_action_width,
@@ -295,7 +296,7 @@ pub fn paint_editor(
                 ),
                 egui::Align2::RIGHT_CENTER,
                 (args.metrics.first_line_number + line).to_string(),
-                args.font.clone(),
+                number_font.clone(),
                 num_color,
             );
         }
@@ -386,7 +387,6 @@ pub fn paint_editor(
                 line_y + last_center_y - pill_size.y * 0.5,
             );
             let pill_rect = egui::Rect::from_min_size(pill_min, pill_size);
-            painter.rect_filled(pill_rect, 3.0, palette.adaptive_tint(palette.text, 18, 22));
             painter.galley(
                 egui::pos2(
                     pill_rect.left() + pad_x,

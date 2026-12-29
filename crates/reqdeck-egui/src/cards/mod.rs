@@ -10,8 +10,7 @@ pub use state::{BlockId, EditorViewMode, FileCardState};
 
 use crate::{
     editor::{self, HighlightCache},
-    icons,
-    theme::{self, Palette},
+    theme::{self, ButtonTone, Palette, Tip as _},
     variable_tooltip::LazyVariables,
 };
 use eframe::egui;
@@ -104,6 +103,7 @@ pub enum CardAction {
     TogglePin(usize),
     CopyCurl { index: usize, resolve: bool },
     OpenImportCurl,
+    CreateScript,
 }
 
 /// Structural request-block mutations produced by Cards view edits so `ReqDeckApp`
@@ -141,6 +141,7 @@ pub struct CardShowContext<'a> {
     pub sending_block: Option<usize>,
     pub pinned_blocks: &'a BTreeSet<usize>,
     pub raw_word_wrap: bool,
+    pub can_create_script: bool,
 }
 
 impl CardViewState {
@@ -270,31 +271,6 @@ impl CardViewState {
         self.per_file.get(path)
     }
 
-    /// Summary string for the editor header right-hand side in Cards mode.
-    /// Returns `None` when the raw fallback editor is active (caller shows `line N`).
-    pub fn header_summary(&self, path: &Path, doc: &Document) -> Option<String> {
-        if doc.blocks.is_empty() || self.is_raw_fallback(path) {
-            return None;
-        }
-        let total = doc.blocks.len();
-        let filter = self
-            .per_file
-            .get(path)
-            .map(|state| state.filter.as_str())
-            .unwrap_or("");
-        if filter.trim().is_empty() {
-            let noun = if total == 1 { "request" } else { "requests" };
-            Some(format!("{total} {noun}"))
-        } else {
-            let shown = doc
-                .blocks
-                .iter()
-                .filter(|block| block_matches_filter(block, filter))
-                .count();
-            Some(format!("{shown} / {total} shown"))
-        }
-    }
-
     fn ensure_cache_file(&mut self, root: Option<&Path>, path: &Path) {
         let key = (root.map(Path::to_path_buf), path.to_path_buf());
         if self.cached_file.as_ref() != Some(&key) {
@@ -323,6 +299,7 @@ impl CardViewState {
             sending_block,
             pinned_blocks,
             raw_word_wrap,
+            can_create_script,
         } = ctx;
 
         self.ensure_cache_file(root, buffer.path());
@@ -338,7 +315,7 @@ impl CardViewState {
 
         if file_state.raw_fallback {
             self.renaming = None;
-            let open_import_curl = show_raw_fallback(
+            let action = show_raw_fallback(
                 ui,
                 &p,
                 file_state,
@@ -357,10 +334,11 @@ impl CardViewState {
                     cursor_index,
                     focus_editor,
                     raw_word_wrap,
+                    can_create_script,
                 },
             );
             return CardShowOutput {
-                action: open_import_curl.then_some(CardAction::OpenImportCurl),
+                action,
                 mutations: Vec::new(),
             };
         }
@@ -393,6 +371,8 @@ impl CardViewState {
             &CardsToolbarCtx {
                 root,
                 buffer_path: buffer.path(),
+                total: doc.blocks.len(),
+                can_create_script,
                 has_preamble: doc.preamble.is_some(),
                 matching: &matching,
                 can_expand,
@@ -403,7 +383,7 @@ impl CardViewState {
             &mut toolbar_action,
             &p,
         );
-        ui.add_space(4.0);
+        ui.add_space(12.0);
 
         let env = CardRenderEnv {
             root,
@@ -444,6 +424,7 @@ impl CardViewState {
             .id_salt(("cards_vscroll", root, buffer.path()))
             .auto_shrink([false, false])
             .show_viewport(ui, |ui, viewport| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 let scroll_origin_y = ui.cursor().top();
                 if show_preamble && let Some(preamble_doc) = &doc.preamble {
                     preamble::show_preamble_card(ui, &p, env, &mut frame_state, preamble_doc);
@@ -452,7 +433,6 @@ impl CardViewState {
                 if matching.is_empty() {
                     if theme::empty_state(
                         ui,
-                        Some(icons::SEARCH),
                         "No matching requests",
                         Some("Try a different name, method, or URL."),
                         Some("Clear filter"),
@@ -465,7 +445,6 @@ impl CardViewState {
                         viewport,
                         scroll_origin_y,
                         enable_culling: matching.len() > 20,
-                        send_btn_size: theme::labeled_icon_button_size(ui, icons::SEND, "Send"),
                         any_sending,
                         sending_block,
                         pinned_blocks,
@@ -490,6 +469,7 @@ impl CardViewState {
                         );
                     }
                 }
+                ui.add_space(8.0);
             });
 
         // Evict stale highlight caches for collapsed cards / removed headers.
@@ -612,6 +592,7 @@ struct RawFallbackCtx<'a> {
     cursor_index: &'a mut usize,
     focus_editor: &'a mut bool,
     raw_word_wrap: bool,
+    can_create_script: bool,
 }
 
 fn show_raw_fallback(
@@ -620,34 +601,38 @@ fn show_raw_fallback(
     file_state: &mut FileCardState,
     pending_focus_block: &mut Option<BlockId>,
     ctx: RawFallbackCtx<'_>,
-) -> bool {
+) -> Option<CardAction> {
     let mut append_clicked = false;
-    let mut import_curl_clicked = false;
+    let mut action = None;
     ui.horizontal(|ui| {
-        if ctx.doc.blocks.is_empty() {
-            ui.label(
-                egui::RichText::new("Type a request below, or click + to add a card.")
-                    .small()
-                    .color(p.weak),
-            );
-        }
+        ui.set_min_height(theme::CONTROL_HEIGHT);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-            if theme::accent_icon_button(ui, icons::PLUS, "+ Request", true, p)
-                .on_hover_text("Append a new request block")
-                .clicked()
-            {
-                append_clicked = true;
-            }
-            if theme::icon_button(ui, icons::IMPORT, "Import cURL", false, true, p)
-                .on_hover_text("Import cURL command…")
-                .clicked()
-            {
-                import_curl_clicked = true;
-            }
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let toolbar = CardsToolbarCtx {
+                root: ctx.root,
+                buffer_path: ctx.buffer.path(),
+                total: ctx.doc.blocks.len(),
+                has_preamble: false,
+                can_create_script: ctx.can_create_script,
+                matching: &[],
+                can_expand: false,
+                can_collapse: false,
+            };
+            show_cards_menu(ui, &toolbar, None, &mut action, p);
+            append_clicked = show_add_request_button(ui, p);
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new("Type a request, or add one.").color(p.weak),
+                    )
+                    .selectable(false)
+                    .truncate(),
+                );
+            });
         });
     });
-    ui.add_space(2.0);
+    ui.add_space(12.0);
     let scroll = if ctx.raw_word_wrap {
         egui::ScrollArea::vertical()
     } else {
@@ -691,14 +676,16 @@ fn show_raw_fallback(
     }
     file_state.drafts.clear();
     file_state.last_cards_rev = Some(ctx.buffer.revision());
-    import_curl_clicked
+    action
 }
+
+/// Vertical space between request cards.
+const CARD_GAP: f32 = 8.0;
 
 struct CardListRenderCtx<'a> {
     viewport: egui::Rect,
     scroll_origin_y: f32,
     enable_culling: bool,
-    send_btn_size: egui::Vec2,
     any_sending: bool,
     sending_block: Option<usize>,
     pinned_blocks: &'a BTreeSet<usize>,
@@ -786,7 +773,7 @@ fn show_card_item(
             let default_h = if state.file_state.collapsed_card_height > 0.0 {
                 state.file_state.collapsed_card_height
             } else {
-                44.0
+                44.0 + CARD_GAP
             };
             state
                 .file_state
@@ -810,7 +797,7 @@ fn show_card_item(
             .id_salt(("card_box", env.root, env.buffer_path, block_id))
             .sense(egui::Sense::hover()),
         |ui| {
-            theme::card_container_frame().show(ui, |ui| {
+            theme::card_container_frame(is_expanded).show(ui, |ui| {
                 let hdr = header::show_card_header(
                     ui,
                     p,
@@ -826,7 +813,6 @@ fn show_card_item(
                         any_sending: list.any_sending,
                         is_pinned,
                         is_renaming,
-                        send_btn_size: list.send_btn_size,
                         cached_responses: env.response_highlight.cached_responses,
                         now: list.now,
                         renaming,
@@ -860,9 +846,7 @@ fn show_card_item(
                 }
 
                 if is_expanded {
-                    ui.add_space(3.0);
-                    theme::hairline(ui, p);
-                    ui.add_space(4.0);
+                    ui.add_space(16.0);
                     let card = CardBlockView {
                         block_id,
                         block,
@@ -889,7 +873,7 @@ fn show_card_item(
         card_resp.hovered(),
         p,
     );
-    let measured_h = card_resp.rect.height() + 5.0;
+    let measured_h = card_resp.rect.height() + CARD_GAP;
     if is_expanded {
         state
             .file_state
@@ -904,7 +888,7 @@ fn show_card_item(
         card_resp.scroll_to_me(Some(egui::Align::Center));
         *pending_scroll_block = None;
     }
-    ui.add_space(5.0);
+    ui.add_space(CARD_GAP);
 }
 
 struct FrameEditsState<'a> {
@@ -1000,12 +984,15 @@ fn apply_frame_edits(
 struct CardsToolbarCtx<'a> {
     root: Option<&'a Path>,
     buffer_path: &'a Path,
+    total: usize,
     has_preamble: bool,
+    can_create_script: bool,
     matching: &'a [usize],
     can_expand: bool,
     can_collapse: bool,
 }
 
+/// Request count or filter on the left, `Add request` and the overflow menu on the right.
 fn show_cards_toolbar(
     ui: &mut egui::Ui,
     ctx: &CardsToolbarCtx<'_>,
@@ -1014,88 +1001,91 @@ fn show_cards_toolbar(
     action: &mut Option<CardAction>,
     p: &Palette,
 ) {
-    let CardsToolbarCtx {
-        root,
-        buffer_path,
-        has_preamble,
-        matching,
-        can_expand,
-        can_collapse,
-    } = *ctx;
     ui.horizontal(|ui| {
-        let filter_id = egui::Id::unique(("card_filter", root, buffer_path));
-        let icons_reserve = 120.0;
-        let bar_width = (ui.available_width() - icons_reserve).clamp(110.0, 340.0);
-        theme::inline_filter_bar(
-            ui,
-            &mut file_state.filter,
-            theme::FilterBarConfig {
-                id: filter_id,
-                hint: "Filter requests…",
-                badge: None,
-                clear_label: "×",
-                request_focus: false,
-                dismissible: false,
-                width: Some(bar_width),
-            },
-            p,
-        );
-
+        ui.set_min_height(theme::CONTROL_HEIGHT);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 3.0;
-
-            if theme::accent_icon_button(ui, icons::PLUS, "+ Request", true, p)
-                .on_hover_text("Append a new request block")
-                .clicked()
-            {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            show_cards_menu(ui, ctx, Some(file_state), action, p);
+            if show_add_request_button(ui, p) {
                 pending_edits.push(PendingEdit::Append);
             }
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let filtering = !file_state.filter.trim().is_empty();
+                if ctx.total <= 1 && !filtering {
+                    ui.label(egui::RichText::new("1 request").color(p.weak));
+                    return;
+                }
+                let shown = format!("{} of {}", ctx.matching.len(), ctx.total);
+                theme::inline_filter_bar(
+                    ui,
+                    &mut file_state.filter,
+                    theme::FilterBarConfig {
+                        id: egui::Id::unique(("card_filter", ctx.root, ctx.buffer_path)),
+                        hint: &format!("Filter {} requests", ctx.total),
+                        badge: filtering.then_some((shown.as_str(), p.weak, p.subtle_pill_bg())),
+                        clear_label: "×",
+                        request_focus: false,
+                        dismissible: false,
+                        width: Some(ui.available_width().clamp(110.0, 300.0)),
+                    },
+                    p,
+                );
+            });
+        });
+    });
+}
 
-            if theme::icon_button(ui, icons::IMPORT, "Import cURL", false, true, p)
-                .on_hover_text("Import cURL command…")
-                .clicked()
-            {
-                *action = Some(CardAction::OpenImportCurl);
+fn show_add_request_button(ui: &mut egui::Ui, p: &Palette) -> bool {
+    theme::text_button(ui, "Add request", ButtonTone::Secondary, false, true, p)
+        .tip("Add a request at the end of this file", None)
+        .clicked()
+}
+
+/// `⋯` menu of the request list. `file_state` is `None` while there are no cards to expand.
+fn show_cards_menu(
+    ui: &mut egui::Ui,
+    ctx: &CardsToolbarCtx<'_>,
+    file_state: Option<&mut FileCardState>,
+    action: &mut Option<CardAction>,
+    p: &Palette,
+) {
+    let popup_id = egui::Id::unique("reqdeck_cards_menu");
+    theme::more_menu(ui, popup_id, "More request actions", false, p, |ui| {
+        if let Some(file_state) = file_state {
+            if theme::dropdown_item(ui, "Expand all", None, ctx.can_expand, p).clicked() {
+                for &index in ctx.matching {
+                    file_state.set_block_expanded(index, true);
+                }
+                if file_state.filter.trim().is_empty() && ctx.has_preamble {
+                    file_state.preamble_expanded = true;
+                }
+                ui.close();
             }
-
-            theme::vertical_hairline(ui, 14.0, p);
-
-            if theme::icon_button(
-                ui,
-                icons::CHEVRONS_DOWN_UP,
-                "Collapse all",
-                false,
-                can_collapse,
-                p,
-            )
-            .on_hover_text("Collapse all shown request cards")
-            .clicked()
-            {
-                for &index in matching {
+            if theme::dropdown_item(ui, "Collapse all", None, ctx.can_collapse, p).clicked() {
+                for &index in ctx.matching {
                     file_state.set_block_expanded(index, false);
                 }
                 file_state.preamble_expanded = false;
+                ui.close();
             }
-
-            if theme::icon_button(
-                ui,
-                icons::CHEVRONS_UP_DOWN,
-                "Expand all",
-                false,
-                can_expand,
-                p,
-            )
-            .on_hover_text("Expand all shown request cards")
+            theme::dropdown_divider(ui, p);
+        }
+        if theme::dropdown_item(ui, "Import cURL…", None, true, p)
+            .tip("Paste a cURL command as a request", None)
             .clicked()
-            {
-                for &index in matching {
-                    file_state.set_block_expanded(index, true);
-                }
-                if file_state.filter.trim().is_empty() && has_preamble {
-                    file_state.preamble_expanded = true;
-                }
-            }
-        });
+        {
+            *action = Some(CardAction::OpenImportCurl);
+            ui.close();
+        }
+        if ctx.can_create_script
+            && theme::dropdown_item(ui, "Create script…", None, true, p)
+                .tip("Add a paired .http.js file with hooks and checks", None)
+                .clicked()
+        {
+            *action = Some(CardAction::CreateScript);
+            ui.close();
+        }
     });
 }
 

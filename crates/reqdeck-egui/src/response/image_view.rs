@@ -307,6 +307,7 @@ impl ResponseView {
     }
 
     pub(super) fn show_image_body_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let flat = self.flat;
         self.ensure_image(ui.ctx());
         let super::BodyViewState::Image(Some(state)) = &self.body_view else {
             self.show_raw_body_card(ui, p);
@@ -319,7 +320,7 @@ impl ResponseView {
                 ..
             } => decoded,
             ImageState::Decoding { previous: None, .. } => {
-                theme::response_card_frame(p).show(ui, |ui| {
+                theme::response_card_frame(p, flat).show(ui, |ui| {
                     theme::response_content_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
@@ -332,7 +333,7 @@ impl ResponseView {
             }
             ImageState::Failed(error) => {
                 // Fall back to the hex/raw view with a short explanation above it.
-                theme::response_card_frame(p).show(ui, |ui| {
+                theme::response_card_frame(p, flat).show(ui, |ui| {
                     theme::response_content_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 6.0;
@@ -361,7 +362,7 @@ impl ResponseView {
         let image_size = Vec2::new(decoded.width as f32, decoded.height as f32);
         let fit = self.image_fit;
         let mut set_fit: Option<bool> = None;
-        theme::response_card_frame(p).show(ui, |ui| {
+        theme::response_card_frame(p, flat).show(ui, |ui| {
             egui::ScrollArea::both()
                 .id_salt(self.scoped_id("response_image"))
                 .auto_shrink([false, false])
@@ -380,12 +381,8 @@ impl ResponseView {
                                 p.weak,
                                 p.subtle_pill_bg(),
                             );
-                            let (fit_resp, actual_resp) = theme::segmented_toggle(
-                                ui,
-                                (icons::LAYOUT_LIST, "Fit", fit),
-                                (icons::SEARCH, "1:1", !fit),
-                                p,
-                            );
+                            let (fit_resp, actual_resp) =
+                                theme::segmented_toggle(ui, ("Fit", fit), ("1:1", !fit), p);
                             if fit_resp
                                 .on_hover_text("Scale the image to fit the panel")
                                 .clicked()

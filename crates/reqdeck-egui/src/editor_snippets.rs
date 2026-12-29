@@ -2,14 +2,11 @@
 //! snippet/quick-reference popovers, and hover doc tooltip rendering used by
 //! both `http_snippets`/`http_tooltip` and `js_snippets`/`js_tooltip`.
 
-use crate::{
-    icons,
-    theme::{self, Palette},
-};
+use crate::theme::{self, ButtonTone, Palette, Tip as _};
 use eframe::egui;
 pub use reqdeck_core::code_editor::snippet::{SnippetInsertion, plan_snippet_insertion};
 
-/// A dynamic `# @name`-derived entry shown at the top of a Snippets popover.
+/// A dynamic `# @name`-derived entry shown at the top of an Insert menu.
 pub struct NamedSnippetItem {
     pub label: String,
     pub badge: &'static str,
@@ -18,7 +15,7 @@ pub struct NamedSnippetItem {
     pub top_level: bool,
 }
 
-/// A single static snippet entry inside a categorized Snippets popover.
+/// A single static snippet entry inside a categorized Insert menu.
 pub struct SnippetMenuEntry<'a> {
     pub label: &'a str,
     pub description: &'a str,
@@ -26,58 +23,60 @@ pub struct SnippetMenuEntry<'a> {
     pub top_level: bool,
 }
 
-/// A named category of static snippets inside a Snippets popover.
+/// A named category of static snippets inside an Insert menu.
 pub struct SnippetCategoryGroup<'a> {
     pub label: &'a str,
     pub items: Vec<SnippetMenuEntry<'a>>,
 }
 
-/// Configuration for [`show_snippets_popover`].
-pub struct SnippetsPopoverConfig<'a> {
+/// Configuration for [`show_insert_menu`].
+pub struct InsertMenuConfig<'a> {
     pub popup_id: egui::Id,
     pub button_hover: &'a str,
     pub named_section_title: &'a str,
+    pub reference: ReferencePopoverConfig<'a>,
 }
 
-/// Render a `Snippets` header dropdown with an optional `# @name` section and categorized
-/// static snippets with hover previews. `build_items` is only invoked while the popover is open.
-pub fn show_snippets_popover<'a>(
+/// Render the `Insert` header button: a menu of snippets with an entry at the bottom that opens
+/// a searchable reference popover in its place. `build_items` is only invoked while the menu is
+/// open, and `render_sections` while the reference is open.
+pub fn show_insert_menu<'a>(
     ui: &mut egui::Ui,
-    config: SnippetsPopoverConfig<'_>,
+    config: InsertMenuConfig<'_>,
+    filter: &mut String,
     p: &Palette,
     build_items: impl FnOnce() -> (Vec<NamedSnippetItem>, Vec<SnippetCategoryGroup<'a>>),
+    render_sections: impl FnOnce(&mut egui::Ui, &str, &mut bool, &mut Option<SnippetInsertion>),
 ) -> Option<SnippetInsertion> {
-    let open = egui::Popup::is_id_open(ui.ctx(), config.popup_id);
-    let btn = theme::labeled_icon_button(ui, icons::PLUS, "Snippets", open, true, p)
-        .on_hover_text(config.button_hover);
+    let reference = config.reference;
+    let reference_open = egui::Popup::is_id_open(ui.ctx(), reference.popup_id);
+    let open = reference_open || egui::Popup::is_id_open(ui.ctx(), config.popup_id);
+    let btn = theme::text_button(ui, "Insert", ButtonTone::Ghost, open, true, p)
+        .tip(config.button_hover, None);
 
     let mut chosen = None;
+    let mut open_reference = false;
     egui::Popup::menu(&btn)
+        // A click while the reference is open only dismisses it.
+        .open_memory((btn.clicked() && !reference_open).then_some(egui::SetOpenCommand::Toggle))
         .id(config.popup_id)
-        .align(egui::RectAlign::BOTTOM_START)
+        .align(egui::RectAlign::BOTTOM_END)
         .gap(6.0)
         .width(280.0)
         .frame(theme::dropdown_frame(p))
         .show(|ui| {
             let (named_items, groups) = build_items();
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
             egui::ScrollArea::vertical()
-                .max_height(380.0)
+                .max_height(420.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     if !named_items.is_empty() {
                         theme::dropdown_section(ui, config.named_section_title, p);
                         for item in named_items {
-                            let resp = theme::dropdown_item(
-                                ui,
-                                icons::SEND,
-                                &item.label,
-                                Some(item.badge),
-                                true,
-                                Some(p.accent),
-                                p,
-                            )
-                            .on_hover_text(item.hover);
+                            let resp =
+                                theme::dropdown_item(ui, &item.label, Some(item.badge), true, p)
+                                    .tip(item.hover, None);
                             if resp.clicked() {
                                 chosen = Some(SnippetInsertion {
                                     template: item.template,
@@ -96,36 +95,10 @@ pub fn show_snippets_popover<'a>(
                         }
                         theme::dropdown_section(ui, group.label, p);
                         for snippet in group.items {
-                            let preview = reqdeck_core::code_editor::expand_snippet(
-                                snippet.template,
-                                "",
-                                "\n",
-                            )
-                            .text;
-                            let resp = theme::dropdown_item(
-                                ui,
-                                icons::CODE,
-                                snippet.label,
-                                None,
-                                true,
-                                None,
-                                p,
-                            )
-                            .on_hover_ui(|ui| {
-                                ui.set_max_width(340.0);
-                                ui.label(
-                                    egui::RichText::new(snippet.description)
-                                        .small()
-                                        .color(p.weak),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new(&preview)
-                                        .monospace()
-                                        .small()
-                                        .color(p.text),
-                                );
-                            });
+                            let resp = theme::dropdown_item(ui, snippet.label, None, true, p)
+                                .on_hover_ui(|ui| {
+                                    snippet_preview(ui, snippet.description, snippet.template, p)
+                                });
                             if resp.clicked() {
                                 chosen = Some(SnippetInsertion {
                                     template: snippet.template.to_owned(),
@@ -137,36 +110,59 @@ pub fn show_snippets_popover<'a>(
                         }
                     }
                 });
+            theme::dropdown_divider(ui, p);
+            if theme::dropdown_item(ui, reference.menu_label, None, true, p)
+                .tip(reference.menu_hover, None)
+                .clicked()
+            {
+                open_reference = true;
+                ui.close();
+            }
         });
-    chosen
+    if open_reference {
+        egui::Popup::open_id(ui.ctx(), reference.popup_id);
+        ui.ctx().request_repaint();
+    }
+    show_reference_popover(&btn, filter, reference, p, render_sections).or(chosen)
 }
 
-/// Configuration for [`show_reference_popover`].
+/// Hover preview of the text a snippet inserts.
+fn snippet_preview(ui: &mut egui::Ui, description: &str, template: &str, p: &Palette) {
+    let preview = reqdeck_core::code_editor::expand_snippet(template, "", "\n").text;
+    ui.set_max_width(340.0);
+    ui.label(egui::RichText::new(description).small().color(p.weak));
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(&preview)
+            .monospace()
+            .small()
+            .color(p.text),
+    );
+}
+
+/// Configuration for the searchable reference opened from [`show_insert_menu`].
 pub struct ReferencePopoverConfig<'a> {
     pub popup_id: egui::Id,
-    pub button_label: &'a str,
-    pub button_hover: &'a str,
+    pub menu_label: &'a str,
+    pub menu_hover: &'a str,
     pub filter_hint: &'a str,
     pub empty_message: &'a str,
 }
 
-/// Render a searchable quick-reference popover (`Syntax` or `API`) and let `render_sections`
-/// populate matching sections.
-pub fn show_reference_popover(
-    ui: &mut egui::Ui,
+/// Render a searchable quick-reference popover below `anchor` and let `render_sections` populate
+/// matching sections.
+fn show_reference_popover(
+    anchor: &egui::Response,
     filter: &mut String,
     config: ReferencePopoverConfig<'_>,
     p: &Palette,
     render_sections: impl FnOnce(&mut egui::Ui, &str, &mut bool, &mut Option<SnippetInsertion>),
 ) -> Option<SnippetInsertion> {
-    let open = egui::Popup::is_id_open(ui.ctx(), config.popup_id);
-    let btn = theme::labeled_icon_button(ui, icons::CODE, config.button_label, open, true, p)
-        .on_hover_text(config.button_hover);
-
     let mut chosen = None;
-    egui::Popup::menu(&btn)
+    egui::Popup::menu(anchor)
+        .open_memory(None)
         .id(config.popup_id)
-        .align(egui::RectAlign::BOTTOM_START)
+        .align(egui::RectAlign::BOTTOM_END)
         .gap(6.0)
         .width(360.0)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
@@ -267,7 +263,7 @@ pub fn reference_row(
             },
         )
         .inner;
-    response.on_hover_text("Click to insert at cursor")
+    response.tip("Click to insert at cursor", None)
 }
 
 /// Content fields for a syntax/API hover documentation tooltip card.
@@ -287,12 +283,7 @@ pub fn show_doc_tooltip(response: &egui::Response, card: DocTooltipCard<'_>) {
         if let Some(ret) = card.return_type {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
-                ui.label(
-                    egui::RichText::new(card.title)
-                        .monospace()
-                        .strong()
-                        .color(p.accent),
-                );
+                ui.label(egui::RichText::new(card.title).monospace().color(p.text));
                 ui.label(
                     egui::RichText::new(format!("-> {ret}"))
                         .monospace()
@@ -301,15 +292,10 @@ pub fn show_doc_tooltip(response: &egui::Response, card: DocTooltipCard<'_>) {
                 );
             });
         } else {
-            ui.label(
-                egui::RichText::new(card.title)
-                    .monospace()
-                    .strong()
-                    .color(p.accent),
-            );
+            ui.label(egui::RichText::new(card.title).monospace().color(p.text));
         }
         ui.add_space(3.0);
-        ui.label(egui::RichText::new(card.summary).small().color(p.text));
+        ui.label(egui::RichText::new(card.summary).small().color(p.weak));
         if let Some(footer) = card.footer {
             ui.add_space(2.0);
             let mut text = egui::RichText::new(footer).small().color(p.weak);

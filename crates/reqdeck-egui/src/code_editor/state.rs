@@ -312,11 +312,6 @@ impl CodeEditorState {
         }
     }
 
-    /// Returns `true` when the active buffer has at least one foldable JSON region.
-    pub fn has_folds(&self) -> bool {
-        !self.folds.is_empty()
-    }
-
     /// Returns `true` when at least one "Collapse JSON" target fold is currently expanded.
     pub fn can_collapse_all(&self) -> bool {
         collapse_all_targets(&self.folds)

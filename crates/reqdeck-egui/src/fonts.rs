@@ -401,7 +401,7 @@ mod tests {
                     "missing UI or arrow glyphs for {preset:?}"
                 );
                 assert!(
-                    fonts.has_glyphs(&prop, icons::SEND),
+                    fonts.has_glyphs(&prop, icons::PLAY),
                     "missing Lucide fallback for {preset:?}"
                 );
                 assert!(

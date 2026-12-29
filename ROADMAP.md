@@ -46,7 +46,7 @@
 
 ## Import, Export & Workspace Workflows
 
-- [x] **Explorer file & folder workflows**: search-first header, inline file filtering, file-type filter chips, burger menu, inline environment activation, folder create/rename/delete, collapse/expand all folders, and gitignore-aware tree browsing.
+- [x] **Explorer file & folder workflows**: search-first header, inline file filtering, file-type filters, file actions menu, inline environment activation, folder create/rename/delete, collapse/expand all folders, and gitignore-aware tree browsing.
 - [x] **Import Postman Collection**: import Postman Collection v2.1 JSON into nested workspace folders and `.http` files (methods, headers, query params, bodies, and `{{var}}` placeholders), with optional Postman Environment JSON import into `env/<name>.env` (blanking secret-named values by default) and commented `<file>.http.js` script stubs.
 - [ ] **OpenAPI sync / re-import diff**: re-import an updated OpenAPI 3.0/3.1 spec with a preview of added, changed, or removed endpoints instead of requiring empty destination paths.
 - [ ] **Import from URL**: optionally fetch a remote OpenAPI specification URL directly in the import dialog.

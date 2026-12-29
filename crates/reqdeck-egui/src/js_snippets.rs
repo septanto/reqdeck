@@ -1,11 +1,10 @@
-//! Editor header `Snippets` menu, dynamic `# @name` hook stubs, and searchable
+//! Editor header `Insert` menu, dynamic `# @name` hook stubs, and searchable
 //! Quick API Reference popover for `<file>.http.js` files.
 
 use crate::{
     editor_snippets::{
-        NamedSnippetItem, ReferencePopoverConfig, SnippetCategoryGroup, SnippetInsertion,
-        SnippetMenuEntry, SnippetsPopoverConfig, reference_row, show_reference_popover,
-        show_snippets_popover,
+        InsertMenuConfig, NamedSnippetItem, ReferencePopoverConfig, SnippetCategoryGroup,
+        SnippetInsertion, SnippetMenuEntry, reference_row, show_insert_menu,
     },
     theme::{self, Palette},
 };
@@ -23,20 +22,30 @@ fn api_ref_popup_id() -> egui::Id {
     egui::Id::unique("reqdeck_js_api_ref_popup")
 }
 
-/// Render the `Snippets` dropdown button in the `.http.js` editor header.
-pub fn show_snippets_button(
+/// Render the `Insert` menu of the `.http.js` editor header, including the searchable API
+/// reference it opens.
+pub fn show_insert_button(
     ui: &mut egui::Ui,
     source: &str,
     paired_request_ids: &[String],
+    filter: &mut String,
     p: &Palette,
 ) -> Option<SnippetInsertion> {
-    show_snippets_popover(
+    show_insert_menu(
         ui,
-        SnippetsPopoverConfig {
+        InsertMenuConfig {
             popup_id: snippets_popup_id(),
             button_hover: "Insert a ReqDeck script snippet at the cursor",
             named_section_title: "Add hook for # @name",
+            reference: ReferencePopoverConfig {
+                popup_id: api_ref_popup_id(),
+                menu_label: "API reference…",
+                menu_hover: "Search the script API",
+                filter_hint: "Filter API (req, res, expect, vars, crypto…)",
+                empty_message: "No matching API entries",
+            },
         },
+        filter,
         p,
         || {
             let named_items = catalog::unhooked_request_ids(source, paired_request_ids)
@@ -69,26 +78,6 @@ pub fn show_snippets_button(
 
             (named_items, groups)
         },
-    )
-}
-
-/// Render the searchable `API` reference popover button in the `.http.js` editor header.
-pub fn show_api_reference_button(
-    ui: &mut egui::Ui,
-    filter: &mut String,
-    p: &Palette,
-) -> Option<SnippetInsertion> {
-    show_reference_popover(
-        ui,
-        filter,
-        ReferencePopoverConfig {
-            popup_id: api_ref_popup_id(),
-            button_label: "API",
-            button_hover: "ReqDeck JS scripting API reference · click an entry to insert",
-            filter_hint: "Filter API (req, res, expect, vars, crypto…)",
-            empty_message: "No matching API entries",
-        },
-        p,
         |ui, query, any_shown, chosen| {
             for receiver in ApiReceiver::ALL {
                 let receiver_matches =

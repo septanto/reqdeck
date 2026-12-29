@@ -6,34 +6,45 @@ fn solid(fill: Color32) -> egui::Frame {
 }
 
 pub fn toolbar_frame(p: &Palette) -> egui::Frame {
-    solid(p.toolbar).inner_margin(Margin::symmetric(12, 7))
+    solid(p.toolbar).inner_margin(Margin {
+        left: 12,
+        right: 12,
+        top: 10,
+        bottom: 9,
+    })
 }
 
-pub fn panel_frame(p: &Palette) -> egui::Frame {
-    solid(p.panel).inner_margin(Margin::symmetric(10, 9))
+pub fn sidebar_frame(p: &Palette) -> egui::Frame {
+    solid(p.panel).inner_margin(Margin::same(12))
+}
+
+pub fn response_frame(p: &Palette) -> egui::Frame {
+    solid(p.panel).inner_margin(Margin::same(16))
 }
 
 pub fn status_frame(p: &Palette) -> egui::Frame {
     solid(p.toolbar).inner_margin(Margin::symmetric(12, 5))
 }
 
+/// The editor panel has no padding of its own, so the Raw code editor can run edge to edge.
 pub fn editor_frame(p: &Palette) -> egui::Frame {
-    solid(p.bg).inner_margin(Margin::symmetric(10, 8))
+    solid(p.bg)
 }
 
-/// Inner padding for a request card container whose background, border, and active
-/// left accent bar are painted via [`paint_card_surface`].
-pub fn card_container_frame() -> egui::Frame {
-    egui::Frame::new().inner_margin(Margin {
-        left: 13,
-        right: 10,
-        top: 6,
-        bottom: 6,
+/// Horizontal padding shared by the editor header and Cards view.
+pub const EDITOR_PAD_X: i8 = 16;
+
+/// Inner padding for a request card whose background and border are painted via
+/// [`paint_card_surface`].
+pub fn card_container_frame(expanded: bool) -> egui::Frame {
+    egui::Frame::new().inner_margin(if expanded {
+        Margin::same(16)
+    } else {
+        Margin::symmetric(12, 8)
     })
 }
 
-/// Paint the modern Explorer-aligned surface for a request card: rounded `p.panel` fill,
-/// subtle hover/active border, and the signature left accent indicator bar when active.
+/// Paint a request card: rounded `p.panel` fill with an accent border when active.
 pub fn paint_card_surface(
     painter: &egui::Painter,
     bg_idx: egui::layers::ShapeIdx,
@@ -43,7 +54,7 @@ pub fn paint_card_surface(
     p: &Palette,
 ) {
     let stroke_color = if active {
-        p.tint(p.accent, if p.dark { 135 } else { 125 })
+        p.accent
     } else if hovered {
         p.tint(p.text, if p.dark { 58 } else { 48 })
     } else {
@@ -59,19 +70,12 @@ pub fn paint_card_surface(
             egui::StrokeKind::Inside,
         ),
     );
-    if active {
-        let bar = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 2.0, rect.top() + 7.0),
-            egui::pos2(rect.left() + 4.5, rect.bottom() - 7.0),
-        );
-        painter.rect_filled(bar, CornerRadius::same(2), p.accent);
-    }
 }
 
 /// Inner padding for the file preamble card whose background and hover border are painted via
 /// [`paint_preamble_surface`].
 pub fn preamble_container_frame() -> egui::Frame {
-    egui::Frame::new().inner_margin(Margin::symmetric(12, 6))
+    egui::Frame::new().inner_margin(Margin::symmetric(12, 7))
 }
 
 /// Paint the surface for the file preamble card with subtle hover border brightening.
@@ -106,7 +110,7 @@ pub fn card_field_frame_focused(p: &Palette, focused: bool) -> egui::Frame {
     egui::Frame::new()
         .fill(p.text_edit)
         .corner_radius(6)
-        .inner_margin(Margin::symmetric(8, 5))
+        .inner_margin(Margin::same(12))
         .stroke(Stroke::new(1.0, if focused { p.accent } else { p.border }))
 }
 
@@ -147,6 +151,16 @@ pub fn table_row_frame() -> egui::Frame {
     egui::Frame::new().inner_margin(Margin::symmetric(8, 3))
 }
 
+/// Padding for each row of a name and value table, laid out with [`super::KvColumns`].
+pub fn kv_row_frame() -> egui::Frame {
+    egui::Frame::new().inner_margin(Margin {
+        left: 12,
+        right: 4,
+        top: 4,
+        bottom: 4,
+    })
+}
+
 /// Crisp 1px horizontal divider spanning the current available width.
 pub fn hairline(ui: &mut egui::Ui, p: &Palette) {
     let width = ui.available_width().max(0.0);
@@ -155,17 +169,18 @@ pub fn hairline(ui: &mut egui::Ui, p: &Palette) {
         .hline(rect.x_range(), rect.center().y, Stroke::new(1.0, p.border));
 }
 
-/// Crisp 1px vertical divider between compact icon button groups.
-pub fn vertical_hairline(ui: &mut egui::Ui, height: f32, p: &Palette) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(5.0, height), Sense::hover());
-    ui.painter()
-        .vline(rect.center().x, rect.y_range(), Stroke::new(1.0, p.border));
-}
+/// Horizontal padding between the response card and its text.
+const RESPONSE_PAD_X: i8 = 14;
 
-/// Outer bordered, recessed card frame for the response output area.
+/// Frame for the response output area: a bordered, recessed card, or no chrome at all when
+/// `flat` (the response sits below the request and spans the full window width).
 /// Pairs with [`response_content_frame`] inside its [`egui::ScrollArea`] so
 /// content has full card padding while scrollbars sit flush with the card edge.
-pub fn response_card_frame(p: &Palette) -> egui::Frame {
+pub fn response_card_frame(p: &Palette, flat: bool) -> egui::Frame {
+    if flat {
+        // Let the scroll bar sit in the panel padding while the text lines up with the header.
+        return egui::Frame::new().outer_margin(Margin::symmetric(-RESPONSE_PAD_X, 0));
+    }
     egui::Frame::new()
         .fill(p.text_edit)
         .corner_radius(8)
@@ -175,7 +190,7 @@ pub fn response_card_frame(p: &Palette) -> egui::Frame {
 
 /// Inner content padding inside the response card's [`egui::ScrollArea`].
 pub fn response_content_frame() -> egui::Frame {
-    egui::Frame::new().inner_margin(Margin::symmetric(10, 8))
+    egui::Frame::new().inner_margin(Margin::symmetric(RESPONSE_PAD_X, 12))
 }
 
 fn modal_frame(p: &Palette) -> egui::Frame {
@@ -245,14 +260,13 @@ pub fn paint_focus_ring(
 pub fn dropdown_frame(p: &Palette) -> egui::Frame {
     egui::Frame::new()
         .fill(p.window)
-        .corner_radius(10)
+        .corner_radius(8)
         .inner_margin(Margin::same(6))
         .stroke(Stroke::new(1.0, p.border))
         .shadow(p.popup_shadow())
 }
 
-/// Paint a full-width rounded sidebar row background with hover state and an optional
-/// active accent highlight + left accent bar.
+/// Paint a full-width rounded sidebar row background for its hover and active states.
 pub fn paint_sidebar_row_bg(
     painter: &egui::Painter,
     rect: egui::Rect,
@@ -263,9 +277,6 @@ pub fn paint_sidebar_row_bg(
     let bg = sidebar_row_bg_color(active, hovered, p);
     if bg != Color32::TRANSPARENT {
         painter.rect_filled(rect, CornerRadius::same(6), bg);
-    }
-    if active {
-        paint_sidebar_active_bar(painter, rect, p);
     }
 }
 
@@ -286,9 +297,6 @@ pub fn paint_sidebar_row_bg_at(
             egui::Shape::rect_filled(rect, CornerRadius::same(6), bg),
         );
     }
-    if active {
-        paint_sidebar_active_bar(painter, rect, p);
-    }
 }
 
 fn sidebar_row_bg_color(active: bool, hovered: bool, p: &Palette) -> Color32 {
@@ -299,12 +307,4 @@ fn sidebar_row_bg_color(active: bool, hovered: bool, p: &Palette) -> Color32 {
     } else {
         Color32::TRANSPARENT
     }
-}
-
-fn paint_sidebar_active_bar(painter: &egui::Painter, rect: egui::Rect, p: &Palette) {
-    let bar = egui::Rect::from_min_max(
-        egui::pos2(rect.left() + 1.0, rect.top() + 4.0),
-        egui::pos2(rect.left() + 3.5, rect.bottom() - 4.0),
-    );
-    painter.rect_filled(bar, CornerRadius::same(2), p.accent);
 }

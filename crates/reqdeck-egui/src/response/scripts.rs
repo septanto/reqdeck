@@ -14,7 +14,7 @@ impl ResponseView {
         p: &Palette,
     ) -> Option<ScriptLocation> {
         let mut jump_to = None;
-        theme::response_card_frame(p).show(ui, |ui| {
+        theme::response_card_frame(p, self.flat).show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt(self.scoped_id("response_scripts"))
                 .auto_shrink([false, false])
@@ -23,7 +23,6 @@ impl ResponseView {
                         let Some(report) = &self.state.script_report else {
                             theme::empty_state(
                                 ui,
-                                Some(icons::CODE),
                                 "No script ran",
                                 Some(
                                     "Add a <file>.http.js sidecar to run beforeEach, afterEach, onError, or request hooks.",

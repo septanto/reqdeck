@@ -63,6 +63,7 @@ impl ResponseView {
     }
 
     pub(super) fn show_table_body_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
+        let flat = self.flat;
         self.ensure_table_rows();
         let scroll_id = self.scoped_id("response_table");
         let row_salt = self.scoped_id("response_table_row");
@@ -89,7 +90,7 @@ impl ResponseView {
         let total_rows = visible_rows.len();
         let key_color = crate::highlight::json_colors(p.dark).key;
 
-        theme::response_card_frame(p).show(ui, |ui| {
+        theme::response_card_frame(p, flat).show(ui, |ui| {
             egui::ScrollArea::both()
                 .id_salt(scroll_id)
                 .auto_shrink([false, false])

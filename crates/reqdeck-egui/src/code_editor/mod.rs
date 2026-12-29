@@ -26,7 +26,6 @@ use state::{CodeEditorState, ScrollRequest};
 use std::collections::BTreeSet;
 #[cfg(test)]
 use std::collections::HashMap;
-#[cfg(test)]
 use std::ops::Range;
 use std::time::Duration;
 
@@ -46,6 +45,7 @@ pub struct CodeEditorConfig<'a> {
     pub word_wrap: bool,
     pub line_markers: &'a [EditorLineMarker],
     pub gutter_actions: &'a [EditorGutterAction],
+    pub active_lines: Option<Range<usize>>,
     pub suppress_completion_keys: bool,
 }
 
@@ -298,6 +298,7 @@ pub fn show(
             show_caret,
             ime_preedit: preedit_owned.as_deref().map(|text| ImePreedit { text }),
             line_markers: config.line_markers,
+            active_lines: config.active_lines.clone(),
         },
         &mut state.cache,
         config.word_wrap.then_some(&mut state.height_table),
@@ -382,9 +383,13 @@ pub fn show(
         let palette = crate::theme::Palette::of(ui.ctx());
         let painter = ui.painter_at(viewport_rect);
         let gutter_right = rect.min.x + metrics.gutter_width;
-        let btn_x_max = gutter_right - 2.0;
+        let btn_x_max = gutter_right - 4.0;
         let btn_x_min = btn_x_max - metrics.gutter_action_width;
-        let icon_font = crate::icons::font(ui.ctx(), 11.5);
+        let icon_font = crate::icons::font(ui.ctx(), 12.0);
+        let gutter_hovered = ui
+            .ctx()
+            .pointer_hover_pos()
+            .is_some_and(|pos| viewport_rect.contains(pos) && pos.x < gutter_right);
         for action in config.gutter_actions {
             if !visible_lines.contains(&action.line) {
                 continue;
@@ -430,7 +435,11 @@ pub fn show(
                 painter.rect_filled(pill_rect, 3.0, palette.tint(palette.accent, 35));
                 palette.accent
             } else if action.enabled {
-                palette.accent
+                if action.current {
+                    palette.accent
+                } else {
+                    palette.weak
+                }
             } else {
                 palette.weak.gamma_multiply(0.5)
             };
@@ -497,6 +506,8 @@ pub fn show(
                 if btn_resp.hovered() {
                     painter.rect_filled(pill_rect, 3.0, palette.surface_hover());
                 }
+                // Open folds stay out of the way until the pointer reaches the gutter.
+                let shown = collapsed || btn_resp.has_focus() || gutter_hovered;
                 let (glyph, color) = if collapsed {
                     (crate::icons::CHEVRON_RIGHT, palette.accent)
                 } else if btn_resp.hovered() {
@@ -504,13 +515,15 @@ pub fn show(
                 } else {
                     (crate::icons::CHEVRON_DOWN, palette.weak)
                 };
-                painter.text(
-                    btn_rect.center(),
-                    egui::Align2::CENTER_CENTER,
-                    glyph,
-                    icon_font.clone(),
-                    color,
-                );
+                if shown {
+                    painter.text(
+                        btn_rect.center(),
+                        egui::Align2::CENTER_CENTER,
+                        glyph,
+                        icon_font.clone(),
+                        color,
+                    );
+                }
                 btn_resp.on_hover_text(tooltip);
             }
         }
@@ -580,6 +593,7 @@ pub struct CodeEditorOptions<'a> {
     pub variables: Option<&'a crate::variable_tooltip::LazyVariables>,
     pub line_markers: &'a [EditorLineMarker],
     pub gutter_actions: &'a [EditorGutterAction],
+    pub active_lines: Option<Range<usize>>,
     pub suppress_completion_keys: bool,
 }
 
@@ -603,6 +617,7 @@ pub fn show_with_tooltip(
             variables,
             line_markers: &[],
             gutter_actions: &[],
+            active_lines: None,
             suppress_completion_keys: false,
         },
     )
@@ -623,6 +638,7 @@ pub fn show_with_options(
         variables,
         line_markers,
         gutter_actions,
+        active_lines,
         suppress_completion_keys,
     } = options;
     let syntax = buffer.syntax_kind();
@@ -648,6 +664,7 @@ pub fn show_with_options(
         word_wrap: highlight.word_wrap,
         line_markers,
         gutter_actions,
+        active_lines,
         suppress_completion_keys,
     };
     let output = show(ui, buffer, state, &config);
@@ -812,6 +829,7 @@ fn show_readonly(
             show_caret: response.has_focus(),
             ime_preedit: None::<ImePreedit<'_>>,
             line_markers: config.line_markers,
+            active_lines: None,
         },
         cache,
         height_table,
@@ -866,6 +884,7 @@ mod tests {
             word_wrap: false,
             line_markers: &[],
             gutter_actions: &[],
+            active_lines: None,
             suppress_completion_keys: false,
         };
 
@@ -986,6 +1005,7 @@ mod tests {
             word_wrap: true,
             line_markers: &[],
             gutter_actions: &[],
+            active_lines: None,
             suppress_completion_keys: false,
         };
 
@@ -1183,6 +1203,7 @@ mod tests {
                     word_wrap: false,
                     line_markers: &[],
                     gutter_actions: &[],
+                    active_lines: None,
                     suppress_completion_keys: false,
                 };
                 let out = show(ui, buffer, state, &config);

@@ -1,4 +1,4 @@
-use super::{Palette, galley, paint_focus_ring, table_header_frame, text_size};
+use super::{Palette, galley, galley_truncated, paint_focus_ring, text_size};
 use eframe::egui::{
     self, Color32, CornerRadius, FontId, Sense, Stroke, Vec2, WidgetText, text::LayoutJob,
 };
@@ -25,8 +25,13 @@ pub fn danger(p: &Palette, text: impl Into<WidgetText>) -> egui::Button<'static>
 
 #[derive(Clone, Copy)]
 enum IconButtonTone {
-    Standard { active: bool },
-    Accent,
+    Standard {
+        active: bool,
+    },
+    /// Like `Standard`, but an active button is only tinted, without a background.
+    Quiet {
+        active: bool,
+    },
     Danger,
 }
 
@@ -38,7 +43,9 @@ struct IconButtonSpec<'a> {
     radius: u8,
     enabled: bool,
     tone: IconButtonTone,
-    badge: Option<Color32>,
+    /// Paint the glyph even when the pointer is elsewhere. Hidden buttons stay interactive and
+    /// accessible, and appear on hover or keyboard focus.
+    revealed: bool,
 }
 
 fn square_icon_button(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>, p: &Palette) -> egui::Response {
@@ -48,15 +55,21 @@ fn square_icon_button(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>, p: &Palette)
         Sense::hover()
     };
     let (rect, response) = ui.allocate_exact_size(spec.size, sense);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, spec.enabled, spec.label));
     let hovered = response.hovered();
     let pressed = response.is_pointer_button_down_on();
+    if !(spec.revealed || hovered || response.has_focus()) {
+        return response;
+    }
 
     let (bg, fg) = if !spec.enabled {
         (Color32::TRANSPARENT, p.tint(p.weak, 95))
     } else {
         match spec.tone {
-            IconButtonTone::Standard { active } => {
-                let bg = if active {
+            IconButtonTone::Standard { active } | IconButtonTone::Quiet { active } => {
+                let filled = matches!(spec.tone, IconButtonTone::Standard { .. });
+                let bg = if active && filled {
                     p.pill_bg(p.accent)
                 } else if pressed {
                     p.widget_active
@@ -67,22 +80,11 @@ fn square_icon_button(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>, p: &Palette)
                 };
                 let fg = if active {
                     p.accent
-                } else if hovered || spec.badge.is_some() {
+                } else if hovered {
                     p.text
                 } else {
                     p.weak
                 };
-                (bg, fg)
-            }
-            IconButtonTone::Accent => {
-                let bg = if pressed {
-                    p.accent
-                } else if hovered {
-                    p.hover_tint(p.accent)
-                } else {
-                    p.active_tint(p.accent)
-                };
-                let fg = if pressed { p.on_accent } else { p.accent };
                 (bg, fg)
             }
             IconButtonTone::Danger => {
@@ -108,26 +110,16 @@ fn square_icon_button(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>, p: &Palette)
     let pos = rect.center() - icon_galley.size() / 2.0;
     ui.painter().galley(pos, icon_galley, fg);
 
-    if spec.enabled
-        && let Some(badge_color) = spec.badge
-    {
-        let dot_center = egui::pos2(rect.right() - 5.5, rect.top() + 5.5);
-        ui.painter().circle_filled(dot_center, 3.0, badge_color);
-    }
-
-    response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, spec.enabled, spec.label));
     response
 }
 
-/// 26×26 borderless Lucide icon button for the top toolbar with an optional status dot badge.
+/// 28×28 borderless Lucide icon button for toolbars and panel headers.
 pub fn toolbar_icon_button(
     ui: &mut egui::Ui,
     icon: &str,
     label: &str,
     active: bool,
     enabled: bool,
-    badge: Option<Color32>,
     p: &Palette,
 ) -> egui::Response {
     square_icon_button(
@@ -135,12 +127,38 @@ pub fn toolbar_icon_button(
         &IconButtonSpec {
             icon,
             label,
-            size: Vec2::splat(26.0),
-            icon_size: 14.0,
-            radius: 7,
+            size: Vec2::splat(CONTROL_HEIGHT),
+            icon_size: 16.0,
+            radius: 6,
             enabled,
             tone: IconButtonTone::Standard { active },
-            badge,
+            revealed: true,
+        },
+        p,
+    )
+}
+
+/// [`toolbar_icon_button`] whose glyph is only painted while `revealed`, hovered, or focused.
+pub fn quiet_icon_button(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    active: bool,
+    enabled: bool,
+    revealed: bool,
+    p: &Palette,
+) -> egui::Response {
+    square_icon_button(
+        ui,
+        &IconButtonSpec {
+            icon,
+            label,
+            size: Vec2::splat(CONTROL_HEIGHT),
+            icon_size: 16.0,
+            radius: 6,
+            enabled,
+            tone: IconButtonTone::Quiet { active },
+            revealed: revealed || active,
         },
         p,
     )
@@ -165,32 +183,7 @@ pub fn icon_button(
             radius: 6,
             enabled,
             tone: IconButtonTone::Standard { active },
-            badge: None,
-        },
-        p,
-    )
-}
-
-/// Compact accent-tinted Lucide icon button matching [`icon_button`]'s footprint,
-/// used for primary inline actions like `+ Request` and per-card `Send`.
-pub fn accent_icon_button(
-    ui: &mut egui::Ui,
-    icon: &str,
-    label: &str,
-    enabled: bool,
-    p: &Palette,
-) -> egui::Response {
-    square_icon_button(
-        ui,
-        &IconButtonSpec {
-            icon,
-            label,
-            size: Vec2::splat(22.0),
-            icon_size: 13.5,
-            radius: 6,
-            enabled,
-            tone: IconButtonTone::Accent,
-            badge: None,
+            revealed: true,
         },
         p,
     )
@@ -210,11 +203,11 @@ pub fn danger_icon_button(
             icon,
             label,
             size,
-            icon_size: 12.0,
+            icon_size: if size.y >= CONTROL_HEIGHT { 16.0 } else { 12.0 },
             radius: 5,
             enabled: ui.is_enabled(),
             tone: IconButtonTone::Danger,
-            badge: None,
+            revealed: true,
         },
         p,
     )
@@ -279,19 +272,6 @@ pub fn pill(
     pill_with_sense(ui, label, label, fg, bg, Sense::hover())
 }
 
-/// A small non-interactive rounded badge with a distinct accessible label (useful when
-/// narrow headers display a shortened text like `@token` while keeping `Cached as @token`).
-pub fn pill_accessible(
-    ui: &mut egui::Ui,
-    text: impl Into<WidgetText>,
-    accessible_label: &str,
-    fg: Color32,
-    bg: Color32,
-) -> egui::Response {
-    let text: WidgetText = text.into();
-    pill_with_sense(ui, text.text(), accessible_label, fg, bg, Sense::hover())
-}
-
 /// A small clickable rounded badge used inside clickable card headers.
 pub fn clickable_pill(
     ui: &mut egui::Ui,
@@ -302,19 +282,6 @@ pub fn clickable_pill(
     let text: WidgetText = text.into();
     let label = text.text();
     pill_with_sense(ui, label, label, fg, bg, Sense::click())
-}
-
-/// A small clickable rounded badge with a distinct accessible label (useful when
-/// narrow headers display a shortened text like `JS` while keeping `get-token.http.js`).
-pub fn clickable_pill_accessible(
-    ui: &mut egui::Ui,
-    text: impl Into<WidgetText>,
-    accessible_label: &str,
-    fg: Color32,
-    bg: Color32,
-) -> egui::Response {
-    let text: WidgetText = text.into();
-    pill_with_sense(ui, text.text(), accessible_label, fg, bg, Sense::click())
 }
 
 /// Measure the rendered size of [`pill`] for a given string without allocating space.
@@ -353,428 +320,294 @@ fn pill_with_sense(
     response
 }
 
-struct MonoBadgeStyle {
-    font_size: f32,
-    min_width: f32,
-    pad: Vec2,
-    radius: u8,
-}
-
-fn mono_badge(
+/// HTTP method (or `ERR` when `method` is `None`) as plain colored text in a fixed-width slot,
+/// so request titles line up across rows. Clicks fall through to the caller.
+pub fn method_text(
     ui: &mut egui::Ui,
-    label: &str,
-    color: Color32,
-    style: MonoBadgeStyle,
+    method: Option<&str>,
+    slot_width: f32,
     p: &Palette,
 ) -> egui::Response {
-    let font = FontId::monospace(style.font_size);
-    let job = LayoutJob::simple(label.to_owned(), font, color, f32::INFINITY);
-    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-    let size = Vec2::new(
-        (galley.size().x + style.pad.x).max(style.min_width),
-        galley.size().y + style.pad.y,
-    );
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-    let bg = p.pill_bg(color);
-    let corner = CornerRadius::same(style.radius);
-    ui.painter().rect_filled(rect, corner, bg);
-    paint_focus_ring(ui.painter(), rect, corner, &response, p);
-    let pos = rect.left_top() + (size - galley.size()) / 2.0;
-    ui.painter().galley(pos, galley, color);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    response
-}
-
-/// Fixed-width centered monospace HTTP method pill for request cards.
-pub fn method_pill(ui: &mut egui::Ui, method: &str, p: &Palette) -> egui::Response {
-    let color = super::method_color(method, p);
-    mono_badge(
-        ui,
-        method,
-        color,
-        MonoBadgeStyle {
-            font_size: 11.0,
-            min_width: 58.0,
-            pad: Vec2::new(14.0, 7.0),
-            radius: 6,
-        },
-        p,
-    )
-}
-
-/// Fixed-width centered `ERR` pill for malformed request cards.
-pub fn error_pill(ui: &mut egui::Ui, p: &Palette) -> egui::Response {
-    mono_badge(
-        ui,
-        "ERR",
-        p.danger,
-        MonoBadgeStyle {
-            font_size: 11.0,
-            min_width: 58.0,
-            pad: Vec2::new(14.0, 7.0),
-            radius: 6,
-        },
-        p,
-    )
-}
-
-/// Fixed-width compact monospace HTTP method pill for the sidebar Pinned list.
-pub fn compact_method_pill(ui: &mut egui::Ui, method: Option<&str>, p: &Palette) -> egui::Response {
     let (label, color) = match method {
         Some(method) => (method, super::method_color(method, p)),
         None => ("ERR", p.danger),
     };
-    mono_badge(
-        ui,
-        label,
-        color,
-        MonoBadgeStyle {
-            font_size: 10.0,
-            min_width: 50.0,
-            pad: Vec2::new(8.0, 5.0),
-            radius: 5,
-        },
-        p,
-    )
+    let text = galley(ui, label, &FontId::proportional(11.0), color);
+    let size = Vec2::new((text.size().x + 8.0).max(slot_width), text.size().y);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+    paint_focus_ring(ui.painter(), rect, CornerRadius::same(4), &response, p);
+    ui.painter().galley(rect.left_top(), text, color);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    response
 }
 
-// Labeled icon buttons & toggles -----------------------------------------
+// Text buttons & toggles ---------------------------------------------------
 
-/// Exact rendered footprint of [`labeled_icon_button`] / [`accent_labeled_icon_button`]
-/// so replacement states (like a sending spinner) avoid horizontal layout jank.
-pub fn labeled_icon_button_size(ui: &egui::Ui, icon: &str, label: &str) -> Vec2 {
-    let icon_font = crate::icons::font(ui.ctx(), 13.5);
-    let label_font = FontId::proportional(12.0);
-    let icon_size = text_size(ui, icon, &icon_font);
-    let label_size = text_size(ui, label, &label_font);
-    Vec2::new(20.0 + icon_size.x + 5.0 + label_size.x, 26.0)
+/// Height shared by text buttons, icon buttons, and single-line inputs in headers.
+pub const CONTROL_HEIGHT: f32 = 28.0;
+const TEXT_BUTTON_PAD_X: f32 = 12.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ButtonTone {
+    /// Filled accent button: the single main action of a view.
+    Primary,
+    /// Bordered neutral button.
+    Secondary,
+    /// Borderless muted button.
+    Ghost,
 }
 
-#[derive(Clone, Copy)]
-enum LabeledButtonTone {
-    Standard { active: bool },
-    Accent,
+/// Rendered footprint of [`text_button`], so replacement states (like a sending spinner)
+/// avoid horizontal layout jank.
+pub fn text_button_size(ui: &egui::Ui, label: &str) -> Vec2 {
+    let label_size = text_size(ui, label, &FontId::proportional(13.0));
+    Vec2::new(label_size.x + TEXT_BUTTON_PAD_X * 2.0, CONTROL_HEIGHT)
 }
 
-/// Pill-shaped Lucide icon and text button with a generous click target.
-pub fn labeled_icon_button(
+/// Plain text button in one of three tones. `open` marks a button whose menu is showing.
+pub fn text_button(
     ui: &mut egui::Ui,
-    icon: &str,
     label: &str,
-    active: bool,
+    tone: ButtonTone,
+    open: bool,
     enabled: bool,
     p: &Palette,
 ) -> egui::Response {
-    labeled_icon_button_impl(
-        ui,
-        icon,
-        label,
-        label,
-        LabeledButtonTone::Standard { active },
-        enabled,
-        p,
-    )
+    text_button_accessible(ui, label, label, tone, open, enabled, p)
 }
 
-/// Pill-shaped Lucide icon and text button with a distinct accessible label (useful when
-/// narrow toolbars display a shortened text like `3` while keeping `Cached (3)` for accessibility).
-pub fn labeled_icon_button_accessible(
+/// [`text_button`] with a distinct accessible label for truncated display text.
+pub fn text_button_accessible(
     ui: &mut egui::Ui,
-    icon: &str,
-    display_text: &str,
-    accessible_label: &str,
-    active: bool,
-    enabled: bool,
-    p: &Palette,
-) -> egui::Response {
-    labeled_icon_button_impl(
-        ui,
-        icon,
-        display_text,
-        accessible_label,
-        LabeledButtonTone::Standard { active },
-        enabled,
-        p,
-    )
-}
-
-/// Accent-tinted variant of [`labeled_icon_button`] for primary inline actions.
-pub fn accent_labeled_icon_button(
-    ui: &mut egui::Ui,
-    icon: &str,
-    label: &str,
-    enabled: bool,
-    p: &Palette,
-) -> egui::Response {
-    labeled_icon_button_impl(
-        ui,
-        icon,
-        label,
-        label,
-        LabeledButtonTone::Accent,
-        enabled,
-        p,
-    )
-}
-
-/// Accent-tinted variant of [`labeled_icon_button_accessible`] for truncated primary action labels.
-pub fn accent_labeled_icon_button_accessible(
-    ui: &mut egui::Ui,
-    icon: &str,
-    display_text: &str,
-    accessible_label: &str,
-    enabled: bool,
-    p: &Palette,
-) -> egui::Response {
-    labeled_icon_button_impl(
-        ui,
-        icon,
-        display_text,
-        accessible_label,
-        LabeledButtonTone::Accent,
-        enabled,
-        p,
-    )
-}
-
-fn labeled_icon_button_impl(
-    ui: &mut egui::Ui,
-    icon: &str,
     label: &str,
     accessible_label: &str,
-    tone: LabeledButtonTone,
+    tone: ButtonTone,
+    open: bool,
     enabled: bool,
     p: &Palette,
 ) -> egui::Response {
-    let (active, accent) = match tone {
-        LabeledButtonTone::Standard { active } => (active, false),
-        LabeledButtonTone::Accent => (false, true),
-    };
-    let icon_font = crate::icons::font(ui.ctx(), 13.5);
-    let label_font = FontId::proportional(12.0);
-    let icon_galley = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
-    let label_galley = galley(ui, label, &label_font, Color32::PLACEHOLDER);
-    let icon_size = icon_galley.size();
-    let label_size = label_galley.size();
-    let gap = 5.0;
-    let size = Vec2::new(20.0 + icon_size.x + gap + label_size.x, 26.0);
     let sense = if enabled {
         Sense::click()
     } else {
         Sense::hover()
     };
-    let (rect, response) = ui.allocate_exact_size(size, sense);
-    let pressed = response.is_pointer_button_down_on();
+    let (rect, response) = ui.allocate_exact_size(text_button_size(ui, label), sense);
+    let hovered = enabled && response.hovered();
+    let pressed = enabled && response.is_pointer_button_down_on();
 
-    let bg = if !enabled {
-        p.tint(p.weak, if p.dark { 10 } else { 8 })
-    } else if accent {
-        if pressed {
-            p.accent
-        } else if response.hovered() {
-            p.hover_tint(p.accent)
-        } else {
-            p.active_tint(p.accent)
+    let (bg, border, fg) = match tone {
+        _ if !enabled && tone != ButtonTone::Ghost => (
+            p.tint(p.weak, if p.dark { 20 } else { 16 }),
+            Color32::TRANSPARENT,
+            p.tint(p.weak, 130),
+        ),
+        ButtonTone::Primary => {
+            let bg = if pressed {
+                p.tint(p.accent, 200)
+            } else if hovered {
+                p.tint(p.accent, 225)
+            } else {
+                p.accent
+            };
+            (bg, Color32::TRANSPARENT, p.on_accent)
         }
-    } else if active {
-        if pressed {
-            p.widget_active
-        } else if response.hovered() {
-            p.hover_tint(p.accent)
-        } else {
-            p.pill_bg(p.accent)
+        ButtonTone::Secondary => {
+            let bg = if pressed || open {
+                p.widget_active
+            } else if hovered {
+                p.widget_hover
+            } else {
+                p.widget
+            };
+            (bg, p.border, p.text)
         }
-    } else if pressed {
-        p.widget_active
-    } else if response.hovered() {
-        p.widget_hover
-    } else {
-        p.widget
+        ButtonTone::Ghost => {
+            let bg = if pressed {
+                p.widget_active
+            } else if hovered || open {
+                p.surface_hover()
+            } else {
+                Color32::TRANSPARENT
+            };
+            let fg = if !enabled {
+                p.tint(p.weak, 95)
+            } else if hovered || open {
+                p.text
+            } else {
+                p.weak
+            };
+            (bg, Color32::TRANSPARENT, fg)
+        }
     };
-    ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
-    paint_focus_ring(ui.painter(), rect, CornerRadius::same(13), &response, p);
-
-    let fg = if !enabled {
-        p.tint(p.weak, 95)
-    } else if accent && pressed {
-        p.on_accent
-    } else if active || accent {
-        p.accent
-    } else if response.hovered() {
-        p.text
-    } else {
-        p.weak
-    };
-    let content_width = icon_size.x + gap + label_size.x;
-    let mut x = rect.center().x - content_width / 2.0;
-    let center_y = rect.center().y;
-    ui.painter()
-        .galley(egui::pos2(x, center_y - icon_size.y / 2.0), icon_galley, fg);
-    x += icon_size.x + gap;
-    ui.painter().galley(
-        egui::pos2(x, center_y - label_size.y / 2.0),
-        label_galley,
-        fg,
+    let radius = CornerRadius::same(6);
+    ui.painter().rect(
+        rect,
+        radius,
+        bg,
+        Stroke::new(1.0, border),
+        egui::StrokeKind::Inside,
     );
-
+    paint_focus_ring(ui.painter(), rect, radius, &response, p);
+    let text = galley(ui, label, &FontId::proportional(13.0), fg);
+    ui.painter()
+        .galley(rect.center() - text.size() / 2.0, text, fg);
     response
         .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible_label));
     response
 }
 
-/// Subtle borderless icon + text action button used in card section headers (`+ Header`, `+ Body`).
-pub fn ghost_action_button(
+/// `⋯` overflow button that opens a menu of secondary actions. `active` tints the dots, for
+/// when a setting inside the menu currently changes what is shown.
+pub fn more_button(
     ui: &mut egui::Ui,
-    icon: &str,
-    text: &str,
-    accessible_label: &str,
+    label: &str,
+    open: bool,
+    active: bool,
     p: &Palette,
 ) -> egui::Response {
-    let icon_font = crate::icons::font(ui.ctx(), 11.5);
-    let text_font = FontId::proportional(11.5);
-    let icon_galley = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
-    let text_galley = galley(ui, text, &text_font, Color32::PLACEHOLDER);
-    let icon_size = icon_galley.size();
-    let label_size = text_galley.size();
-    let pad = Vec2::new(6.0, 3.0);
-    let gap = 4.0;
-    let size = Vec2::new(
-        pad.x * 2.0 + icon_size.x + gap + label_size.x,
-        icon_size.y.max(label_size.y) + pad.y * 2.0,
-    );
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
-
-    let bg = if response.is_pointer_button_down_on() {
-        p.widget_active
-    } else if response.hovered() {
-        p.surface_hover()
-    } else {
-        Color32::TRANSPARENT
-    };
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(CONTROL_HEIGHT), Sense::click());
+    let radius = CornerRadius::same(6);
+    if response.hovered() || open {
+        ui.painter().rect_filled(rect, radius, p.surface_hover());
     }
-    paint_focus_ring(ui.painter(), rect, CornerRadius::same(5), &response, p);
+    paint_focus_ring(ui.painter(), rect, radius, &response, p);
+    let color = if active {
+        p.accent
+    } else if response.hovered() || open {
+        p.text
+    } else {
+        p.weak
+    };
+    for dx in [-5.0, 0.0, 5.0] {
+        ui.painter()
+            .circle_filled(rect.center() + Vec2::new(dx, 0.0), 1.5, color);
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    response
+}
 
-    let fg = if response.hovered() { p.text } else { p.weak };
-    let cy = rect.center().y;
+/// Clickable plain text without button chrome (file header script state, status bar problems).
+pub fn text_link(
+    ui: &mut egui::Ui,
+    label: &str,
+    size: f32,
+    color: Color32,
+    p: &Palette,
+) -> egui::Response {
+    let text = galley(ui, label, &FontId::proportional(size), color);
+    let (rect, response) = ui.allocate_exact_size(text.size(), Sense::click());
+    let radius = CornerRadius::same(3);
+    paint_focus_ring(ui.painter(), rect.expand(2.0), radius, &response, p);
+    ui.painter().galley(rect.min, text, color);
+    if response.hovered() {
+        ui.painter()
+            .hline(rect.x_range(), rect.bottom(), Stroke::new(1.0, color));
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
+    response
+}
+
+/// Panel tab: plain text with a short accent underline when selected.
+pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui::Response {
+    let text = galley(ui, label, &FontId::proportional(13.0), Color32::PLACEHOLDER);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(text.size().x, 32.0), Sense::click());
+    paint_focus_ring(
+        ui.painter(),
+        rect.expand2(Vec2::new(3.0, -2.0)),
+        CornerRadius::same(4),
+        &response,
+        p,
+    );
+    let fg = if selected || response.hovered() {
+        p.text
+    } else {
+        p.weak
+    };
     ui.painter().galley(
-        egui::pos2(rect.left() + pad.x, cy - icon_size.y / 2.0),
-        icon_galley,
+        egui::pos2(rect.left(), rect.center().y - text.size().y / 2.0),
+        text,
         fg,
     );
-    ui.painter().galley(
-        egui::pos2(
-            rect.left() + pad.x + icon_size.x + gap,
-            cy - label_size.y / 2.0,
-        ),
-        text_galley,
-        fg,
-    );
-
+    if selected {
+        let underline = egui::Rect::from_min_size(
+            egui::pos2(rect.left(), rect.bottom() - 2.0),
+            Vec2::new(20.0, 2.0),
+        );
+        ui.painter()
+            .rect_filled(underline, CornerRadius::same(1), p.accent);
+    }
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), accessible_label)
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
     response
 }
 
-const SEGMENTED_PAD: Vec2 = Vec2::new(7.0, 2.0);
-const SEGMENTED_CONTENT_GAP: f32 = 4.0;
+/// Compact tooltips: small text with an optional muted keyboard shortcut.
+pub trait Tip {
+    fn tip(self, text: impl Into<String>, shortcut: Option<&str>) -> Self;
+}
+
+impl Tip for egui::Response {
+    fn tip(self, text: impl Into<String>, shortcut: Option<&str>) -> Self {
+        self.on_hover_ui(|ui| {
+            let p = Palette::of(ui.ctx());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(text).small().color(p.text));
+                if let Some(shortcut) = shortcut {
+                    ui.label(egui::RichText::new(shortcut).small().color(p.weak));
+                }
+            });
+        })
+    }
+}
+
 const SEGMENTED_INNER_PAD: f32 = 2.0;
-const SEGMENTED_TRACK_GAP: f32 = 2.0;
 
-struct SegmentLayout {
-    icon: std::sync::Arc<egui::Galley>,
-    text: std::sync::Arc<egui::Galley>,
-    size: Vec2,
-}
-
-fn segmented_toggle_layout(
-    ui: &egui::Ui,
-    first: (&str, &str),
-    second: (&str, &str),
-) -> (SegmentLayout, SegmentLayout, Vec2) {
-    let icon_font = crate::icons::font(ui.ctx(), 11.5);
-    let text_font = FontId::proportional(11.5);
-    let layout_seg = |icon: &str, label: &str| {
-        let icon = galley(ui, icon, &icon_font, Color32::PLACEHOLDER);
-        let text = galley(ui, label, &text_font, Color32::PLACEHOLDER);
-        let size = Vec2::new(
-            SEGMENTED_PAD.x * 2.0 + icon.size().x + SEGMENTED_CONTENT_GAP + text.size().x,
-            icon.size().y.max(text.size().y) + SEGMENTED_PAD.y * 2.0,
-        );
-        SegmentLayout { icon, text, size }
-    };
-    let seg1 = layout_seg(first.0, first.1);
-    let seg2 = layout_seg(second.0, second.1);
-    let total = Vec2::new(
-        seg1.size.x + seg2.size.x + SEGMENTED_TRACK_GAP + SEGMENTED_INNER_PAD * 2.0,
-        seg1.size.y.max(seg2.size.y) + SEGMENTED_INNER_PAD * 2.0,
-    );
-    (seg1, seg2, total)
-}
-
-/// Measure the rendered footprint of [`segmented_toggle`] without allocating space.
-pub fn segmented_toggle_size(ui: &egui::Ui, first: (&str, &str), second: (&str, &str)) -> Vec2 {
-    segmented_toggle_layout(ui, first, second).2
-}
-
-/// Compact two-option segmented pill toggle (e.g. `Cards | Raw`) that allocates its exact
-/// intrinsic width so it aligns cleanly inside `right_to_left` panel headers.
+/// Two-option segmented text toggle (e.g. `Cards | Raw`) that allocates its exact intrinsic
+/// width so it aligns cleanly inside `right_to_left` panel headers.
 pub fn segmented_toggle(
     ui: &mut egui::Ui,
-    first: (&str, &str, bool),
-    second: (&str, &str, bool),
+    first: (&str, bool),
+    second: (&str, bool),
     p: &Palette,
 ) -> (egui::Response, egui::Response) {
-    let (seg1, seg2, total) = segmented_toggle_layout(ui, (first.0, first.1), (second.0, second.1));
-
-    let (track_rect, _) = ui.allocate_exact_size(total, Sense::hover());
+    let first_w = text_button_size(ui, first.0).x;
+    let second_w = text_button_size(ui, second.0).x;
+    let pad = SEGMENTED_INNER_PAD;
+    let (track, _) = ui.allocate_exact_size(
+        Vec2::new(first_w + second_w + pad * 2.0, CONTROL_HEIGHT),
+        Sense::hover(),
+    );
     ui.painter().rect(
-        track_rect,
-        CornerRadius::same(7),
+        track,
+        CornerRadius::same(6),
         p.panel,
         Stroke::new(1.0, p.border),
         egui::StrokeKind::Inside,
     );
-
-    let r1_rect = egui::Rect::from_min_size(
-        track_rect.left_top() + Vec2::splat(SEGMENTED_INNER_PAD),
-        Vec2::new(seg1.size.x, total.y - SEGMENTED_INNER_PAD * 2.0),
-    );
-    let r2_rect = egui::Rect::from_min_size(
-        egui::pos2(r1_rect.right() + SEGMENTED_TRACK_GAP, r1_rect.top()),
-        Vec2::new(seg2.size.x, total.y - SEGMENTED_INNER_PAD * 2.0),
-    );
-    let resp1 = paint_segment(ui, r1_rect, seg1.icon, seg1.text, first.1, first.2, p);
-    let resp2 = paint_segment(ui, r2_rect, seg2.icon, seg2.text, second.1, second.2, p);
-    (resp1, resp2)
+    let inner = track.shrink(pad);
+    let (left, right) = inner.split_left_right_at_x(inner.left() + first_w);
+    (
+        paint_segment(ui, left, first.0, first.1, p),
+        paint_segment(ui, right, second.0, second.1, p),
+    )
 }
 
 fn paint_segment(
     ui: &mut egui::Ui,
     rect: egui::Rect,
-    icon_galley: std::sync::Arc<egui::Galley>,
-    text_galley: std::sync::Arc<egui::Galley>,
     label: &str,
     selected: bool,
     p: &Palette,
 ) -> egui::Response {
     let id = ui.make_persistent_id(("segmented_btn", label));
     let response = ui.interact(rect, id, Sense::click());
-
-    let bg = if selected {
-        p.tint(p.accent, if p.dark { 42 } else { 26 })
-    } else if response.hovered() {
-        p.tint(p.text, if p.dark { 16 } else { 10 })
-    } else {
-        Color32::TRANSPARENT
-    };
-    if bg != Color32::TRANSPARENT {
-        ui.painter().rect_filled(rect, CornerRadius::same(5), bg);
+    let radius = CornerRadius::same(4);
+    if selected {
+        ui.painter()
+            .rect_filled(rect, radius, p.tint(p.accent, if p.dark { 42 } else { 26 }));
     }
-    paint_focus_ring(ui.painter(), rect, CornerRadius::same(5), &response, p);
-
+    paint_focus_ring(ui.painter(), rect, radius, &response, p);
     let fg = if selected {
         p.accent
     } else if response.hovered() {
@@ -782,20 +615,9 @@ fn paint_segment(
     } else {
         p.weak
     };
-    let gap = 4.0;
-    let icon_size = icon_galley.size();
-    let text_size = text_galley.size();
-    let content_w = icon_size.x + gap + text_size.x;
-    let start_x = rect.center().x - content_w / 2.0;
-    let cy = rect.center().y;
+    let text = galley(ui, label, &FontId::proportional(13.0), fg);
     ui.painter()
-        .galley(egui::pos2(start_x, cy - icon_size.y / 2.0), icon_galley, fg);
-    ui.painter().galley(
-        egui::pos2(start_x + icon_size.x + gap, cy - text_size.y / 2.0),
-        text_galley,
-        fg,
-    );
-
+        .galley(rect.center() - text.size() / 2.0, text, fg);
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
     });
@@ -824,7 +646,7 @@ pub struct FilterBarConfig<'a> {
     pub width: Option<f32>,
 }
 
-/// Shared recessed inline filter bar (`🔍 [query...] [badge?] [×]`) used across
+/// Shared recessed inline filter bar (`[query...] [badge?] [×]`) used across
 /// Explorer, Request Cards, and Response Body/Headers panels.
 pub fn inline_filter_bar(
     ui: &mut egui::Ui,
@@ -841,19 +663,13 @@ pub fn inline_filter_bar(
         .fill(p.text_edit)
         .corner_radius(6)
         .stroke(Stroke::new(1.0, stroke_color))
-        .inner_margin(egui::Margin::symmetric(6, 3))
+        .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             if let Some(width) = config.width {
-                ui.set_width((width - 14.0).max(94.0));
+                ui.set_width((width - 18.0).max(94.0));
             }
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(
-                    crate::icons::rich(ui.ctx(), crate::icons::SEARCH)
-                        .size(12.5)
-                        .color(if focused { p.accent } else { p.weak }),
-                );
-
                 let show_clear = config.dismissible || !query.is_empty();
                 let badge_reserve = config
                     .badge
@@ -867,6 +683,7 @@ pub fn inline_filter_bar(
                 let output = egui::TextEdit::singleline(query)
                     .id(config.id)
                     .frame(egui::Frame::NONE)
+                    .align(egui::Align2::LEFT_CENTER)
                     .hint_text(egui::RichText::new(config.hint).color(p.weak))
                     .desired_width(edit_width)
                     .show(ui);
@@ -934,107 +751,33 @@ pub fn inline_filter_bar(
     FilterBarResponse { changed, dismissed }
 }
 
-/// Column widths for two-column key-value tables shared by Request Headers and Response Headers.
+/// Widths of the two columns in a table of names and values (request and response headers).
 #[derive(Clone, Copy, Debug)]
-pub struct KvTableColumns {
-    pub inner_width: f32,
-    pub left_width: f32,
-    pub right_width: f32,
-    pub sep_width: f32,
-    pub action_width: f32,
+pub struct KvColumns {
+    pub name: f32,
+    pub value: f32,
 }
 
-impl KvTableColumns {
-    /// Compute column widths for a framed two-column table with a 1 px divider and trailing action slot.
-    pub fn compute(
-        available_width: f32,
-        item_gap: f32,
-        min_left: f32,
-        min_right: f32,
-        action_width: f32,
-    ) -> Self {
-        let min_total = (min_left + min_right + action_width + 40.0).max(180.0);
-        let total_w = available_width.max(min_total);
-        let inner_width = (total_w - 2.0 - 16.0).max(min_left + min_right + 10.0);
-        let sep_width = 1.0;
-        let fixed_w = sep_width + action_width + item_gap * 3.0;
-        let left_width = (inner_width * 0.34)
-            .clamp(min_left, 240.0)
-            .min((inner_width - fixed_w - min_right).max(min_right));
-        let right_width = (inner_width - fixed_w - left_width).max(min_right);
+impl KvColumns {
+    pub const GAP: f32 = 12.0;
+
+    /// Split `available` between the columns, after row padding, gaps, border, and a trailing
+    /// button of `action_width`.
+    pub fn compute(available: f32, action_width: f32) -> Self {
+        let fixed = 12.0 + 4.0 + Self::GAP * 2.0 + action_width + 2.0;
+        let fields = (available - fixed).max(120.0);
+        let name = (fields * 0.4).min(160.0);
         Self {
-            inner_width,
-            left_width,
-            right_width,
-            sep_width,
-            action_width,
+            name,
+            value: fields - name,
         }
     }
 }
 
-/// Shared two-column key-value table header bar (`LEFT | RIGHT`) with a crisp vertical divider
-/// and optional trailing action column reservation.
-pub fn kv_table_header(
-    ui: &mut egui::Ui,
-    left_label: &str,
-    right_label: &str,
-    cols: KvTableColumns,
-    p: &Palette,
-) {
-    table_header_frame(p).show(ui, |ui| {
-        ui.set_min_width(cols.inner_width);
-        ui.horizontal(|ui| {
-            ui.allocate_ui_with_layout(
-                Vec2::new(cols.left_width, 16.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_width(cols.left_width);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(left_label)
-                                .small()
-                                .strong()
-                                .color(p.weak),
-                        )
-                        .truncate(),
-                    );
-                },
-            );
-            let (sep_rect, _) =
-                ui.allocate_exact_size(Vec2::new(cols.sep_width, 14.0), Sense::hover());
-            ui.painter().vline(
-                sep_rect.center().x,
-                sep_rect.y_range(),
-                Stroke::new(1.0, p.border),
-            );
-            ui.allocate_ui_with_layout(
-                Vec2::new(cols.right_width, 16.0),
-                egui::Layout::left_to_right(egui::Align::Center),
-                |ui| {
-                    ui.set_width(cols.right_width);
-                    ui.add(
-                        egui::Label::new(
-                            egui::RichText::new(right_label)
-                                .small()
-                                .strong()
-                                .color(p.weak),
-                        )
-                        .truncate(),
-                    );
-                },
-            );
-            if cols.action_width > 0.0 {
-                ui.allocate_exact_size(Vec2::new(cols.action_width, 16.0), Sense::hover());
-            }
-        });
-    });
-}
-
-/// Centered subtle empty state with optional framed Lucide icon badge, primary message,
+/// Centered subtle empty state with a primary message,
 /// wrapped secondary hint, and optional small action button. Returns `true` if clicked.
 pub fn empty_state(
     ui: &mut egui::Ui,
-    icon: Option<&str>,
     title: &str,
     subtitle: Option<&str>,
     action_button: Option<&str>,
@@ -1046,26 +789,7 @@ pub fn empty_state(
         ui.set_width(max_w);
         ui.set_max_width(max_w);
         ui.add_space(16.0);
-        if let Some(icon) = icon {
-            let badge_size = Vec2::splat(38.0);
-            let (badge_rect, _) = ui.allocate_exact_size(badge_size, Sense::hover());
-            ui.painter().rect(
-                badge_rect,
-                CornerRadius::same(10),
-                p.adaptive_tint(p.accent, 24, 16),
-                Stroke::new(1.0, p.adaptive_tint(p.accent, 58, 42)),
-                egui::StrokeKind::Inside,
-            );
-            let icon_font = crate::icons::font(ui.ctx(), 17.5);
-            let icon_galley = galley(ui, icon, &icon_font, p.accent);
-            ui.painter().galley(
-                badge_rect.center() - icon_galley.size() / 2.0,
-                icon_galley,
-                p.accent,
-            );
-            ui.add_space(10.0);
-        }
-        ui.add(egui::Label::new(egui::RichText::new(title).strong().color(p.text)).wrap());
+        ui.add(egui::Label::new(egui::RichText::new(title).size(15.0).color(p.text)).wrap());
         if let Some(sub) = subtitle {
             ui.add_space(4.0);
             let sub_max = (max_w - 20.0).clamp(100.0, 260.0);
@@ -1074,7 +798,7 @@ pub fn empty_state(
                 egui::Layout::top_down(egui::Align::Center),
                 |ui| {
                     ui.set_max_width(sub_max);
-                    ui.add(egui::Label::new(egui::RichText::new(sub).small().color(p.weak)).wrap());
+                    ui.add(egui::Label::new(egui::RichText::new(sub).color(p.weak)).wrap());
                 },
             );
         }
@@ -1095,26 +819,20 @@ pub fn status_dot(ui: &mut egui::Ui, color: Color32) -> egui::Response {
     response
 }
 
-/// A small, quiet uppercase section header, e.g. `EXPLORER`.
+/// A quiet section label, e.g. `Headers`.
 pub fn section(ui: &mut egui::Ui, text: &str) -> egui::Response {
     let p = Palette::of(ui.ctx());
-    ui.label(
-        egui::RichText::new(text.to_ascii_uppercase())
-            .small()
-            .strong()
-            .color(p.weak),
-    )
+    ui.label(egui::RichText::new(text).color(p.weak))
 }
 
 /// Build a single-line truncated [`LayoutJob`] where characters at sorted 0-based char indices
-/// in `matched_indices` are highlighted with `highlight_color` and a subtle tint background.
+/// in `matched_indices` are highlighted with `highlight_color`.
 pub fn highlighted_layout_job(
     text: &str,
     matched_indices: &[usize],
     font: FontId,
     base_color: Color32,
     highlight_color: Color32,
-    highlight_bg: Color32,
     max_width: f32,
 ) -> LayoutJob {
     let mut job = LayoutJob::default();
@@ -1136,7 +854,6 @@ pub fn highlighted_layout_job(
     let hi_fmt = egui::TextFormat {
         font_id: font,
         color: highlight_color,
-        background: highlight_bg,
         ..Default::default()
     };
 
@@ -1175,20 +892,58 @@ pub fn highlighted_layout_job(
     job
 }
 
-/// Compact monospace keyboard shortcut chip (e.g. `Esc`, `↑↓`, `Tab`) for modals and footers.
-pub fn kbd_chip(ui: &mut egui::Ui, label: &str, p: &Palette) -> egui::Response {
-    let font = FontId::monospace(10.0);
-    let g = galley(ui, label, &font, p.weak);
-    let pad = Vec2::new(5.0, 2.0);
-    let size = g.size() + pad * 2.0;
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    ui.painter().rect(
-        rect,
-        CornerRadius::same(4),
-        p.subtle_pill_bg(),
-        Stroke::new(1.0, p.tint(p.border, if p.dark { 170 } else { 200 })),
-        egui::StrokeKind::Inside,
+/// Muted value with a chevron that opens a list of alternatives, truncated to the space left.
+pub fn picker_button(
+    ui: &mut egui::Ui,
+    value: &str,
+    accessible_label: &str,
+    open: bool,
+    enabled: bool,
+    p: &Palette,
+) -> egui::Response {
+    let color = if !enabled {
+        p.tint(p.weak, 95)
+    } else if open {
+        p.text
+    } else {
+        p.weak
+    };
+    let chevron = galley(
+        ui,
+        crate::icons::CHEVRON_DOWN,
+        &crate::icons::font(ui.ctx(), 16.0),
+        color,
     );
-    ui.painter().galley(rect.left_top() + pad, g, p.weak);
+    let pad = 8.0;
+    let max_w = (ui.available_width() - pad * 3.0 - chevron.size().x).max(24.0);
+    let text = galley_truncated(ui, value, max_w, &FontId::proportional(13.0), color);
+    let width = pad * 3.0 + text.size().x + chevron.size().x;
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, CONTROL_HEIGHT), sense);
+    let radius = CornerRadius::same(6);
+    if enabled && (open || response.hovered()) {
+        ui.painter().rect_filled(rect, radius, p.surface_hover());
+    }
+    paint_focus_ring(ui.painter(), rect, radius, &response, p);
+    let cy = rect.center().y;
+    ui.painter().galley(
+        egui::pos2(rect.left() + pad, cy - text.size().y / 2.0),
+        text,
+        color,
+    );
+    ui.painter().galley(
+        egui::pos2(
+            rect.right() - pad - chevron.size().x,
+            cy - chevron.size().y / 2.0,
+        ),
+        chevron,
+        color,
+    );
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, accessible_label));
     response
 }

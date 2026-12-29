@@ -1,10 +1,17 @@
-use crate::theme::SyntaxPalette;
+use crate::theme::{SyntaxPalette, code_line_height};
 use eframe::egui::{Color32, FontId, Stroke, TextFormat, text::LayoutJob};
 use reqdeck_core::highlight::{
     ResponseHighlightContext, Span, TokenKind, body_spans_with_multipart,
     http_spans_with_responses, variable_spans_with_responses,
 };
 use std::collections::BTreeSet;
+
+fn plain_format(palette: &SyntaxPalette, font: &FontId) -> TextFormat {
+    TextFormat {
+        line_height: Some(code_line_height(font)),
+        ..TextFormat::simple(font.clone(), palette.plain)
+    }
+}
 
 fn token_format(
     palette: &SyntaxPalette,
@@ -20,20 +27,21 @@ fn token_format(
         TokenKind::Url => palette.url,
         TokenKind::Header => palette.header,
         TokenKind::Variable => palette.variable,
-        TokenKind::MissingVariable => palette.missing,
+        TokenKind::MissingVariable => palette.variable,
         TokenKind::String => palette.string,
         TokenKind::Number => palette.number,
     };
     let mut style = TextFormat {
         font_id: font.clone(),
         color,
+        line_height: Some(code_line_height(font)),
         ..Default::default()
     };
     if kind == TokenKind::Comment && italic_comments {
         style.italics = true;
     }
     if kind == TokenKind::MissingVariable {
-        style.underline = Stroke::new(1.0_f32, palette.missing);
+        style.underline = Stroke::new(1.5_f32, palette.missing);
     }
     style
 }
@@ -58,11 +66,7 @@ pub fn append_spans(
         let start = span.range.start.max(range.start);
         let end = span.range.end.min(range.end);
         if start > cursor {
-            job.append(
-                &text[cursor..start],
-                0.0,
-                TextFormat::simple(font.clone(), palette.plain),
-            );
+            job.append(&text[cursor..start], 0.0, plain_format(palette, font));
         }
         if start < end {
             job.append(
@@ -74,11 +78,7 @@ pub fn append_spans(
         cursor = end;
     }
     if cursor < range.end {
-        job.append(
-            &text[cursor..range.end],
-            0.0,
-            TextFormat::simple(font.clone(), palette.plain),
-        );
+        job.append(&text[cursor..range.end], 0.0, plain_format(palette, font));
     }
 }
 
@@ -132,7 +132,7 @@ pub fn json_colors(dark: bool) -> JsonColors {
         key: palette.header,
         string: palette.string,
         number: palette.number,
-        keyword: palette.method,
+        keyword: palette.number,
         plain: palette.plain,
     }
 }
@@ -222,7 +222,7 @@ mod tests {
         assert_eq!(known_var.color, palette.variable);
         assert_eq!(known_var.underline, Stroke::NONE);
         let missing = format_at(text.find("{{missing}}").unwrap());
-        assert_eq!(missing.color, palette.missing);
+        assert_eq!(missing.color, palette.variable);
         assert_eq!(missing.underline.color, palette.missing);
     }
 
