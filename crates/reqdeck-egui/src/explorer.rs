@@ -4,6 +4,7 @@ use crate::{
 };
 use eframe::egui::{self, Color32, CornerRadius, FontId, Sense, Vec2};
 use reqdeck_core::{
+    editor::SyntaxKind,
     explorer::{self, Entry, FileTypeCounts, FileTypeFilter},
     fs_safe::PathMutation,
 };
@@ -23,10 +24,13 @@ pub enum Action {
     DeleteDir(PathBuf),
 }
 
-const ROW_HEIGHT: f32 = 28.0;
-const ROW_GAP: f32 = 4.0;
+/// Height of sidebar rows, shared by the file tree and the pinned list.
+pub(crate) const ROW_HEIGHT: f32 = 26.0;
+/// Space between sidebar rows, so neighboring highlights never touch.
+pub(crate) const ROW_GAP: f32 = 2.0;
 const INDENT: f32 = 20.0;
 const CHEVRON_SLOT: f32 = 16.0;
+const FILE_ICON_SLOT: f32 = 16.0;
 
 struct FlatExplorerRow {
     path: PathBuf,
@@ -632,9 +636,20 @@ fn show_file_row(
     theme::paint_sidebar_row_bg(painter, rect, is_selected, hovered, p);
     theme::paint_focus_ring(painter, rect, CornerRadius::same(6), &response, p);
 
-    // Files line up with the names of sibling folders one level up, so nesting reads without guides.
-    let x = rect.left() + 8.0 + (depth as f32) * INDENT;
+    // Icons line up with the name of the parent folder, so nesting reads without guides.
+    let mut x = rect.left() + 8.0 + (depth as f32) * INDENT;
     let cy = rect.center().y;
+
+    let (icon, icon_size, icon_color) = file_icon(&row.path, is_active_env, p);
+    paint_centered_glyph(
+        ui,
+        painter,
+        icon,
+        &icons::font(ui.ctx(), icon_size),
+        icon_color,
+        egui::pos2(x + FILE_ICON_SLOT / 2.0, cy),
+    );
+    x += FILE_ICON_SLOT + 8.0;
 
     // Dots on the right mark unsaved changes and the active environment.
     let mut right_edge = rect.right() - 6.0;
@@ -713,6 +728,19 @@ fn show_file_row(
     action
 }
 
+/// Glyph, size, and color marking a file's type.
+///
+/// `.http` files are the most common, so they get the smallest and quietest mark.
+fn file_icon(path: &Path, is_active_env: bool, p: &Palette) -> (&'static str, f32, Color32) {
+    match SyntaxKind::for_path(path) {
+        SyntaxKind::Http => (icons::CIRCLE, 12.0, p.weak),
+        SyntaxKind::Js => (icons::CODE, FILE_ICON_SLOT, p.warning),
+        SyntaxKind::Env if is_active_env => (icons::FILE_KEY, FILE_ICON_SLOT, p.success),
+        SyntaxKind::Env => (icons::FILE_KEY, FILE_ICON_SLOT, p.weak),
+        SyntaxKind::Plain => (icons::FILE, FILE_ICON_SLOT, p.weak),
+    }
+}
+
 fn paint_centered_glyph(
     ui: &egui::Ui,
     painter: &egui::Painter,
@@ -726,4 +754,24 @@ fn paint_centered_glyph(
         .fonts_mut(|f| f.layout_no_wrap(glyph.to_owned(), font.clone(), color));
     let pos = center - galley.size() / 2.0;
     painter.galley(pos, galley, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_icons_differ_by_type_and_mark_the_active_environment() {
+        let p = Palette::new(true);
+        let icon = |path: &str, active| file_icon(Path::new(path), active, &p);
+
+        assert_eq!(icon("api.http", false).0, icons::CIRCLE);
+        assert_eq!(icon("api.http.js", false).0, icons::CODE);
+        assert_eq!(icon("notes.md", false).0, icons::FILE);
+
+        let (inactive, _, inactive_color) = icon("env/dev.env", false);
+        let (active, _, active_color) = icon("env/dev.env", true);
+        assert_eq!((inactive, active), (icons::FILE_KEY, icons::FILE_KEY));
+        assert_eq!((inactive_color, active_color), (p.weak, p.success));
+    }
 }
