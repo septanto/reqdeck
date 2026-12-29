@@ -1185,3 +1185,52 @@ fn raw_send_button_sends_the_request_at_the_cursor() {
     wait_for_response(&mut h);
     assert_eq!(server.received().path, "/second");
 }
+
+#[test]
+fn undefined_variable_count_ignores_other_error_spans() {
+    let dir = workspace(&[(
+        "vars.http",
+        "### One\n# @name\nGET https://api.test/{{first}}/{{ first }}\nX-Ref: {{login.response.body.id}}\nX-Open: {{oops\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "vars.http");
+    click(&mut h, "Raw");
+    assert!(h.query_by_label("1 undefined variable").is_some());
+}
+
+#[test]
+fn problem_jump_visits_the_next_line_of_each_kind() {
+    let dir = workspace(&[(
+        "vars.http",
+        "### One\nGET https://api.test/{{first}}\nX-A: {{\n\n### Two\nGET https://api.test/{{second}}\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "vars.http");
+    click(&mut h, "Raw");
+
+    let line = |h: &Harness<'_, ReqDeckApp>| {
+        let editor = h.state().code_editors.get(Path::new("vars.http")).unwrap();
+        editor.line_index.byte_to_line(editor.selection.head) + 1
+    };
+    let mut visited = Vec::new();
+    for label in ["2 undefined variables", "1 error", "2 undefined variables"] {
+        click(&mut h, label);
+        visited.push(line(&h));
+    }
+    assert_eq!(visited, [2, 3, 6]);
+}
+
+#[test]
+fn insert_button_closes_the_open_reference() {
+    let dir = workspace(&[("api.http", "GET https://api.test/\n")]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Raw");
+    click_in_menu(&mut h, "Insert", "Syntax reference…");
+    assert!(h.query_by_label("Insert Authorization").is_some());
+    click(&mut h, "Insert");
+    assert!(h.query_by_label("Insert Authorization").is_none());
+    assert!(h.query_by_label("Syntax reference…").is_none());
+    click(&mut h, "Insert");
+    assert!(h.query_by_label("Syntax reference…").is_some());
+}

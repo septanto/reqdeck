@@ -49,14 +49,16 @@ pub fn show_insert_menu<'a>(
     render_sections: impl FnOnce(&mut egui::Ui, &str, &mut bool, &mut Option<SnippetInsertion>),
 ) -> Option<SnippetInsertion> {
     let reference = config.reference;
-    let open = egui::Popup::is_id_open(ui.ctx(), config.popup_id)
-        || egui::Popup::is_id_open(ui.ctx(), reference.popup_id);
+    let reference_open = egui::Popup::is_id_open(ui.ctx(), reference.popup_id);
+    let open = reference_open || egui::Popup::is_id_open(ui.ctx(), config.popup_id);
     let btn = theme::text_button(ui, "Insert", ButtonTone::Ghost, open, true, p)
         .tip(config.button_hover, None);
 
     let mut chosen = None;
     let mut open_reference = false;
     egui::Popup::menu(&btn)
+        // A click while the reference is open only dismisses it.
+        .open_memory((btn.clicked() && !reference_open).then_some(egui::SetOpenCommand::Toggle))
         .id(config.popup_id)
         .align(egui::RectAlign::BOTTOM_END)
         .gap(6.0)

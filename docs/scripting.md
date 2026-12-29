@@ -33,7 +33,7 @@ Content-Type: application/json
 
 ### 2. Create the sidecar script
 
-Open `users.http` in ReqDeck and click **`+ Script`** in the editor header. ReqDeck creates `users.http.js` pre-populated with your `# @name` request IDs and opens it for editing.
+Open `users.http` in ReqDeck and choose **Create script…** from the `⋯` menu in the editor header. ReqDeck creates `users.http.js` pre-populated with your `# @name` request IDs and opens it for editing.
 
 ```js
 // api/users.http.js
@@ -97,8 +97,8 @@ Press **`Ctrl+Enter`** (or click **Send**):
 
 ## Editing & running workflow
 
-- **1-click file switching:** In a `.http` file with a sidecar, click the `<file>.http.js` pill in the editor header to jump to the script. In a `.http.js` file, click `← <file>.http` to jump back.
-- **Re-run right from `.http.js`:** While editing a sidecar, press **`Ctrl+Enter`** or click **Re-run `<request>`** in the header. ReqDeck autosaves your script and re-runs the last active request from the paired `.http` file while keeping the **Scripts** tab visible.
+- **1-click file switching:** In a `.http` file with a sidecar, click **Script on** (or **Script off** / **Script not trusted**) in the editor header to jump to the script. In a `.http.js` file, click `← <file>.http` to jump back.
+- **Re-run right from `.http.js`:** While editing a sidecar, press **`Ctrl+Enter`** or click **Re-run** in the header. ReqDeck autosaves your script and re-runs the last active request from the paired `.http` file while keeping the **Scripts** tab visible.
 - **Click-to-jump on errors:** Any hook error or failed `test()` shows a clickable `file:line` badge in the **Scripts** tab. Clicking it opens the sidecar at that line without hiding the report.
 - **Turn scripts off temporarily:** Choose **Run scripts** in the main menu to skip sidecars completely—even if a sidecar has syntax or validation errors. The editor header shows **Script off** while they are skipped.
 - **Cancel a slow script:** While a request or script is running, click **Cancel** in the response pane or status bar to stop it immediately and unblock sending.

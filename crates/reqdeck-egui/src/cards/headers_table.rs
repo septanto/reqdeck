@@ -420,7 +420,12 @@ impl HeaderRowEnv<'_> {
                 .align(egui::Align2::LEFT_CENTER)
                 .margin(egui::Margin::symmetric(0, 2))
                 .hint_text("Header name")
-                .desired_width(self.cols.name),
+                .desired_width(self.cols.name)
+                // Match the value field, whose highlighted text uses the code line height.
+                .min_size(egui::vec2(
+                    0.0,
+                    theme::code_line_height(self.mono_font) + 4.0,
+                )),
         );
         if let Some((color, tip)) = opts.name_alert {
             paint_field_stroke(ui, name_resp.rect, color);

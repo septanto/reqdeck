@@ -1447,3 +1447,26 @@ fn card_body_editor_supports_enter_and_preserves_separator_before_next_block() {
         "### First\nPOST https://api.test/a\nContent-Type: text/plain\n\nline1\nline2\n\n### Second\nGET https://api.test/b\n"
     );
 }
+
+#[test]
+fn header_name_and_value_stay_aligned_at_large_font_sizes() {
+    let dir = workspace(&[("api.http", "GET https://api.test/\nX-Name: value\n")]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    let dark = h.state().prefs.dark;
+    for size in [13.0, 20.0, 28.0] {
+        crate::theme::apply(&h.ctx, dark, size);
+        h.run_steps(4);
+        let center = |value: &str| {
+            editor_text_inputs(&h)
+                .into_iter()
+                .find(|node| node.value().as_deref() == Some(value))
+                .unwrap()
+                .rect()
+                .center()
+                .y
+        };
+        let (name, value) = (center("X-Name"), center("value"));
+        assert!((name - value).abs() <= 1.0, "{size}: {name} vs {value}");
+    }
+}

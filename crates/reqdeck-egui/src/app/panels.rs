@@ -23,6 +23,7 @@ use reqdeck_core::{
     env,
     highlight::TokenKind,
     parser,
+    response_ref::ResponseRef,
     script::discover,
     state::UiPreferences,
 };
@@ -585,7 +586,6 @@ impl ReqDeckApp {
                                 word_wrap: self.prefs.editor_word_wrap,
                             },
                         );
-                        editor_state.sync_buffer(buffer);
                         let count;
                         (undefined_lines, count) = undefined_variables(buffer.text(), editor_state);
                         problems.undefined_variables = count;
@@ -1014,11 +1014,15 @@ impl ReqDeckApp {
                 }
                 ProblemJump::UndefinedVariable => undefined_lines,
             };
-            if !lines.is_empty()
-                && let Some(buffer) = self.workspace.buffer()
+            if let Some(buffer) = self.workspace.buffer()
+                && let Some(&first) = lines.first()
             {
-                let target_line = lines[self.problem_jump_index % lines.len()];
-                self.problem_jump_index = (self.problem_jump_index + 1) % lines.len();
+                let cursor_line = parser::cursor_line(buffer.text(), self.workspace.cursor_index());
+                let target_line = lines
+                    .iter()
+                    .copied()
+                    .find(|&line| line > cursor_line)
+                    .unwrap_or(first);
                 self.pending_raw_jump = Some(super::RawJump {
                     path: buffer.path().to_path_buf(),
                     char_index: reqdeck_core::editor::line_start_char_index(
@@ -1184,7 +1188,8 @@ fn show_problems(ui: &mut egui::Ui, problems: EditorProblems, p: &Palette) -> Op
 }
 
 /// Lines holding undefined `{{variables}}` in the lexed editor buffer, and how many
-/// distinct ones there are.
+/// distinct ones there are. Other error spans (malformed syntax, which diagnostics already
+/// report, and references to responses that are not cached yet) are left out.
 fn undefined_variables(
     text: &str,
     editor_state: &crate::code_editor::state::CodeEditorState,
@@ -1193,7 +1198,13 @@ fn undefined_variables(
     let mut lines = Vec::new();
     for span in editor_state.cache.spans() {
         if span.kind == TokenKind::MissingVariable
-            && let Some(name) = text.get(span.range.clone())
+            && let Some(name) = text
+                .get(span.range.clone())
+                .and_then(|span| span.strip_prefix("{{")?.strip_suffix("}}"))
+                .map(str::trim)
+            && !name.is_empty()
+            && reqdeck_core::env::parse_process_env_ref(name).is_ok()
+            && matches!(ResponseRef::parse(name), Ok(None))
         {
             names.insert(name);
             lines.push(editor_state.line_index.byte_to_line(span.range.start));

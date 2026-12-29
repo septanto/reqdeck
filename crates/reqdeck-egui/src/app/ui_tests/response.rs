@@ -1450,3 +1450,27 @@ fn narrow_response_header_wraps_without_overlap() {
     assert!(h.query_by_label("Cached as @get_token").is_some());
     assert!(h.query_by_label("Format: JSON").is_some());
 }
+
+#[test]
+fn code_rows_scale_with_the_editor_font() {
+    let server =
+        TestServer::start(200, "application/xml", "<a>\n<b>1</b>\n<c>2</c>\n</a>").unwrap();
+    let dir = workspace(&[("api.http", &format!("GET {}/\n", server.url))]);
+    let mut h = harness(dir.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Send");
+    wait_for_response(&mut h);
+    let dark = h.state().prefs.dark;
+    crate::theme::apply(&h.ctx, dark, 28.0);
+    for word_wrap in [false, true] {
+        h.state_mut().session.response.word_wrap = word_wrap;
+        h.run_steps(4);
+        let row = h.get_by_label("Line 2").rect();
+        let text = h.get_by_label("<b>1</b>").rect();
+        assert!(row.height() >= 43.0, "wrap {word_wrap}: row {row:?}");
+        assert!(
+            text.height() <= row.height() && (text.center().y - row.center().y).abs() <= 1.0,
+            "wrap {word_wrap}: text {text:?} should fit row {row:?}"
+        );
+    }
+}
