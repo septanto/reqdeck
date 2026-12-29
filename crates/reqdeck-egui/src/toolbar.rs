@@ -1,7 +1,6 @@
 use crate::{
     icons,
-    response::SplitDirection,
-    theme::{self, Palette},
+    theme::{self, ButtonTone, Palette, Tip as _},
     variable_tooltip,
 };
 use eframe::egui;
@@ -30,7 +29,6 @@ pub struct ToolbarContext<'a> {
     pub variables_count: usize,
     pub variables_error: Option<&'a str>,
     pub has_buffer: bool,
-    pub buffer_dirty: bool,
     pub folder_picker_busy: bool,
     pub session_count: usize,
     pub cached_entries: &'a [(PathBuf, String, u16)],
@@ -38,7 +36,6 @@ pub struct ToolbarContext<'a> {
     pub scripts_enabled: bool,
     pub sidebar_open: bool,
     pub dark: bool,
-    pub split: SplitDirection,
 }
 
 pub enum ToolbarAction {
@@ -54,7 +51,6 @@ pub enum ToolbarAction {
     OpenFonts,
     ToggleScripts,
     RevokeScriptTrust,
-    SetSplit(SplitDirection),
     SelectEnvironment(Option<PathBuf>),
     RemoveCached(PathBuf, String),
     RemoveScriptVar(String),
@@ -78,10 +74,7 @@ pub fn show(
     let p = Palette::of(ui.ctx());
     let mut action = None;
     let has_workspace = ctx.workspace_root.is_some();
-    let available_w = ui.available_width();
-    let compact_cached = available_w < 820.0;
-    let compact_env = available_w < 800.0;
-    let item_gap = if available_w < 800.0 { 4.0 } else { 6.0 };
+    let compact = ui.available_width() < 800.0;
 
     let shortcuts = Shortcuts {
         open: theme::shortcut_label("O"),
@@ -93,91 +86,43 @@ pub fn show(
     let toolbar_rect = ui.available_rect_before_wrap();
 
     ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = item_gap;
+        ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 8.0 };
 
-        // 1. Leftmost controls: Sidebar toggle (`◧`), compact Main Menu (`☰`), Save,
-        //    Environment selector, and Scripts toggle.
+        // 1. Sidebar toggle, main menu, and environment selector.
         let sidebar_icon = if ctx.sidebar_open {
             icons::PANEL_LEFT_CLOSE
         } else {
             icons::PANEL_LEFT_OPEN
         };
-        if theme::toolbar_icon_button(ui, sidebar_icon, "Toggle sidebar", false, true, None, &p)
-            .on_hover_text(format!("Toggle sidebar ({})", shortcuts.sidebar))
+        if theme::toolbar_icon_button(ui, sidebar_icon, "Toggle sidebar", false, true, &p)
+            .tip("Toggle sidebar", Some(&shortcuts.sidebar))
             .clicked()
         {
             action = Some(ToolbarAction::ToggleSidebar);
         }
-
         show_main_menu_popover(ui, ctx, &shortcuts, &p, &mut action);
+        show_env_popover(ui, ctx, compact, &p, &mut action);
 
-        theme::vertical_hairline(ui, 16.0, &p);
-
-        let save_tip = if ctx.buffer_dirty {
-            format!("Save changes ({})", shortcuts.save)
-        } else {
-            format!("Save ({})", shortcuts.save)
-        };
-        if theme::toolbar_icon_button(
-            ui,
-            icons::SAVE,
-            "Save",
-            false,
-            ctx.has_buffer,
-            ctx.buffer_dirty.then_some(p.warning),
-            &p,
-        )
-        .on_hover_text(save_tip)
-        .clicked()
-        {
-            action = Some(ToolbarAction::Save);
-        }
-
-        show_env_popover(ui, ctx, compact_env, &p, &mut action);
-
-        show_variables_popover(ui, ctx, load_variables, compact_env, &p, &mut action);
-
-        let scripts_tip = if ctx.scripts_enabled {
-            "Scripts enabled · click to bypass .http.js sidecars"
-        } else {
-            "Scripts disabled · click to enable .http.js sidecars"
-        };
-        if theme::toolbar_scripts_button(ui, ctx.scripts_enabled, has_workspace, &p)
-            .on_hover_text(scripts_tip)
-            .clicked()
-        {
-            action = Some(ToolbarAction::ToggleScripts);
-        }
-
-        // 2. Right-aligned controls: optional Session popover + segmented Light/Dark pill,
-        //    with centered Quick Find placed in the remaining gap.
+        // 2. Variables and Session on the right, with Quick Find centered in the window when the
+        //    remaining gap allows it.
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = item_gap;
+            ui.spacing_mut().item_spacing.x = 4.0;
+            show_session_popover(ui, ctx, &p, &mut action);
+            show_variables_popover(ui, ctx, load_variables, &p, &mut action);
 
-            if let Some(new_dark) = theme::toolbar_theme_toggle(ui, ctx.dark, &p) {
-                action = Some(ToolbarAction::SetTheme(new_dark));
-            }
-
-            if ctx.session_count > 0 {
-                theme::vertical_hairline(ui, 16.0, &p);
-            }
-            show_session_popover(ui, ctx, compact_cached, &p, &mut action);
-
-            // 3. Centered Quick Find trigger in the remaining space between left and right groups.
             let slot = ui.available_rect_before_wrap();
             let compact_search = slot.width() < 164.0;
             let search_w = if compact_search {
-                26.0
+                theme::CONTROL_HEIGHT
             } else {
-                (slot.width() - 20.0).clamp(146.0, 300.0)
+                (slot.width() - 20.0).clamp(146.0, 360.0)
             };
             let min_x = slot.left() + 4.0;
             let max_x = (slot.right() - 4.0 - search_w).max(min_x);
-            let ideal_x = toolbar_rect.center().x - search_w / 2.0;
-            let search_x = ideal_x.clamp(min_x, max_x);
+            let search_x = (toolbar_rect.center().x - search_w / 2.0).clamp(min_x, max_x);
             let search_rect = egui::Rect::from_min_size(
-                egui::pos2(search_x, slot.center().y - 13.0),
-                egui::vec2(search_w, 26.0),
+                egui::pos2(search_x, slot.center().y - theme::CONTROL_HEIGHT / 2.0),
+                egui::vec2(search_w, theme::CONTROL_HEIGHT),
             );
             ui.scope_builder(
                 egui::UiBuilder::new()
@@ -185,7 +130,7 @@ pub fn show(
                     .layout(egui::Layout::left_to_right(egui::Align::Center)),
                 |ui| {
                     if theme::toolbar_search_button(ui, has_workspace, search_w, compact_search, &p)
-                        .on_hover_text(format!("Fuzzy file finder ({})", shortcuts.find))
+                        .tip("Find files and requests", Some(&shortcuts.find))
                         .clicked()
                     {
                         action = Some(ToolbarAction::ToggleFinder);
@@ -251,180 +196,124 @@ fn show_main_menu_popover(
     let has_workspace = ctx.workspace_root.is_some();
     let menu_popup_id = ui.make_persistent_id("toolbar_main_menu");
     let menu_open = egui::Popup::is_id_open(ui.ctx(), menu_popup_id);
-    let menu_btn = theme::toolbar_menu_button(ui, menu_open, p).on_hover_text("Main menu");
+    let menu_btn = theme::toolbar_icon_button(ui, icons::MENU, "Main menu", menu_open, true, p)
+        .tip("Main menu", None);
     egui::Popup::menu(&menu_btn)
         .id(menu_popup_id)
         .align(egui::RectAlign::BOTTOM_START)
         .gap(6.0)
-        .width(244.0)
+        .width(260.0)
         .frame(theme::dropdown_frame(p))
         .show(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+            let mut item = |ui: &mut egui::Ui,
+                            label: &str,
+                            trailing: Option<&str>,
+                            enabled: bool,
+                            tip: Option<&str>,
+                            choice: ToolbarAction| {
+                let mut response = theme::dropdown_item(ui, label, trailing, enabled, p);
+                if let Some(tip) = tip {
+                    response = response.tip(tip, None);
+                }
+                if response.clicked() {
+                    *action = Some(choice);
+                    ui.close();
+                }
+            };
 
-            theme::dropdown_section(ui, "File", p);
-            show_open_workspace_items(ui, ctx, &shortcuts.open, p, action);
-            if theme::dropdown_item(
+            item(
                 ui,
-                icons::SAVE,
+                "Open folder…",
+                Some(&shortcuts.open),
+                !ctx.folder_picker_busy,
+                None,
+                ToolbarAction::OpenFolder,
+            );
+            item(
+                ui,
+                "Open path…",
+                None,
+                true,
+                Some("Open a folder without a desktop portal"),
+                ToolbarAction::OpenPath,
+            );
+            item(
+                ui,
                 "Save",
                 Some(&shortcuts.save),
                 ctx.has_buffer,
-                ctx.buffer_dirty.then_some(p.warning),
-                p,
-            )
-            .clicked()
-            {
-                *action = Some(ToolbarAction::Save);
-                ui.close();
-            }
-            if theme::dropdown_item(
-                ui,
-                icons::SEARCH,
-                "Find…",
-                Some(&shortcuts.find),
-                has_workspace,
                 None,
-                p,
-            )
-            .on_hover_text("Fuzzy file finder")
-            .clicked()
-            {
-                *action = Some(ToolbarAction::ToggleFinder);
-                ui.close();
-            }
-            if theme::dropdown_item(
+                ToolbarAction::Save,
+            );
+            theme::dropdown_divider(ui, p);
+            item(
                 ui,
-                icons::IMPORT,
                 "Import OpenAPI…",
                 None,
                 has_workspace,
-                None,
-                p,
-            )
-            .on_hover_text("Import OpenAPI 3.0 / 3.1 (YAML or JSON)")
-            .clicked()
-            {
-                *action = Some(ToolbarAction::Import);
-                ui.close();
-            }
-            if theme::dropdown_item(
+                Some("Import OpenAPI 3.0 / 3.1 (YAML or JSON)"),
+                ToolbarAction::Import,
+            );
+            item(
                 ui,
-                icons::IMPORT,
                 "Import Postman…",
                 None,
                 has_workspace,
-                None,
-                p,
-            )
-            .on_hover_text("Import Postman Collection v2.1 (JSON)")
-            .clicked()
-            {
-                *action = Some(ToolbarAction::ImportPostman);
-                ui.close();
-            }
-            if theme::dropdown_item(
+                Some("Import Postman Collection v2.1 (JSON)"),
+                ToolbarAction::ImportPostman,
+            );
+            item(
                 ui,
-                icons::IMPORT,
                 "Import cURL…",
                 None,
                 has_workspace,
-                None,
-                p,
-            )
-            .on_hover_text("Paste a cURL command as a .http request")
-            .clicked()
-            {
-                *action = Some(ToolbarAction::ImportCurl);
-                ui.close();
-            }
-
+                Some("Paste a cURL command as a .http request"),
+                ToolbarAction::ImportCurl,
+            );
             theme::dropdown_divider(ui, p);
-            theme::dropdown_section(ui, "View", p);
-            let (sidebar_icon, sidebar_text) = if ctx.sidebar_open {
-                (icons::PANEL_LEFT_CLOSE, "Hide sidebar")
-            } else {
-                (icons::PANEL_LEFT_OPEN, "Show sidebar")
-            };
-            if theme::dropdown_item(
+            item(
                 ui,
-                sidebar_icon,
-                sidebar_text,
+                "Run scripts",
+                Some(if ctx.scripts_enabled { "On" } else { "Off" }),
+                has_workspace,
+                Some("Run paired .http.js scripts when sending"),
+                ToolbarAction::ToggleScripts,
+            );
+            item(
+                ui,
+                if ctx.sidebar_open {
+                    "Hide sidebar"
+                } else {
+                    "Show sidebar"
+                },
                 Some(&shortcuts.sidebar),
                 true,
                 None,
-                p,
-            )
-            .clicked()
-            {
-                *action = Some(ToolbarAction::ToggleSidebar);
-                ui.close();
-            }
-            let (split_icon, split_text, next_split) = match ctx.split {
-                SplitDirection::Horizontal => (
-                    icons::PANEL_RIGHT,
-                    "Vertical split",
-                    SplitDirection::Vertical,
-                ),
-                SplitDirection::Vertical => (
-                    icons::PANEL_BOTTOM,
-                    "Horizontal split",
-                    SplitDirection::Horizontal,
-                ),
-            };
-            if theme::dropdown_item(ui, split_icon, split_text, None, true, None, p).clicked() {
-                *action = Some(ToolbarAction::SetSplit(next_split));
-                ui.close();
-            }
-            let (theme_icon, theme_text) = if ctx.dark {
-                (icons::SUN, "Light theme")
-            } else {
-                (icons::MOON, "Dark theme")
-            };
-            if theme::dropdown_item(ui, theme_icon, theme_text, None, true, None, p).clicked() {
-                *action = Some(ToolbarAction::SetTheme(!ctx.dark));
-                ui.close();
-            }
-            if theme::dropdown_item(ui, icons::TYPE, "Fonts…", None, true, None, p)
-                .on_hover_text("Customize interface font, editor font, and editor size")
-                .clicked()
-            {
-                *action = Some(ToolbarAction::OpenFonts);
-                ui.close();
-            }
-
-            theme::dropdown_divider(ui, p);
-            theme::dropdown_section(ui, "Scripts", p);
-            if theme::dropdown_check_item(
+                ToolbarAction::ToggleSidebar,
+            );
+            item(
                 ui,
-                Some(icons::CODE),
+                if ctx.dark {
+                    "Light theme"
+                } else {
+                    "Dark theme"
+                },
                 None,
-                "Run scripts",
-                ctx.scripts_enabled,
-                p,
-            )
-            .on_hover_text("Execute paired .http.js sidecar scripts on Send")
-            .clicked()
-            {
-                *action = Some(ToolbarAction::ToggleScripts);
-                ui.close();
-            }
-
+                true,
+                None,
+                ToolbarAction::SetTheme(!ctx.dark),
+            );
+            item(
+                ui,
+                "Fonts…",
+                None,
+                true,
+                Some("Customize interface font, editor font, and editor size"),
+                ToolbarAction::OpenFonts,
+            );
             theme::dropdown_divider(ui, p);
-            egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(8, 3))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("ReqDeck").small().color(p.weak));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(
-                                egui::RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                                    .small()
-                                    .monospace()
-                                    .color(p.weak),
-                            );
-                        });
-                    });
-                });
+            theme::dropdown_section(ui, &format!("ReqDeck v{}", env!("CARGO_PKG_VERSION")), p);
         });
 }
 
@@ -445,9 +334,7 @@ fn show_env_popover(
         compact_env,
         p,
     )
-    .on_hover_text(
-        "Precedence: Session (vars.set) → File (@var) → Environment (env/*.env) · OS env: {{$env.NAME}}",
-    );
+    .tip("Environment used to fill in {{variables}}", None);
     egui::Popup::menu(&env_btn)
         .id(env_popup_id)
         .align(egui::RectAlign::BOTTOM_START)
@@ -455,17 +342,10 @@ fn show_env_popover(
         .width(216.0)
         .frame(theme::dropdown_frame(p))
         .show(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
             theme::dropdown_section(ui, "Environment", p);
-            if theme::dropdown_check_item(
-                ui,
-                Some(icons::GLOBE),
-                None,
-                "None",
-                ctx.selected_environment.is_none(),
-                p,
-            )
-            .clicked()
+            if theme::dropdown_check_item(ui, "None", ctx.selected_environment.is_none(), p)
+                .clicked()
             {
                 if ctx.selected_environment.is_some() {
                     *action = Some(ToolbarAction::SelectEnvironment(None));
@@ -477,17 +357,7 @@ fn show_env_popover(
                 for path in ctx.environments {
                     let selected = ctx.selected_environment == Some(path.as_path());
                     let name = path.file_stem().unwrap_or_default().to_string_lossy();
-                    let icon_color = p.env_icon_color(selected);
-                    if theme::dropdown_check_item(
-                        ui,
-                        Some(icons::FILE_KEY),
-                        Some(icon_color),
-                        name.as_ref(),
-                        selected,
-                        p,
-                    )
-                    .clicked()
-                    {
+                    if theme::dropdown_check_item(ui, name.as_ref(), selected, p).clicked() {
                         if !selected {
                             *action = Some(ToolbarAction::SelectEnvironment(Some(path.clone())));
                         }
@@ -533,7 +403,6 @@ fn show_variables_popover(
     ui: &mut egui::Ui,
     ctx: &ToolbarContext<'_>,
     load_variables: &mut dyn FnMut() -> Vec<VarEntrySummary>,
-    compact: bool,
     p: &Palette,
     action: &mut Option<ToolbarAction>,
 ) {
@@ -548,9 +417,21 @@ fn show_variables_popover(
     } else {
         "Open a workspace to inspect variables"
     };
-    let trigger =
-        theme::toolbar_variables_button(ui, ctx.variables_count, open, has_workspace, compact, p)
-            .on_hover_text(tip);
+    let label = if has_workspace && ctx.variables_count > 0 {
+        format!("Variables {}", ctx.variables_count)
+    } else {
+        "Variables".to_owned()
+    };
+    let trigger = theme::text_button_accessible(
+        ui,
+        &label,
+        "Variables",
+        ButtonTone::Ghost,
+        open,
+        has_workspace,
+        p,
+    )
+    .tip(tip, None);
     if !has_workspace {
         return;
     }
@@ -895,7 +776,6 @@ fn show_variable_inspector_row(
 fn show_session_popover(
     ui: &mut egui::Ui,
     ctx: &ToolbarContext<'_>,
-    compact_cached: bool,
     p: &Palette,
     action: &mut Option<ToolbarAction>,
 ) {
@@ -908,25 +788,12 @@ fn show_session_popover(
         return;
     }
 
-    let accessible_label = format!("Session ({total_session})");
-    let display_text = if compact_cached {
-        total_session.to_string()
-    } else {
-        accessible_label.clone()
-    };
+    let label = format!("Session {total_session}");
     let session_open = egui::Popup::is_id_open(ui.ctx(), session_popup_id);
-    let session_btn = theme::labeled_icon_button_accessible(
-        ui,
-        icons::DATABASE,
-        &display_text,
-        &accessible_label,
-        session_open,
-        true,
-        p,
-    )
-    .on_hover_text(format!(
-        "{accessible_label} · in-memory script variables and # @name responses · cleared on env or workspace switch"
-    ));
+    let session_btn = theme::text_button(ui, &label, ButtonTone::Ghost, session_open, true, p).tip(
+        "Script variables and named responses, kept in memory only",
+        None,
+    );
     egui::Popup::menu(&session_btn)
         .id(session_popup_id)
         .align(egui::RectAlign::BOTTOM_END)
@@ -1123,13 +990,13 @@ fn show_workspace_popover_contents(
     p: &Palette,
     action: &mut Option<ToolbarAction>,
 ) {
-    ui.spacing_mut().item_spacing = egui::vec2(6.0, 2.0);
+    ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
     if theme::workspace_popover_path_card(ui, root, p) {
         *action = Some(ToolbarAction::CopyWorkspacePath(root.to_path_buf()));
         ui.close();
     }
     theme::dropdown_divider(ui, p);
-    show_open_workspace_items_raw(ui, folder_picker_busy, shortcut_o, p, action);
+    show_open_workspace_items(ui, folder_picker_busy, shortcut_o, p, action);
     if workspace_trusted {
         theme::dropdown_divider(ui, p);
         show_revoke_script_trust_item_raw(ui, workspace_trusted, p, action);
@@ -1138,36 +1005,17 @@ fn show_workspace_popover_contents(
 
 fn show_open_workspace_items(
     ui: &mut egui::Ui,
-    ctx: &ToolbarContext<'_>,
-    shortcut_o: &str,
-    p: &Palette,
-    action: &mut Option<ToolbarAction>,
-) {
-    show_open_workspace_items_raw(ui, ctx.folder_picker_busy, shortcut_o, p, action);
-}
-
-fn show_open_workspace_items_raw(
-    ui: &mut egui::Ui,
     folder_picker_busy: bool,
     shortcut_o: &str,
     p: &Palette,
     action: &mut Option<ToolbarAction>,
 ) {
-    if theme::dropdown_item(
-        ui,
-        icons::FOLDER_OPEN,
-        "Open folder…",
-        Some(shortcut_o),
-        !folder_picker_busy,
-        None,
-        p,
-    )
-    .clicked()
+    if theme::dropdown_item(ui, "Open folder…", Some(shortcut_o), !folder_picker_busy, p).clicked()
     {
         *action = Some(ToolbarAction::OpenFolder);
         ui.close();
     }
-    if theme::dropdown_item(ui, icons::FOLDER_INPUT, "Open path…", None, true, None, p)
+    if theme::dropdown_item(ui, "Open path…", None, true, p)
         .on_hover_text("Open a folder without a desktop portal")
         .clicked()
     {
@@ -1183,7 +1031,7 @@ fn show_revoke_script_trust_item_raw(
     action: &mut Option<ToolbarAction>,
 ) {
     if workspace_trusted
-        && theme::dropdown_warning_item(ui, icons::SHIELD_ALERT, "Revoke script trust", p)
+        && theme::dropdown_warning_item(ui, "Revoke script trust", p)
             .on_hover_text("Require confirmation again before running scripts in this workspace")
             .clicked()
     {

@@ -182,6 +182,7 @@ impl ResponseView {
     }
 
     pub(super) fn show_events_body_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
+        let flat = self.flat;
         self.ensure_events_rows();
         let word_wrap = self.word_wrap;
         let scroll_id = self.scoped_id(if word_wrap {
@@ -206,7 +207,7 @@ impl ResponseView {
         let events_content_width = &mut sse.content_width;
         let events_data_spans = &mut sse.data_spans;
 
-        theme::response_card_frame(p).show(ui, |ui| {
+        theme::response_card_frame(p, flat).show(ui, |ui| {
             let default_item_spacing_y = ui.spacing().item_spacing.y;
             show_response_viewport(
                 ui,

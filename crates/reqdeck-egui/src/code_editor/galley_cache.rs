@@ -1,4 +1,4 @@
-use crate::theme::SyntaxPalette;
+use crate::theme::{SyntaxPalette, code_line_height};
 use eframe::egui::{self, FontId, text::LayoutJob};
 use reqdeck_core::{
     editor::SyntaxKind,
@@ -233,8 +233,11 @@ impl LineGalleyCache {
             return entry.clone();
         }
 
-        let palette = SyntaxPalette::new(dark);
-        let italic_comments = matches!(syntax, SyntaxKind::Http | SyntaxKind::Js);
+        let mut palette = SyntaxPalette::new(dark);
+        // In running text the method and variables already mark the request line; a colored URL
+        // only competes with them.
+        palette.url = palette.plain;
+        let italic_comments = syntax == SyntaxKind::Js;
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap_width.map(quantize_wrap_width).unwrap_or(f32::INFINITY);
         if line_range.is_empty() {
@@ -242,7 +245,10 @@ impl LineGalleyCache {
             job.append(
                 "",
                 0.0,
-                egui::TextFormat::simple(font.clone(), palette.plain),
+                egui::TextFormat {
+                    line_height: Some(code_line_height(font)),
+                    ..egui::TextFormat::simple(font.clone(), palette.plain)
+                },
             );
         } else {
             crate::highlight::append_spans(
@@ -257,7 +263,7 @@ impl LineGalleyCache {
         }
 
         let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
-        let row_height = ui.fonts_mut(|fonts| fonts.row_height(font));
+        let row_height = code_line_height(font);
         let size = galley.size();
         let entry = CachedLineGalley {
             height: size.y.max(row_height),

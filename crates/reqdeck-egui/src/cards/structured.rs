@@ -4,7 +4,7 @@ use super::{
 use crate::{
     editor::{self, EditBuffer, HighlightCache, SliceConfig, SliceSyntax, VariableFieldConfig},
     icons,
-    theme::{self, Palette},
+    theme::{self, ButtonTone, Palette},
     variable_tooltip::{self, VariableTooltip},
 };
 use eframe::egui;
@@ -169,11 +169,14 @@ pub(super) fn show_structured_card_body(
     req: &Request,
 ) {
     show_method_and_url(ui, p, env, state, card, req);
-    ui.add_space(6.0);
+    ui.add_space(16.0);
     show_headers_table(ui, p, env, state, card, req);
-    ui.add_space(6.0);
+    ui.add_space(16.0);
     show_request_body(ui, p, env, state, card, req);
 }
+
+/// Inner height of the method and URL bar; its border adds two pixels.
+const URL_BAR_HEIGHT: f32 = 34.0;
 
 fn show_method_and_url(
     ui: &mut egui::Ui,
@@ -207,102 +210,92 @@ fn show_method_and_url(
 
     let (combo_resp, url_output, url_changed) = egui::Frame::new()
         .fill(p.text_edit)
-        .corner_radius(7)
+        .corner_radius(6)
         .stroke(egui::Stroke::new(1.0, bar_stroke))
-        .inner_margin(egui::Margin::same(0))
         .show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal(|ui| {
+            let size = egui::vec2(ui.available_width(), URL_BAR_HEIGHT);
+            let layout = egui::Layout::left_to_right(egui::Align::Center);
+            ui.allocate_ui_with_layout(size, layout, |ui| {
+                ui.set_min_size(size);
                 ui.spacing_mut().item_spacing.x = 0.0;
 
-                // Left tinted segment for the HTTP method selector.
-                let combo_resp = egui::Frame::new()
-                    .fill(p.adaptive_tint(method_color, 20, 14))
-                    .corner_radius(egui::CornerRadius {
-                        nw: 6,
-                        sw: 6,
-                        ne: 0,
-                        se: 0,
-                    })
-                    .inner_margin(egui::Margin::symmetric(3, 2))
-                    .show(ui, |ui| {
-                        ui.scope(|ui| {
-                            let widgets = &mut ui.style_mut().visuals.widgets;
-                            widgets.inactive.bg_fill = egui::Color32::TRANSPARENT;
-                            widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
-                            widgets.inactive.bg_stroke = egui::Stroke::NONE;
-                            widgets.hovered.bg_fill = p.surface_hover();
-                            widgets.hovered.bg_stroke = egui::Stroke::NONE;
-                            widgets.active.bg_fill = p.widget_active;
-                            widgets.active.bg_stroke = egui::Stroke::NONE;
-                            widgets.open.bg_fill = p.surface_hover();
-                            widgets.open.bg_stroke = egui::Stroke::NONE;
-
-                            egui::ComboBox::from_id_salt((
-                                "card_method",
-                                env.root,
-                                env.buffer_path,
-                                block_id,
-                            ))
-                            .width(82.0)
-                            .selected_text(
-                                egui::RichText::new(&req.method)
-                                    .monospace()
-                                    .strong()
-                                    .color(method_color),
-                            )
-                            .show_ui(ui, |ui| {
-                                for &method in STANDARD_METHODS {
-                                    let color = theme::method_color(method, p);
-                                    let selected = req.method == method;
-                                    if ui
-                                        .selectable_label(
-                                            selected,
-                                            egui::RichText::new(method)
-                                                .monospace()
-                                                .strong()
-                                                .color(color),
-                                        )
-                                        .clicked()
-                                        && !selected
-                                    {
-                                        new_method = Some(method.to_owned());
-                                    }
-                                }
-                                if !STANDARD_METHODS
-                                    .iter()
-                                    .any(|&m| m.eq_ignore_ascii_case(&req.method))
-                                {
-                                    let color = theme::method_color(&req.method, p);
-                                    let _ = ui.selectable_label(
-                                        true,
-                                        egui::RichText::new(&req.method)
-                                            .monospace()
-                                            .strong()
-                                            .color(color),
-                                    );
-                                }
-                            })
-                            .response
+                ui.add_space(4.0);
+                let combo_resp = ui
+                    .scope(|ui| {
+                        ui.spacing_mut().button_padding.x = 8.0;
+                        ui.spacing_mut().icon_spacing = 8.0;
+                        ui.spacing_mut().interact_size.y = theme::CONTROL_HEIGHT;
+                        let widgets = &mut ui.style_mut().visuals.widgets;
+                        for (state, fill) in [
+                            (&mut widgets.inactive, egui::Color32::TRANSPARENT),
+                            (&mut widgets.hovered, p.surface_hover()),
+                            (&mut widgets.active, p.widget_active),
+                            (&mut widgets.open, p.surface_hover()),
+                        ] {
+                            state.bg_fill = fill;
+                            state.weak_bg_fill = fill;
+                            state.bg_stroke = egui::Stroke::NONE;
+                            state.expansion = 0.0;
+                        }
+                        let chevron_color = p.weak;
+                        egui::ComboBox::from_id_salt((
+                            "card_method",
+                            env.root,
+                            env.buffer_path,
+                            block_id,
+                        ))
+                        .width(70.0)
+                        .icon(move |ui, rect, _visuals, _open| {
+                            ui.painter().text(
+                                rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                icons::CHEVRON_DOWN,
+                                icons::font(ui.ctx(), 16.0),
+                                chevron_color,
+                            );
                         })
-                        .inner
+                        .selected_text(egui::RichText::new(&req.method).color(method_color))
+                        .show_ui(ui, |ui| {
+                            for &method in STANDARD_METHODS {
+                                let color = theme::method_color(method, p);
+                                let selected = req.method == method;
+                                if ui
+                                    .selectable_label(
+                                        selected,
+                                        egui::RichText::new(method).color(color),
+                                    )
+                                    .clicked()
+                                    && !selected
+                                {
+                                    new_method = Some(method.to_owned());
+                                }
+                            }
+                            if !STANDARD_METHODS
+                                .iter()
+                                .any(|&m| m.eq_ignore_ascii_case(&req.method))
+                            {
+                                let _ = ui.selectable_label(
+                                    true,
+                                    egui::RichText::new(&req.method).color(method_color),
+                                );
+                            }
+                        })
+                        .response
                     })
                     .inner;
                 ui.ctx().accesskit_node_builder(combo_resp.id, |builder| {
                     builder.set_label("HTTP method");
                 });
 
-                // Crisp 1px vertical divider between method cap and URL input.
-                let sep_h = (combo_resp.rect.height() + 4.0).max(26.0);
                 let (sep_rect, _) =
-                    ui.allocate_exact_size(egui::vec2(1.0, sep_h), egui::Sense::hover());
+                    ui.allocate_exact_size(egui::vec2(1.0, URL_BAR_HEIGHT), egui::Sense::hover());
                 ui.painter().vline(
                     sep_rect.center().x,
                     sep_rect.y_range(),
                     egui::Stroke::new(1.0, p.border),
                 );
+                ui.add_space(12.0);
 
-                // Right URL input segment.
                 let url_outer_w = ui.available_width().max(120.0);
                 let url_cache_entry = state.caches.entry(url_id).or_default();
                 url_cache_entry.0 = env.current_frame;
@@ -314,27 +307,22 @@ fn show_method_and_url(
                     .and_then(|d| d.url.as_deref())
                     .unwrap_or(req.url.as_str());
                 let mut url_buf = EditBuffer::new(initial_url);
-                let url_output = egui::Frame::new()
-                    .inner_margin(egui::Margin::symmetric(8, 2))
-                    .show(ui, |ui| {
-                        editor::show_variable_singleline(
-                            ui,
-                            &mut url_buf,
-                            url_cache,
-                            VariableFieldConfig {
-                                id: url_id,
-                                base_kind: TokenKind::Url,
-                                known: env.known,
-                                known_rev: Some(env.known_rev),
-                                responses: Some(env.response_highlight),
-                                responses_rev: Some(env.responses_rev),
-                                hint_text: "Request URL…",
-                                desired_width: (url_outer_w - 16.0).max(104.0),
-                                frame: false,
-                            },
-                        )
-                    })
-                    .inner;
+                let url_output = editor::show_variable_singleline(
+                    ui,
+                    &mut url_buf,
+                    url_cache,
+                    VariableFieldConfig {
+                        id: url_id,
+                        base_kind: TokenKind::Url,
+                        known: env.known,
+                        known_rev: Some(env.known_rev),
+                        responses: Some(env.response_highlight),
+                        responses_rev: Some(env.responses_rev),
+                        hint_text: "Request URL…",
+                        desired_width: (url_outer_w - 12.0).max(104.0),
+                        frame: false,
+                    },
+                );
                 (combo_resp, url_output, url_buf.into_changed())
             })
             .inner
@@ -474,22 +462,9 @@ fn show_request_body(
             .or(editable_body)
             .unwrap_or("");
         let multipart_boundary = reqdeck_core::body::extract_multipart_boundary(&req.headers);
-        let body_kind = reqdeck_core::body::classify_body(&req.headers, Some(initial_body));
 
-        ui.horizontal(|ui| {
-            theme::section(ui, "Body");
-            let pill_label = match body_kind {
-                reqdeck_core::body::BodyKind::Json => Some("JSON"),
-                reqdeck_core::body::BodyKind::Multipart => Some("Multipart"),
-                reqdeck_core::body::BodyKind::BinaryFile => Some("Binary"),
-                reqdeck_core::body::BodyKind::TemplateFile => Some("File"),
-                reqdeck_core::body::BodyKind::Empty | reqdeck_core::body::BodyKind::Text => None,
-            };
-            if let Some(label) = pill_label {
-                theme::pill(ui, label, p.accent, p.pill_bg(p.accent));
-            }
-        });
-        ui.add_space(2.0);
+        theme::section(ui, "Body");
+        ui.add_space(8.0);
 
         let body_out = show_card_multiline_field(
             ui,
@@ -552,13 +527,10 @@ fn show_request_body(
         }
     } else {
         ui.horizontal(|ui| {
+            ui.set_min_height(theme::CONTROL_HEIGHT);
             theme::section(ui, "Body");
-            ui.label(egui::RichText::new("None").small().color(p.weak));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::ghost_action_button(ui, icons::PLUS, "Body", "+ Body", p)
-                    .on_hover_text("Add a request body")
-                    .clicked()
-                {
+                if theme::text_button(ui, "Add body", ButtonTone::Ghost, false, true, p).clicked() {
                     state.activate_block(env, block_id, block_byte_start);
                     state.file_state.set_id_body_shown(block_id);
                     state

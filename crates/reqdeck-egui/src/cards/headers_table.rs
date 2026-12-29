@@ -5,7 +5,7 @@ use super::{
 use crate::{
     editor::{self, EditBuffer, HighlightCache, VariableFieldConfig},
     icons,
-    theme::{self, Palette},
+    theme::{self, ButtonTone, Palette, Tip as _},
     variable_tooltip::{self, VariableTooltip},
 };
 use eframe::egui;
@@ -22,29 +22,11 @@ pub(super) fn show_headers_table(
 ) {
     let block_id = card.block_id;
     let block_byte_start = card.block.body_bytes.start;
-    let has_pending_header = state
-        .file_state
-        .drafts
-        .get(&block_id)
-        .is_some_and(|d| d.pending_header.is_some());
-
     ui.horizontal(|ui| {
+        ui.set_min_height(theme::CONTROL_HEIGHT);
         theme::section(ui, "Headers");
-        if !req.headers.is_empty() {
-            theme::pill(
-                ui,
-                req.headers.len().to_string(),
-                p.weak,
-                p.subtle_pill_bg(),
-            );
-        } else if !has_pending_header {
-            ui.label(egui::RichText::new("None").small().color(p.weak));
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if theme::ghost_action_button(ui, icons::PLUS, "Header", "+ Header", p)
-                .on_hover_text("Add an HTTP request header")
-                .clicked()
-            {
+            if theme::text_button(ui, "Add header", ButtonTone::Ghost, false, true, p).clicked() {
                 state.activate_block(env, block_id, block_byte_start);
                 let draft = state.file_state.drafts.entry(block_id).or_default();
                 if draft.pending_header.is_none() {
@@ -64,25 +46,17 @@ pub(super) fn show_headers_table(
         return;
     }
 
-    ui.add_space(2.0);
-    let cols = theme::KvTableColumns::compute(
-        ui.available_width(),
-        ui.spacing().item_spacing.x,
-        100.0,
-        60.0,
-        22.0,
-    );
+    ui.add_space(4.0);
+    let cols = theme::KvColumns::compute(ui.available_width(), theme::CONTROL_HEIGHT);
     let mono_font = egui::TextStyle::Monospace.resolve(ui.style());
 
     theme::card_table_frame(p).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        theme::kv_table_header(ui, "NAME", "VALUE", cols, p);
 
         let row_env = HeaderRowEnv {
             env,
             block_id,
             cols,
-            row_h: ui.spacing().interact_size.y,
             mono_font: &mono_font,
             p,
         };
@@ -114,7 +88,9 @@ fn show_existing_header_row(
 ) {
     let p = row_env.p;
     let block_id = row_env.block_id;
-    theme::hairline(ui, p);
+    if h_idx > 0 {
+        theme::hairline(ui, p);
+    }
 
     let name_error_before = state
         .file_state
@@ -123,8 +99,10 @@ fn show_existing_header_row(
         .and_then(|d| d.header_names.get(&h_idx))
         .and_then(|n| validate_header_name(n));
 
-    theme::table_row_frame().show(ui, |ui| {
+    theme::kv_row_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
+            ui.set_min_height(theme::CONTROL_HEIGHT);
+            ui.spacing_mut().item_spacing.x = theme::KvColumns::GAP;
             let (row_out, name_changed, val_changed) = {
                 let initial_name = state
                     .file_state
@@ -299,10 +277,14 @@ fn show_pending_header_row(
         .get_mut(&block_id)
         .is_some_and(|d| std::mem::take(&mut d.focus_pending_header));
 
-    theme::hairline(ui, p);
+    if slot > 0 {
+        theme::hairline(ui, p);
+    }
     let mut keep_pending = true;
-    theme::table_row_frame().show(ui, |ui| {
+    theme::kv_row_frame().show(ui, |ui| {
         ui.horizontal(|ui| {
+            ui.set_min_height(theme::CONTROL_HEIGHT);
+            ui.spacing_mut().item_spacing.x = theme::KvColumns::GAP;
             let name_alert = if !p_name.is_empty()
                 && let Some(err) = validate_header_name(&p_name)
             {
@@ -386,8 +368,7 @@ fn show_pending_header_row(
 struct HeaderRowEnv<'a> {
     env: CardRenderEnv<'a>,
     block_id: BlockId,
-    cols: theme::KvTableColumns,
-    row_h: f32,
+    cols: theme::KvColumns,
     mono_font: &'a egui::FontId,
     p: &'a Palette,
 }
@@ -436,9 +417,10 @@ impl HeaderRowEnv<'_> {
                 .id(name_id)
                 .font(self.mono_font.clone())
                 .frame(egui::Frame::NONE)
+                .align(egui::Align2::LEFT_CENTER)
                 .margin(egui::Margin::symmetric(0, 2))
                 .hint_text("Header name")
-                .desired_width(self.cols.left_width),
+                .desired_width(self.cols.name),
         );
         if let Some((color, tip)) = opts.name_alert {
             paint_field_stroke(ui, name_resp.rect, color);
@@ -450,8 +432,6 @@ impl HeaderRowEnv<'_> {
         if opts.focus_name {
             name_resp.request_focus();
         }
-
-        paint_column_divider(ui, self.cols.sep_width, self.row_h, self.p);
 
         let val_output = editor::show_variable_singleline(
             ui,
@@ -465,7 +445,7 @@ impl HeaderRowEnv<'_> {
                 responses: Some(self.env.response_highlight),
                 responses_rev: Some(self.env.responses_rev),
                 hint_text: "Value",
-                desired_width: self.cols.right_width,
+                desired_width: self.cols.value,
                 frame: false,
             },
         );
@@ -488,10 +468,10 @@ impl HeaderRowEnv<'_> {
             ui,
             icons::X,
             "×",
-            egui::vec2(self.cols.action_width, self.row_h),
+            egui::Vec2::splat(theme::CONTROL_HEIGHT),
             self.p,
         )
-        .on_hover_text("Remove header")
+        .tip("Remove header", None)
         .clicked();
 
         HeaderRowOutput {
@@ -500,13 +480,4 @@ impl HeaderRowEnv<'_> {
             remove_clicked,
         }
     }
-}
-
-fn paint_column_divider(ui: &mut egui::Ui, sep_w: f32, row_h: f32, p: &Palette) {
-    let (sep_rect, _) = ui.allocate_exact_size(egui::vec2(sep_w, row_h), egui::Sense::hover());
-    ui.painter().vline(
-        sep_rect.center().x,
-        sep_rect.y_range(),
-        egui::Stroke::new(1.0, p.border),
-    );
 }

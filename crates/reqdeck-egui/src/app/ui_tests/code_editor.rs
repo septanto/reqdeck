@@ -170,23 +170,21 @@ fn raw_editor_word_wrap_toggle_and_hover_tooltips() {
 
     // Hover `{{base}}` on line 2 in unwrapped mode.
     let input_rect = h.get_by_role(Role::MultilineTextInput).rect();
-    h.hover_at(egui::pos2(input_rect.min.x + 55.0, input_rect.min.y + 24.0));
+    h.hover_at(egui::pos2(input_rect.min.x + 55.0, input_rect.min.y + 30.0));
     h.run_steps(4);
     assert!(
-        h.query_by_label("File variable · @var in this .http file")
-            .is_some(),
+        h.query_by_label("from this file").is_some(),
         "Raw editor should show variable hover tooltip when unwrapped"
     );
 
     // Toggle word wrap on and verify variable tooltip still works.
-    click(&mut h, "Editor word wrap");
+    click_in_menu(&mut h, EDITOR_MENU, "Wrap lines");
     assert!(h.state().prefs.editor_word_wrap);
     let input_rect = h.get_by_role(Role::MultilineTextInput).rect();
-    h.hover_at(egui::pos2(input_rect.min.x + 55.0, input_rect.min.y + 24.0));
+    h.hover_at(egui::pos2(input_rect.min.x + 55.0, input_rect.min.y + 30.0));
     h.run_steps(4);
     assert!(
-        h.query_by_label("File variable · @var in this .http file")
-            .is_some(),
+        h.query_by_label("from this file").is_some(),
         "Raw editor should show variable hover tooltip when word-wrapped"
     );
 
@@ -233,7 +231,7 @@ fn raw_editor_js_snippet_insertion_selects_placeholder_and_undoes_cleanly() {
     h.run_steps(2);
 
     // Open API reference popover and insert `req.setHeader(...)` (selects placeholder token).
-    click(&mut h, "API");
+    click_in_menu(&mut h, "Insert", "API reference…");
     h.state_mut().js_api_ref_filter = "setHeader".into();
     h.run_steps(2);
     click(&mut h, "Insert req.setHeader(name, value)");
@@ -516,13 +514,17 @@ fn http_raw_snippets_menu_and_syntax_reference_insert_and_undo() {
     }
     h.run_steps(2);
 
-    // Open Snippets dropdown -> dynamic `# @name login` response-chaining item appears.
-    click(&mut h, "Snippets");
+    // The Insert menu lists common snippets; the reference adds one per `# @name` request.
+    click(&mut h, "Insert");
+    assert!(h.query_by_label("POST with JSON").is_some());
+    assert!(h.query_by_label("Bearer token").is_some());
+    popup_item(&mut h, "Syntax reference…");
     assert!(
-        h.query_by_label("{{login.response.body.…}}").is_some(),
-        "named request should appear in .http Snippets menu"
+        h.query_by_label("Insert {{login.response.body.…}}")
+            .is_some(),
+        "named request should appear in the syntax reference"
     );
-    click(&mut h, "{{login.response.body.…}}");
+    click(&mut h, "Insert {{login.response.body.…}}");
 
     let text = h.state().workspace.buffer().unwrap().text().to_owned();
     assert!(
@@ -548,7 +550,7 @@ fn http_raw_snippets_menu_and_syntax_reference_insert_and_undo() {
     );
 
     // Open Syntax reference popover, filter to Authorization, and insert it.
-    click(&mut h, "Syntax");
+    click_in_menu(&mut h, "Insert", "Syntax reference…");
     h.state_mut().http_syntax_ref_filter = "Authorization".into();
     h.run_steps(2);
     assert!(h.query_by_label("Insert Authorization").is_some());
@@ -702,12 +704,13 @@ fn http_raw_hover_hints_on_method_and_header() {
     h.hover_at(egui::pos2(input_rect.min.x + 14.0, input_rect.min.y + 8.0));
     h.run_steps(4);
     assert!(
-        h.query_by_label("GET <url> [HTTP/1.1]").is_some(),
+        h.query_by_label("Reads data without changing anything on the server.")
+            .is_some(),
         "Raw .http editor should show method hint when hovering GET"
     );
 
     // Hover `Authorization` on line 2.
-    h.hover_at(egui::pos2(input_rect.min.x + 30.0, input_rect.min.y + 24.0));
+    h.hover_at(egui::pos2(input_rect.min.x + 30.0, input_rect.min.y + 30.0));
     h.run_steps(4);
     assert!(
         h.query_by_label("Authorization: Bearer {{token}}")
@@ -828,21 +831,19 @@ fn raw_editor_gutter_chevron_badge_and_header_fold_controls() {
     ]);
     let mut h = harness(dir.path());
 
-    // Single-line JSON body exposes no header fold buttons.
+    // Single-line JSON body has nothing to fold.
     click(&mut h, "flat.http");
     click(&mut h, "Raw");
-    assert!(h.query_by_label("Collapse JSON").is_none());
-    assert!(h.query_by_label("Expand JSON").is_none());
+    assert!(!menu_item_enabled(&mut h, EDITOR_MENU, "Fold all"));
 
-    // Multi-line nested JSON body exposes header controls and gutter chevrons on lines 4 & 6.
+    // Multi-line nested JSON body enables folding and shows gutter chevrons on lines 4 & 6.
     click(&mut h, "fold.http");
-    assert!(h.query_by_label("Collapse JSON").is_some());
-    assert!(h.query_by_label("Expand JSON").is_some());
+    assert!(menu_item_enabled(&mut h, EDITOR_MENU, "Fold all"));
     assert!(h.query_by_label("Fold line 4").is_some());
     assert!(h.query_by_label("Fold line 6").is_some());
 
-    // Clicking "Collapse JSON" collapses nested line 6 (leaving outer line 4 open).
-    click(&mut h, "Collapse JSON");
+    // "Fold all" collapses nested line 6 (leaving outer line 4 open).
+    click_in_menu(&mut h, EDITOR_MENU, "Fold all");
     {
         let ed = h.state().code_editors.get(Path::new("fold.http")).unwrap();
         assert!(ed.collapsed_folds.contains(&5));
@@ -876,8 +877,8 @@ fn raw_editor_gutter_chevron_badge_and_header_fold_controls() {
         assert!(!ed.fold_map.is_line_hidden(9));
     }
 
-    // Header "Expand JSON" unfolds everything.
-    click(&mut h, "Expand JSON");
+    // "Unfold all" unfolds everything.
+    click_in_menu(&mut h, EDITOR_MENU, "Unfold all");
     assert!(
         h.state()
             .code_editors
@@ -976,7 +977,7 @@ fn raw_editor_fold_shortcuts_navigation_edit_shift_and_auto_reveal() {
     );
 
     // Folding with word wrap enabled keeps layout valid and Ctrl+Shift+] unfolds at caret.
-    click(&mut h, "Editor word wrap");
+    click_in_menu(&mut h, EDITOR_MENU, "Wrap lines");
     h.state_mut()
         .code_editors
         .get_mut(Path::new("fold.http"))
@@ -1136,4 +1137,51 @@ fn raw_editor_delete_across_fold_removes_hidden_bytes() {
             .collapsed_folds
             .is_empty()
     );
+}
+
+#[test]
+fn status_bar_counts_undefined_variables_and_jumps_between_them() {
+    let dir = workspace(&[(
+        "vars.http",
+        "@known = 1\n### One\nGET https://api.test/{{known}}/{{first}}\n\n### Two\nGET https://api.test/{{second}}\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "vars.http");
+    click(&mut h, "Raw");
+
+    let line = |h: &Harness<'_, ReqDeckApp>| {
+        let editor = h.state().code_editors.get(Path::new("vars.http")).unwrap();
+        editor.line_index.byte_to_line(editor.selection.head) + 1
+    };
+    let mut visited = Vec::new();
+    for _ in 0..3 {
+        click(&mut h, "2 undefined variables");
+        visited.push(line(&h));
+    }
+    assert_eq!(visited, [3, 6, 3], "each click should visit the next one");
+}
+
+#[test]
+fn raw_send_button_sends_the_request_at_the_cursor() {
+    let server = TestServer::start(200, "text/plain", "second").unwrap();
+    let source = format!(
+        "### First\nGET http://127.0.0.1:1/never\n\n### Second\nGET {}/second\n",
+        server.url
+    );
+    let dir = workspace(&[("multi.http", &source)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "multi.http");
+    click(&mut h, "Raw");
+
+    let offset = source.find("/second").unwrap();
+    {
+        let app = h.state_mut();
+        app.workspace.set_cursor_index(offset);
+        let editor = app.code_editors.get_mut(Path::new("multi.http")).unwrap();
+        editor.selection = reqdeck_core::code_editor::Selection::collapsed(offset);
+    }
+    h.run_steps(2);
+    click(&mut h, "Send");
+    wait_for_response(&mut h);
+    assert_eq!(server.received().path, "/second");
 }

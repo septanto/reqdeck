@@ -37,8 +37,7 @@ fn script_trust_dialog_cancel_preserves_response_and_send_without_scripts_works(
 
     // 2. Sending scripted.http shows trust modal with sidecar name & View script.
     click(&mut h, "scripted.http");
-    // Sidecar appears in both the Explorer tree and the 1-click editor header pill.
-    assert_eq!(h.query_all_by_label("scripted.http.js").count(), 2);
+    assert!(h.query_by_label("Script not trusted").is_some());
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(3);
     assert!(
@@ -84,12 +83,12 @@ fn script_trust_dialog_cancel_preserves_response_and_send_without_scripts_works(
     )
     .unwrap();
     fs::write(ws.path().join("bypass.http.js"), [0xff, 0xfe]).unwrap();
-    click(&mut h, "Explorer menu");
+    click(&mut h, FILES_MENU);
     click(&mut h, "Refresh");
     click(&mut h, "bypass.http");
-    // Toggle Scripts off via toolbar button.
-    click(&mut h, "Scripts");
+    click_in_menu(&mut h, "Main menu", "Run scripts");
     assert!(!h.state().scripts_enabled);
+    assert!(h.query_by_label("Script off").is_some());
     h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
     h.run_steps(2);
     wait_for_response(&mut h);
@@ -266,7 +265,7 @@ fn env_switch_mid_flight_prevents_script_overlay_from_leaking() {
 
     // Overlay write from the dev send must NOT leak into prod!
     assert!(h.state().workspace.script_vars().is_empty());
-    assert!(h.query_by_label("Session (1)").is_none());
+    assert!(h.query_by_label("Session 1").is_none());
 }
 
 #[test]
@@ -346,10 +345,10 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
             .map(String::as_str),
         Some("u_9")
     );
-    assert!(h.query_by_label("Session (3)").is_some());
+    assert!(h.query_by_label("Session 3").is_some());
 
     // Open Session (3) popover -> non-secret `last_id` can be revealed; secret `token` stays masked.
-    click(&mut h, "Session (3)");
+    click(&mut h, "Session 3");
     assert!(h.query_by_label("Show").is_some());
     click(&mut h, "Show");
     assert!(h.query_by_label("u_9").is_some());
@@ -357,7 +356,7 @@ fn script_error_jump_keeps_report_visible_and_ctrl_enter_in_sidecar_reruns_paire
 }
 
 #[test]
-fn plus_script_button_scaffolds_and_opens_sidecar_with_request_ids() {
+fn create_script_menu_item_scaffolds_and_opens_sidecar_with_request_ids() {
     let ws = workspace(&[(
         "orders.http",
         "### List\n# @name list_orders\nGET https://example.test/orders\n",
@@ -365,8 +364,7 @@ fn plus_script_button_scaffolds_and_opens_sidecar_with_request_ids() {
     let mut h = harness(ws.path());
 
     click(&mut h, "orders.http");
-    assert!(h.query_by_label("+ Script").is_some());
-    click(&mut h, "+ Script");
+    click_in_menu(&mut h, CARDS_MENU, "Create script…");
 
     let buffer = h.state().workspace.buffer().expect("sidecar opened");
     assert_eq!(buffer.path(), Path::new("orders.http.js"));
@@ -388,10 +386,10 @@ fn js_snippets_menu_shows_unhooked_request_stubs_and_inserts_into_buffer() {
     let mut h = harness(ws.path());
 
     click(&mut h, "api.http.js");
-    click(&mut h, "Snippets");
+    click(&mut h, "Insert");
     assert!(
         h.query_by_label("request(\"create_user\")").is_some(),
-        "unhooked # @name should appear in Snippets menu"
+        "unhooked # @name should appear in the Insert menu"
     );
     assert!(
         h.query_by_label("request(\"login\")").is_none(),
@@ -414,7 +412,7 @@ fn js_api_reference_popover_inserts_selected_entry() {
     let mut h = harness(ws.path());
 
     click(&mut h, "api.http.js");
-    click(&mut h, "API");
+    click_in_menu(&mut h, "Insert", "API reference…");
     h.state_mut().js_api_ref_filter = "setHeader".into();
     h.run_steps(2);
     assert!(

@@ -79,10 +79,6 @@ fn line_job(
 }
 
 impl ResponseView {
-    pub(super) fn has_code_folds(&self) -> bool {
-        matches!(&self.body_view, super::BodyViewState::Code(code) if !code.folds.is_empty())
-    }
-
     pub(super) fn can_collapse_code(&self) -> bool {
         let super::BodyViewState::Code(code) = &self.body_view else {
             return false;
@@ -129,6 +125,7 @@ impl ResponseView {
     }
 
     pub(super) fn show_code_body_card(&mut self, ui: &mut egui::Ui, p: &Palette) {
+        let flat = self.flat;
         self.ensure_code_rows();
         let word_wrap = self.word_wrap;
         let filtering = !self.body_filter_query.trim().is_empty();
@@ -159,7 +156,7 @@ impl ResponseView {
         let lines = &code.lines;
         let wrapped_heights = &mut code.wrapped_heights;
 
-        theme::response_card_frame(p).show(ui, |ui| {
+        theme::response_card_frame(p, flat).show(ui, |ui| {
             if rows.is_empty() {
                 egui::ScrollArea::vertical()
                     .id_salt(empty_scroll_id)

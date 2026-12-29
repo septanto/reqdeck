@@ -43,3 +43,8 @@ pub(crate) fn galley_truncated(
     job.wrap = egui::text::TextWrapping::truncate_at_width(max_width.max(0.0));
     ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
 }
+
+/// Row height for code: 20 px at the default 13 px editor size, scaling with the font.
+pub fn code_line_height(font: &FontId) -> f32 {
+    (font.size * 20.0 / 13.0).round()
+}

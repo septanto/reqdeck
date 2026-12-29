@@ -15,7 +15,7 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
     let mut h = harness(dir.path());
 
     // Empty pin list hides the Pinned sidebar section.
-    assert!(h.query_by_label("PINNED (0)").is_none());
+    assert!(h.query_by_label("Pinned (0)").is_none());
 
     // Open auth/login.http and pin the second request ("Login").
     click(&mut h, "login.http");
@@ -24,7 +24,7 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
     assert_eq!(pin_buttons.len(), 2);
     pin_buttons[1].click();
     h.run_steps(3);
-    assert!(h.query_by_label("PINNED (1)").is_some());
+    assert!(h.query_by_label("Pinned (1)").is_some());
     assert!(h.query_by_label("Pinned").is_some());
 
     // Apply a filter that hides "Login" in auth/login.http.
@@ -32,7 +32,7 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
     h.run_steps(2);
     h.event(egui::Event::Text("health".into()));
     h.run_steps(3);
-    assert!(h.query_by_label("1 / 2 shown").is_some());
+    assert!(h.query_by_label("1 of 2").is_some());
 
     // Switch to users.http, pin "Create user", and make a dirty edit to "List users".
     click(&mut h, "users.http");
@@ -40,10 +40,10 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
     pin_buttons.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
     pin_buttons[1].click();
     h.run_steps(3);
-    assert!(h.query_by_label("PINNED (2)").is_some());
+    assert!(h.query_by_label("Pinned (2)").is_some());
 
     click(&mut h, "List users");
-    click(&mut h, "+ Header");
+    click(&mut h, "Add header");
     h.event(egui::Event::Text("X-Edited".into()));
     h.run_steps(3);
     let mut inputs: Vec<_> = h.get_all_by_role(Role::TextInput).collect();
@@ -83,10 +83,10 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
 
     // Unpin both items using the sidebar × buttons; section disappears when empty.
     click_leftmost(&mut h, "×");
-    assert!(h.query_by_label("PINNED (1)").is_some());
+    assert!(h.query_by_label("Pinned (1)").is_some());
     click_leftmost(&mut h, "×");
     assert!(h.state().state.pins().is_empty());
-    assert!(h.query_by_label("PINNED (1)").is_none());
+    assert!(h.query_by_label("Pinned (1)").is_none());
 }
 
 #[test]
@@ -157,7 +157,7 @@ fn persists_last_workspace_and_pins_across_restarts_with_cli_override_and_missin
         let mut h = harness_with_state(Some(ws_a.path()), Some(&state_path));
         click(&mut h, "users.http");
         click(&mut h, "Pin");
-        assert!(h.query_by_label("PINNED (1)").is_some());
+        assert!(h.query_by_label("Pinned (1)").is_some());
     }
 
     // Session 2: launch with NO CLI arg -> restores ws_a and its pin.
@@ -170,7 +170,7 @@ fn persists_last_workspace_and_pins_across_restarts_with_cli_override_and_missin
         assert_eq!(h.state().status, "Restored last workspace");
         assert_eq!(h.state().state.pins().len(), 1);
         assert_eq!(h.state().state.pins()[0].name, "Get users");
-        assert!(h.query_by_label("PINNED (1)").is_some());
+        assert!(h.query_by_label("Pinned (1)").is_some());
     }
 
     // Session 3: explicit CLI arg overrides last_workspace and updates state.json.
@@ -294,7 +294,7 @@ fn pinned_method_badges_and_titles_align_across_get_delete_and_patch() {
         pin_buttons[0].click();
         h.run_steps(3);
     }
-    assert!(h.query_by_label("PINNED (3)").is_some());
+    assert!(h.query_by_label("Pinned (3)").is_some());
 
     let leftmost_rect = |h: &Harness<'_, ReqDeckApp>, label: &str| {
         h.get_all_by_label(label)

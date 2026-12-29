@@ -23,6 +23,7 @@ pub struct SyntaxPalette {
     pub url: Color32,
     pub header: Color32,
     pub variable: Color32,
+    /// Underline below a variable that is not defined.
     pub missing: Color32,
     pub string: Color32,
     pub number: Color32,
@@ -33,24 +34,24 @@ impl SyntaxPalette {
         if dark {
             Self {
                 plain: Color32::from_rgb(215, 215, 220),
-                comment: Color32::from_rgb(135, 150, 135),
-                separator: Color32::from_rgb(235, 175, 95),
-                method: Color32::from_rgb(100, 210, 165),
+                comment: rgb(0x7b8496),
+                separator: rgb(0xffffff),
+                method: rgb(0xa99bf8),
                 url: Color32::from_rgb(120, 185, 245),
-                header: Color32::from_rgb(190, 155, 240),
+                header: rgb(0x9db0d6),
                 variable: Color32::from_rgb(245, 205, 100),
-                missing: Color32::from_rgb(244, 71, 71),
+                missing: rgb(0xf87171),
                 string: Color32::from_rgb(155, 205, 145),
                 number: Color32::from_rgb(235, 165, 115),
             }
         } else {
             Self {
                 plain: Color32::from_rgb(35, 40, 45),
-                comment: Color32::from_rgb(105, 115, 105),
-                separator: Color32::from_rgb(145, 75, 15),
-                method: Color32::from_rgb(15, 120, 75),
+                comment: rgb(0x6b7385),
+                separator: rgb(0x0c101a),
+                method: rgb(0x5a4fd6),
                 url: Color32::from_rgb(25, 90, 165),
-                header: Color32::from_rgb(110, 50, 155),
+                header: rgb(0x3d5a94),
                 variable: Color32::from_rgb(150, 100, 0),
                 missing: Color32::from_rgb(205, 49, 49),
                 string: Color32::from_rgb(60, 120, 40),
@@ -187,11 +188,6 @@ impl Palette {
         self.adaptive_tint(color, 34, 22)
     }
 
-    /// Stronger tinted fill for hovered accent controls.
-    pub fn hover_tint(&self, color: Color32) -> Color32 {
-        self.adaptive_tint(color, 62, 44)
-    }
-
     /// Mode-adaptive icon color for `.env` files (bright emerald when active, softer emerald otherwise).
     pub fn env_icon_color(&self, active: bool) -> Color32 {
         if active {
@@ -252,8 +248,8 @@ pub fn apply(ctx: &egui::Context, dark: bool, editor_font_size: f32) {
     let mono_size = reqdeck_core::state::clamp_editor_font_size(editor_font_size);
     style.text_styles = [
         (egui::TextStyle::Heading, FontId::proportional(18.0)),
-        (egui::TextStyle::Body, FontId::proportional(13.5)),
-        (egui::TextStyle::Button, FontId::proportional(13.5)),
+        (egui::TextStyle::Body, FontId::proportional(13.0)),
+        (egui::TextStyle::Button, FontId::proportional(13.0)),
         (egui::TextStyle::Monospace, FontId::monospace(mono_size)),
         (egui::TextStyle::Small, FontId::proportional(11.0)),
     ]
@@ -261,7 +257,7 @@ pub fn apply(ctx: &egui::Context, dark: bool, editor_font_size: f32) {
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
     style.spacing.button_padding = Vec2::new(10.0, 5.0);
     style.spacing.window_margin = Margin::same(14);
-    style.spacing.menu_margin = Margin::same(10);
+    style.spacing.menu_margin = Margin::symmetric(10, 7);
     style.spacing.indent = 18.0;
     style.spacing.interact_size.y = 22.0;
     ctx.set_style_of(theme, style);
@@ -285,9 +281,15 @@ fn visuals(p: &Palette) -> Visuals {
     v.weak_text_color = Some(p.weak);
     v.window_stroke = Stroke::new(1.0, p.border);
     v.window_corner_radius = CornerRadius::same(12);
-    v.menu_corner_radius = CornerRadius::same(10);
+    v.menu_corner_radius = CornerRadius::same(6);
     v.window_shadow = p.modal_shadow();
-    v.popup_shadow = p.popup_shadow();
+    // Tooltips use this one; menus bring their own, deeper shadow.
+    v.popup_shadow = Shadow {
+        offset: [0, 2],
+        blur: 8,
+        spread: 0,
+        color: Color32::from_black_alpha(if p.dark { 90 } else { 40 }),
+    };
     v.interact_cursor = Some(CursorIcon::PointingHand);
     v.disabled_alpha = 0.45;
     v.window_highlight_topmost = false;

@@ -14,7 +14,7 @@ use super::*;
 use eframe::egui;
 use egui::accesskit::Role;
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use reqdeck_core::test_support::TestServer;
 use std::fs;
 use std::path::Path;
@@ -49,10 +49,42 @@ fn harness(root: &Path) -> Harness<'static, ReqDeckApp> {
     harness
 }
 
+/// Click the widget labelled `label`. A button wins over plain text with the same label (the
+/// response `Headers` tab and the `Headers` section of a card).
 fn click(h: &mut Harness<'_, ReqDeckApp>, label: &str) {
-    h.get_by_label(label).click();
+    let buttons: Vec<_> = h
+        .query_all_by_label(label)
+        .filter(|node| node.accesskit_node().role() == Role::Button)
+        .collect();
+    match buttons.as_slice() {
+        [button] => button.click(),
+        _ => h.get_by_label(label).click(),
+    }
+    drop(buttons);
     h.run_steps(3);
 }
+
+/// Open the menu behind the `menu` button and click `item` in it.
+fn click_in_menu(h: &mut Harness<'_, ReqDeckApp>, menu: &str, item: &str) {
+    click(h, menu);
+    popup_item(h, item);
+}
+
+/// Whether the menu behind the `menu` button lists `item` as enabled. Leaves the menu closed.
+fn menu_item_enabled(h: &mut Harness<'_, ReqDeckApp>, menu: &str, item: &str) -> bool {
+    click(h, menu);
+    let enabled = h
+        .query_by_label(item)
+        .is_some_and(|node| !node.accesskit_node().is_disabled());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    enabled
+}
+
+const EDITOR_MENU: &str = "More editor actions";
+const CARDS_MENU: &str = "More request actions";
+const RESPONSE_MENU: &str = "Response options";
+const FILES_MENU: &str = "File actions";
 
 /// Context-menu items share labels with the toolbar buttons above the panels.
 /// The popup opens near the click point, so keep only matches below the toolbar.
@@ -186,7 +218,7 @@ fn click_leftmost(h: &mut Harness<'_, ReqDeckApp>, label: &str) {
 /// input), sorted top-to-bottom then left-to-right.
 fn editor_text_inputs<'a>(h: &'a Harness<'_, ReqDeckApp>) -> Vec<egui_kittest::Node<'a>> {
     let sidebar_right = h
-        .query_by_label("Explorer menu")
+        .query_by_label(FILES_MENU)
         .map_or(0.0, |node| node.rect().max.x);
     let mut inputs: Vec<_> = h
         .query_all_by_role(Role::TextInput)

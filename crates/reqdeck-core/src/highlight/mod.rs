@@ -38,6 +38,7 @@ pub enum TokenKind {
     Variable,
     MissingVariable,
     String,
+    /// Numbers, and the JSON literals `true`, `false` and `null`.
     Number,
 }
 
@@ -172,11 +173,11 @@ mod tests {
         );
         assert_eq!(
             kind_at(&spans, text.find("true").unwrap()),
-            TokenKind::Method
+            TokenKind::Number
         );
         assert_eq!(
             kind_at(&spans, text.find("null").unwrap()),
-            TokenKind::Method
+            TokenKind::Number
         );
     }
 
@@ -277,11 +278,11 @@ mod tests {
         );
         assert_eq!(
             kind_at(&spans, text.find("true").unwrap()),
-            TokenKind::Method
+            TokenKind::Number
         );
         assert_eq!(
             kind_at(&spans, text.find("null").unwrap()),
-            TokenKind::Method
+            TokenKind::Number
         );
         assert_eq!(kind_at(&spans, text.find("123").unwrap()), TokenKind::Plain);
         assert_eq!(
@@ -290,7 +291,7 @@ mod tests {
         );
         assert_eq!(
             kind_at(&spans, text.find("false").unwrap()),
-            TokenKind::Method
+            TokenKind::Number
         );
     }
 
@@ -343,7 +344,7 @@ mod tests {
         );
         assert_eq!(
             kind_at(&spans, text.find("true").unwrap()),
-            TokenKind::Method
+            TokenKind::Number
         );
         assert_eq!(
             kind_at(&spans, text.find("\"reverted\"").unwrap()),
@@ -351,7 +352,7 @@ mod tests {
         );
         assert_eq!(
             kind_at(&spans, text.find("null").unwrap()),
-            TokenKind::Method
+            TokenKind::Number
         );
         assert_eq!(
             kind_at(&spans, text.find("\"detail\"").unwrap()),
@@ -390,7 +391,7 @@ mod tests {
         for kw in ["true", "false", "null"] {
             assert_eq!(
                 kind_at(&valid_spans, valid.find(kw).unwrap()),
-                TokenKind::Method,
+                TokenKind::Number,
                 "{kw}"
             );
         }
@@ -548,7 +549,7 @@ mod tests {
         );
         assert_eq!(
             kind_at(&body_spans, body.find("true").unwrap()),
-            TokenKind::Method
+            TokenKind::Number
         );
         assert_eq!(
             kind_at(&body_spans, body.find("{{nope}}").unwrap()),

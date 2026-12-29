@@ -100,9 +100,9 @@ Press **`Ctrl+Enter`** (or click **Send**):
 - **1-click file switching:** In a `.http` file with a sidecar, click the `<file>.http.js` pill in the editor header to jump to the script. In a `.http.js` file, click `← <file>.http` to jump back.
 - **Re-run right from `.http.js`:** While editing a sidecar, press **`Ctrl+Enter`** or click **Re-run `<request>`** in the header. ReqDeck autosaves your script and re-runs the last active request from the paired `.http` file while keeping the **Scripts** tab visible.
 - **Click-to-jump on errors:** Any hook error or failed `test()` shows a clickable `file:line` badge in the **Scripts** tab. Clicking it opens the sidecar at that line without hiding the report.
-- **Turn scripts off temporarily:** Click the **`</>` (Scripts)** toggle button in the toolbar (or **Run scripts** in the main menu) to skip sidecars completely—even if a sidecar has syntax or validation errors.
+- **Turn scripts off temporarily:** Choose **Run scripts** in the main menu to skip sidecars completely—even if a sidecar has syntax or validation errors. The editor header shows **Script off** while they are skipped.
 - **Cancel a slow script:** While a request or script is running, click **Cancel** in the response pane or status bar to stop it immediately and unblock sending.
-- **Revoke workspace trust:** Open the workspace menu (top-right chip) or the main menu and click **Revoke script trust**. Trust is stored only in your user-local `state.json`, never inside the workspace folder.
+- **Revoke workspace trust:** Open the workspace menu at the top of the sidebar and click **Revoke script trust**. Trust is stored only in your user-local `state.json`, never inside the workspace folder.
 
 ---
 
@@ -164,7 +164,7 @@ Important details:
 - **Variables resolve before `before`:** Calling `vars.set()` in `before` makes the value available to later hooks and future sends—not to `{{...}}` placeholders already expanded in the current request. To modify the current request, mutate `req` directly.
 - **Literal insertion:** Script-set values are never re-expanded for `{{...}}` placeholders, preventing accidental template injection when storing API response strings.
 - **Runtime overrides:** `vars.set("foo", ...)` overrides both `@foo` in the `.http` file and `foo` in `env/*.env`. Calling `vars.unset("foo")` (or removing it in the **Variables** / **Session** popover) immediately falls back to the underlying file or environment value.
-- **Inspecting & clearing:** Click **Variables** in the toolbar to inspect all active variables across `Session`, `File`, and `Env` (with override indicators and layer filtering), or click **Session (N)** to manage script variables alongside cached `# @name` responses. Session state lives in memory only and clears automatically when you switch workspaces or environments.
+- **Inspecting & clearing:** Click **Variables** in the toolbar to inspect all active variables across `Session`, `File`, and `Env` (with override indicators and layer filtering), or click **Session N** to manage script variables alongside cached `# @name` responses. Session state lives in memory only and clears automatically when you switch workspaces or environments.
 
 ---
 

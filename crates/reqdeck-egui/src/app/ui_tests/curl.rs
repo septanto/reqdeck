@@ -58,7 +58,7 @@ fn import_curl_appends_to_active_http_file_and_expands_new_card() {
     let mut h = harness(dir.path());
     click(&mut h, "api.http");
 
-    click(&mut h, "Import cURL");
+    click_in_menu(&mut h, CARDS_MENU, "Import cURL…");
     assert!(h.state().curl_import_dialog().is_some());
     h.event(egui::Event::Text(
         "curl -X POST https://api.example.test/users -H 'Content-Type: application/json' --data-raw '{\"name\":\"Ada\"}'"
@@ -181,13 +181,13 @@ fn export_curl_from_card_and_raw_modes_reports_secret_notice() {
     copy_btns.sort_by(|a, b| a.rect().min.y.total_cmp(&b.rect().min.y));
     copy_btns[0].click();
     h.run_steps(3);
-    let copied = popup_item_capture_copy(&mut h, "Copy as cURL (resolved)")
+    let copied = popup_item_capture_copy(&mut h, "Copy as cURL with values")
         .expect("expected CopyText command");
     assert_eq!(copied, "curl 'https://api.example.test/public'");
-    assert_eq!(h.state().status, "Copied as cURL (resolved)");
+    assert_eq!(h.state().status, "Copied as cURL with values");
 
     // 3. Card right-click context menu on Secret card -> resolved includes secret notice.
-    let copied = context_menu_capture_copy(&mut h, "Secret", "Copy as cURL (resolved)")
+    let copied = context_menu_capture_copy(&mut h, "Secret", "Copy as cURL with values")
         .expect("expected CopyText command");
     assert!(copied.contains("https://api.example.test/me"), "{copied}");
     assert!(
@@ -196,7 +196,7 @@ fn export_curl_from_card_and_raw_modes_reports_secret_notice() {
     );
     assert_eq!(
         h.state().status,
-        "Copied as cURL (resolved · contains secret values)"
+        "Copied as cURL with values · contains secrets"
     );
 
     // 4. Raw mode header cURL dropdown -> Copy as cURL works on block under cursor.
@@ -214,7 +214,7 @@ fn export_curl_from_card_and_raw_modes_reports_secret_notice() {
         }
     }
     h.run_steps(2);
-    click(&mut h, "cURL");
+    click(&mut h, EDITOR_MENU);
     let copied =
         popup_item_capture_copy(&mut h, "Copy as cURL").expect("expected CopyText command");
     assert!(copied.contains("{{baseUrl}}/me"), "{copied}");

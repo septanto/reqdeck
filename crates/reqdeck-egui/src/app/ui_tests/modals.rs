@@ -389,7 +389,7 @@ fn fonts_modal_adjusts_ui_preset_and_editor_size_and_persists_across_restarts() 
         assert!(h.query_by_label("Editor font").is_some());
         assert!(h.query_all_by_label("Editor size").next().is_some());
 
-        // Switch bundled UI font preset to IBM Plex and increase editor size twice (13.5 -> 14.5).
+        // Switch bundled UI font preset to IBM Plex and increase editor size twice (13 -> 14).
         click(&mut h, "IBM Plex");
         assert_eq!(
             h.state().prefs.fonts.ui_font,
@@ -397,11 +397,11 @@ fn fonts_modal_adjusts_ui_preset_and_editor_size_and_persists_across_restarts() 
         );
         click(&mut h, "+");
         click(&mut h, "+");
-        assert_eq!(h.state().prefs.fonts.editor_font_size, 14.5);
+        assert_eq!(h.state().prefs.fonts.editor_font_size, 14.0);
 
         let style = h.ctx.global_style();
-        assert_eq!(egui::TextStyle::Monospace.resolve(&style).size, 14.5);
-        assert_eq!(egui::TextStyle::Body.resolve(&style).size, 13.5);
+        assert_eq!(egui::TextStyle::Monospace.resolve(&style).size, 14.0);
+        assert_eq!(egui::TextStyle::Body.resolve(&style).size, 13.0);
 
         click(&mut h, "Done");
         assert!(h.query_by_label("Interface font").is_none());
@@ -413,11 +413,11 @@ fn fonts_modal_adjusts_ui_preset_and_editor_size_and_persists_across_restarts() 
         h.state().prefs.fonts.ui_font,
         reqdeck_core::state::UiFontPreset::IbmPlexSans
     );
-    assert_eq!(h.state().prefs.fonts.editor_font_size, 14.5);
+    assert_eq!(h.state().prefs.fonts.editor_font_size, 14.0);
     let mono_size = egui::TextStyle::Monospace
         .resolve(&h.ctx.global_style())
         .size;
-    assert_eq!(mono_size, 14.5);
+    assert_eq!(mono_size, 14.0);
 
     // Reset defaults restores Geist and the default editor font size.
     click(&mut h, "Main menu");

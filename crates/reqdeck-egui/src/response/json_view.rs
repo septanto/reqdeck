@@ -58,6 +58,7 @@ enum PreLaidRow {
 
 impl ResponseView {
     pub(super) fn show_json_body_card(&mut self, ui: &mut egui::Ui, p: &Palette, now: f64) {
+        let flat = self.flat;
         self.ensure_visible_rows();
 
         let cached_as = self.state.cached_as.clone();
@@ -77,7 +78,7 @@ impl ResponseView {
         let mut any_row_pressed = false;
         let mut json_selection = std::mem::take(&mut json.selection);
 
-        theme::response_card_frame(p).show(ui, |ui| {
+        theme::response_card_frame(p, flat).show(ui, |ui| {
             if json.visible_rows.is_empty() {
                 egui::ScrollArea::vertical()
                     .id_salt(empty_scroll_id)

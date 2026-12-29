@@ -1,18 +1,17 @@
-//! Editor header `Snippets` menu, dynamic `# @name` response-chaining stubs, and
+//! Editor header `Insert` menu, dynamic `# @name` response references, and
 //! searchable Quick `Syntax` Reference popover for `.http` files in Raw mode.
 
 use crate::{
     editor_snippets::{
-        NamedSnippetItem, ReferencePopoverConfig, SnippetCategoryGroup, SnippetInsertion,
-        SnippetMenuEntry, SnippetsPopoverConfig, reference_row, show_reference_popover,
-        show_snippets_popover,
+        InsertMenuConfig, ReferencePopoverConfig, SnippetCategoryGroup, SnippetInsertion,
+        SnippetMenuEntry, reference_row, show_insert_menu,
     },
     theme::{self, Palette},
 };
 use eframe::egui;
 use reqdeck_core::{
     contains_ascii_case_insensitive,
-    http_lang::catalog::{self, HttpRefSection, HttpSnippetCategory},
+    http_lang::catalog::{self, HttpRefSection},
     parser::Document,
 };
 
@@ -24,74 +23,76 @@ fn syntax_ref_popup_id() -> egui::Id {
     egui::Id::unique("reqdeck_http_syntax_ref_popup")
 }
 
-/// Render the `Snippets` dropdown button in the `.http` Raw editor header.
-pub fn show_snippets_button(
-    ui: &mut egui::Ui,
-    doc: Option<&Document>,
-    p: &Palette,
-) -> Option<SnippetInsertion> {
-    show_snippets_popover(
-        ui,
-        SnippetsPopoverConfig {
-            popup_id: snippets_popup_id(),
-            button_hover: "Insert an HTTP request, header, or directive snippet at the cursor",
-            named_section_title: "Chain from # @name",
-        },
-        p,
-        || {
-            let named_items = doc
-                .map(catalog::named_request_ids)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|id| NamedSnippetItem {
-                    label: format!("{{{{{id}.response.body.…}}}}"),
-                    badge: "ref",
-                    hover: format!("Insert response body reference for `# @name {id}`"),
-                    template: catalog::response_ref_template(&id),
-                    top_level: false,
-                })
-                .collect();
+/// Snippets offered directly in the `Insert` menu, by catalog trigger. The full set is
+/// searchable in the syntax reference.
+const MENU_REQUESTS: [(&str, &str); 5] = [
+    ("get", "GET"),
+    ("postJson", "POST with JSON"),
+    ("postForm", "POST with form"),
+    ("multipart", "File upload"),
+    ("graphql", "GraphQL"),
+];
+const MENU_HEADERS: [(&str, &str); 2] = [("bearer", "Bearer token"), ("basicAuth", "Basic auth")];
 
-            let groups = HttpSnippetCategory::ALL
-                .iter()
-                .map(|category| SnippetCategoryGroup {
-                    label: category.label(),
-                    items: catalog::all_snippets()
-                        .iter()
-                        .filter(|s| s.category == *category)
-                        .map(|s| SnippetMenuEntry {
-                            label: s.label,
-                            description: s.description,
-                            template: s.body,
-                            top_level: s.top_level,
-                        })
-                        .collect(),
+fn menu_group(
+    label: &'static str,
+    entries: &[(&str, &'static str)],
+) -> SnippetCategoryGroup<'static> {
+    SnippetCategoryGroup {
+        label,
+        items: entries
+            .iter()
+            .filter_map(|(trigger, label)| {
+                let snippet = catalog::all_snippets()
+                    .iter()
+                    .find(|s| s.trigger == *trigger)?;
+                Some(SnippetMenuEntry {
+                    label,
+                    description: snippet.description,
+                    template: snippet.body,
+                    top_level: snippet.top_level,
                 })
-                .collect();
-
-            (named_items, groups)
-        },
-    )
+            })
+            .collect(),
+    }
 }
 
-/// Render the searchable `Syntax` quick-reference popover button in the `.http` Raw editor header.
-pub fn show_syntax_reference_button(
+/// Render the `Insert` menu of the `.http` Raw editor header, including the searchable syntax
+/// reference it opens.
+pub fn show_insert_button(
     ui: &mut egui::Ui,
+    doc: Option<&Document>,
     filter: &mut String,
     p: &Palette,
 ) -> Option<SnippetInsertion> {
-    show_reference_popover(
+    show_insert_menu(
         ui,
-        filter,
-        ReferencePopoverConfig {
-            popup_id: syntax_ref_popup_id(),
-            button_label: "Syntax",
-            button_hover: "ReqDeck .http syntax reference · click an entry to insert",
-            filter_hint: "Filter syntax (GET, Header, @var, @name, multipart…)",
-            empty_message: "No matching syntax entries",
+        InsertMenuConfig {
+            popup_id: snippets_popup_id(),
+            button_hover: "Insert a request or header at the cursor",
+            named_section_title: "",
+            reference: ReferencePopoverConfig {
+                popup_id: syntax_ref_popup_id(),
+                menu_label: "Syntax reference…",
+                menu_hover: "Search every snippet, header, and directive",
+                filter_hint: "Filter syntax (GET, Header, @var, @name, multipart…)",
+                empty_message: "No matching syntax entries",
+            },
         },
+        filter,
         p,
+        || {
+            (
+                Vec::new(),
+                vec![
+                    menu_group("Requests", &MENU_REQUESTS),
+                    menu_group("Headers", &MENU_HEADERS),
+                ],
+            )
+        },
         |ui, query, any_shown, chosen| {
+            show_response_ref_section(ui, doc, query, any_shown, chosen, p);
+            show_snippet_section(ui, query, any_shown, chosen, p);
             for section in HttpRefSection::ALL {
                 let section_matches =
                     !query.is_empty() && contains_ascii_case_insensitive(section.label(), query);
@@ -167,4 +168,80 @@ pub fn show_syntax_reference_button(
             }
         },
     )
+}
+
+/// References to responses of `# @name` requests in the open file.
+fn show_response_ref_section(
+    ui: &mut egui::Ui,
+    doc: Option<&Document>,
+    query: &str,
+    any_shown: &mut bool,
+    chosen: &mut Option<SnippetInsertion>,
+    p: &Palette,
+) {
+    let title = "Chain from # @name";
+    let ids: Vec<String> = doc
+        .map(catalog::named_request_ids)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| {
+            query.is_empty()
+                || contains_ascii_case_insensitive(title, query)
+                || contains_ascii_case_insensitive(id, query)
+        })
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    *any_shown = true;
+    theme::dropdown_section(ui, title, p);
+    for id in ids {
+        let label = format!("{{{{{id}.response.body.…}}}}");
+        let summary = format!("Response body of `# @name {id}`");
+        if reference_row(ui, &label, &summary, None, p).clicked() {
+            *chosen = Some(SnippetInsertion {
+                template: catalog::response_ref_template(&id),
+                top_level: false,
+                label,
+            });
+            ui.close();
+        }
+    }
+}
+
+fn show_snippet_section(
+    ui: &mut egui::Ui,
+    query: &str,
+    any_shown: &mut bool,
+    chosen: &mut Option<SnippetInsertion>,
+    p: &Palette,
+) {
+    let title = "Snippets";
+    let matching: Vec<_> = catalog::all_snippets()
+        .iter()
+        .filter(|s| {
+            query.is_empty()
+                || contains_ascii_case_insensitive(title, query)
+                || contains_ascii_case_insensitive(s.label, query)
+                || contains_ascii_case_insensitive(s.description, query)
+        })
+        .collect();
+    if matching.is_empty() {
+        return;
+    }
+    if *any_shown {
+        theme::dropdown_divider(ui, p);
+    }
+    *any_shown = true;
+    theme::dropdown_section(ui, title, p);
+    for snippet in matching {
+        if reference_row(ui, snippet.label, snippet.description, None, p).clicked() {
+            *chosen = Some(SnippetInsertion {
+                template: snippet.body.to_owned(),
+                top_level: snippet.top_level,
+                label: snippet.label.to_owned(),
+            });
+            ui.close();
+        }
+    }
 }

@@ -20,6 +20,7 @@ use std::{
 };
 
 const MAX_VALUE_CHARS: usize = 320;
+const MASK: &str = "••••••";
 
 /// On-demand loader for layered [`Variables`] used by hover tooltips.
 ///
@@ -78,29 +79,16 @@ pub struct VariableTooltip<'a> {
     pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
 }
 
-/// Human-readable layer description used in the tooltip heading.
-fn layer_label(layer: &VarLayer) -> String {
+/// Where a value comes from, phrased to follow "from".
+fn layer_source(layer: &VarLayer) -> String {
     match layer {
-        VarLayer::Script => "Session variable · vars.set()".into(),
-        VarLayer::File => "File variable · @var in this .http file".into(),
-        VarLayer::Environment(path) => format!(
-            "Environment · {}",
-            reqdeck_core::fs_safe::format_posix_path(path.as_path())
-        ),
-    }
-}
-
-fn masked_caption(layer: &VarLayer, name: &str) -> &'static str {
-    if env::is_masked_var(layer, name) {
-        match layer {
-            VarLayer::Script => "Secret-named session variables are never shown in hover previews.",
-            VarLayer::Environment(_) => {
-                "Secret-named environment values are never shown in hover previews."
-            }
-            VarLayer::File => "Secret-named values are never shown in hover previews.",
-        }
-    } else {
-        "References a secret value and is masked in hover previews."
+        VarLayer::Script => "a script in this session".into(),
+        VarLayer::File => "this file".into(),
+        VarLayer::Environment(path) => path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
     }
 }
 
@@ -234,12 +222,7 @@ pub fn show_for_span(
     let Some((name, _)) = inner.split_once("}}") else {
         // Anchor tooltips to the pointer (not the editor rect, which can be huge).
         let _ = response.clone().on_hover_ui_at_pointer(|ui| {
-            tooltip_frame(ui, "{{", "", "}}");
-            ui.label(
-                egui::RichText::new("Unclosed variable placeholder")
-                    .small()
-                    .color(Palette::of(ui.ctx()).danger),
-            );
+            tip_error(ui, "This placeholder is not closed", "Add }} to end it.");
         });
         return true;
     };
@@ -254,17 +237,16 @@ pub fn show_for_span(
                 return false;
             };
             let _ = response.clone().on_hover_ui_at_pointer(|ui| {
-                show_process_env(ui, name, env_name, variables);
+                show_process_env(ui, env_name, variables);
             });
             return true;
         }
         Err(error) => {
             let _ = response.clone().on_hover_ui_at_pointer(|ui| {
-                tooltip_frame(ui, "{{", name, "}}");
-                ui.label(
-                    egui::RichText::new(format!("Invalid process environment reference: {error}"))
-                        .small()
-                        .color(Palette::of(ui.ctx()).danger),
+                tip_error(
+                    ui,
+                    "This environment reference is not valid",
+                    error.to_string(),
                 );
             });
             return true;
@@ -275,17 +257,16 @@ pub fn show_for_span(
     match ResponseRef::parse(name) {
         Ok(Some(reference)) => {
             let _ = response.clone().on_hover_ui_at_pointer(|ui| {
-                show_response_reference(ui, name, &reference, &ctx);
+                show_response_reference(ui, &reference, &ctx);
             });
             true
         }
         Err(error) => {
             let _ = response.clone().on_hover_ui_at_pointer(|ui| {
-                tooltip_frame(ui, "{{", name, "}}");
-                ui.label(
-                    egui::RichText::new(format!("Invalid response reference: {error}"))
-                        .small()
-                        .color(Palette::of(ui.ctx()).danger),
+                tip_error(
+                    ui,
+                    "This response reference is not valid",
+                    error.to_string(),
                 );
             });
             true
@@ -302,168 +283,120 @@ pub fn show_for_span(
     }
 }
 
-fn tooltip_frame(ui: &mut egui::Ui, open: &str, name: &str, close: &str) {
-    let p = Palette::of(ui.ctx());
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 0.0;
-        ui.label(egui::RichText::new(open).monospace().color(p.weak));
-        ui.label(
-            egui::RichText::new(name)
-                .monospace()
-                .strong()
-                .color(p.accent),
-        );
-        if !close.is_empty() {
-            ui.label(egui::RichText::new(close).monospace().color(p.weak));
-        }
-    });
-    ui.add_space(2.0);
+/// Main line of a tooltip: the value or problem itself.
+fn tip_value(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32) {
+    ui.label(
+        egui::RichText::new(text)
+            .monospace()
+            .size(12.0)
+            .color(color),
+    );
 }
 
-fn show_process_env(ui: &mut egui::Ui, expr: &str, env_name: &str, variables: &Variables) {
+/// Muted explanation below [`tip_value`].
+fn tip_note(ui: &mut egui::Ui, text: impl Into<String>, color: egui::Color32) {
+    ui.label(egui::RichText::new(text).small().color(color));
+}
+
+fn tip_error(ui: &mut egui::Ui, title: impl Into<String>, note: impl Into<String>) {
     let p = Palette::of(ui.ctx());
-    tooltip_frame(ui, "{{", expr, "}}");
+    ui.label(egui::RichText::new(title).color(p.danger));
+    let note = note.into();
+    if !note.is_empty() {
+        tip_note(ui, note, p.weak);
+    }
+}
+
+fn show_process_env(ui: &mut egui::Ui, env_name: &str, variables: &Variables) {
+    let p = Palette::of(ui.ctx());
     let Some(info) = variables.inspect_process_env(env_name) else {
-        ui.label(
-            egui::RichText::new("Undefined process environment variable")
-                .small()
-                .strong()
-                .color(p.danger),
-        );
-        ui.label(
-            egui::RichText::new(format!(
-                "'{env_name}' is not set in the current OS process environment."
-            ))
-            .small()
-            .color(p.weak),
+        tip_error(
+            ui,
+            format!("{env_name} is not set"),
+            "ReqDeck was started without this system environment variable.",
         );
         return;
     };
+    match info.value.as_deref() {
+        Some(value) => {
+            show_plain_value(ui, value, &p);
+            tip_note(ui, "from the system environment", p.weak);
+        }
+        None => {
+            tip_value(ui, MASK, p.text);
+            tip_note(ui, "Hidden secret from the system environment", p.weak);
+        }
+    }
+}
 
-    ui.label(
-        egui::RichText::new(format!("Process environment · $env.{env_name}"))
-            .small()
-            .strong()
-            .color(p.text),
-    );
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Value").small().color(p.weak));
-        show_value_preview(ui, info.value.as_deref(), p.text, false, &p);
-    });
-    if info.value.is_none() {
-        ui.label(
-            egui::RichText::new(
-                "Secret-named process environment values are never shown in hover previews.",
-            )
-            .small()
-            .color(p.weak),
-        );
+fn show_plain_value(ui: &mut egui::Ui, value: &str, p: &Palette) {
+    if value.is_empty() {
+        tip_value(ui, "⟨empty⟩", p.weak);
+    } else {
+        tip_value(ui, value_preview(value), p.text);
     }
 }
 
 fn show_variable(ui: &mut egui::Ui, name: &str, variables: &Variables) {
     let p = Palette::of(ui.ctx());
-    tooltip_frame(ui, "{{", name, "}}");
     let Some(info) = variables.inspect(name) else {
-        ui.label(
-            egui::RichText::new("Undefined variable")
-                .small()
-                .strong()
-                .color(p.danger),
-        );
-        ui.label(
-            egui::RichText::new(
-                "Checked session vars, file @vars, and the selected env/*.env. Use {{$env.NAME}} for OS env.",
-            )
-            .small()
-            .color(p.weak),
+        tip_error(
+            ui,
+            format!("{name} is not defined"),
+            format!("Choose an environment, or add @{name} = … to this file."),
         );
         return;
     };
-
-    ui.label(
-        egui::RichText::new(layer_label(&info.layer))
-            .small()
-            .strong()
-            .color(p.text),
-    );
+    let source = layer_source(&info.layer);
+    match info.value.as_deref() {
+        Some(value) => {
+            show_plain_value(ui, value, &p);
+            tip_note(ui, format!("from {source}"), p.weak);
+        }
+        None => {
+            tip_value(ui, MASK, p.text);
+            let note = if env::is_masked_var(&info.layer, name) {
+                format!("Hidden secret from {source}")
+            } else {
+                format!("Hidden because it uses a secret, from {source}")
+            };
+            tip_note(ui, note, p.weak);
+        }
+    }
     if !info.overrides.is_empty() {
         let overridden = info
             .overrides
             .iter()
-            .map(VarLayer::short_label)
+            .map(layer_source)
             .collect::<Vec<_>>()
             .join(", ");
-        ui.label(
-            egui::RichText::new(format!("Overrides {overridden}"))
-                .small()
-                .color(p.weak),
-        );
+        tip_note(ui, format!("Overrides {overridden}"), p.weak);
     }
-    ui.horizontal(|ui| {
-        ui.label(egui::RichText::new("Value").small().color(p.weak));
-        show_value_preview(ui, info.value.as_deref(), p.text, false, &p);
-    });
-    if info.value.is_none() {
-        ui.label(
-            egui::RichText::new(masked_caption(&info.layer, name))
-                .small()
-                .color(p.weak),
-        );
-        return;
-    }
-    if !info.expanded {
-        ui.label(
-            egui::RichText::new(
-                "Showing raw value (contains an unresolved placeholder, response reference, or cycle).",
-            )
-            .small()
-            .color(p.warning),
+    if info.value.is_some() && !info.expanded {
+        tip_note(
+            ui,
+            "Contains a variable that is not resolved yet",
+            p.warning,
         );
     }
 }
 
-fn show_response_reference(
-    ui: &mut egui::Ui,
-    name: &str,
-    reference: &ResponseRef,
-    ctx: &VariableTooltip<'_>,
-) {
+fn show_response_reference(ui: &mut egui::Ui, reference: &ResponseRef, ctx: &VariableTooltip<'_>) {
     let p = Palette::of(ui.ctx());
-    tooltip_frame(ui, "{{", name, "}}");
     let target = reference.target_file(ctx.current_file);
     let cached = ctx
         .cached_responses
         .iter()
         .any(|(path, id)| path == target && id == &reference.request_id);
-    ui.label(
-        egui::RichText::new("Response reference")
-            .small()
-            .strong()
-            .color(p.text),
-    );
-    ui.label(
-        egui::RichText::new(format!(
-            "{}#{}",
-            reqdeck_core::fs_safe::format_posix_path(target),
-            reference.request_id
-        ))
-        .monospace()
-        .small()
-        .color(p.weak),
-    );
+    let id = &reference.request_id;
+    let file = reqdeck_core::fs_safe::format_posix_path(target);
     if cached {
-        ui.label(
-            egui::RichText::new("Cached in this session")
-                .small()
-                .color(p.success),
-        );
+        tip_value(ui, format!("@{id}"), p.text);
+        tip_note(ui, format!("Uses the cached response, from {file}"), p.weak);
     } else {
-        ui.label(
-            egui::RichText::new("Not cached yet · run this request first")
-                .small()
-                .color(p.warning),
-        );
+        tip_value(ui, format!("@{id}"), p.text);
+        tip_note(ui, "Not cached yet. Send this request first.", p.warning);
+        tip_note(ui, format!("from {file}"), p.weak);
     }
 }
 
@@ -503,8 +436,8 @@ mod tests {
         assert!(info.expanded);
         assert!(!info.masked);
         assert_eq!(
-            layer_label(&VarLayer::Environment(PathBuf::from("env/dev.env"))),
-            "Environment · env/dev.env"
+            layer_source(&VarLayer::Environment(PathBuf::from("env/dev.env"))),
+            "dev.env"
         );
     }
 
@@ -537,10 +470,6 @@ mod tests {
         assert_eq!(auth.layer, VarLayer::File);
         assert!(auth.masked);
         assert!(auth.value.is_none());
-        assert_eq!(
-            masked_caption(&auth.layer, "auth"),
-            "References a secret value and is masked in hover previews."
-        );
 
         let proc_wrapped = variables.inspect("proc_wrapped").unwrap();
         assert!(proc_wrapped.masked);

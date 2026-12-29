@@ -12,7 +12,7 @@ mod selection;
 mod toolbar;
 use crate::{
     icons,
-    theme::{self, Palette},
+    theme::{self, ButtonTone, Palette},
 };
 use eframe::egui::{self, Margin, Stroke, Vec2};
 use reqdeck_core::{
@@ -216,6 +216,8 @@ pub struct ResponseView {
     pub(super) headers_rows_dirty: bool,
     pub(super) focus_filter: bool,
     pub(super) copied_until: Option<f64>,
+    /// Whether the panel sits below the request, where content needs no card around it.
+    pub(super) flat: bool,
 }
 
 impl Default for ResponseView {
@@ -235,6 +237,7 @@ impl Default for ResponseView {
             headers_rows_dirty: true,
             focus_filter: false,
             copied_until: None,
+            flat: false,
         }
     }
 }
@@ -541,56 +544,31 @@ impl ResponseView {
             None => false,
         };
 
-        // 1. Single-row Explorer-style panel header.
-        self.show_header(ui, split, &p);
-
-        // 2. Optional compact origin metadata strip.
-        if !self.state.origin.is_empty() {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(icons::rich(ui.ctx(), icons::GLOBE).size(11.0).color(p.weak));
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(self.state.origin.as_str())
-                            .small()
-                            .color(p.weak),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(&self.state.origin);
-            });
-        }
-
+        self.flat = *split == SplitDirection::Horizontal;
         let has_script_report = self.state.script_report.is_some();
+        let gap = 12.0 - ui.spacing().item_spacing.y;
 
-        // 3. Pending state (with immediate Cancel button).
+        // 1. Pending state (with immediate Cancel button).
         if self.state.pending {
-            return self
-                .show_idle_card(ui, &p)
-                .then_some(ResponseAction::Cancel);
+            self.show_title_row(ui, split, &p);
+            ui.add_space(gap);
+            return self.show_idle(ui, &p).then_some(ResponseAction::Cancel);
         }
 
-        // 4. Full error card when there is neither a response nor a script report.
+        // 2. Full error card when there is neither a response nor a script report.
         if self.state.response.is_none() && !has_script_report {
+            self.show_title_row(ui, split, &p);
+            ui.add_space(gap);
             if let Some(error) = self.state.error.clone() {
                 self.show_full_error_card(ui, error, copied_recently, now, &p);
             } else {
-                self.show_idle_card(ui, &p);
+                self.show_idle(ui, &p);
             }
             return None;
         }
 
-        // 4b. Non-destructive pre-send error banner above a preserved response (only when a response exists).
-        if self.state.response.is_some()
-            && let Some(error) = self.state.error.clone()
-        {
-            self.show_error_banner(ui, error, copied_recently, now, &p);
-        }
-
-        // 5. Sub-toolbar: Body | Headers | Scripts tabs + Explorer-style icon actions.
-        ui.add_space(4.0);
+        // 3. Tabs, status, and actions.
         let renderer = self.active_body_renderer();
-        let has_formatted = self.has_formatted_view();
         let filter_target = match self.state.tab {
             ResponseTab::Body => match renderer {
                 BodyRenderer::JsonTree => Some(toolbar::FilterTarget::JsonTree),
@@ -610,27 +588,33 @@ impl ResponseView {
             }
             ResponseTab::Headers | ResponseTab::Scripts => None,
         };
-        let can_filter = filter_target.is_some();
 
-        let copy_text = self.show_sub_toolbar(ui, &p, copied_recently, has_formatted, can_filter);
+        let copy_text = self.show_tab_row(ui, split, &p, copied_recently, filter_target.is_some());
         if let Some(text) = copy_text {
             self.copy_to_clipboard(ui.ctx(), text, now);
         }
+        ui.add_space(gap);
 
-        // 6. Optional Explorer-style inline filter bar (independent per tab).
+        // 4. Non-destructive pre-send error banner above a preserved response.
+        if self.state.response.is_some()
+            && let Some(error) = self.state.error.clone()
+        {
+            self.show_error_banner(ui, error, copied_recently, now, &p);
+            ui.add_space(gap);
+        }
+
+        // 5. Optional inline filter bar (independent per tab).
         let active_filter_open = match self.state.tab {
             ResponseTab::Body => self.body_filter_open,
             ResponseTab::Headers => self.headers_filter_open,
             ResponseTab::Scripts => false,
         };
         if active_filter_open && let Some(target) = filter_target {
-            ui.add_space(4.0);
             self.show_filter_bar(ui, &p, target);
+            ui.add_space(gap);
         }
 
-        ui.add_space(4.0);
-
-        // 7. Main content card.
+        // 6. Main content card.
         match self.state.tab {
             ResponseTab::Body => {
                 if self.state.response.is_some() {
@@ -645,7 +629,7 @@ impl ResponseView {
                 } else if let Some(error) = self.state.error.clone() {
                     self.show_full_error_card(ui, error, copied_recently, now, &p);
                 } else {
-                    self.show_idle_card(ui, &p);
+                    self.show_idle(ui, &p);
                 }
                 None
             }
@@ -655,7 +639,7 @@ impl ResponseView {
                 } else if let Some(error) = self.state.error.clone() {
                     self.show_full_error_card(ui, error, copied_recently, now, &p);
                 } else {
-                    self.show_idle_card(ui, &p);
+                    self.show_idle(ui, &p);
                 }
                 None
             }
@@ -673,9 +657,8 @@ impl ResponseView {
         now: f64,
         p: &Palette,
     ) {
-        ui.add_space(4.0);
         let mut copy_err = false;
-        theme::response_card_frame(p).show(ui, |ui| {
+        theme::response_card_frame(p, self.flat).show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt(self.scoped_id("response_error"))
                 .auto_shrink([false, false])
@@ -725,59 +708,45 @@ impl ResponseView {
         }
     }
 
-    fn show_idle_card(&self, ui: &mut egui::Ui, p: &Palette) -> bool {
+    fn show_idle(&self, ui: &mut egui::Ui, p: &Palette) -> bool {
         let mut cancel_clicked = false;
-        ui.add_space(4.0);
-        theme::response_card_frame(p).show(ui, |ui| {
-            let avail_h = ui.available_height();
-            egui::ScrollArea::vertical()
-                .id_salt(self.scoped_id("response_empty"))
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    theme::response_content_frame().show(ui, |ui| {
-                        let top_pad = ((avail_h - 150.0) * 0.42).clamp(4.0, 180.0);
-                        ui.add_space(top_pad);
-                        if self.state.pending {
-                            ui.vertical_centered(|ui| {
-                                ui.set_width(ui.available_width().max(120.0));
-                                ui.add_space(16.0);
-                                ui.spinner();
-                                ui.add_space(6.0);
-                                ui.label(
-                                    egui::RichText::new("Waiting for response…")
-                                        .strong()
-                                        .color(p.text),
-                                );
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{} s timeout",
-                                        reqdeck_core::http::REQUEST_TIMEOUT.as_secs()
-                                    ))
-                                    .small()
-                                    .color(p.weak),
-                                );
-                                ui.add_space(10.0);
-                                if ui.add(theme::danger(p, "Cancel")).clicked() {
-                                    cancel_clicked = true;
-                                }
-                            });
-                        } else {
-                            let hint = format!(
-                                "Place the cursor in a request and press {}, or click Send.",
-                                theme::shortcut_label("Enter")
-                            );
-                            theme::empty_state(
-                                ui,
-                                Some(icons::SEND),
-                                "No response yet",
-                                Some(&hint),
-                                None,
-                                p,
-                            );
-                        }
-                    });
+        let content_h = 72.0;
+        let top_pad = ((ui.available_height() - content_h) * 0.5 - 12.0).max(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt(self.scoped_id("response_empty"))
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.add_space(top_pad);
+                ui.vertical_centered(|ui| {
+                    let title = |text: &str| egui::RichText::new(text).size(15.0).color(p.text);
+                    let hint = |text: String| egui::RichText::new(text).small().color(p.weak);
+                    if self.state.pending {
+                        ui.spinner();
+                        ui.add_space(4.0);
+                        ui.label(title("Waiting for response…"));
+                        ui.label(hint(format!(
+                            "{} s timeout",
+                            reqdeck_core::http::REQUEST_TIMEOUT.as_secs()
+                        )));
+                        ui.add_space(8.0);
+                        cancel_clicked =
+                            theme::text_button(ui, "Cancel", ButtonTone::Secondary, false, true, p)
+                                .clicked();
+                    } else {
+                        ui.label(title("No response yet"));
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new("Send a request to see the result here.")
+                                .color(p.weak),
+                        );
+                        ui.add_space(2.0);
+                        ui.label(hint(format!(
+                            "{} sends the active request",
+                            theme::shortcut_label("Enter")
+                        )));
+                    }
                 });
-        });
+            });
         cancel_clicked
     }
 
@@ -789,7 +758,6 @@ impl ResponseView {
         now: f64,
         p: &Palette,
     ) {
-        ui.add_space(4.0);
         let mut dismiss = false;
         let mut copy_err = false;
         egui::Frame::new()

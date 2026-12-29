@@ -24,7 +24,6 @@ pub(super) fn show_preamble_card(
             .sense(egui::Sense::hover()),
         |ui| {
             theme::preamble_container_frame().show(ui, |ui| {
-                let header_bg_idx = ui.painter().add(egui::Shape::Noop);
                 let header_scope = ui.scope_builder(
                     egui::UiBuilder::new()
                         .id_salt(("preamble_header", env.root, env.buffer_path))
@@ -32,6 +31,8 @@ pub(super) fn show_preamble_card(
                     |ui| {
                         ui.set_min_width(ui.available_width().max(1.0));
                         ui.horizontal(|ui| {
+                            ui.set_min_height(22.0);
+                            ui.spacing_mut().item_spacing.x = 8.0;
                             let chevron = if state.file_state.preamble_expanded {
                                 icons::CHEVRON_DOWN
                             } else {
@@ -39,20 +40,7 @@ pub(super) fn show_preamble_card(
                             };
                             ui.add(
                                 egui::Label::new(
-                                    icons::rich(ui.ctx(), chevron).size(12.0).color(p.weak),
-                                )
-                                .selectable(false),
-                            );
-                            let var_color = if preamble.variable_names.is_empty() {
-                                p.weak
-                            } else {
-                                p.accent
-                            };
-                            ui.add(
-                                egui::Label::new(
-                                    icons::rich(ui.ctx(), icons::VARIABLE)
-                                        .size(13.0)
-                                        .color(var_color),
+                                    icons::rich(ui.ctx(), chevron).size(16.0).color(p.weak),
                                 )
                                 .selectable(false),
                             );
@@ -62,17 +50,10 @@ pub(super) fn show_preamble_card(
                                 "File variables"
                             };
                             ui.add(
-                                egui::Label::new(egui::RichText::new(title).strong().color(p.text))
+                                egui::Label::new(egui::RichText::new(title).color(p.text))
                                     .selectable(false),
                             );
                             if !preamble.variable_names.is_empty() {
-                                let count = preamble.variable_names.len();
-                                let badge = if count == 1 {
-                                    "1 var".to_owned()
-                                } else {
-                                    format!("{count} vars")
-                                };
-                                theme::pill(ui, badge, p.accent, p.pill_bg(p.accent));
                                 let preview = preamble
                                     .variable_names
                                     .iter()
@@ -83,7 +64,7 @@ pub(super) fn show_preamble_card(
                                     egui::Label::new(
                                         egui::RichText::new(&preview)
                                             .monospace()
-                                            .small()
+                                            .size(11.0)
                                             .color(p.weak),
                                     )
                                     .selectable(false)
@@ -103,16 +84,6 @@ pub(super) fn show_preamble_card(
                 );
                 let header_resp = header_scope.response;
                 let header_rect = header_resp.rect.expand2(egui::vec2(4.0, 2.0));
-                if header_resp.hovered() {
-                    ui.painter().set(
-                        header_bg_idx,
-                        egui::Shape::rect_filled(
-                            header_rect,
-                            egui::CornerRadius::same(6),
-                            p.subtle_hover_bg(),
-                        ),
-                    );
-                }
                 theme::paint_focus_ring(
                     ui.painter(),
                     header_rect,
@@ -125,9 +96,7 @@ pub(super) fn show_preamble_card(
                 }
 
                 if state.file_state.preamble_expanded {
-                    ui.add_space(3.0);
-                    theme::hairline(ui, p);
-                    ui.add_space(4.0);
+                    ui.add_space(8.0);
                     let (initial_slice, trimmed_nl) =
                         trim_trailing_block_newline(env.source, preamble.bytes.clone());
                     let field_out = show_card_multiline_field(
@@ -180,5 +149,5 @@ pub(super) fn show_preamble_card(
         preamble_resp.hovered(),
         p,
     );
-    ui.add_space(5.0);
+    ui.add_space(12.0);
 }
