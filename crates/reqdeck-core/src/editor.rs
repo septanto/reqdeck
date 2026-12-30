@@ -85,14 +85,40 @@ pub struct EditorBuffer {
     dirty_cached: bool,
 }
 
+/// Encoded file contents that passed every check in [`EditorBuffer::prepare_save`].
+pub(crate) struct PendingSave {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl PendingSave {
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
 impl EditorBuffer {
     pub fn load(root: &Path, relative: &Path) -> Result<Self> {
-        let original_bytes = fs_safe::read_workspace_bytes_bounded(
+        Self::load_bounded(
             root,
             relative,
             fs_safe::MAX_TEXT_FILE_BYTES,
-            &relative.display().to_string(),
             "8 MiB editable text file limit",
+        )
+    }
+
+    pub(crate) fn load_bounded(
+        root: &Path,
+        relative: &Path,
+        max_bytes: u64,
+        limit_label: &str,
+    ) -> Result<Self> {
+        let original_bytes = fs_safe::read_workspace_bytes_bounded(
+            root,
+            relative,
+            max_bytes,
+            &relative.display().to_string(),
+            limit_label,
         )?;
         let source = std::str::from_utf8(&original_bytes).context("File is not UTF-8 text")?;
         if source.contains('\0') {
@@ -185,6 +211,12 @@ impl EditorBuffer {
 
     #[cfg(test)]
     pub(crate) fn from_str_for_test(path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
+        Self::in_memory(path, text)
+    }
+
+    /// Buffer over `text` that has no file of its own, for showing part of a document in the
+    /// code editor. `path` only selects the syntax. Never save it.
+    pub fn in_memory(path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
         let text = text.into();
         let original_bytes = text.as_bytes().to_vec();
         Self {
@@ -237,8 +269,22 @@ impl EditorBuffer {
     }
 
     pub fn save(&mut self, root: &Path) -> Result<bool> {
+        match self.prepare_save(root)? {
+            Some(pending) => self.commit_save(pending).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether `other` was loaded from or last saved as exactly the same bytes.
+    pub(crate) fn same_file_contents(&self, other: &Self) -> bool {
+        self.original_bytes == other.original_bytes
+    }
+
+    /// Run every check a save needs without writing anything, so several buffers can be
+    /// checked before the first one is written. Returns `None` when nothing changed.
+    pub(crate) fn prepare_save(&self, root: &Path) -> Result<Option<PendingSave>> {
         if !self.is_dirty() {
-            return Ok(false);
+            return Ok(None);
         }
         if self.text.contains('\0') {
             bail!("Binary files cannot be edited");
@@ -263,12 +309,17 @@ impl EditorBuffer {
                 self.path.display()
             );
         }
+        Ok(Some(PendingSave { path, bytes }))
+    }
+
+    /// Write a save checked by [`Self::prepare_save`] on this unmodified buffer.
+    pub(crate) fn commit_save(&mut self, pending: PendingSave) -> Result<()> {
         // Replace atomically, so a failed or interrupted write never truncates the file.
-        fs_safe::write_atomic(&path, &bytes, true)?;
-        self.original_bytes = bytes;
+        fs_safe::write_atomic(&pending.path, &pending.bytes, true)?;
+        self.original_bytes = pending.bytes;
         self.saved_text.clone_from(&self.text);
         self.dirty_cached = false;
-        Ok(true)
+        Ok(())
     }
 
     fn encoded_text(&self) -> Vec<u8> {

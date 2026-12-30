@@ -16,7 +16,7 @@ use anyhow::{Result, bail};
 use std::ops::Range;
 
 /// A hook that Cards view can edit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HookSlot {
     Before,
     After,
@@ -167,6 +167,10 @@ struct Scan {
     requests: Vec<RequestHooks>,
     /// First use of `request` that can't be read statically.
     dynamic: Option<usize>,
+    /// The script calls `beforeEach` at its top level.
+    before_each: bool,
+    /// The script calls `afterEach` at its top level.
+    after_each: bool,
     /// Length of the scanned text.
     len: usize,
 }
@@ -203,6 +207,22 @@ impl HookMap {
     /// something other than this map, and a new map is needed.
     pub fn is_current(&self, buffer: &EditorBuffer) -> bool {
         self.revision == buffer.revision()
+    }
+
+    /// Whether the script has its own `request("<id>", ...)` for `id`.
+    pub fn has_request(&self, id: &str) -> bool {
+        self.scan
+            .as_ref()
+            .is_ok_and(|scan| scan.requests.iter().any(|request| request.id == id))
+    }
+
+    /// Whether a whole-file hook runs next to `slot`: `beforeEach` before it, or `afterEach`
+    /// after it.
+    pub fn has_file_hook(&self, slot: HookSlot) -> bool {
+        self.scan.as_ref().is_ok_and(|scan| match slot {
+            HookSlot::Before => scan.before_each,
+            HookSlot::After => scan.after_each,
+        })
     }
 
     pub fn lookup(&self, id: &str, slot: HookSlot) -> HookLookup {
@@ -313,6 +333,79 @@ fn shift_body(body: Range<usize>, edited: &Range<usize>, new_len: usize) -> Rang
     }
 }
 
+/// A hook body arranged for display outside its script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookText {
+    /// The code lines, without the indent they share.
+    pub content: String,
+    /// 1-based script line of the first line of `content`.
+    pub first_line: usize,
+    /// The line that opens the hook, such as `after(res) {`. `None` when code follows the
+    /// brace on the same line, or the closing brace doesn't have its own line.
+    pub header: Option<String>,
+}
+
+/// Arrange the hook body at byte range `body` of `source` for display.
+pub fn hook_text(source: &str, body: &Range<usize>) -> HookText {
+    let text = &source[body.clone()];
+    let brace_line = source[..body.start].matches('\n').count() + 1;
+    let framed = text
+        .split_once('\n')
+        .filter(|(opening, _)| opening.trim().is_empty())
+        .and_then(|(_, rest)| match rest.rsplit_once('\n') {
+            Some((content, closing)) => closing.trim().is_empty().then_some(content),
+            None => rest.trim().is_empty().then_some(""),
+        });
+    match framed {
+        Some(content) => {
+            let line_start = source[..body.start].rfind('\n').map_or(0, |at| at + 1);
+            HookText {
+                content: strip_shared_indent(content),
+                first_line: brace_line + 1,
+                header: Some(source[line_start..body.start].trim().to_owned()),
+            }
+        }
+        None => {
+            let leading = &text[..text.len() - text.trim_start().len()];
+            HookText {
+                content: text.trim().to_owned(),
+                first_line: brace_line + leading.matches('\n').count(),
+                header: None,
+            }
+        }
+    }
+}
+
+/// Remove the leading whitespace shared by every non-blank line. Code with a string that spans
+/// lines is kept as it is, because its indent can be part of the string.
+fn strip_shared_indent(code: &str) -> String {
+    let spans_lines = js_spans(code)
+        .iter()
+        .any(|span| span.kind == TokenKind::String && code[span.range.clone()].contains('\n'));
+    let indent = code
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| &line[..line.len() - line.trim_start().len()])
+        .reduce(|shared, indent| {
+            let len = shared
+                .bytes()
+                .zip(indent.bytes())
+                .take_while(|(a, b)| a == b)
+                .count();
+            // Indents can hold non-ASCII spaces that share only their first bytes.
+            &shared[..crate::code_editor::clamp_to_char_boundary(shared, len)]
+        })
+        .unwrap_or("");
+    if spans_lines || indent.is_empty() {
+        return code.to_owned();
+    }
+    let lines: Vec<&str> = code
+        .split('\n')
+        .map(|line| line.strip_prefix(indent).unwrap_or(""))
+        .collect();
+    lines.join("\n")
+}
+
 /// Byte offset of the first syntax error QuickJS reports.
 #[cfg(feature = "scripting")]
 fn syntax_error_at(source: &str) -> Option<usize> {
@@ -345,6 +438,7 @@ fn scan(source: &str) -> std::result::Result<Scan, Blocked> {
     // Token ranges that can't register a request while the script loads: `request` calls
     // already read, and the bodies of hooks.
     let mut inert: Vec<Range<usize>> = Vec::new();
+    let (mut before_each, mut after_each) = (false, false);
     let mut i = 0;
     while i < tokens.len() {
         let is_call = tok_is(&tokens, i + 1, "(") && !(i > 0 && tokens[i - 1].is("."));
@@ -365,9 +459,12 @@ fn scan(source: &str) -> std::result::Result<Scan, Blocked> {
             && ["beforeEach", "afterEach", "onError"]
                 .iter()
                 .any(|name| tokens[i].is(name))
-            && let Some(function) = parse_function(&tokens, &pairs, i + 2)
         {
-            inert.push(function.tokens);
+            before_each |= tokens[i].is("beforeEach");
+            after_each |= tokens[i].is("afterEach");
+            if let Some(function) = parse_function(&tokens, &pairs, i + 2) {
+                inert.push(function.tokens);
+            }
         }
         // Only top-level calls register hooks, so step over every other bracketed group. The
         // arguments of a recognized `request` call are covered by `inert`.
@@ -381,6 +478,8 @@ fn scan(source: &str) -> std::result::Result<Scan, Blocked> {
     Ok(Scan {
         requests,
         dynamic,
+        before_each,
+        after_each,
         len: source.len(),
     })
 }
@@ -1017,6 +1116,51 @@ request("a", {
         assert!(!map.is_current(&buf));
         assert!(map.set_body(&mut buf, "b", HookSlot::After, "x").is_err());
         assert_eq!(buf.text(), format!("\n{source}"));
+    }
+
+    #[test]
+    fn file_hooks_and_registered_requests_are_reported() {
+        let map = |source: &str| HookMap::new(&buffer(source));
+        let both = map("beforeEach(setup);\nafterEach((res) => {});\nrequest(\"a\", {});");
+        assert!(both.has_file_hook(HookSlot::Before) && both.has_file_hook(HookSlot::After));
+        assert!(both.has_request("a") && !both.has_request("b"));
+        let nested = map("function f() { beforeEach(() => {}); }\nx.afterEach(1);");
+        assert!(!nested.has_file_hook(HookSlot::Before) && !nested.has_file_hook(HookSlot::After));
+    }
+
+    #[test]
+    fn hook_text_keeps_real_line_numbers_and_strips_shared_indent() {
+        let text = |source: &str| {
+            let HookLookup::Found { body, .. } = lookup(source, "a", HookSlot::After) else {
+                panic!("expected an editable hook in {source:?}");
+            };
+            let text = hook_text(source, &body);
+            (text.header, text.first_line, text.content)
+        };
+        let header = Some("after(res) {".to_owned());
+        assert_eq!(
+            text(
+                "// é\nrequest(\"a\", {\n  after(res) {\n    if (x) {\n      y();\n    }\n\n    z();\n  },\n});"
+            ),
+            (header.clone(), 4, "if (x) {\n  y();\n}\n\nz();".to_owned())
+        );
+        // Re-indenting would change the template's text.
+        assert_eq!(
+            text("request(\"a\", {\n  after(res) {\n    x(`\n    b`);\n  },\n});"),
+            (header.clone(), 3, "    x(`\n    b`);".to_owned())
+        );
+        assert_eq!(
+            text("request(\"a\", {\n  after(res) {\n  },\n});"),
+            (header, 3, String::new())
+        );
+        assert_eq!(
+            text("request(\"a\", {\n  after(res) { x(); }\n});"),
+            (None, 2, "x();".to_owned())
+        );
+        assert_eq!(
+            text("request(\"a\", { after() { // note\n  x(); } });"),
+            (None, 1, "// note\n  x();".to_owned())
+        );
     }
 
     mod proptests {

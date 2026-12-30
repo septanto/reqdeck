@@ -14,7 +14,10 @@ use crate::{
     parser,
     postman::{PlannedFileKind, PostmanImportPlan, PostmanImportSummary},
     response_ref::ResponseCache,
-    script::{self, OverlayOp, ScriptVars},
+    script::{
+        self, OverlayOp, ScriptVars,
+        paired::{PairedScript, PairedScriptError},
+    },
 };
 use anyhow::{Context, Result, bail};
 use std::{
@@ -22,12 +25,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// Borrowed parts of a [`Workspace`] needed to draw the editor.
+pub struct EditorParts<'a> {
+    pub buffer: Option<&'a mut EditorBuffer>,
+    pub script: Option<Result<&'a PairedScript, &'a PairedScriptError>>,
+    pub cached_responses: &'a ResponseCache,
+}
+
 #[derive(Default)]
 pub struct Workspace {
     root: Option<PathBuf>,
     tree: Vec<Entry>,
     tree_revision: u64,
     buffer: Option<EditorBuffer>,
+    /// The sidecar of the `.http` file in `buffer`, when it has one. Never open here and in
+    /// `buffer` at the same time.
+    script: Option<Result<PairedScript, PairedScriptError>>,
     cursor_index: usize,
     environments: Vec<PathBuf>,
     /// Env-file and script-overlay names. Refreshed on open, environment
@@ -60,11 +73,72 @@ impl Workspace {
         self.buffer.as_mut()
     }
 
-    /// Split-borrow the active mutable buffer alongside the read-only in-memory response cache.
-    pub fn buffer_and_cached_responses_mut(
-        &mut self,
-    ) -> (Option<&mut EditorBuffer>, &ResponseCache) {
-        (self.buffer.as_mut(), self.session.cached_responses())
+    /// The sidecar of the open `.http` file, or why it could not be opened. `None` when the
+    /// file has no sidecar.
+    pub fn paired_script(&self) -> Option<Result<&PairedScript, &PairedScriptError>> {
+        self.script.as_ref().map(Result::as_ref)
+    }
+
+    /// Whether the open file or its sidecar has unsaved edits.
+    pub fn has_unsaved_changes(&self) -> bool {
+        self.buffer.as_ref().is_some_and(EditorBuffer::is_dirty) || self.script_is_dirty()
+    }
+
+    fn script_is_dirty(&self) -> bool {
+        matches!(&self.script, Some(Ok(script)) if script.buffer().is_dirty())
+    }
+
+    fn script_path(&self) -> Option<&Path> {
+        self.script.as_ref().map(|script| match script {
+            Ok(script) => script.buffer().path(),
+            Err(error) => error.path.as_path(),
+        })
+    }
+
+    /// Split-borrow the active mutable buffer alongside its sidecar and the read-only in-memory
+    /// response cache.
+    pub fn editor_parts_mut(&mut self) -> EditorParts<'_> {
+        EditorParts {
+            buffer: self.buffer.as_mut(),
+            script: self.script.as_ref().map(Result::as_ref),
+            cached_responses: self.session.cached_responses(),
+        }
+    }
+
+    /// Replace the open file, and open its sidecar with it. Save both buffers first.
+    fn set_buffer(&mut self, buffer: Option<EditorBuffer>) {
+        self.buffer = buffer;
+        self.cursor_index = 0;
+        self.sync_script();
+    }
+
+    /// Bring the paired sidecar in line with the open file and with the disk. Unsaved edits to
+    /// the sidecar are always kept; saving reports the conflict instead.
+    fn sync_script(&mut self) {
+        let wanted = match (&self.root, &self.buffer) {
+            (Some(root), Some(buffer)) if buffer.syntax_kind() == SyntaxKind::Http => {
+                Some((root, script::discover::sidecar_path(buffer.path())))
+            }
+            _ => None,
+        };
+        let Some((root, path)) = wanted else {
+            self.script = None;
+            return;
+        };
+        let same_file = self.script_path() == Some(path.as_path());
+        if same_file && self.script_is_dirty() {
+            return;
+        }
+        if !script::discover::has_sidecar(root, self.buffer.as_ref().unwrap().path()) {
+            self.script = None;
+            return;
+        }
+        match (PairedScript::load(root, &path), &self.script) {
+            // Keep the open buffer, so its hook positions stay valid.
+            (Ok(loaded), Some(Ok(open)))
+                if same_file && open.buffer().same_file_contents(loaded.buffer()) => {}
+            (loaded, _) => self.script = Some(loaded),
+        }
     }
 
     pub fn cursor_index(&self) -> usize {
@@ -186,8 +260,7 @@ impl Workspace {
         self.root = Some(root);
         self.tree = tree;
         self.tree_revision = self.tree_revision.wrapping_add(1);
-        self.buffer = None;
-        self.cursor_index = 0;
+        self.set_buffer(None);
         self.environments = environments;
         self.session.reset(None);
         self.reload_env_names();
@@ -202,18 +275,40 @@ impl Workspace {
         {
             return Ok(());
         }
+        if self.script_path() == Some(path) {
+            // The file to open is the sidecar that may have unsaved edits here.
+            self.save()?;
+        }
         let root = self.root.as_ref().context("Open a workspace first")?;
         let next = EditorBuffer::load(root, path)?;
         self.save()?;
-        self.buffer = Some(next);
-        self.cursor_index = 0;
+        self.set_buffer(Some(next));
         Ok(())
     }
 
+    /// Save the open file and its sidecar. Both are checked before either is written. The two
+    /// writes are not atomic together: if the second fails, its edits stay in memory and the
+    /// error names the file.
     pub fn save(&mut self) -> Result<bool> {
-        let saved = match (&self.root, &mut self.buffer) {
-            (Some(root), Some(buffer)) => buffer.save(root)?,
-            _ => false,
+        let Some(root) = &self.root else {
+            return Ok(false);
+        };
+        let pending = match &self.buffer {
+            Some(buffer) => buffer.prepare_save(root)?,
+            None => None,
+        };
+        let pending_script = match &self.script {
+            Some(Ok(script)) => script.prepare_save(root)?,
+            _ => None,
+        };
+        let saved = pending.is_some();
+        let saved_script = pending_script.is_some();
+        if let (Some(buffer), Some(pending)) = (&mut self.buffer, pending) {
+            buffer.commit_save(pending)?;
+        }
+        let script_result = match (&mut self.script, pending_script) {
+            (Some(Ok(script)), Some(pending)) => script.commit_save(pending),
+            _ => Ok(()),
         };
         if saved
             && self
@@ -224,7 +319,8 @@ impl Workspace {
             // Keep syntax-highlight env names in sync when saving active env files.
             self.reload_env_names();
         }
-        Ok(saved)
+        script_result?;
+        Ok(saved || saved_script)
     }
 
     pub fn refresh(&mut self) -> Result<()> {
@@ -237,6 +333,7 @@ impl Workspace {
             // A missing selected env must not fail the rescan. Sending still errors,
             // and the editor shows the load error instead of painting every placeholder red.
             self.reload_env_names();
+            self.sync_script();
         }
         Ok(())
     }
@@ -317,6 +414,8 @@ impl Workspace {
             bail!("Requests can only be sent from .http files");
         }
         self.save()?;
+        // Sending reads the sidecar from disk, so show the same version.
+        self.sync_script();
         let buffer = self.buffer.as_ref().unwrap();
         let root = self.root.as_ref().unwrap();
         prepare_request_from_source(
@@ -444,8 +543,7 @@ impl Workspace {
         }
         let load_warning = match EditorBuffer::load(&root, path) {
             Ok(buffer) => {
-                self.buffer = Some(buffer);
-                self.cursor_index = 0;
+                self.set_buffer(Some(buffer));
                 None
             }
             Err(error) => Some(format!("File created, but could not open it: {error:#}")),
@@ -458,6 +556,8 @@ impl Workspace {
         root: &Path,
         ticket: &FileTicket,
     ) -> Result<(bool, FileTicket)> {
+        let script_edited =
+            self.script_path() == Some(ticket.path.as_path()) && self.script_is_dirty();
         self.save()?;
         let active = self
             .buffer
@@ -465,6 +565,9 @@ impl Workspace {
             .is_some_and(|buffer| buffer.path() == ticket.path);
         let current_ticket = if active {
             self.buffer.as_ref().unwrap().ensure_unchanged(root)?;
+            file_ops::ticket(root, &ticket.path)?
+        } else if script_edited {
+            // Saving just wrote this file, so the old ticket no longer matches it.
             file_ops::ticket(root, &ticket.path)?
         } else {
             ticket.clone()
@@ -498,6 +601,8 @@ impl Workspace {
         mutation: PathMutation<'_>,
         success: &str,
     ) -> Option<String> {
+        // The open file or its sidecar may have moved, appeared, or gone.
+        self.sync_script();
         let env_reset = self.session.apply_path_mutation(mutation);
         let warning = self.refresh_warning(success);
         if warning.is_some() && env_reset {
@@ -537,8 +642,7 @@ impl Workspace {
         let (active, current_ticket) = self.refresh_file_ticket_after_save(&root, ticket)?;
         file_ops::delete(&root, &current_ticket)?;
         if active {
-            self.buffer = None;
-            self.cursor_index = 0;
+            self.set_buffer(None);
         }
         Ok(self.finish_path_mutation(PathMutation::FileDeleted(&ticket.path), "File deleted"))
     }
@@ -590,8 +694,7 @@ impl Workspace {
         let (buffer_in_dir, current) = self.refresh_dir_ticket_after_save(&root, ticket)?;
         file_ops::delete_dir(&root, &current)?;
         if buffer_in_dir {
-            self.buffer = None;
-            self.cursor_index = 0;
+            self.set_buffer(None);
         }
         Ok(self.finish_path_mutation(PathMutation::DirDeleted(&ticket.path), "Folder deleted"))
     }
@@ -675,8 +778,7 @@ impl Workspace {
         file_ops::write_new_batch(&root, &[(path, contents)])?;
         let load_warning = match EditorBuffer::load(&root, path) {
             Ok(buffer) => {
-                self.buffer = Some(buffer);
-                self.cursor_index = 0;
+                self.set_buffer(Some(buffer));
                 None
             }
             Err(error) => Some(format!("File created, but could not open it: {error:#}")),
@@ -799,8 +901,7 @@ impl Workspace {
         let load_warning = if let Some(first_path) = first_http_file {
             match EditorBuffer::load(&root, first_path) {
                 Ok(buffer) => {
-                    self.buffer = Some(buffer);
-                    self.cursor_index = 0;
+                    self.set_buffer(Some(buffer));
                     None
                 }
                 Err(error) => Some(format!(
@@ -837,6 +938,192 @@ mod tests {
         workspace.open(dir.path()).unwrap();
         workspace.select(Path::new("a.http")).unwrap();
         (dir, workspace)
+    }
+
+    const SCRIPT: &str = "request(\"a\", {\n  after(res) {\n    x();\n  },\n});\n";
+
+    /// Workspace with `p.http` open next to its sidecar, plus `other.http` without one.
+    fn paired_workspace() -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("p.http"),
+            "### A\n# @name a\nGET http://a.test\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("p.http.js"), SCRIPT).unwrap();
+        fs::write(dir.path().join("other.http"), "GET http://b.test\n").unwrap();
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("p.http")).unwrap();
+        (dir, ws)
+    }
+
+    #[track_caller]
+    fn script(ws: &Workspace) -> &PairedScript {
+        match ws.paired_script() {
+            Some(Ok(script)) => script,
+            Some(Err(error)) => panic!("sidecar failed to open: {}", error.message),
+            None => panic!("no sidecar is open"),
+        }
+    }
+
+    fn edit_script(ws: &mut Workspace, body: &str) {
+        let Some(Ok(script)) = &mut ws.script else {
+            panic!("no sidecar is open");
+        };
+        script
+            .set_hook_body("a", script::hooks::HookSlot::After, body)
+            .unwrap();
+    }
+
+    fn edited_script(body: &str) -> String {
+        SCRIPT.replace("\n    x();\n  ", body)
+    }
+
+    #[test]
+    fn sidecar_opens_with_its_http_file_and_never_twice() {
+        let (dir, mut ws) = paired_workspace();
+        assert_eq!(script(&ws).buffer().text(), SCRIPT);
+
+        ws.select(Path::new("other.http")).unwrap();
+        assert!(ws.paired_script().is_none());
+
+        // Opening the sidecar itself carries over edits made next to the .http file.
+        ws.select(Path::new("p.http")).unwrap();
+        edit_script(&mut ws, " y(); ");
+        ws.select(Path::new("p.http.js")).unwrap();
+        assert!(ws.paired_script().is_none());
+        assert_eq!(ws.buffer().unwrap().text(), edited_script(" y(); "));
+
+        ws.buffer_mut()
+            .unwrap()
+            .edit_text(|text| text.insert_str(0, "// top\n"));
+        ws.select(Path::new("p.http")).unwrap();
+        assert!(script(&ws).buffer().text().starts_with("// top\n"));
+
+        // A sidecar that can't be opened never stops the .http file from opening.
+        fs::write(dir.path().join("other.http.js"), [0xff, 0xfe]).unwrap();
+        ws.select(Path::new("other.http")).unwrap();
+        assert_eq!(ws.buffer().unwrap().path(), Path::new("other.http"));
+        assert!(matches!(ws.paired_script(), Some(Err(error))
+            if error.path == Path::new("other.http.js") && error.message.contains("UTF-8")));
+    }
+
+    #[test]
+    fn save_writes_both_files_and_checks_both_first() {
+        let (dir, mut ws) = paired_workspace();
+        let read = |name: &str| fs::read_to_string(dir.path().join(name)).unwrap();
+        assert!(!ws.save().unwrap());
+
+        edit_script(&mut ws, " y(); ");
+        assert!(ws.has_unsaved_changes());
+        assert!(ws.save().unwrap());
+        assert!(!ws.has_unsaved_changes());
+        assert_eq!(read("p.http.js"), edited_script(" y(); "));
+
+        // An outside change to the sidecar blocks both writes and keeps both edits.
+        let http_before = read("p.http");
+        fs::write(dir.path().join("p.http.js"), "// theirs\n").unwrap();
+        edit_script(&mut ws, " mine(); ");
+        ws.buffer_mut()
+            .unwrap()
+            .edit_text(|text| text.push_str("X-Mine: 1\n"));
+        for _ in 0..2 {
+            let error = ws.save().unwrap_err().to_string();
+            assert!(error.contains("p.http.js changed outside"), "{error}");
+        }
+        assert!(ws.prepare_request_by_index_with_scripts(0, true).is_err());
+        assert!(ws.select(Path::new("other.http")).is_err());
+        ws.refresh().unwrap();
+        assert_eq!(read("p.http"), http_before);
+        assert_eq!(read("p.http.js"), "// theirs\n");
+        assert_eq!(script(&ws).buffer().text(), edited_script(" mine(); "));
+        assert!(ws.buffer().unwrap().text().contains("X-Mine"));
+    }
+
+    #[test]
+    fn oversized_sidecar_edits_are_not_saved() {
+        let (dir, mut ws) = paired_workspace();
+        edit_script(&mut ws, &" ".repeat(1024 * 1024));
+        assert!(ws.save().unwrap_err().to_string().contains("1 MiB"));
+        assert_eq!(
+            fs::read_to_string(dir.path().join("p.http.js")).unwrap(),
+            SCRIPT
+        );
+        edit_script(&mut ws, "");
+        assert!(ws.save().unwrap());
+    }
+
+    #[test]
+    fn unedited_sidecar_follows_the_disk_on_send_and_refresh() {
+        let (dir, mut ws) = paired_workspace();
+        let sidecar = dir.path().join("p.http.js");
+        let revision = script(&ws).buffer().revision();
+        ws.prepare_request_by_index_with_scripts(0, true).unwrap();
+        assert_eq!(
+            script(&ws).buffer().revision(),
+            revision,
+            "unchanged file is kept"
+        );
+
+        fs::write(&sidecar, "\u{feff}// new\r\nlog(1);\r\n").unwrap();
+        ws.prepare_request_by_index_with_scripts(0, true).unwrap();
+        assert_eq!(script(&ws).buffer().text(), "// new\nlog(1);\n");
+        assert_eq!(
+            script::source_fingerprint(&fs::read_to_string(&sidecar).unwrap()),
+            script(&ws).fingerprint()
+        );
+
+        fs::remove_file(&sidecar).unwrap();
+        ws.refresh().unwrap();
+        assert!(ws.paired_script().is_none());
+        fs::write(&sidecar, SCRIPT).unwrap();
+        ws.refresh().unwrap();
+        assert_eq!(script(&ws).buffer().text(), SCRIPT);
+    }
+
+    #[test]
+    fn file_actions_keep_the_sidecar_pairing_right() {
+        let (dir, mut ws) = paired_workspace();
+        edit_script(&mut ws, " y(); ");
+
+        // Renaming the sidecar away saves it first, then unpairs it.
+        let ticket = ws.prepare_file_action(Path::new("p.http.js")).unwrap();
+        edit_script(&mut ws, " z(); ");
+        ws.rename_file(&ticket, Path::new("other.http.js")).unwrap();
+        assert!(ws.paired_script().is_none());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("other.http.js")).unwrap(),
+            edited_script(" z(); ")
+        );
+
+        // Renaming the .http file onto the sidecar's name pairs it again.
+        let ticket = ws.prepare_file_action(Path::new("other.http")).unwrap();
+        ws.delete_file(&ticket).unwrap();
+        let ticket = ws.prepare_file_action(Path::new("p.http")).unwrap();
+        ws.rename_file(&ticket, Path::new("other.http")).unwrap();
+        assert_eq!(script(&ws).buffer().path(), Path::new("other.http.js"));
+
+        let ticket = ws.prepare_file_action(Path::new("other.http.js")).unwrap();
+        ws.delete_file(&ticket).unwrap();
+        assert!(ws.paired_script().is_none());
+        assert_eq!(ws.buffer().unwrap().path(), Path::new("other.http"));
+    }
+
+    #[test]
+    fn renaming_a_folder_moves_the_sidecar_with_its_http_file() {
+        let (dir, mut ws) = paired_workspace();
+        fs::create_dir(dir.path().join("api")).unwrap();
+        for name in ["p.http", "p.http.js"] {
+            fs::rename(dir.path().join(name), dir.path().join("api").join(name)).unwrap();
+        }
+        ws.select(Path::new("other.http")).unwrap();
+        ws.select(Path::new("api/p.http")).unwrap();
+        let ticket = ws.prepare_dir_action(Path::new("api")).unwrap();
+        edit_script(&mut ws, " y(); ");
+        ws.rename_dir(&ticket, Path::new("v2")).unwrap();
+        assert_eq!(script(&ws).buffer().path(), Path::new("v2/p.http.js"));
+        assert_eq!(script(&ws).buffer().text(), edited_script(" y(); "));
     }
 
     #[test]

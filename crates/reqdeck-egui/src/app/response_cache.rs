@@ -114,6 +114,14 @@ impl PanelResponseCache {
         );
     }
 
+    /// Cached state for `identity`, left in place. `None` when the block's signature changed.
+    pub fn get(&self, identity: &RequestIdentity) -> Option<&ResponseState> {
+        self.entries
+            .get(&identity.key)
+            .filter(|entry| entry.signature == identity.signature)
+            .map(|entry| &entry.state)
+    }
+
     /// Take the cached state for `identity`. An entry whose signature no longer matches
     /// the block is dropped instead of being shown for a request that has changed.
     pub fn take(&mut self, identity: &RequestIdentity) -> Option<ResponseState> {

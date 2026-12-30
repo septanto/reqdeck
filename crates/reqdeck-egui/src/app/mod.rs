@@ -207,12 +207,14 @@ impl ReqDeckApp {
         }
     }
 
-    pub(super) fn jump_to_script_location(&mut self, location: ScriptLocation) {
+    /// Open a script at a line, keeping the paired request's response visible. Returns whether
+    /// it opened.
+    pub(super) fn open_script_at(&mut self, location: &ScriptLocation) -> bool {
         let preserved_identity = self.session.response_identity.clone();
         let target_path = PathBuf::from(&location.file);
         if let Err(error) = self.open_file(&target_path) {
             self.error = Some(format!("{error:#}"));
-            return;
+            return false;
         }
         let target_line = location.line.saturating_sub(1);
         let char_index = self
@@ -226,8 +228,15 @@ impl ReqDeckApp {
             char_index,
         });
         self.focus_editor = true;
-        // Keep the paired `.http` response / Scripts report visible while fixing the error.
         self.session.response_identity = preserved_identity;
+        true
+    }
+
+    pub(super) fn jump_to_script_location(&mut self, location: ScriptLocation) {
+        if !self.open_script_at(&location) {
+            return;
+        }
+        // Keep the Scripts report visible while fixing the error.
         self.session.response.set_tab(ResponseTab::Scripts);
         self.status = format!("Jumped to {location}");
     }
@@ -1482,7 +1491,7 @@ impl ReqDeckApp {
 
         let send_requested = self.handle_shortcuts_and_close(&ctx);
         let modal_open = self.modal.is_some();
-        let buffer_dirty = self.workspace.buffer().is_some_and(EditorBuffer::is_dirty);
+        let buffer_dirty = self.workspace.has_unsaved_changes();
 
         self.show_toolbar(ui, &ctx, modal_open, &p);
         self.show_status_bar(ui, buffer_dirty, &p);

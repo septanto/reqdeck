@@ -2,9 +2,13 @@ use super::{
     ReqDeckApp,
     editor_caches::PairedRequestSummary,
     modals::{ActiveModal, OpenPathModal},
+    response_cache::{BlockKey, RequestIdentity, ResponseKey, block_signature},
 };
 use crate::{
-    cards::{BlockMutation, CardAction, CardShowContext, CardViewState, EditorViewMode},
+    cards::{
+        BlockMutation, CardAction, CardScripts, CardShowContext, CardViewState, EditorViewMode,
+        ScriptRunMode,
+    },
     completion_popup::CompletionProvider,
     editor,
     editor_snippets::{self, SnippetInsertion},
@@ -24,10 +28,12 @@ use reqdeck_core::{
     highlight::TokenKind,
     parser,
     response_ref::ResponseRef,
-    script::discover,
+    script::{HookReport, ScriptLocation, discover},
     state::UiPreferences,
+    workspace::EditorParts,
 };
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -501,7 +507,7 @@ impl ReqDeckApp {
             self.caches.cached_document(&self.workspace)
         };
         let send_all_progress = self.session.send_all_progress();
-        let buffer_dirty = self.workspace.buffer().is_some_and(EditorBuffer::is_dirty);
+        let buffer_dirty = self.workspace.has_unsaved_changes();
         let workspace_files = self.caches.workspace_files(&self.workspace);
         let script_diagnostics = self.caches.script_diagnostics(
             ctx,
@@ -555,9 +561,12 @@ impl ReqDeckApp {
                 if modal_open {
                     ui.disable();
                 }
-                let (buffer_opt, cached_responses_ref) =
-                    self.workspace.buffer_and_cached_responses_mut();
-                if let Some(buffer) = buffer_opt {
+                let EditorParts {
+                    buffer,
+                    script,
+                    cached_responses: cached_responses_ref,
+                } = self.workspace.editor_parts_mut();
+                if let Some(buffer) = buffer {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
                     let is_js = buffer.syntax_kind() == SyntaxKind::Js;
@@ -662,6 +671,30 @@ impl ReqDeckApp {
                             .as_ref()
                             .filter(|(path, _)| path.as_path() == buffer.path())
                             .map(|(_, idx)| *idx);
+                        // Only named requests have hooks of their own.
+                        let last_reports: HashMap<&str, &HookReport> = doc
+                            .blocks
+                            .iter()
+                            .filter(|_| script.is_some())
+                            .filter_map(|block| {
+                                let id = block.request_id.as_deref()?;
+                                let report = self.session.script_report_for(&RequestIdentity {
+                                    key: ResponseKey {
+                                        path: active_path.clone(),
+                                        block: BlockKey::Named(id.to_owned()),
+                                    },
+                                    signature: block_signature(block),
+                                })?;
+                                Some((id, report))
+                            })
+                            .collect();
+                        let run_mode = if !self.scripts_enabled {
+                            ScriptRunMode::Off
+                        } else if workspace_trusted {
+                            ScriptRunMode::Enabled
+                        } else {
+                            ScriptRunMode::NotTrusted
+                        };
                         let card_ctx = CardShowContext {
                             root: root.as_deref(),
                             buffer,
@@ -679,6 +712,11 @@ impl ReqDeckApp {
                             pinned_blocks: &pinned_blocks,
                             can_create_script: !has_sidecar,
                             raw_word_wrap: self.prefs.editor_word_wrap,
+                            scripts: CardScripts {
+                                script,
+                                run_mode,
+                                last_reports: &last_reports,
+                            },
                         };
                         let card_output = egui::Frame::new()
                             .inner_margin(egui::Margin::symmetric(theme::EDITOR_PAD_X, 0))
@@ -705,6 +743,9 @@ impl ReqDeckApp {
                                 header_action = Some(EditorHeaderAction::CreateSidecar(
                                     buffer.path().to_path_buf(),
                                 ));
+                            }
+                            Some(CardAction::OpenScript(location)) => {
+                                header_action = Some(EditorHeaderAction::OpenScript(location));
                             }
                             Some(CardAction::OpenImportCurl) => {
                                 self.open_curl_import_dialog();
@@ -856,6 +897,7 @@ impl ReqDeckApp {
                                         gutter_actions: &gutter_actions,
                                         active_lines,
                                         suppress_completion_keys,
+                                        embedded: None,
                                     },
                                 );
                                 if let Some(index) = output.clicked_gutter_action {
@@ -913,6 +955,13 @@ impl ReqDeckApp {
             Some(EditorHeaderAction::OpenFile(path)) => {
                 let res = self.open_file(&path);
                 self.report(res, "File opened · previous buffer saved");
+                ctx.request_repaint();
+            }
+            Some(EditorHeaderAction::OpenScript(location)) => {
+                if self.open_script_at(&location) {
+                    self.error = None;
+                    self.status = format!("Opened {location}");
+                }
                 ctx.request_repaint();
             }
             Some(EditorHeaderAction::CreateSidecar(http_path)) => {
@@ -1234,6 +1283,7 @@ fn block_content_lines(
 
 enum EditorHeaderAction {
     OpenFile(PathBuf),
+    OpenScript(ScriptLocation),
     CreateSidecar(PathBuf),
     /// Re-run the paired request of the open `.http.js` file.
     SendCurrent,

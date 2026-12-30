@@ -259,6 +259,11 @@ impl LineHeightTable {
     }
 }
 
+/// Height of one unwrapped code row in `font`.
+pub fn code_row_height(font: &FontId) -> f32 {
+    code_line_height(font).max(14.0)
+}
+
 /// Inputs for computing per-frame [`EditorMetrics`].
 #[derive(Clone, Copy)]
 pub struct EditorMetricsInput<'a> {
@@ -306,7 +311,7 @@ impl EditorMetrics {
             available_width,
             max_unwrapped_width,
         } = input;
-        let row_height = code_line_height(font).max(14.0);
+        let row_height = code_row_height(font);
         let number_font = gutter_number_font(font);
         let (char_width, digit_width) = ui.fonts_mut(|fonts| {
             (

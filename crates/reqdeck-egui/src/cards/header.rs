@@ -22,6 +22,7 @@ pub(super) struct CardHeaderParams<'a> {
     pub any_sending: bool,
     pub is_pinned: bool,
     pub is_renaming: bool,
+    pub has_script: bool,
     pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
     pub now: f64,
     pub renaming: &'a mut Option<RenameState>,
@@ -54,6 +55,7 @@ pub(super) fn show_card_header(
         any_sending,
         is_pinned,
         is_renaming,
+        has_script,
         cached_responses,
         now,
         renaming,
@@ -128,6 +130,18 @@ pub(super) fn show_card_header(
             }
 
             show_copy_menu(ui, &("card_curl_menu", root, buffer_path, block_id), menu_state, revealed, &mut out, p);
+            if has_script && !is_expanded {
+                ui.add_space(4.0);
+                let marker = ui.add(
+                    egui::Label::new(icons::rich(ui.ctx(), icons::CODE).size(16.0).color(p.weak))
+                        .selectable(false)
+                        .sense(egui::Sense::hover()),
+                );
+                marker.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Label, true, "Has a script")
+                });
+                marker.tip("Has its own script", None);
+            }
             ui.add_space(4.0);
 
             let header_sense = if is_renaming {

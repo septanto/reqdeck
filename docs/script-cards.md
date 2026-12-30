@@ -2,7 +2,7 @@
 
 Edit a request's `before` and `after` scripts inside its card, without leaving Cards view.
 
-**Status:** step 1 (hook locator) is written. Nothing uses it yet.
+**Status:** steps 1 and 2 are written. Cards show each request's hooks and results, read-only.
 **Design:** `reqdeck-ui.figcraft`, page **Card scripts**.
 
 ## What the user gets
@@ -163,7 +163,7 @@ The Body tab keeps its current editor.
 - `PanelResponseCache` can only `take` an entry, which removes it. Add a read-only `get` with the same signature check, so expanded cards that aren't active can show their own results. The active request's result is in `RequestSession::response`, not in the cache.
 - `TestResult.location` and `ScriptError.location` give a file and line. Show a failure in a tab only if its line falls inside that hook. Other failures stay in the response's **Scripts** tab.
 - Line numbers go stale once the script is edited. Hide the highlight and mark the result as from the last run until the next send.
-- To detect that, store a hash of the script text that was sent on `ResponseState`, captured when the request starts, and compare it with the current text.
+- To detect that, `HookReport` carries a fingerprint of the script that ran, compared with the open script. It ignores the BOM and CRLF, which the editor buffer strips. Each test result also records its hook, so a tab counts only its own.
   - `is_dirty()` is not enough, because saving clears it while the results are still stale.
   - `EditorBuffer::revision()` is not enough either. Reopening a file gives it a new revision, so valid results would look stale.
 - Never show secret values. Use the already masked report text.
@@ -182,11 +182,11 @@ Each step is one pull request.
 
 ### 2. Paired buffer and read-only tabs
 
-- [ ] `script_buffer` in `Workspace`: load, save, conflicts, file actions
-- [ ] Tabs in `cards/structured.rs`, with the open tab kept per `BlockId` in `cards/state.rs`
-- [ ] `code_editor`: read-only mode, height from content, in-memory buffer
-- [ ] `PanelResponseCache::get` and the sent-script hash on `ResponseState`
-- [ ] Hooks shown read-only, with results, failed lines, `<>` markers, and the footer link
+- [x] `script` in `Workspace` (`script/paired.rs`): load, save, conflicts, file actions
+- [x] Tabs in `cards/structured.rs`, with the open tab kept per `BlockId` in `cards/state.rs`
+- [x] `code_editor`: read-only mode, height from content, in-memory buffer
+- [x] `PanelResponseCache::get` and the script fingerprint on `HookReport`
+- [x] Hooks shown read-only, with results, failed lines, `<>` markers, and the footer link
 
 No script is written by the card in this step.
 

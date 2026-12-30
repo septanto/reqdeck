@@ -661,3 +661,226 @@ fn js_live_diagnostics_pill_shows_errors_and_warnings_and_jumps_on_click() {
     };
     assert_eq!(line_after_second, 4);
 }
+
+const HOOKS: &str = "afterEach(() => {});
+
+request(\"get_token\", {
+  before(req) {
+    req.setHeader(\"X-From-Card\", \"1\");
+  },
+  after(res) {
+    test(\"is created\", () => {
+      expect(res.status).toBe(201);
+    });
+  },
+});
+
+request(\"shared\", { after: checkToken });
+function checkToken() {}
+";
+
+fn script_card_workspace(url: &str) -> tempfile::TempDir {
+    workspace(&[
+        (
+            "api.http",
+            &format!(
+                "### Token\n# @name get_token\nPOST {url}/token\n\nbody\n\n### Shared\n# @name shared\nGET {url}/s\n\n### Plain\nGET {url}/p\n"
+            ),
+        ),
+        ("api.http.js", HOOKS),
+    ])
+}
+
+fn trust(h: &mut Harness<'_, ReqDeckApp>, root: &Path) {
+    let root = root.canonicalize().unwrap();
+    h.state_mut().state.trust_workspace(&root);
+}
+
+/// Window tall enough to show several expanded cards above the response panel.
+fn tall_harness(root: &Path) -> Harness<'static, ReqDeckApp> {
+    let mut h = harness(root);
+    h.set_size(egui::vec2(1000.0, 1600.0));
+    h.run_steps(2);
+    h
+}
+
+/// Number of cards showing `text`. The response panel shows its own summary below them.
+fn card_results(h: &Harness<'_, ReqDeckApp>, text: &str) -> usize {
+    let panel_top = h.get_by_label(RESPONSE_MENU).rect().min.y;
+    h.query_all_by_label(text)
+        .filter(|node| node.rect().min.y < panel_top)
+        .count()
+}
+
+/// Text of the read-only script editor named `label`.
+fn hook_code(h: &Harness<'_, ReqDeckApp>, label: &str) -> Option<String> {
+    h.query_all_by_role(Role::MultilineTextInput)
+        .find(|node| node.accesskit_node().label().as_deref() == Some(label))
+        .and_then(|node| node.accesskit_node().value())
+}
+
+#[test]
+fn card_tabs_show_each_requests_own_hooks() {
+    let ws = script_card_workspace("http://127.0.0.1:9");
+    let mut h = tall_harness(ws.path());
+    click(&mut h, "api.http");
+
+    // Collapsed rows mark the two requests that have a script.
+    assert_eq!(h.query_all_by_label("Has a script").count(), 2);
+
+    click(&mut h, "Token");
+    assert_eq!(h.query_all_by_label("Has a script").count(), 1);
+    assert!(h.query_by_label("Request body").is_some());
+    click(&mut h, "Before send");
+    assert_eq!(
+        hook_code(&h, "Before send").as_deref(),
+        Some("req.setHeader(\"X-From-Card\", \"1\");")
+    );
+    click(&mut h, "After response");
+    assert_eq!(hook_code(&h, "Before send"), None);
+    assert_eq!(
+        hook_code(&h, "After response").as_deref(),
+        Some("test(\"is created\", () => {\n  expect(res.status).toBe(201);\n});")
+    );
+    assert!(
+        h.query_by_label("Scripts run once you trust them on the next send")
+            .is_some()
+    );
+
+    // The editor takes focus for copying, but ignores typing.
+    h.get_all_by_role(Role::MultilineTextInput)
+        .find(|node| node.accesskit_node().label().as_deref() == Some("After response"))
+        .unwrap()
+        .click();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("x".into()));
+    h.event(egui::Event::Paste("y".into()));
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(2);
+    assert!(
+        hook_code(&h, "After response")
+            .unwrap()
+            .starts_with("test(")
+    );
+    assert!(!h.state().workspace.has_unsaved_changes());
+
+    // Collapse it; a hook defined elsewhere shows only the line responsible.
+    click(&mut h, "Token");
+    click(&mut h, "Shared");
+    click(&mut h, "After response");
+    assert_eq!(
+        hook_code(&h, "After response").as_deref(),
+        Some("request(\"shared\", { after: checkToken });")
+    );
+    click(&mut h, "Before send");
+    assert!(h.query_by_label("No script yet.").is_some());
+
+    click(&mut h, "Shared");
+    click(&mut h, "Plain");
+    click(&mut h, "Before send");
+    assert!(
+        h.query_by_label("Add # @name above this request to give it its own scripts.")
+            .is_some()
+    );
+    assert_eq!(
+        fs::read_to_string(ws.path().join("api.http.js")).unwrap(),
+        HOOKS
+    );
+}
+
+#[test]
+fn card_tabs_show_results_until_the_script_changes() {
+    let server = TestServer::start(200, "text/plain", "ok").unwrap();
+    let ws = script_card_workspace(&server.url);
+    let mut h = tall_harness(ws.path());
+    trust(&mut h, ws.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Token");
+    click(&mut h, "After response");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    assert_eq!(server.received().header("x-from-card"), Some("1"));
+
+    assert_eq!(card_results(&h, "1 failed"), 1);
+    assert!(
+        h.query_all_by_label_contains("Line 9: is created:")
+            .next()
+            .is_some()
+    );
+    assert!(
+        h.query_by_label("afterEach runs next, for every request in this file")
+            .is_some()
+    );
+
+    // Results stay with their request while another one is active.
+    click(&mut h, "Plain");
+    assert_eq!(card_results(&h, "1 failed"), 1);
+
+    // Each tab reports only its own hook.
+    click(&mut h, "Plain");
+    click(&mut h, "Before send");
+    assert_eq!(card_results(&h, "1 failed"), 0);
+    click(&mut h, "After response");
+
+    // The run no longer matches the script once it changes on disk.
+    fs::write(
+        ws.path().join("api.http.js"),
+        HOOKS.replace("toBe(201)", "toBe(200)"),
+    )
+    .unwrap();
+    click_in_menu(&mut h, FILES_MENU, "Refresh");
+    assert!(
+        hook_code(&h, "After response")
+            .unwrap()
+            .contains("toBe(200)")
+    );
+    assert!(h.query_by_label("Last run: 1 failed").is_some());
+    assert!(h.query_all_by_label_contains("Line 9").next().is_none());
+}
+
+#[test]
+fn card_script_link_opens_the_hook_and_missing_script_offers_to_create_one() {
+    let ws = script_card_workspace("http://127.0.0.1:9");
+    write_file(
+        ws.path(),
+        "bare.http",
+        "### Bare\n# @name bare\nGET http://a.test\n",
+    );
+    let mut h = tall_harness(ws.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Token");
+    click(&mut h, "After response");
+    click(&mut h, "Open api.http.js");
+    let state = h.state();
+    let buffer = state.workspace.buffer().unwrap();
+    assert_eq!(buffer.path(), Path::new("api.http.js"));
+    let cursor = state.workspace.cursor_index();
+    assert_eq!(
+        reqdeck_core::parser::cursor_line(buffer.text(), cursor) + 1,
+        8
+    );
+
+    click(&mut h, "bare.http");
+    click(&mut h, "Before send");
+    assert!(h.query_by_label("No script yet.").is_some());
+    click(&mut h, "Create bare.http.js");
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().path(),
+        Path::new("bare.http.js")
+    );
+}
+
+#[test]
+fn unreadable_script_is_explained_in_the_card() {
+    let ws = workspace(&[("a.http", "### A\n# @name a\nGET http://a.test\n")]);
+    fs::write(ws.path().join("a.http.js"), [0xff, 0xfe]).unwrap();
+    let mut h = tall_harness(ws.path());
+    click(&mut h, "a.http");
+    click(&mut h, "After response");
+    assert!(
+        h.query_by_label("The script file could not be opened.")
+            .is_some()
+    );
+}

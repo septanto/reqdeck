@@ -1,6 +1,10 @@
 use super::response_cache::{PanelResponseCache, RequestIdentity};
 use crate::response::ResponseView;
-use reqdeck_core::{fs_safe::PathMutation, response::ResponseState, script::ScriptOutcome};
+use reqdeck_core::{
+    fs_safe::PathMutation,
+    response::ResponseState,
+    script::{HookReport, ScriptOutcome},
+};
 use std::{
     collections::HashMap,
     path::PathBuf,
@@ -100,6 +104,15 @@ impl RequestSession {
     pub(super) fn is_displaying(&self, identity: Option<&RequestIdentity>) -> bool {
         self.response_identity.as_ref().map(|shown| &shown.key)
             == identity.map(|identity| &identity.key)
+    }
+
+    /// Script report of the last run of `identity`, whether or not the panel shows it.
+    pub(super) fn script_report_for(&self, identity: &RequestIdentity) -> Option<&HookReport> {
+        if self.is_displaying(Some(identity)) {
+            self.response.script_report()
+        } else {
+            self.panel_cache.get(identity)?.script_report.as_ref()
+        }
     }
 
     /// Move a completed response (or script report) into the session cache before switching away.

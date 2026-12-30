@@ -2,10 +2,12 @@ mod edits;
 mod header;
 mod headers_table;
 mod preamble;
+mod scripts;
 mod state;
 mod structured;
 
 use edits::{PendingEdit, apply_pending_edits};
+pub use scripts::{CardScripts, ScriptRunMode};
 pub use state::{BlockId, EditorViewMode, FileCardState};
 
 use crate::{
@@ -20,6 +22,7 @@ use reqdeck_core::{
     fs_safe::PathMutation,
     highlight::ResponseHighlightContext,
     parser::{self, Document, RequestBlock},
+    script::ScriptLocation,
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -27,6 +30,7 @@ use std::{
 };
 
 use header::CardHeaderParams;
+use scripts::CardTab;
 
 /// Immutable per-frame environment shared across preamble, card bodies, header tables,
 /// and multiline card editors.
@@ -42,6 +46,7 @@ struct CardRenderEnv<'a> {
     response_highlight: ResponseHighlightContext<'a>,
     responses_rev: u64,
     current_frame: u64,
+    scripts: CardScripts<'a>,
 }
 
 /// Per-card immutable identity/state passed into expanded card body renderers.
@@ -56,10 +61,13 @@ struct CardBlockView<'a> {
 struct CardFrameState<'a> {
     file_state: &'a mut FileCardState,
     caches: &'a mut HashMap<egui::Id, (u64, HighlightCache)>,
+    hook_editors: &'a mut HashMap<egui::Id, scripts::HookEditor>,
     cursor_index: &'a mut usize,
     pending_focus_block: &'a mut Option<BlockId>,
     focus_editor: &'a mut bool,
     pending_edits: &'a mut Vec<PendingEdit>,
+    /// Action requested from inside a card body.
+    action: &'a mut Option<CardAction>,
 }
 
 impl CardFrameState<'_> {
@@ -86,6 +94,7 @@ pub(super) struct RenameState {
 pub struct CardViewState {
     per_file: HashMap<PathBuf, FileCardState>,
     caches: HashMap<egui::Id, (u64, HighlightCache)>,
+    hook_editors: HashMap<egui::Id, scripts::HookEditor>,
     frame_counter: u64,
     cached_file: Option<(Option<PathBuf>, PathBuf)>,
     pending_focus_block: Option<BlockId>,
@@ -104,6 +113,7 @@ pub enum CardAction {
     CopyCurl { index: usize, resolve: bool },
     OpenImportCurl,
     CreateScript,
+    OpenScript(ScriptLocation),
 }
 
 /// Structural request-block mutations produced by Cards view edits so `ReqDeckApp`
@@ -142,12 +152,14 @@ pub struct CardShowContext<'a> {
     pub pinned_blocks: &'a BTreeSet<usize>,
     pub raw_word_wrap: bool,
     pub can_create_script: bool,
+    pub scripts: CardScripts<'a>,
 }
 
 impl CardViewState {
     pub fn clear(&mut self) {
         self.per_file.clear();
         self.caches.clear();
+        self.hook_editors.clear();
         self.cached_file = None;
         self.pending_focus_block = None;
         self.pending_scroll_block = None;
@@ -218,6 +230,7 @@ impl CardViewState {
             .is_some_and(|(_, path)| mutation.affects(path))
         {
             self.caches.clear();
+            self.hook_editors.clear();
             self.cached_file = None;
         }
     }
@@ -275,6 +288,7 @@ impl CardViewState {
         let key = (root.map(Path::to_path_buf), path.to_path_buf());
         if self.cached_file.as_ref() != Some(&key) {
             self.caches.clear();
+            self.hook_editors.clear();
             self.cached_file = Some(key);
         }
     }
@@ -300,6 +314,7 @@ impl CardViewState {
             pinned_blocks,
             raw_word_wrap,
             can_create_script,
+            scripts,
         } = ctx;
 
         self.ensure_cache_file(root, buffer.path());
@@ -399,6 +414,7 @@ impl CardViewState {
             },
             responses_rev,
             current_frame,
+            scripts,
         };
         let show_preamble = doc.preamble.as_ref().is_some_and(|preamble| {
             let query = file_state.filter.trim();
@@ -409,13 +425,16 @@ impl CardViewState {
                     .any(|name| contains_ascii_case_insensitive(name, query))
         });
 
+        let mut body_action = None;
         let mut frame_state = CardFrameState {
             file_state,
             caches: &mut self.caches,
+            hook_editors: &mut self.hook_editors,
             cursor_index,
             pending_focus_block: &mut self.pending_focus_block,
             focus_editor,
             pending_edits: &mut pending_edits,
+            action: &mut body_action,
         };
         let mut frame_out = CardListOutcome::default();
         let now = ui.input(|i| i.time);
@@ -475,6 +494,8 @@ impl CardViewState {
         // Evict stale highlight caches for collapsed cards / removed headers.
         self.caches
             .retain(|_, (last_frame, _)| current_frame.saturating_sub(*last_frame) <= 2);
+        self.hook_editors
+            .retain(|_, editor| current_frame.saturating_sub(editor.last_frame) <= 2);
 
         // Clear any unconsumed focus request (e.g. when a multi-request file opens collapsed).
         *focus_editor = false;
@@ -494,7 +515,7 @@ impl CardViewState {
         );
 
         CardShowOutput {
-            action: frame_out.action.or(toolbar_action),
+            action: frame_out.action.or(body_action).or(toolbar_action),
             mutations,
         }
     }
@@ -813,6 +834,7 @@ fn show_card_item(
                         any_sending: list.any_sending,
                         is_pinned,
                         is_renaming,
+                        has_script: env.scripts.has_request(block),
                         cached_responses: env.response_highlight.cached_responses,
                         now: list.now,
                         renaming,

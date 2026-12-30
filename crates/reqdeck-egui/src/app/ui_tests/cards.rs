@@ -1431,6 +1431,8 @@ fn card_body_editor_supports_enter_and_preserves_separator_before_next_block() {
         "### First\nPOST https://api.test/a\nContent-Type: text/plain\n\nline1\n\n### Second\nGET https://api.test/b\n",
     )]);
     let mut h = harness(dir.path());
+    // Tall enough that the whole body field is above the response panel.
+    h.set_size(egui::vec2(1000.0, 900.0));
     click(&mut h, "form.http");
     click(&mut h, "First");
 

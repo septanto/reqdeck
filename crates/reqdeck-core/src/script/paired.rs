@@ -1,0 +1,83 @@
+//! The `<file>.http.js` sidecar kept open next to its `.http` file.
+
+use super::{
+    discover::MAX_SCRIPT_BYTES,
+    hooks::{HookMap, HookSlot},
+    source_fingerprint,
+};
+use crate::editor::{EditorBuffer, PendingSave};
+use anyhow::{Result, bail};
+use std::path::{Path, PathBuf};
+
+/// An open sidecar and the position of its hooks.
+pub struct PairedScript {
+    buffer: EditorBuffer,
+    hooks: HookMap,
+    fingerprint: u64,
+}
+
+/// A sidecar that exists but could not be opened.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedScriptError {
+    pub path: PathBuf,
+    pub message: String,
+}
+
+impl PairedScript {
+    pub(crate) fn load(root: &Path, path: &Path) -> std::result::Result<Self, PairedScriptError> {
+        EditorBuffer::load_bounded(root, path, MAX_SCRIPT_BYTES, "1 MiB script file limit")
+            .map(Self::new)
+            .map_err(|error| PairedScriptError {
+                path: path.to_path_buf(),
+                message: format!("{error:#}"),
+            })
+    }
+
+    fn new(buffer: EditorBuffer) -> Self {
+        Self {
+            hooks: HookMap::new(&buffer),
+            fingerprint: source_fingerprint(buffer.text()),
+            buffer,
+        }
+    }
+
+    pub fn buffer(&self) -> &EditorBuffer {
+        &self.buffer
+    }
+
+    pub fn hooks(&self) -> &HookMap {
+        &self.hooks
+    }
+
+    /// [`source_fingerprint`] of the current text.
+    pub fn fingerprint(&self) -> u64 {
+        self.fingerprint
+    }
+
+    /// Replace the body of an existing hook. See [`HookMap::set_body`].
+    pub fn set_hook_body(&mut self, id: &str, slot: HookSlot, body: &str) -> Result<bool> {
+        let changed = self.hooks.set_body(&mut self.buffer, id, slot, body)?;
+        if changed {
+            self.fingerprint = source_fingerprint(self.buffer.text());
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn prepare_save(&self, root: &Path) -> Result<Option<PendingSave>> {
+        let pending = self.buffer.prepare_save(root)?;
+        if pending
+            .as_ref()
+            .is_some_and(|pending| pending.len() as u64 > MAX_SCRIPT_BYTES)
+        {
+            bail!(
+                "{} exceeds the 1 MiB script file limit. Your edits are kept; shorten the script before saving.",
+                self.buffer.path().display()
+            );
+        }
+        Ok(pending)
+    }
+
+    pub(crate) fn commit_save(&mut self, pending: PendingSave) -> Result<()> {
+        self.buffer.commit_save(pending)
+    }
+}
