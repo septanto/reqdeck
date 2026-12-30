@@ -37,6 +37,7 @@ pub struct EmbeddedView<'a> {
     pub first_line_number: usize,
     /// Highest line number the gutter must have room for.
     pub last_line_number: usize,
+    pub show_line_numbers: bool,
     /// Accessible name of the editor.
     pub label: &'a str,
     pub read_only: bool,
@@ -50,6 +51,11 @@ pub struct GutterGeometry {
 }
 
 impl GutterGeometry {
+    /// Left edge of the code.
+    pub fn text_left(&self) -> f32 {
+        self.text_left
+    }
+
     /// Paint a numbered line of code in `rect`, aligned with the editor's own lines.
     pub fn paint_line(
         &self,
@@ -731,7 +737,7 @@ pub fn show_with_options(
         responses_rev: highlight.responses_rev,
         first_line_number: embedded.map_or(1, |view| view.first_line_number),
         min_gutter_digits: embedded.map_or(1, |view| view.last_line_number.to_string().len()),
-        show_line_numbers: true,
+        show_line_numbers: embedded.is_none_or(|view| view.show_line_numbers),
         word_wrap: highlight.word_wrap,
         line_markers,
         gutter_actions,

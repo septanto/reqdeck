@@ -7,7 +7,7 @@ mod state;
 mod structured;
 
 use edits::{PendingEdit, apply_pending_edits};
-pub use scripts::{CardScripts, HookEdit, ScriptRunMode};
+pub use scripts::{CardScripts, HookChange, HookEdit, ScriptRunMode};
 pub use state::{BlockId, EditorViewMode, FileCardState};
 
 use crate::{
@@ -47,6 +47,7 @@ struct CardRenderEnv<'a> {
     response_highlight: ResponseHighlightContext<'a>,
     responses_rev: u64,
     current_frame: u64,
+    doc: &'a Document,
     scripts: CardScripts<'a>,
 }
 
@@ -65,6 +66,7 @@ struct CardFrameState<'a> {
     hook_editors: &'a mut HashMap<egui::Id, scripts::HookEditor>,
     hook_edits: &'a mut Vec<HookEdit>,
     completion: &'a mut CompletionPopupState,
+    api_ref_filter: &'a mut String,
     cursor_index: &'a mut usize,
     pending_focus_block: &'a mut Option<BlockId>,
     focus_editor: &'a mut bool,
@@ -98,6 +100,8 @@ pub struct CardViewState {
     per_file: HashMap<PathBuf, FileCardState>,
     caches: HashMap<egui::Id, (u64, HighlightCache)>,
     hook_editors: HashMap<egui::Id, scripts::HookEditor>,
+    /// Search text of the script API reference.
+    api_ref_filter: String,
     frame_counter: u64,
     cached_file: Option<(Option<PathBuf>, PathBuf)>,
     pending_focus_block: Option<BlockId>,
@@ -122,7 +126,7 @@ pub enum CardAction {
 
 /// Structural request-block mutations produced by Cards view edits so `ReqDeckApp`
 /// synchronizes pins and caches through a single handler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlockMutation {
     /// New `###` blocks were inserted after `after_index` (or prepended before index 0 when `None`).
     Inserted {
@@ -131,6 +135,8 @@ pub enum BlockMutation {
     },
     /// The `###` heading of block `index` was renamed inline.
     Renamed { index: usize },
+    /// `# @name <id>` was added to block `index`, which had no name.
+    Named { index: usize, id: String },
 }
 
 #[derive(Default)]
@@ -423,6 +429,7 @@ impl CardViewState {
             },
             responses_rev,
             current_frame,
+            doc,
             scripts,
         };
         let show_preamble = doc.preamble.as_ref().is_some_and(|preamble| {
@@ -442,6 +449,7 @@ impl CardViewState {
             hook_editors: &mut self.hook_editors,
             hook_edits: &mut hook_edits,
             completion,
+            api_ref_filter: &mut self.api_ref_filter,
             cursor_index,
             pending_focus_block: &mut self.pending_focus_block,
             focus_editor,

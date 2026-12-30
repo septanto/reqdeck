@@ -347,8 +347,13 @@ impl ReqDeckApp {
         };
         let mut pins_changed = false;
         let mut doc: Option<Arc<parser::Document>> = None;
-        for &mutation in mutations {
-            match mutation {
+        for mutation in mutations {
+            match *mutation {
+                BlockMutation::Named { index, ref id } => {
+                    let old = BlockKey::Position(self.cards.stable_block_id(&path, index));
+                    let new = BlockKey::Named(id.clone());
+                    self.session.rename_block(&path, old, new);
+                }
                 BlockMutation::Inserted { after_index, delta } => match after_index {
                     Some(idx) => self.state.on_blocks_inserted(&path, idx, delta),
                     None => self.state.on_blocks_prepended(&path, delta),

@@ -794,13 +794,13 @@ fn card_tabs_show_each_requests_own_hooks() {
     );
     assert!(!h.state().workspace.has_unsaved_changes());
     click(&mut h, "Before send");
-    assert!(h.query_by_label("No script yet.").is_some());
+    assert_eq!(hook_code(&h, "Before send").as_deref(), Some(""));
 
     click(&mut h, "Shared");
     click(&mut h, "Plain");
     click(&mut h, "Before send");
     assert!(
-        h.query_by_label("Add # @name above this request to give it its own scripts.")
+        h.query_by_label("The first edit adds # @name plain")
             .is_some()
     );
     assert_eq!(
@@ -861,7 +861,7 @@ fn card_tabs_show_results_until_the_script_changes() {
 }
 
 #[test]
-fn card_script_link_opens_the_hook_and_missing_script_offers_to_create_one() {
+fn card_script_link_opens_the_hook() {
     let ws = script_card_workspace("http://127.0.0.1:9");
     write_file(
         ws.path(),
@@ -884,12 +884,11 @@ fn card_script_link_opens_the_hook_and_missing_script_offers_to_create_one() {
 
     click(&mut h, "bare.http");
     click(&mut h, "Before send");
-    assert!(h.query_by_label("No script yet.").is_some());
-    click(&mut h, "Create bare.http.js");
-    assert_eq!(
-        h.state().workspace.buffer().unwrap().path(),
-        Path::new("bare.http.js")
+    assert!(
+        h.query_by_label("The first edit creates bare.http.js")
+            .is_some()
     );
+    assert!(!ws.path().join("bare.http.js").exists());
 }
 
 #[test]
@@ -1021,4 +1020,152 @@ fn card_hooks_complete_renamed_parameters() {
     click(&mut h, "Request body");
     h.run_steps(1);
     assert!(h.state().completion_popup.active_editor().is_none());
+}
+
+#[test]
+fn first_script_is_created_by_typing_in_the_card() {
+    let server = TestServer::start(200, "text/plain", "ok").unwrap();
+    let ws = workspace(&[(
+        "new.http",
+        &format!(
+            "### Get token\n// note\nGET {}/t\n\n### Get token\nGET {0}/u\n",
+            server.url
+        ),
+    )]);
+    let sidecar = ws.path().join("new.http.js");
+    let mut h = tall_harness(ws.path());
+    trust(&mut h, ws.path());
+    click(&mut h, "new.http");
+    h.get_all_by_label("Get token").next().unwrap().click();
+    h.run_steps(3);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    server.received();
+
+    // Looking at the tab, or typing only spaces, changes nothing.
+    click(&mut h, "Before send");
+    assert!(
+        h.query_by_label("The first edit adds # @name get_token and creates new.http.js")
+            .is_some()
+    );
+    focus_hook(&mut h, "Before send");
+    h.event(egui::Event::Text(" ".into()));
+    h.run_steps(2);
+    assert!(!sidecar.exists());
+    assert!(!h.state().workspace.has_unsaved_changes());
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(2);
+
+    for text in ["r", "eq.setHeader(\"X-New\", \"1\");"] {
+        h.event(egui::Event::Text(text.into()));
+        h.run_steps(2);
+    }
+    let created = "request(\"get_token\", {\n  before(req, ctx) {\n    req.setHeader(\"X-New\", \"1\");\n  },\n});\n";
+    assert_eq!(paired_text(&h), created);
+    let http = h.state().workspace.buffer().unwrap().text().to_owned();
+    assert!(http.starts_with("### Get token\n// note\n# @name get_token\nGET "));
+    // The response from before the request had a name is still shown.
+    assert!(h.state().session.response.response.is_some());
+
+    // The editor kept its undo history through the change.
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(2);
+    assert_eq!(hook_code(&h, "Before send").as_deref(), Some(""));
+    assert!(paired_text(&h).contains("before(req, ctx) {},"));
+    h.key_press_modifiers(
+        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        egui::Key::Z,
+    );
+    h.run_steps(2);
+    assert_eq!(paired_text(&h), created);
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run_steps(2);
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), created);
+
+    // A second request with the same title gets its own name.
+    h.get_all_by_label("Get token").last().unwrap().click();
+    h.run_steps(3);
+    h.get_all_by_label("After response").last().unwrap().click();
+    h.run_steps(3);
+    assert!(
+        h.query_by_label("The first edit adds # @name get_token_2")
+            .is_some()
+    );
+}
+
+#[test]
+fn starters_and_insert_menu_offer_what_fits_the_hook() {
+    let ws = workspace(&[
+        ("a.http", "### A\n# @name a\nGET http://a.test\n"),
+        (
+            "a.http.js",
+            "request(\"a\", {\n  before(req) {\n  },\n});\n",
+        ),
+    ]);
+    let mut h = tall_harness(ws.path());
+    click(&mut h, "a.http");
+    click(&mut h, "Before send");
+    click(&mut h, "Set header");
+    // The header name is selected, ready to be replaced.
+    h.event(egui::Event::Text("X-Id".into()));
+    h.run_steps(3);
+    assert_eq!(
+        hook_code(&h, "Before send").as_deref(),
+        Some("req.setHeader(\"X-Id\", crypto.uuid());")
+    );
+    assert!(h.query_by_label("Set header").is_none());
+
+    // A statement goes on its own line. This hook has no `ctx`, so one snippet is off.
+    h.get_all_by_role_and_label(Role::Button, "Insert")
+        .last()
+        .unwrap()
+        .click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Test status 200 & JSON key").is_none());
+    assert!(h.query_by_label("beforeEach hook").is_none());
+    assert!(
+        h.get_by_label("Guard request against prod env")
+            .accesskit_node()
+            .is_disabled()
+    );
+    click(&mut h, "Require variable (throws if missing)");
+    assert_eq!(
+        hook_code(&h, "Before send").as_deref(),
+        Some("req.setHeader(\"X-Id\", crypto.uuid());\nconst token = vars.require(\"token\");")
+    );
+
+    click(&mut h, "After response");
+    click(&mut h, "Check time");
+    assert_eq!(
+        paired_text(&h),
+        "request(\"a\", {\n  before(req) {\n    req.setHeader(\"X-Id\", crypto.uuid());\n    const token = vars.require(\"token\");\n  },\n  after(res, req, ctx) {\n    expect(res.elapsedMs).toBeLessThan(1000);\n  },\n});\n"
+    );
+}
+
+#[test]
+fn failed_script_creation_keeps_the_typed_text() {
+    let ws = workspace(&[("a.http", "### A\nGET http://a.test\n")]);
+    let mut h = tall_harness(ws.path());
+    click(&mut h, "a.http");
+    click(&mut h, "Before send");
+    // The script appears behind the app's back, so it must not be replaced.
+    fs::write(ws.path().join("a.http.js"), "// theirs\n").unwrap();
+    focus_hook(&mut h, "Before send");
+    h.event(egui::Event::Text("mine".into()));
+    h.run_steps(2);
+    assert!(h.state().error.as_ref().unwrap().contains("already exists"));
+    assert_eq!(hook_code(&h, "Before send").as_deref(), Some("mine"));
+    assert_eq!(
+        fs::read_to_string(ws.path().join("a.http.js")).unwrap(),
+        "// theirs\n"
+    );
+
+    // Once the file list is refreshed, the next edit adds the hook to that script.
+    click_in_menu(&mut h, FILES_MENU, "Refresh");
+    focus_hook(&mut h, "Before send");
+    h.event(egui::Event::Text("!".into()));
+    h.run_steps(2);
+    assert!(paired_text(&h).starts_with("// theirs\n\nrequest(\"a\", {\n  before(req, ctx) {\n"));
 }

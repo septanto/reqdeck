@@ -247,6 +247,34 @@ pub fn is_valid_request_id(id: &str) -> bool {
         && chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
 }
 
+/// A valid request identifier made from a request's title, such as `get_token` for "Get token".
+/// Adds a number when `is_taken` already knows the plain one.
+pub fn suggest_request_id(title: &str, is_taken: impl Fn(&str) -> bool) -> String {
+    const MAX_CHARS: usize = 40;
+    let mut id = String::new();
+    for ch in title.chars().flat_map(char::to_lowercase) {
+        if ch.is_alphanumeric() {
+            id.push(ch);
+        } else if !id.is_empty() && !id.ends_with('_') {
+            id.push('_');
+        }
+    }
+    let short: String = id.chars().take(MAX_CHARS).collect();
+    let mut id = short.trim_end_matches('_').to_owned();
+    if id.is_empty() {
+        id.push_str("request");
+    } else if !is_valid_request_id(&id) {
+        id.insert_str(0, "request_");
+    }
+    if !is_taken(&id) {
+        return id;
+    }
+    (2..)
+        .map(|n| format!("{id}_{n}"))
+        .find(|numbered| !is_taken(numbered))
+        .expect("some number is free")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum JsonSegment {
     Key(String),
@@ -668,6 +696,23 @@ fn read_bracket_segment(path: &str, start: usize) -> Result<(JsonSegment, usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suggested_request_ids_are_valid_and_unique() {
+        let suggest =
+            |title: &str| suggest_request_id(title, |id| id == "taken" || id == "taken_2");
+        assert_eq!(
+            suggest("Get token – Management API"),
+            "get_token_management_api"
+        );
+        assert_eq!(suggest("Taken!"), "taken_3");
+        assert_eq!(suggest("2FA"), "request_2fa");
+        assert_eq!(suggest("Événement"), "événement");
+        for title in ["", " - ", "a\u{301}b", "İ", &"long ".repeat(30)] {
+            let id = suggest(title);
+            assert!(is_valid_request_id(&id) && id.chars().count() <= 48, "{id}");
+        }
+    }
 
     fn json_response(status: u16, body: &str) -> CachedResponse {
         CachedResponse {

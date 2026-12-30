@@ -252,6 +252,26 @@ fn set_request_method_edit(
     }
 }
 
+/// Add a `# @name <id>` line right above the request line of a valid block that has no name yet.
+/// Returns `true` if `source` changed.
+pub fn add_request_id(source: &mut String, block: &RequestBlock, id: &str) -> bool {
+    let Some(layout) = &block.layout else {
+        return false;
+    };
+    if block.request_id.is_some() || !crate::response_ref::is_valid_request_id(id) {
+        return false;
+    }
+    let request =
+        (layout.method_range.as_ref()).map_or(layout.url_range.start, |range| range.start);
+    let line_start = source[..request].rfind('\n').map_or(0, |at| at + 1);
+    let line_ending = match source[line_start..].split_once('\n') {
+        Some((line, _)) if line.ends_with('\r') => "\r\n",
+        _ => "\n",
+    };
+    source.insert_str(line_start, &format!("# @name {id}{line_ending}"));
+    true
+}
+
 /// Update the HTTP method of a valid request block in place, preserving URL, HTTP version,
 /// comments, headers, body, and line endings. Returns `true` if `source` changed.
 pub fn set_request_method(source: &mut String, block: &RequestBlock, new_method: &str) -> bool {

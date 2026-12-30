@@ -29,6 +29,11 @@ pub(super) enum PendingEdit {
         name: String,
         value: String,
     },
+    /// Add `# @name <id>` to a request without a name.
+    AddRequestId {
+        block_id: BlockId,
+        id: String,
+    },
     AddHeader {
         block_id: BlockId,
         name: String,
@@ -153,6 +158,15 @@ pub(super) fn apply_pending_edits(
                     && let Some(block) = active_doc.blocks.get(index)
                     && parser::set_request_url(text, block, &url)
                 {
+                    mutated = true;
+                }
+            }
+            PendingEdit::AddRequestId { block_id, id } => {
+                if let Some(index) = file_state.index_of(block_id)
+                    && let Some(block) = active_doc.blocks.get(index)
+                    && parser::add_request_id(text, block, &id)
+                {
+                    mutations.push(BlockMutation::Named { index, id });
                     mutated = true;
                 }
             }

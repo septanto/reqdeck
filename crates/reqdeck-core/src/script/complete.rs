@@ -170,7 +170,12 @@ pub fn complete(
 
     // 3. Global / statement position.
     let indent = current_line_indent(source, ident_start);
-    complete_globals_and_snippets(prefix, replace_range, indent, ctx.hook.is_some())
+    complete_globals_and_snippets(
+        prefix,
+        replace_range,
+        indent,
+        ctx.hook.map(|hook| hook.slot),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -861,14 +866,14 @@ fn complete_globals_and_snippets(
     prefix: &str,
     replace_range: Range<usize>,
     indent: &str,
-    in_hook: bool,
+    hook: Option<HookSlot>,
 ) -> Option<CompletionList> {
     let matcher = SkimMatcherV2::default();
     let mut scored = Vec::new();
 
     for doc in catalog::all_api_docs() {
         let registers_hooks = ["beforeEach", "afterEach", "onError", "request"].contains(&doc.name);
-        if doc.receiver != ApiReceiver::Global || (in_hook && registers_hooks) {
+        if doc.receiver != ApiReceiver::Global || (hook.is_some() && registers_hooks) {
             continue;
         }
         let Some(score) = match_score(&matcher, doc.name, prefix) else {
@@ -878,7 +883,7 @@ fn complete_globals_and_snippets(
     }
 
     for snippet in catalog::all_snippets() {
-        if in_hook && snippet.top_level {
+        if hook.is_some_and(|slot| !snippet.slots.contains(&slot)) {
             continue;
         }
         if let Some((score, item)) = score_snippet_completion(
@@ -1035,6 +1040,8 @@ mod tests {
             }
         }
         assert!(labels("// @t", HookSlot::Before).is_empty());
+        assert!(has(labels("bearer", HookSlot::Before), "bearer"));
+        assert!(!has(labels("bearer", HookSlot::After), "bearer"));
     }
 
     #[test]

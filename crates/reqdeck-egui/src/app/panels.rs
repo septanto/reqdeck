@@ -7,7 +7,7 @@ use super::{
 use crate::{
     cards::{
         BlockMutation, CardAction, CardScripts, CardShowContext, CardViewState, EditorViewMode,
-        ScriptRunMode,
+        HookChange, ScriptRunMode,
     },
     completion_popup::CompletionProvider,
     editor,
@@ -942,11 +942,19 @@ impl ReqDeckApp {
         }
         self.workspace.set_cursor_index(cursor_index);
         for edit in hook_edits {
-            if let Err(error) = self
-                .workspace
-                .set_hook_body(&edit.id, edit.slot, &edit.body)
-            {
-                self.error = Some(format!("{error:#}"));
+            let result = match edit.change {
+                HookChange::SetBody(body) => self
+                    .workspace
+                    .set_hook_body(&edit.id, edit.slot, &body)
+                    .map(|_| None),
+                HookChange::Create(content) => {
+                    self.workspace.create_hook(&edit.id, edit.slot, &content)
+                }
+            };
+            match result {
+                Ok(None) => {}
+                Ok(Some(warning)) => self.error = Some(warning),
+                Err(error) => self.error = Some(format!("{error:#}")),
             }
             ctx.request_repaint();
         }

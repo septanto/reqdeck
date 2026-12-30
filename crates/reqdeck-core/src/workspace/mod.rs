@@ -93,6 +93,32 @@ impl Workspace {
         }
     }
 
+    /// Add a hook to the open file's sidecar, without saving it. Creates the sidecar as an empty
+    /// file first if there is none. Returns a warning if the file list could not be refreshed.
+    pub fn create_hook(
+        &mut self,
+        id: &str,
+        slot: HookSlot,
+        content: &str,
+    ) -> Result<Option<String>> {
+        let mut warning = None;
+        if self.script.is_none() {
+            let root = self.root.clone().context("Open a workspace first")?;
+            let http = (self.buffer.as_ref())
+                .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
+                .context("Open a .http file first")?;
+            let sidecar = script::discover::sidecar_path(http.path());
+            file_ops::write_new_batch(&root, &[(&sidecar, "")])?;
+            warning = self.refresh_warning("Script file created");
+            self.sync_script();
+        }
+        match &mut self.script {
+            Some(Ok(script)) => script.create_hook(id, slot, content).map(|()| warning),
+            Some(Err(error)) => bail!("{}", error.message),
+            None => bail!("The script file could not be opened"),
+        }
+    }
+
     /// Drop unsaved edits to the sidecar and read it from disk again.
     pub fn discard_script_edits(&mut self) {
         self.script = None;
@@ -1082,6 +1108,50 @@ mod tests {
         assert!(ws.save().unwrap());
         assert!(read("p.http").contains("X-Mine"));
         assert!(ws.set_hook_body("a", HookSlot::After, "x").is_err());
+    }
+
+    #[test]
+    fn creating_a_hook_creates_the_sidecar_when_needed() {
+        let (dir, mut ws) = paired_workspace();
+        ws.create_hook("a", HookSlot::Before, "y();").unwrap();
+        assert_eq!(
+            script(&ws).buffer().text(),
+            "request(\"a\", {\n  after(res) {\n    x();\n  },\n  before(req, ctx) {\n    y();\n  },\n});\n"
+        );
+        assert!(ws.create_hook("a", HookSlot::Before, "z();").is_err());
+
+        ws.select(Path::new("other.http")).unwrap();
+        ws.buffer_mut()
+            .unwrap()
+            .edit_text(|text| text.insert_str(0, "# @name b\n"));
+        let tree_revision = ws.tree_revision();
+        assert_eq!(
+            ws.create_hook("b", HookSlot::After, "x();\ny();").unwrap(),
+            None
+        );
+        assert!(ws.has_unsaved_changes());
+        assert_ne!(ws.tree_revision(), tree_revision);
+        ws.save().unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.path().join("other.http.js")).unwrap(),
+            "request(\"b\", {\n  after(res, req, ctx) {\n    x();\n    y();\n  },\n});\n"
+        );
+        assert!(
+            ws.prepare_request_by_index_with_scripts(0, true)
+                .unwrap()
+                .script
+                .is_some()
+        );
+
+        // A script that appeared in the meantime is never overwritten.
+        fs::write(dir.path().join("third.http"), "GET http://c.test\n").unwrap();
+        ws.select(Path::new("third.http")).unwrap();
+        fs::write(dir.path().join("third.http.js"), "// theirs\n").unwrap();
+        assert!(ws.create_hook("c", HookSlot::After, "x();").is_err());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("third.http.js")).unwrap(),
+            "// theirs\n"
+        );
     }
 
     #[test]

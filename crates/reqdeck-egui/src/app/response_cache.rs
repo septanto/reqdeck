@@ -129,6 +129,13 @@ impl PanelResponseCache {
         (entry.signature == identity.signature).then_some(entry.state)
     }
 
+    pub fn rename_key(&mut self, old: &ResponseKey, new: ResponseKey) {
+        if let Some(entry) = self.detach(old) {
+            self.detach(&new);
+            self.attach(new, entry);
+        }
+    }
+
     pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();

@@ -453,6 +453,7 @@ fn show_body_and_scripts(
         || state.file_state.is_id_body_shown(block_id);
     let mut opened = None;
     let mut add_body = false;
+    let mut insertion = None;
     ui.horizontal(|ui| {
         ui.set_min_height(theme::CONTROL_HEIGHT);
         ui.spacing_mut().item_spacing.x = 16.0;
@@ -477,6 +478,10 @@ fn show_body_and_scripts(
             CardTab::Body => {}
             CardTab::Script(slot) => {
                 scripts::show_result_summary(ui, p, env, card.block, slot);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let filter = &mut *state.api_ref_filter;
+                    insertion = scripts::show_insert_button(ui, p, env, card, slot, filter);
+                });
             }
         }
     });
@@ -503,7 +508,7 @@ fn show_body_and_scripts(
         CardTab::Body => {}
         CardTab::Script(slot) => {
             ui.add_space(8.0);
-            scripts::show_script_tab(ui, p, env, state, card, slot);
+            scripts::show_script_tab(ui, p, env, state, card, slot, insertion);
         }
     }
 }

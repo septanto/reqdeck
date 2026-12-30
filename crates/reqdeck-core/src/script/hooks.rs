@@ -32,6 +32,14 @@ impl HookSlot {
             Self::After => "after",
         }
     }
+
+    /// Parameters given to a new hook. Snippets use these names.
+    pub fn default_params(self) -> &'static [&'static str] {
+        match self {
+            Self::Before => &["req", "ctx"],
+            Self::After => &["res", "req", "ctx"],
+        }
+    }
 }
 
 /// Why a hook can only be edited in the script file.
@@ -142,6 +150,10 @@ struct RequestHooks {
     after: SlotState,
     insert_at: usize,
     needs_comma: bool,
+    /// Start of the `request` call.
+    call_at: usize,
+    /// Start of the last entry in the object.
+    last_entry: Option<usize>,
     /// Applies to the whole registration, whatever the state of each slot.
     blocked: Option<Blocked>,
 }
@@ -278,19 +290,137 @@ impl HookMap {
             return Ok(false);
         }
         if let Ok(scan) = &mut self.scan {
-            scan.apply_body_edit(&body, new_body.len());
+            scan.apply_edit(&body, new_body.len());
         }
         self.revision = buffer.revision();
         Ok(true)
     }
+
+    /// Add an empty hook to `buffer`, along with its `request("<id>", { ... })` if there is none
+    /// yet, and move every tracked position to match. Other hooks may hold half-typed code.
+    ///
+    /// Fails without changing anything if the map is out of date or the hook can't be added.
+    pub fn insert_hook(
+        &mut self,
+        buffer: &mut EditorBuffer,
+        id: &str,
+        slot: HookSlot,
+    ) -> Result<()> {
+        if !self.is_current(buffer) {
+            bail!("The script changed; its hooks must be located again before editing");
+        }
+        let HookLookup::Missing { insert } = self.lookup(id, slot) else {
+            bail!("`{}` for `{id}` can't be added here", slot.key());
+        };
+        let Ok(scan) = &mut self.scan else {
+            unreachable!("a script that can't be scanned has no missing hooks");
+        };
+        let source = buffer.text();
+        let unit = indent_unit(source);
+        let params = slot.default_params();
+        let function = format!("{}({}) {{}}", slot.key(), params.join(", "));
+        let index = scan.requests.iter().position(|request| request.id == id);
+
+        // The text around the function, and the range they replace.
+        let (range, before, after) = match (insert, index) {
+            (InsertPoint::InRequest { at, needs_comma }, Some(index)) => {
+                let request = &scan.requests[index];
+                let call_indent = leading_whitespace(opening_line(source, request.call_at));
+                let indent = request
+                    .last_entry
+                    .map(|entry| opening_line(source, entry))
+                    .filter(|line| line.trim().is_empty())
+                    .map_or_else(|| format!("{call_indent}{unit}"), str::to_owned);
+                let comma = if needs_comma { "," } else { "" };
+                let rest_of_line = source[at..].split('\n').next().unwrap_or("");
+                if rest_of_line.trim_start().starts_with("//") {
+                    // Keep the comment next to the entry it follows.
+                    let before = format!("{comma}{rest_of_line}\n{indent}");
+                    (at..at + rest_of_line.len(), before, ",".to_owned())
+                } else if rest_of_line.trim().is_empty() {
+                    (at..at, format!("{comma}\n{indent}"), ",".to_owned())
+                } else {
+                    // The closing brace is on this line, so move it to its own.
+                    let spaces = leading_whitespace(rest_of_line).len();
+                    let after = format!(",\n{call_indent}");
+                    (at..at + spaces, format!("{comma}\n{indent}"), after)
+                }
+            }
+            _ => {
+                let gap = if source.is_empty() || source.ends_with("\n\n") {
+                    ""
+                } else if source.ends_with('\n') {
+                    "\n"
+                } else {
+                    "\n\n"
+                };
+                let id = serde_json::to_string(id)?;
+                let before = format!("{gap}request({id}, {{\n{unit}");
+                (source.len()..source.len(), before, ",\n});\n".to_owned())
+            }
+        };
+        let gap = before.len() - before.trim_start_matches('\n').len();
+        let entry = range.start + before.len();
+        let body = entry + function.len() - 1;
+        let text = format!("{before}{function}{after}");
+        buffer.replace_byte_range(range.clone(), &text);
+
+        scan.apply_edit(&range, text.len());
+        let index = index.unwrap_or_else(|| {
+            scan.requests.push(RequestHooks {
+                id: id.to_owned(),
+                before: SlotState::Missing,
+                after: SlotState::Missing,
+                insert_at: 0,
+                needs_comma: false,
+                call_at: range.start + gap,
+                last_entry: None,
+                blocked: None,
+            });
+            scan.requests.len() - 1
+        });
+        let request = &mut scan.requests[index];
+        request.insert_at = entry + function.len() + 1;
+        request.needs_comma = false;
+        request.last_entry = Some(entry);
+        *request.slot_mut(slot) = SlotState::Found {
+            body: body..body,
+            params: params.iter().map(|&name| name.to_owned()).collect(),
+        };
+        scan.len = buffer.text().len();
+        self.revision = buffer.revision();
+        Ok(())
+    }
+}
+
+/// One level of indent in the style of `source`.
+fn indent_unit(source: &str) -> &'static str {
+    let first = source
+        .lines()
+        .map(leading_whitespace)
+        .find(|indent| !indent.is_empty());
+    match first {
+        Some(indent) if indent.starts_with('\t') => "\t",
+        Some("    ") => "    ",
+        _ => "  ",
+    }
+}
+
+fn leading_whitespace(line: &str) -> &str {
+    &line[..line.len() - line.trim_start().len()]
 }
 
 impl Scan {
-    /// Move every tracked position after the hook body `edited` was replaced by `new_len` bytes.
-    fn apply_body_edit(&mut self, edited: &Range<usize>, new_len: usize) {
+    /// Move every tracked position after `edited`, a hook body or text outside all hooks, was
+    /// replaced by `new_len` bytes.
+    fn apply_edit(&mut self, edited: &Range<usize>, new_len: usize) {
         let shift = |offset: &mut usize| *offset = shift_offset(*offset, edited, new_len);
         for request in &mut self.requests {
             shift(&mut request.insert_at);
+            shift(&mut request.call_at);
+            if let Some(at) = &mut request.last_entry {
+                shift(at);
+            }
             if let Some(blocked) = &mut request.blocked {
                 shift(&mut blocked.at);
             }
@@ -369,8 +499,7 @@ impl HookText {
     /// Arrange the hook body at byte range `body` of `source`.
     pub fn new(source: &str, body: &Range<usize>) -> Self {
         let text = &source[body.clone()];
-        let line = opening_line(source, body.start);
-        let line_indent = line[..line.len() - line.trim_start().len()].to_owned();
+        let line_indent = leading_whitespace(opening_line(source, body.start)).to_owned();
         let is_blank = |text: &str| text.trim().is_empty();
         let first_break = text.find('\n').filter(|&at| is_blank(&text[..at]));
         let last_break = text.rfind('\n').filter(|&at| is_blank(&text[at..]));
@@ -397,6 +526,13 @@ impl HookText {
             line_indent,
             expanded: false,
         }
+    }
+
+    /// The hook at `body` if it is what editing an empty hook to `content` gives. This connects
+    /// text typed before the hook existed to the hook created from it.
+    pub fn created_from(source: &str, body: &Range<usize>, content: &str) -> Option<Self> {
+        let mut text = Self::new(source, &(body.start..body.start));
+        (text.edit(content) == source[body.clone()]).then_some(text)
     }
 
     pub fn content(&self) -> &str {
@@ -657,6 +793,8 @@ fn parse_registration(
         after: SlotState::Missing,
         insert_at: tokens[i].start,
         needs_comma: false,
+        call_at: tokens[i].start,
+        last_entry: None,
         blocked: None,
     };
 
@@ -676,6 +814,7 @@ fn parse_registration(
     request.insert_at = last.end();
     request.needs_comma = object_close - 1 > open && !last.is(",");
     for entry in object_entries(tokens, open) {
+        request.last_entry = Some(tokens[entry.start].start);
         let Some(key) = entry.key(tokens) else {
             // A spread, computed key, or accessor could define or override any hook.
             request.blocked = Some(Blocked::new(
@@ -1300,6 +1439,90 @@ request("a", {
     }
 
     #[test]
+    fn inserted_hooks_follow_the_style_of_the_script() {
+        let insert = |source: &str, id: &str, slot: HookSlot| {
+            let mut buf = buffer(source);
+            let mut map = HookMap::new(&buf);
+            map.insert_hook(&mut buf, id, slot).unwrap();
+            assert_eq!(map.scan, HookMap::new(&buf).scan, "{}", buf.text());
+            // Adding it again is refused.
+            assert!(map.insert_hook(&mut buf, id, slot).is_err());
+            buf.text().to_owned()
+        };
+        let after = "after(res, req, ctx) {}";
+        let created = format!("request(\"a\", {{\n  {after},\n}});\n");
+        for (source, gap) in [
+            ("", ""),
+            ("log(1);", "\n\n"),
+            ("log(1);\n", "\n"),
+            ("log(1);\n\n", ""),
+        ] {
+            assert_eq!(
+                insert(source, "a", HookSlot::After),
+                format!("{source}{gap}{created}")
+            );
+        }
+        assert_eq!(
+            insert("if (x) {\n\ty();\n}\n", "a", HookSlot::Before),
+            "if (x) {\n\ty();\n}\n\nrequest(\"a\", {\n\tbefore(req, ctx) {},\n});\n"
+        );
+        let add = |object: &str| {
+            let text = insert(
+                &format!("request(\"a\", {object});\nz();"),
+                "a",
+                HookSlot::After,
+            );
+            text["request(\"a\", ".len()..text.len() - ");\nz();".len()].to_owned()
+        };
+        assert_eq!(add("{}"), format!("{{\n  {after},\n}}"));
+        assert_eq!(add("{\n}"), format!("{{\n  {after},\n}}"));
+        assert_eq!(
+            add("{ before(req) { x(); } }"),
+            format!("{{ before(req) {{ x(); }},\n  {after},\n}}")
+        );
+        assert_eq!(
+            add("{\n    before(req) {\n    },\n}"),
+            format!("{{\n    before(req) {{\n    }},\n    {after},\n}}")
+        );
+        assert_eq!(
+            add("{\n  before(req) {} // note }\n}"),
+            format!("{{\n  before(req) {{}}, // note }}\n  {after},\n}}")
+        );
+
+        // Refused where the existing code isn't understood.
+        for source in [
+            "request(\"a\", hooks);",
+            "request(id, {});",
+            "request(\"a\", {",
+        ] {
+            let mut buf = buffer(source);
+            let mut map = HookMap::new(&buf);
+            assert!(map.insert_hook(&mut buf, "a", HookSlot::After).is_err());
+            assert_eq!(buf.text(), source);
+        }
+    }
+
+    #[test]
+    fn hook_text_recognizes_the_hook_created_from_typed_text() {
+        let mut buf = buffer("");
+        let mut map = HookMap::new(&buf);
+        map.insert_hook(&mut buf, "a", HookSlot::After).unwrap();
+        for content in ["x", "  x(`\n y`);\n z", "if (a) {"] {
+            let HookLookup::Found { body, .. } = map.lookup("a", HookSlot::After) else {
+                panic!("the hook was just added");
+            };
+            let mut text = HookText::new(buf.text(), &(body.start..body.start));
+            map.set_body(&mut buf, "a", HookSlot::After, &text.edit(content))
+                .unwrap();
+            let HookLookup::Found { body, .. } = map.lookup("a", HookSlot::After) else {
+                panic!("the hook is still there");
+            };
+            assert!(HookText::created_from(buf.text(), &body, content).is_some());
+            assert!(HookText::created_from(buf.text(), &body, "other").is_none());
+        }
+    }
+
+    #[test]
     fn hook_text_edits_keep_the_style_of_the_hook() {
         // Edits the `after` hook of `object`, and returns the hook with its first line number.
         let edit = |object: &str, content: &str| {
@@ -1435,6 +1658,45 @@ request("a", {
                         format!("{}{body}{}", &old[..range.start], &old[range.end..])
                     );
                     prop_assert_eq!(&map.scan, &HookMap::new(&buf).scan, "{}", buf.text());
+                }
+            }
+
+            #[test]
+            fn inserted_hooks_keep_every_other_hook_intact(
+                source in script(),
+                half_typed in prop::option::of((0usize..3, any::<bool>(), "[a-z{}()\"`/\n ]{0,12}")),
+                inserts in prop::collection::vec((0usize..5, any::<bool>()), 1..5),
+            ) {
+                let slot_of = |before| if before { HookSlot::Before } else { HookSlot::After };
+                let mut buf = buffer(&source);
+                let mut map = HookMap::new(&buf);
+                let edited = half_typed.is_some_and(|(i, before, body)| {
+                    map.set_body(&mut buf, &format!("r{i}"), slot_of(before), &body).is_ok()
+                });
+                for (i, before) in inserts {
+                    let (id, slot) = (format!("r{i}"), slot_of(before));
+                    let (old, old_map) = (buf.text().to_owned(), map.clone());
+                    let missing = matches!(map.lookup(&id, slot), HookLookup::Missing { .. });
+                    prop_assert_eq!(map.insert_hook(&mut buf, &id, slot).is_ok(), missing);
+                    if !missing {
+                        prop_assert_eq!(buf.text(), old);
+                        continue;
+                    }
+                    let HookLookup::Found { body, .. } = map.lookup(&id, slot) else {
+                        panic!("the hook was just added");
+                    };
+                    prop_assert_eq!(&buf.text()[body.start - 1..body.end + 1], "{}");
+                    for (other, slot) in slots() {
+                        if let HookLookup::Found { body: was, .. } = old_map.lookup(&other, slot) {
+                            let HookLookup::Found { body: now, .. } = map.lookup(&other, slot) else {
+                                panic!("{other} was lost");
+                            };
+                            prop_assert_eq!(buf.text().get(now), Some(&old[was]));
+                        }
+                    }
+                    if !edited {
+                        prop_assert_eq!(&map.scan, &HookMap::new(&buf).scan, "{}", buf.text());
+                    }
                 }
             }
 

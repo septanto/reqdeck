@@ -2,7 +2,7 @@
 
 use super::{
     discover::MAX_SCRIPT_BYTES,
-    hooks::{HookMap, HookSlot},
+    hooks::{HookLookup, HookMap, HookSlot, HookText},
     source_fingerprint,
 };
 use crate::editor::{EditorBuffer, PendingSave};
@@ -75,6 +75,17 @@ impl PairedScript {
             self.fingerprint = source_fingerprint(self.buffer.text());
         }
         Ok(changed)
+    }
+
+    /// Add a hook that doesn't exist yet, holding `content`. See [`HookMap::insert_hook`].
+    pub fn create_hook(&mut self, id: &str, slot: HookSlot, content: &str) -> Result<()> {
+        self.hooks.insert_hook(&mut self.buffer, id, slot)?;
+        if let HookLookup::Found { body, .. } = self.hooks.lookup(id, slot) {
+            let body = HookText::new(self.buffer.text(), &body).edit(content);
+            self.hooks.set_body(&mut self.buffer, id, slot, &body)?;
+        }
+        self.fingerprint = source_fingerprint(self.buffer.text());
+        Ok(())
     }
 
     pub(crate) fn prepare_save(&self, root: &Path) -> Result<Option<PendingSave>> {

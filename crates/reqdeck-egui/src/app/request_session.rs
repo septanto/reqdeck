@@ -1,4 +1,4 @@
-use super::response_cache::{PanelResponseCache, RequestIdentity};
+use super::response_cache::{BlockKey, PanelResponseCache, RequestIdentity, ResponseKey};
 use crate::response::ResponseView;
 use reqdeck_core::{
     fs_safe::PathMutation,
@@ -7,7 +7,7 @@ use reqdeck_core::{
 };
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -180,6 +180,25 @@ impl RequestSession {
         self.response.set_pre_send_error(origin_prefix, message);
     }
 
+    /// Keep the responses of a request whose identity changed, without a change to the request.
+    pub(super) fn rename_block(&mut self, path: &Path, old: BlockKey, new: BlockKey) {
+        let key = |block| ResponseKey {
+            path: path.to_path_buf(),
+            block,
+        };
+        let (old, new) = (key(old), key(new));
+        for identity in self.response_identity.iter_mut().chain(
+            self.http_worker
+                .iter_mut()
+                .filter_map(|worker| worker.identity.as_mut()),
+        ) {
+            if identity.key == old {
+                identity.key = new.clone();
+            }
+        }
+        self.panel_cache.rename_key(&old, new);
+    }
+
     pub(super) fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
         if mutation.is_noop() {
             return;
@@ -281,10 +300,9 @@ impl RequestSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::response_cache::{BlockKey, ResponseKey};
     use proptest::prelude::*;
     use reqdeck_core::http::HttpResponse;
-    use std::{path::Path, time::Duration};
+    use std::time::Duration;
 
     const PATHS: &[&str] = &["auth/a.http", "auth/b.http", "api/c.http"];
     const BLOCKS: &[&str] = &["req1", "req2"];

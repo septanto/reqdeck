@@ -2,7 +2,7 @@
 
 Edit a request's `before` and `after` scripts inside its card, without leaving Cards view.
 
-**Status:** steps 1 to 3 are written. Existing hooks can be edited in cards.
+**Status:** steps 1 to 4 are written. Hooks can be created and edited in cards.
 **Design:** `reqdeck-ui.figcraft`, page **Card scripts**.
 
 ## What the user gets
@@ -132,7 +132,7 @@ Split the range between the braces into three parts:
 ### Creating and removing hooks
 
 - **First edit on an unnamed request:** create a valid, unique id from the request title, add `# @name` to the `.http` text, then add the hook. Writing `.http` first means that a failure in between leaves only a harmless name.
-- **No sidecar yet:** `create_sidecar_for_http` can't be reused as is, because it opens the new file in place of the `.http` file and scaffolds hooks for every request. Add a variant that creates only this hook and loads it as the paired buffer.
+- **No sidecar yet:** `create_sidecar_for_http` can't be reused as is, because it opens the new file in place of the `.http` file and scaffolds hooks for every request. `Workspace::create_hook` creates an empty sidecar, loads it as the paired buffer, and adds only this hook. The code itself is written on the next save.
 - New hooks use `before(req, ctx)` and `after(res, req, ctx)`, so every snippet has the names it needs.
 - **Emptied hook:** leave the empty hook in place. The tab shows starters and no dot.
 
@@ -154,7 +154,7 @@ The Body tab keeps its current editor.
 
 - Add `slots` to `SnippetTemplate` in `script/catalog.rs`: before, after, or both. Top-level snippets and directives have none and never appear in a card.
 - Reuse `editor_snippets::show_insert_menu`. Popup ids are fixed today and must become unique per card.
-- Starters are shortcuts to the same catalog entries: Set header, Set query, and Sign body.
+- Starters are shortcuts to the same catalog entries: Set header, Set query, and Sign body; or Test response, Check time, and Save variable for After response.
 - Snippets assume the names `req`, `res`, and `ctx`. If the hook's parameters don't include a name that a snippet needs, disable it and say why.
 
 ## Results in the card
@@ -201,9 +201,9 @@ No script is written by the card in this step.
 
 ### 4. Create hooks
 
-- [ ] Insert a missing hook or `request(...)` block, with a `proptest` for rule 5
-- [ ] Add `# @name` and create the sidecar on first edit
-- [ ] Starters and the filtered Insert menu
+- [x] Insert a missing hook or `request(...)` block, with a `proptest` for rule 5
+- [x] Add `# @name` and create the sidecar on first edit
+- [x] Starters and the filtered Insert menu
 
 ### 5. Rename and docs
 
