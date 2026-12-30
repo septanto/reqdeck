@@ -1,10 +1,13 @@
-use super::{BlockId, CardAction, RenameState};
+use super::{BlockId, CardAction, CardScripts, RenameState, RenameTarget};
 use crate::{
     icons,
     theme::{self, ButtonTone, Palette, Tip as _},
 };
 use eframe::egui;
-use reqdeck_core::parser::RequestBlock;
+use reqdeck_core::{
+    parser::{Document, RequestBlock},
+    workspace::check_request_id,
+};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -21,7 +24,10 @@ pub(super) struct CardHeaderParams<'a> {
     pub is_sending: bool,
     pub any_sending: bool,
     pub is_pinned: bool,
-    pub is_renaming: bool,
+    /// The field being edited in this header, if any.
+    pub renaming_target: Option<RenameTarget>,
+    pub doc: &'a Document,
+    pub scripts: CardScripts<'a>,
     pub has_script: bool,
     pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
     pub now: f64,
@@ -33,7 +39,7 @@ pub(super) struct CardHeaderParams<'a> {
 pub(super) struct CardHeaderOutcome {
     pub action: Option<CardAction>,
     pub toggled: bool,
-    pub start_rename: bool,
+    pub start_rename: Option<RenameTarget>,
     pub commit_rename: bool,
     pub cancel_rename: bool,
 }
@@ -54,7 +60,9 @@ pub(super) fn show_card_header(
         is_sending,
         any_sending,
         is_pinned,
-        is_renaming,
+        renaming_target,
+        doc,
+        scripts,
         has_script,
         cached_responses,
         now,
@@ -62,6 +70,7 @@ pub(super) fn show_card_header(
         last_title_click,
     } = params;
 
+    let is_renaming = renaming_target.is_some();
     let mut out = CardHeaderOutcome::default();
     let mut title_click_pos: Option<egui::Pos2> = None;
     let mut non_title_click_pos: Option<egui::Pos2> = None;
@@ -69,6 +78,7 @@ pub(super) fn show_card_header(
         index,
         is_expanded,
         can_copy_curl: block.request.is_ok(),
+        has_request_id: block.request_id.is_some(),
     };
 
     ui.horizontal(|ui| {
@@ -182,11 +192,18 @@ pub(super) fn show_card_header(
                             menu_state.attach(&method_resp, &mut out);
                         }
 
-                        if is_renaming {
+                        if renaming_target == Some(RenameTarget::Title) {
                             if let Some(rename) = renaming.as_mut() {
                                 let rename_id =
                                     egui::Id::unique(("card_rename", root, buffer_path, block_id));
-                                match show_inline_rename_field(ui, rename_id, rename, p) {
+                                match show_inline_rename_field(
+                                    ui,
+                                    rename_id,
+                                    rename,
+                                    "Request title…",
+                                    None,
+                                    p,
+                                ) {
                                     RenameOutcome::None => {}
                                     RenameOutcome::Commit => out.commit_rename = true,
                                     RenameOutcome::Cancel => out.cancel_rename = true,
@@ -206,7 +223,7 @@ pub(super) fn show_card_header(
                                 .tip("Double-click to rename", None);
                             if title_resp.double_clicked() || title_resp.triple_clicked() {
                                 out.toggled = true;
-                                out.start_rename = true;
+                                out.start_rename = Some(RenameTarget::Title);
                                 *last_title_click = None;
                             } else if title_resp.clicked() {
                                 out.toggled = true;
@@ -216,14 +233,41 @@ pub(super) fn show_card_header(
                         }
 
                         // The path identifies a collapsed card; the @name id only matters once open.
-                        if is_expanded && let Some(request_id) = &block.request_id {
+                        if renaming_target == Some(RenameTarget::RequestId) {
+                            if let Some(rename) = renaming.as_mut() {
+                                let id =
+                                    egui::Id::unique(("card_request_id", root, buffer_path, block_id));
+                                let new = rename.draft.trim();
+                                let problem = (new != rename.initial)
+                                    .then(|| check_request_id(doc, index, scripts.script, new).err())
+                                    .flatten();
+                                ui.label(egui::RichText::new("@").small().color(p.weak));
+                                let hint = "request_name…";
+                                match show_inline_rename_field(ui, id, rename, hint, problem, p) {
+                                    RenameOutcome::None => {}
+                                    RenameOutcome::Commit => {
+                                        out.commit_rename = true;
+                                        let id = rename.draft.trim().to_owned();
+                                        if id != rename.initial {
+                                            out.action = Some(CardAction::SetRequestId { index, id });
+                                        }
+                                    }
+                                    RenameOutcome::Cancel => out.cancel_rename = true,
+                                }
+                                if let Some(problem) = problem.filter(|_| !rename.draft.is_empty()) {
+                                    let text = egui::RichText::new(problem).small().color(p.danger);
+                                    ui.add(egui::Label::new(text).selectable(false).truncate())
+                                        .tip(problem, None);
+                                }
+                            }
+                        } else if is_expanded && let Some(request_id) = &block.request_id {
                             let is_cached = cached_responses
                                 .iter()
                                 .any(|(path, id)| path == buffer_path && id == request_id);
                             let tip = if is_cached {
-                                "Other requests can use this response. It is cached for this session."
+                                "Click to change. Other requests can use this response. It is cached for this session."
                             } else {
-                                "Send this request to use its response in other requests."
+                                "Click to change. Send this request to use its response in other requests."
                             };
                             let id_resp = ui
                                 .add(
@@ -236,10 +280,10 @@ pub(super) fn show_card_header(
                                     .truncate()
                                     .sense(egui::Sense::click()),
                                 )
+                                .on_hover_cursor(egui::CursorIcon::Text)
                                 .tip(tip, None);
                             if id_resp.clicked() {
-                                out.toggled = true;
-                                non_title_click_pos = click_pos(&id_resp);
+                                out.start_rename = Some(RenameTarget::RequestId);
                             }
                             menu_state.attach(&id_resp, &mut out);
                         }
@@ -302,7 +346,7 @@ pub(super) fn show_card_header(
                     path == buffer_path && *id == block_id && (now - prev_time) <= 0.35
                 });
         if is_second_title_click {
-            out.start_rename = true;
+            out.start_rename = Some(RenameTarget::Title);
             *last_title_click = None;
         } else {
             *last_title_click = Some((buffer_path.to_path_buf(), block_id, now, pos));
@@ -318,7 +362,7 @@ pub(super) fn show_card_header(
                         && pos.distance(*prev_pos) <= 6.0
                 });
         if same_spot_after_title {
-            out.start_rename = true;
+            out.start_rename = Some(RenameTarget::Title);
         }
         *last_title_click = None;
     }
@@ -336,6 +380,9 @@ fn show_inline_rename_field(
     ui: &mut egui::Ui,
     rename_id: egui::Id,
     rename: &mut RenameState,
+    hint: &str,
+    // Why the text can't be used. Enter then keeps the field open, and leaving it cancels.
+    problem: Option<&str>,
     p: &Palette,
 ) -> RenameOutcome {
     let escape_pressed = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -347,7 +394,7 @@ fn show_inline_rename_field(
             egui::TextEdit::singleline(&mut rename.draft)
                 .id(rename_id)
                 .frame(egui::Frame::NONE)
-                .hint_text("Request title…")
+                .hint_text(hint)
                 .desired_width((desired_width - 14.0).max(66.0))
                 .show(ui)
         })
@@ -369,6 +416,11 @@ fn show_inline_rename_field(
     if !just_focused {
         if escape_pressed {
             return RenameOutcome::Cancel;
+        } else if problem.is_some() && output.response.lost_focus() {
+            if !enter_pressed {
+                return RenameOutcome::Cancel;
+            }
+            output.response.request_focus();
         } else if output.response.lost_focus() || (output.response.has_focus() && enter_pressed) {
             return RenameOutcome::Commit;
         }
@@ -449,14 +501,26 @@ struct CardMenuState {
     index: usize,
     is_expanded: bool,
     can_copy_curl: bool,
+    has_request_id: bool,
 }
 
 impl CardMenuState {
     fn attach(self, response: &egui::Response, out: &mut CardHeaderOutcome) {
         response.context_menu(|ui| {
             if ui.button("Rename").clicked() {
-                out.start_rename = true;
+                out.start_rename = Some(RenameTarget::Title);
                 ui.close();
+            }
+            if self.can_copy_curl {
+                let label = if self.has_request_id {
+                    "Change @name"
+                } else {
+                    "Add @name"
+                };
+                if ui.button(label).clicked() {
+                    out.start_rename = Some(RenameTarget::RequestId);
+                    ui.close();
+                }
             }
             let toggle_label = if self.is_expanded {
                 "Collapse"

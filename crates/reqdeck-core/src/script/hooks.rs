@@ -146,6 +146,8 @@ enum SlotState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct RequestHooks {
     id: String,
+    /// The id between its quotes.
+    id_range: Range<usize>,
     before: SlotState,
     after: SlotState,
     insert_at: usize,
@@ -219,6 +221,60 @@ impl HookMap {
     /// something other than this map, and a new map is needed.
     pub fn is_current(&self, buffer: &EditorBuffer) -> bool {
         self.revision == buffer.revision()
+    }
+
+    /// Whether `old` can be renamed to `new` without a request losing its hooks. The error says
+    /// why not. Renaming an id the script doesn't use is fine.
+    pub fn check_rename(&self, old: &str, new: &str) -> std::result::Result<(), &'static str> {
+        let scan = match &self.scan {
+            Ok(scan) => scan,
+            Err(blocked) => return Err(blocked.reason.message()),
+        };
+        let Some(request) = scan.requests.iter().find(|request| request.id == old) else {
+            return match scan.dynamic {
+                Some(_) => Err(NotEditableReason::DynamicRegistration.message()),
+                None => Ok(()),
+            };
+        };
+        if (request.blocked).is_some_and(|b| b.reason == NotEditableReason::DuplicateRequest) {
+            return Err(NotEditableReason::DuplicateRequest.message());
+        }
+        if self.has_request(new) {
+            return Err("The script already has hooks for this name");
+        }
+        Ok(())
+    }
+
+    /// Change the id in `request("<old>", ...)`, and move every tracked position to match. Other
+    /// hooks may hold half-typed code. Returns whether the script uses `old` at all.
+    ///
+    /// Fails without changing anything if the map is out of date or [`Self::check_rename`] fails.
+    pub fn rename_request(
+        &mut self,
+        buffer: &mut EditorBuffer,
+        old: &str,
+        new: &str,
+    ) -> Result<bool> {
+        if !self.is_current(buffer) {
+            bail!("The script changed; its hooks must be located again before editing");
+        }
+        // Valid ids need no escaping, whichever quotes the script uses.
+        if !crate::response_ref::is_valid_request_id(new) {
+            bail!("Invalid request name: {new}");
+        }
+        self.check_rename(old, new).map_err(anyhow::Error::msg)?;
+        let Ok(scan) = &mut self.scan else {
+            return Ok(false);
+        };
+        let Some(index) = scan.requests.iter().position(|request| request.id == old) else {
+            return Ok(false);
+        };
+        let range = scan.requests[index].id_range.clone();
+        buffer.replace_byte_range(range.clone(), new);
+        scan.apply_edit(&range, new.len());
+        scan.requests[index].id = new.to_owned();
+        self.revision = buffer.revision();
+        Ok(true)
     }
 
     /// Whether the script has its own `request("<id>", ...)` for `id`.
@@ -366,9 +422,11 @@ impl HookMap {
         buffer.replace_byte_range(range.clone(), &text);
 
         scan.apply_edit(&range, text.len());
+        let id_start = range.start + gap + "request(\"".len();
         let index = index.unwrap_or_else(|| {
             scan.requests.push(RequestHooks {
                 id: id.to_owned(),
+                id_range: id_start..id_start + id.len(),
                 before: SlotState::Missing,
                 after: SlotState::Missing,
                 insert_at: 0,
@@ -418,6 +476,8 @@ impl Scan {
         for request in &mut self.requests {
             shift(&mut request.insert_at);
             shift(&mut request.call_at);
+            shift(&mut request.id_range.start);
+            shift(&mut request.id_range.end);
             if let Some(at) = &mut request.last_entry {
                 shift(at);
             }
@@ -789,6 +849,7 @@ fn parse_registration(
     }
     let mut request = RequestHooks {
         id,
+        id_range: id_tok.start + 1..id_tok.end() - 1,
         before: SlotState::Missing,
         after: SlotState::Missing,
         insert_at: tokens[i].start,
@@ -1498,6 +1559,41 @@ request("a", {
             let mut buf = buffer(source);
             let mut map = HookMap::new(&buf);
             assert!(map.insert_hook(&mut buf, "a", HookSlot::After).is_err());
+            assert_eq!(buf.text(), source);
+        }
+    }
+
+    #[test]
+    fn renaming_a_request_changes_only_its_id() {
+        let source = "request('a', { after() { x('a'); } });\nrequest(\"b\", hooks);\n";
+        let mut buf = buffer(source);
+        let mut map = HookMap::new(&buf);
+        assert!(map.rename_request(&mut buf, "a", "b").is_err());
+        assert!(map.rename_request(&mut buf, "a", "no\"").is_err());
+        assert!(!map.rename_request(&mut buf, "other", "new").unwrap());
+        assert_eq!(buf.text(), source);
+
+        // Works even while a hook holds half-typed code, and for hooks the card can't edit.
+        map.set_body(&mut buf, "a", HookSlot::After, " if (x) { ")
+            .unwrap();
+        assert!(map.rename_request(&mut buf, "a", "longer").unwrap());
+        assert!(map.rename_request(&mut buf, "b", "é").unwrap());
+        map.set_body(&mut buf, "longer", HookSlot::After, "")
+            .unwrap();
+        assert_eq!(
+            buf.text(),
+            "request('longer', { after() {} });\nrequest(\"é\", hooks);\n"
+        );
+        assert_eq!(map.scan, HookMap::new(&buf).scan);
+
+        for source in [
+            "request(\"a\", {});\nrequest(\"a\", {});",
+            "for (const id of ids) request(id, {});",
+            "request(\"a\", {",
+        ] {
+            let mut buf = buffer(source);
+            let mut map = HookMap::new(&buf);
+            assert!(map.rename_request(&mut buf, "a", "c").is_err(), "{source}");
             assert_eq!(buf.text(), source);
         }
     }

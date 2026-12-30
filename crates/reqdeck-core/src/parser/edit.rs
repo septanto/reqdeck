@@ -272,6 +272,29 @@ pub fn add_request_id(source: &mut String, block: &RequestBlock, id: &str) -> bo
     true
 }
 
+/// Set the `# @name` of a valid block, adding the line if it has none. Returns `true` if
+/// `source` changed.
+pub fn set_request_id(source: &mut String, block: &RequestBlock, id: &str) -> bool {
+    let Some(old) = &block.request_id else {
+        return add_request_id(source, block, id);
+    };
+    if old == id || !crate::response_ref::is_valid_request_id(id) {
+        return false;
+    }
+    let mut line_start = block.body_bytes.start;
+    for line in source[block.body_bytes.clone()].split_inclusive('\n') {
+        if let Some(Ok(found)) = super::parse_name_directive(line) {
+            // The id is the last thing on its line.
+            let end = line_start + line.trim_end().len();
+            let range = end - found.len()..end;
+            source.replace_range(range, id);
+            return true;
+        }
+        line_start += line.len();
+    }
+    false
+}
+
 /// Update the HTTP method of a valid request block in place, preserving URL, HTTP version,
 /// comments, headers, body, and line endings. Returns `true` if `source` changed.
 pub fn set_request_method(source: &mut String, block: &RequestBlock, new_method: &str) -> bool {

@@ -1169,3 +1169,75 @@ fn failed_script_creation_keeps_the_typed_text() {
     h.run_steps(2);
     assert!(paired_text(&h).starts_with("// theirs\n\nrequest(\"a\", {\n  before(req, ctx) {\n"));
 }
+
+#[test]
+fn request_name_edited_in_the_card_keeps_its_script_and_response() {
+    let server = TestServer::start(201, "text/plain", "ok").unwrap();
+    let ws = script_card_workspace(&server.url);
+    let mut h = tall_harness(ws.path());
+    trust(&mut h, ws.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Token");
+    click(&mut h, "Before send");
+    append_to_hook(&mut h, "Before send", " // mine");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+
+    // A name that is taken can't be committed.
+    let type_name = |h: &mut Harness<'_, ReqDeckApp>, name: &str| {
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.event(egui::Event::Text(name.into()));
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+    };
+    click(&mut h, "@get_token");
+    type_name(&mut h, "shared");
+    let problem = "Another request in this file has this name";
+    assert!(h.query_by_label(problem).is_some());
+    assert_eq!(paired_text(&h).matches("get_token").count(), 1);
+
+    type_name(&mut h, "login");
+    assert!(h.query_by_label(problem).is_none());
+    assert!(h.query_by_label("@login").is_some());
+    assert!(paired_text(&h).contains("request(\"login\", {"));
+    let http = h.state().workspace.buffer().unwrap().text();
+    assert!(http.contains("# @name login\n") && !http.contains("get_token"));
+    assert!(h.state().session.response.response.is_some());
+    click(&mut h, "After response");
+    assert_eq!(card_results(&h, "Last run: 1 passed"), 1);
+
+    // The script editor kept its undo history.
+    click(&mut h, "Before send");
+    focus_hook(&mut h, "Before send");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(3);
+    assert!(!paired_text(&h).contains("// mine"));
+    assert!(paired_text(&h).contains("request(\"login\", {"));
+
+    // Leaving the field with an unusable name changes nothing.
+    click(&mut h, "@login");
+    h.event(egui::Event::Text("not valid".into()));
+    h.run_steps(2);
+    click(&mut h, "Before send");
+    assert!(h.query_by_label("@login").is_some());
+}
+
+#[test]
+fn unnamed_requests_get_a_name_from_the_card_menu() {
+    let ws = workspace(&[("a.http", "### First\nGET http://a.test\n")]);
+    let mut h = tall_harness(ws.path());
+    click(&mut h, "a.http");
+    h.get_by_label("First").click_secondary();
+    h.run_steps(3);
+    click(&mut h, "Add @name");
+    h.event(egui::Event::Text("first".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().workspace.buffer().unwrap().text(),
+        "### First\n# @name first\nGET http://a.test\n"
+    );
+}

@@ -141,6 +141,14 @@ impl ResponseCache {
         }
     }
 
+    /// Move the response of `old` to `new`, replacing any response `new` already has.
+    pub fn rename_id(&mut self, file: &Path, old: &str, new: &str) {
+        if let Some(response) = self.get(file, old).cloned() {
+            self.remove(file, old);
+            self.insert(file.to_path_buf(), new.to_owned(), response);
+        }
+    }
+
     pub fn clear(&mut self) {
         if self.count > 0 {
             self.entries.clear();
@@ -245,6 +253,31 @@ pub fn is_valid_request_id(id: &str) -> bool {
         .next()
         .is_some_and(|ch| ch.is_alphabetic() || ch == '_')
         && chars.all(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-'))
+}
+
+/// Point the `{{<old>.response...}}` placeholders in `text` to `new`. Returns how many changed.
+/// References to requests in other files are left alone.
+pub fn rename_references(text: &mut String, old: &str, new: &str) -> usize {
+    let mut output = String::with_capacity(text.len());
+    let mut copied = 0;
+    let mut count = 0;
+    for (open, _) in text.match_indices("{{") {
+        let inner = text[open + 2..].trim_start_matches([' ', '\t']);
+        let start = text.len() - inner.len();
+        let is_reference = start >= copied
+            && (inner.strip_prefix(old)).is_some_and(|rest| rest.starts_with(".response."));
+        if is_reference {
+            output.push_str(&text[copied..start]);
+            output.push_str(new);
+            copied = start + old.len();
+            count += 1;
+        }
+    }
+    if count > 0 {
+        output.push_str(&text[copied..]);
+        *text = output;
+    }
+    count
 }
 
 /// A valid request identifier made from a request's title, such as `get_token` for "Get token".
@@ -696,6 +729,21 @@ fn read_bracket_segment(path: &str, start: usize) -> Result<(JsonSegment, usize)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn renaming_references_touches_only_that_request_in_this_file() {
+        let mut text =
+            "{{a.response.body}} {{ a.response.status }} {\"k\":{{a.response.body.$.x}}} \
+            {{ab.response.body}} {{a}} {{a.responses}} {{b.http#a.response.body}} a.response.body é"
+                .to_owned();
+        assert_eq!(rename_references(&mut text, "a", "néw"), 3);
+        assert_eq!(
+            text,
+            "{{néw.response.body}} {{ néw.response.status }} {\"k\":{{néw.response.body.$.x}}} \
+            {{ab.response.body}} {{a}} {{a.responses}} {{b.http#a.response.body}} a.response.body é"
+        );
+        assert_eq!(rename_references(&mut text, "a", "b"), 0);
+    }
 
     #[test]
     fn suggested_request_ids_are_valid_and_unique() {

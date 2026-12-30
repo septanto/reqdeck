@@ -87,9 +87,18 @@ impl CardFrameState<'_> {
     }
 }
 
+/// What an inline field in a card header edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RenameTarget {
+    Title,
+    /// The `# @name` of the request.
+    RequestId,
+}
+
 pub(super) struct RenameState {
     pub path: PathBuf,
     pub block_id: BlockId,
+    pub target: RenameTarget,
     pub draft: String,
     pub initial: String,
     pub needs_focus: bool,
@@ -117,11 +126,19 @@ pub struct CardViewState {
 pub enum CardAction {
     Send(usize),
     TogglePin(usize),
-    CopyCurl { index: usize, resolve: bool },
+    CopyCurl {
+        index: usize,
+        resolve: bool,
+    },
     OpenImportCurl,
     CreateScript,
     OpenScript(ScriptLocation),
     DiscardScriptEdits,
+    /// Set the `# @name` of the request at `index`, here and in the script.
+    SetRequestId {
+        index: usize,
+        id: String,
+    },
 }
 
 /// Structural request-block mutations produced by Cards view edits so `ReqDeckApp`
@@ -251,6 +268,10 @@ impl CardViewState {
     /// Commit any active inline title rename for `path` into `text`, returning the renamed block
     /// index if `text` changed.
     pub fn commit_active_rename(&mut self, path: &Path, text: &mut String) -> Option<usize> {
+        if (self.renaming.as_ref()).is_some_and(|state| state.target == RenameTarget::RequestId) {
+            // Its field stays open until it is committed or cancelled.
+            return None;
+        }
         let state = self.renaming.take()?;
         if state.path != path || state.draft == state.initial {
             return None;
@@ -736,7 +757,7 @@ struct CardListRenderCtx<'a> {
 #[derive(Default)]
 struct CardListOutcome {
     action: Option<CardAction>,
-    start_rename: Option<BlockId>,
+    start_rename: Option<(BlockId, RenameTarget)>,
     commit_rename: bool,
     cancel_rename: bool,
 }
@@ -789,10 +810,13 @@ fn show_card_item(
     let is_active = state.file_state.active_block == Some(block_id);
     let is_sending = list.sending_block == Some(index);
     let is_pinned = list.pinned_blocks.contains(&index);
-    let is_renaming = renaming.as_ref().is_some_and(|r| r.block_id == block_id);
+    let renaming_target = renaming
+        .as_ref()
+        .filter(|r| r.block_id == block_id)
+        .map(|r| r.target);
 
     if list.enable_culling
-        && !is_renaming
+        && renaming_target.is_none()
         && *pending_scroll_block != Some(block_id)
         && *state.pending_focus_block != Some(block_id)
         && !(*state.focus_editor && is_active)
@@ -853,7 +877,9 @@ fn show_card_item(
                         is_sending,
                         any_sending: list.any_sending,
                         is_pinned,
-                        is_renaming,
+                        renaming_target,
+                        doc: env.doc,
+                        scripts: env.scripts,
                         has_script: env.scripts.has_request(block),
                         cached_responses: env.response_highlight.cached_responses,
                         now: list.now,
@@ -870,8 +896,8 @@ fn show_card_item(
                     }
                     out.action = Some(hdr_action);
                 }
-                if hdr.start_rename {
-                    out.start_rename = Some(block_id);
+                if let Some(target) = hdr.start_rename {
+                    out.start_rename = Some((block_id, target));
                 }
                 if hdr.commit_rename {
                     out.commit_rename = true;
@@ -962,7 +988,10 @@ fn apply_frame_edits(
     } else if frame_out.commit_rename
         && let Some(state) = renaming.take()
     {
-        if state.draft != state.initial && file_state.index_of(state.block_id).is_some() {
+        if state.target == RenameTarget::Title
+            && state.draft != state.initial
+            && file_state.index_of(state.block_id).is_some()
+        {
             committed_rename = Some((state.block_id, state.draft));
         }
         ctx.request_repaint();
@@ -989,14 +1018,17 @@ fn apply_frame_edits(
         activate_appended_block(file_state, buffer, cursor_index, new_idx, new_id);
     }
 
-    if let Some(block_id) = frame_out.start_rename
+    if let Some((block_id, target)) = frame_out.start_rename
         && let Some(index) = file_state.index_of(block_id)
     {
         let fresh = buffer_mutated.then(|| parser::parse_document(buffer.text()));
         let active_doc = fresh.as_ref().unwrap_or(doc);
         let block = active_doc.blocks.get(index);
         let initial = block
-            .and_then(|block| parser::explicit_block_title(buffer.text(), block))
+            .and_then(|block| match target {
+                RenameTarget::Title => parser::explicit_block_title(buffer.text(), block),
+                RenameTarget::RequestId => block.request_id.as_deref(),
+            })
             .unwrap_or("")
             .to_owned();
         let byte_start = block.map_or(0, |block| block.bytes.start);
@@ -1010,6 +1042,7 @@ fn apply_frame_edits(
         *renaming = Some(RenameState {
             path: buffer.path().to_path_buf(),
             block_id,
+            target,
             draft: initial.clone(),
             initial,
             needs_focus: true,

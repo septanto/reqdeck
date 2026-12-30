@@ -33,6 +33,39 @@ pub struct EditorParts<'a> {
     pub cached_responses: &'a ResponseCache,
 }
 
+/// Whether the request at `index` can be named `new`. The error says why not, in words for the
+/// user. `script` is the sidecar of the same file.
+pub fn check_request_id(
+    doc: &parser::Document,
+    index: usize,
+    script: Option<Result<&PairedScript, &PairedScriptError>>,
+    new: &str,
+) -> std::result::Result<(), &'static str> {
+    if !crate::response_ref::is_valid_request_id(new) {
+        return Err("Use letters, numbers, _ or -, starting with a letter or _");
+    }
+    let others = || {
+        let blocks = doc.blocks.iter().enumerate();
+        blocks.filter_map(|(i, block)| block.request_id.as_deref().filter(|_| i != index))
+    };
+    if others().any(|id| id == new) {
+        return Err("Another request in this file has this name");
+    }
+    let old = doc
+        .blocks
+        .get(index)
+        .and_then(|block| block.request_id.as_deref());
+    match (old, script) {
+        (Some(old), _) if old == new => Ok(()),
+        (Some(_), Some(Err(_))) => Err("The script file could not be opened"),
+        // The script keeps the name when another request still uses it.
+        (Some(old), Some(Ok(script))) if !others().any(|id| id == old) => {
+            script.hooks().check_rename(old, new)
+        }
+        _ => Ok(()),
+    }
+}
+
 #[derive(Default)]
 pub struct Workspace {
     root: Option<PathBuf>,
@@ -117,6 +150,44 @@ impl Workspace {
             Some(Err(error)) => bail!("{}", error.message),
             None => bail!("The script file could not be opened"),
         }
+    }
+
+    /// Set the `# @name` of a request in the open file, without saving it. A renamed request keeps
+    /// its hooks, its cached response, and the `{{<name>.response...}}` references in this file.
+    /// Returns the old name.
+    pub fn set_request_id(&mut self, index: usize, new: &str) -> Result<Option<String>> {
+        let buffer = (self.buffer.as_mut())
+            .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
+            .context("Open a .http file first")?;
+        let doc = parser::parse_document(buffer.text());
+        let block = doc
+            .blocks
+            .get(index)
+            .context("The request no longer exists")?;
+        let script = self.script.as_ref().map(Result::as_ref);
+        check_request_id(&doc, index, script, new).map_err(anyhow::Error::msg)?;
+        let old = block.request_id.clone();
+        if old.as_deref() == Some(new) {
+            return Ok(old);
+        }
+        // Two requests can share a name by mistake. The other one then keeps everything.
+        let moved = old.as_deref().filter(|&old| {
+            let has_id = |other: &&parser::RequestBlock| other.request_id.as_deref() == Some(old);
+            doc.blocks.iter().filter(has_id).count() == 1
+        });
+        if let (Some(old), Some(Ok(script))) = (moved, &mut self.script) {
+            script.rename_request(old, new)?;
+        }
+        buffer.edit_text(|text| {
+            parser::set_request_id(text, block, new);
+            if let Some(old) = moved {
+                crate::response_ref::rename_references(text, old, new);
+            }
+        });
+        if let Some(old) = moved {
+            self.session.rename_cached_response(buffer.path(), old, new);
+        }
+        Ok(old)
     }
 
     /// Drop unsaved edits to the sidecar and read it from disk again.
@@ -1152,6 +1223,75 @@ mod tests {
             fs::read_to_string(dir.path().join("third.http.js")).unwrap(),
             "// theirs\n"
         );
+    }
+
+    #[test]
+    fn renaming_a_request_keeps_its_hooks_response_and_references() {
+        let (dir, mut ws) = paired_workspace();
+        let http = "### A\n# @name a\nGET http://a.test\n\n### B\n# @name b\nGET http://b.test/{{a.response.body.$.id}}\n\n### C\nGET http://c.test\n";
+        ws.buffer_mut()
+            .unwrap()
+            .edit_text(|text| *text = http.into());
+        let response = HttpResponse {
+            status: 200,
+            reason: "OK".into(),
+            url: "http://a.test".into(),
+            elapsed: std::time::Duration::ZERO,
+            headers: Vec::new(),
+            body: b"{}".to_vec(),
+            pretty_json: None,
+            json_tree: None,
+            format: crate::response_format::ResponseFormat::Plain,
+            prepared: None,
+        };
+        let file = Path::new("p.http");
+        let root = ws.root().unwrap().to_path_buf();
+        let generation = ws.session_generation();
+        assert!(ws.record_named_response_in_session(
+            generation,
+            &root,
+            file.to_path_buf(),
+            "a".into(),
+            &response,
+        ));
+
+        for (index, name, message) in [
+            (0, "b", "Another request"),
+            (2, "a", "Another request"),
+            (0, "a b", "Use letters"),
+        ] {
+            let error = ws.set_request_id(index, name).unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+        assert_eq!(ws.buffer().unwrap().text(), http);
+
+        assert_eq!(ws.set_request_id(0, "login").unwrap().as_deref(), Some("a"));
+        let renamed = http
+            .replace("@name a", "@name login")
+            .replace("{{a.", "{{login.");
+        assert_eq!(ws.buffer().unwrap().text(), renamed);
+        assert_eq!(
+            script(&ws).buffer().text(),
+            SCRIPT.replace("\"a\"", "\"login\"")
+        );
+        assert!(ws.cached_responses().contains(file, "login"));
+        assert!(!ws.cached_responses().contains(file, "a"));
+        assert_eq!(ws.set_request_id(2, "third").unwrap(), None);
+        ws.save().unwrap();
+
+        // Renaming one of two requests that share a name leaves the other one's script alone.
+        ws.buffer_mut()
+            .unwrap()
+            .edit_text(|text| *text = text.replace("@name b", "@name login"));
+        ws.set_request_id(1, "second").unwrap();
+        assert!(script(&ws).hooks().has_request("login"));
+        assert!(ws.buffer().unwrap().text().contains("{{login.response"));
+
+        // An unreadable script would silently stop matching.
+        ws.save().unwrap();
+        fs::write(dir.path().join("p.http.js"), [0xff]).unwrap();
+        ws.refresh().unwrap();
+        assert!(ws.set_request_id(0, "x").is_err());
     }
 
     #[test]

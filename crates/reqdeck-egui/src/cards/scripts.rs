@@ -324,16 +324,17 @@ impl HookEditor {
         }
     }
 
-    /// Follow changes to the script. The editor is rebuilt, which clears its undo history,
-    /// only when something else changed this hook.
+    /// Follow changes to the script and to the request's id. The editor is rebuilt, which clears
+    /// its undo history, only when something else changed this hook.
     fn sync(&mut self, script: Option<&PairedScript>, path: &Path, id: &str, slot: HookSlot) {
         let revision = script.map(|script| script.buffer().revision());
         if self.request_id == id && self.script_revision == revision {
             return;
         }
-        if self.request_id != id || !self.follow(script, id, slot) {
+        if !self.follow(script, id, slot) {
             *self = Self::new(script, path, id, slot);
         }
+        self.request_id = id.to_owned();
         self.script_revision = revision;
     }
 

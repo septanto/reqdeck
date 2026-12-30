@@ -33,6 +33,10 @@ Content-Type: application/json
 
 ### 2. Create the sidecar script
 
+The quickest way is to expand a request card, open its **Before send** or **After response** tab, and start typing. ReqDeck adds the `# @name` and the script file if they are missing (see [Scripts in cards](#scripts-in-cards)).
+
+To start from a full template instead:
+
 Open `users.http` in ReqDeck and choose **Create script…** from the `⋯` menu in the editor header. ReqDeck creates `users.http.js` pre-populated with your `# @name` request IDs and opens it for editing.
 
 ```js
@@ -103,6 +107,20 @@ Press **`Ctrl+Enter`** (or click **Send**):
 - **Turn scripts off temporarily:** Choose **Run scripts** in the main menu to skip sidecars completely—even if a sidecar has syntax or validation errors. The editor header shows **Script off** while they are skipped.
 - **Cancel a slow script:** While a request or script is running, click **Cancel** in the response pane or status bar to stop it immediately and unblock sending.
 - **Revoke workspace trust:** Open the workspace menu at the top of the sidebar and click **Revoke script trust**. Trust is stored only in your user-local `state.json`, never inside the workspace folder.
+
+---
+
+## Scripts in cards
+
+Each expanded card has a **Before send** and an **After response** tab for that request's `before` and `after` hooks. They show and edit part of `<file>.http.js`; nothing is stored anywhere else.
+
+- **First script:** the first edit adds a `# @name` made from the request title and creates the script file, if either is missing. New hooks are written as `before(req, ctx)` and `after(res, req, ctx)`.
+- **Insert:** lists the snippets and API entries that work in the open tab. A snippet that needs a name the hook doesn't have, such as `ctx`, is turned off.
+- **Results:** the tab shows how its hook did in the last run and highlights failed lines. After the script changes, results are marked **Last run** until you send again.
+- **Saving:** script edits are saved together with the `.http` file. If the script was changed outside ReqDeck, the card keeps your edit, pauses sending, and offers **Discard edit and reload**.
+- **Read-only hooks:** a hook that isn't written out in place, such as `after: checkToken`, or a script with a syntax error, can only be edited in the script file. The card says why and links to the line.
+- **Whole-file hooks:** `beforeEach`, `afterEach`, and `onError` stay in the script file.
+- **Changing a name:** click the `@name` in the card header. ReqDeck also updates `request("<name>", ...)` in the script and `{{<name>.response...}}` references in the same `.http` file. It doesn't update references from other files, or names changed in Raw view.
 
 ---
 

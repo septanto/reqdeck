@@ -196,6 +196,13 @@ impl RequestSession {
                 identity.key = new.clone();
             }
         }
+        // A response still on its way is cached under the new name.
+        if let Some(worker) = &mut self.http_worker
+            && (worker.identity.as_ref()).is_some_and(|identity| identity.key == new)
+            && let BlockKey::Named(id) = &new.block
+        {
+            worker.request_id = Some(id.clone());
+        }
         self.panel_cache.rename_key(&old, new);
     }
 

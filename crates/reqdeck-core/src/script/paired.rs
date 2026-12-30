@@ -88,6 +88,14 @@ impl PairedScript {
         Ok(())
     }
 
+    /// Change the id a request's hooks are registered for. See [`HookMap::rename_request`].
+    pub fn rename_request(&mut self, old: &str, new: &str) -> Result<()> {
+        if self.hooks.rename_request(&mut self.buffer, old, new)? {
+            self.fingerprint = source_fingerprint(self.buffer.text());
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_save(&self, root: &Path) -> Result<Option<PendingSave>> {
         let pending = self.buffer.prepare_save(root)?;
         if pending

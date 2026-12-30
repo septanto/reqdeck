@@ -34,6 +34,10 @@ impl WorkspaceSession {
         self.generation
     }
 
+    pub fn rename_cached_response(&mut self, file: &Path, old: &str, new: &str) {
+        self.cached_responses.rename_id(file, old, new);
+    }
+
     pub fn cached_responses(&self) -> &ResponseCache {
         &self.cached_responses
     }

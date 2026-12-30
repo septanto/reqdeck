@@ -338,6 +338,28 @@ impl ReqDeckApp {
 
     /// Synchronize pinned requests after structural block edits in the active `.http` buffer.
     /// Returns `true` when any pin metadata changed.
+    /// Name the request at `index` of the open file, keeping its hooks and responses.
+    pub(super) fn set_request_id(&mut self, index: usize, id: &str) {
+        let old = match self.workspace.set_request_id(index, id) {
+            Ok(old) => old,
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                return;
+            }
+        };
+        let Some(path) = self.workspace.buffer().map(|b| b.path().to_path_buf()) else {
+            return;
+        };
+        let old_key = match old {
+            Some(old) => BlockKey::Named(old),
+            None => BlockKey::Position(self.cards.stable_block_id(&path, index)),
+        };
+        self.session
+            .rename_block(&path, old_key, BlockKey::Named(id.to_owned()));
+        self.error = None;
+        self.status = format!("Request named @{id}");
+    }
+
     pub(super) fn apply_block_mutations(&mut self, mutations: &[BlockMutation]) -> bool {
         if mutations.is_empty() {
             return false;

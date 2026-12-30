@@ -750,6 +750,10 @@ impl ReqDeckApp {
                             Some(CardAction::OpenScript(location)) => {
                                 header_action = Some(EditorHeaderAction::OpenScript(location));
                             }
+                            Some(CardAction::SetRequestId { index, id }) => {
+                                header_action =
+                                    Some(EditorHeaderAction::SetRequestId { index, id });
+                            }
                             Some(CardAction::DiscardScriptEdits) => {
                                 header_action = Some(EditorHeaderAction::DiscardScriptEdits);
                             }
@@ -980,6 +984,10 @@ impl ReqDeckApp {
             Some(EditorHeaderAction::OpenFile(path)) => {
                 let res = self.open_file(&path);
                 self.report(res, "File opened · previous buffer saved");
+                ctx.request_repaint();
+            }
+            Some(EditorHeaderAction::SetRequestId { index, id }) => {
+                self.set_request_id(index, &id);
                 ctx.request_repaint();
             }
             Some(EditorHeaderAction::DiscardScriptEdits) => {
@@ -1317,6 +1325,10 @@ enum EditorHeaderAction {
     OpenScript(ScriptLocation),
     /// Drop unsaved edits to the paired script and read it from disk again.
     DiscardScriptEdits,
+    SetRequestId {
+        index: usize,
+        id: String,
+    },
     CreateSidecar(PathBuf),
     /// Re-run the paired request of the open `.http.js` file.
     SendCurrent,

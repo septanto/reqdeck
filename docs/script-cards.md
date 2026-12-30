@@ -2,7 +2,7 @@
 
 Edit a request's `before` and `after` scripts inside its card, without leaving Cards view.
 
-**Status:** steps 1 to 4 are written. Hooks can be created and edited in cards.
+**Status:** all five steps are written.
 **Design:** `reqdeck-ui.figcraft`, page **Card scripts**.
 
 ## What the user gets
@@ -207,10 +207,10 @@ No script is written by the card in this step.
 
 ### 5. Rename and docs
 
-- [ ] Changing `# @name` in Cards view updates the script. If the new id is already registered, refuse and explain.
-- [ ] Update `docs/scripting.md`, `README.md`, and `ROADMAP.md`
+- [x] Changing `# @name` in Cards view updates the script. If the new id is already registered, refuse and explain.
+- [x] Update `docs/scripting.md`, `README.md`, and `ROADMAP.md`
 
-Cards view can't edit `# @name` today, so step 5 also needs a small control for it.
+The control is the `@name` label in the card header: click it to edit in place. Requests without a name have **Add @name** in the card's right-click menu. A rename also updates `{{<name>.response...}}` references in the same file, because they would break the same way. If two requests share a name by mistake, the script and references stay with the other one.
 
 ## Testing
 
