@@ -19,8 +19,6 @@ The Body area of an expanded card becomes three tabs: **Body**, **Before send**,
 | Insert menu | Lists only the snippets that fit the open tab. | `Insert / Before send`, `Insert / After response` |
 | Collapsed card | `<>` marks a request that has a script. | `Card scripts / Request list` |
 
-`Alternative / Run order` was considered and rejected: the card is about 55% taller.
-
 ## Decisions
 
 1. **The `.http.js` file stays the only source of truth.** The card edits part of that file. Nothing is stored elsewhere, and `.http` files stay compatible with other tools.
@@ -97,19 +95,37 @@ Scan the file once into a `HookMap` holding every request's hooks, then look up 
 
 The computed-id row matters: reporting Missing there could insert a second registration, and duplicate ids are an error at run time.
 
+**Second check on load:** hook finding is a strict allowlist, not a JavaScript parser. When `scripting` is enabled, also run the compile-only check that `diagnostics.rs` already has. If it reports a syntax error, treat the whole file as NotEditable.
+
+- It proves only that the script is valid JavaScript, not that we found the right range. The allowlist and its tests still carry that.
+- It returns no finding when it can't run (for example, if the runtime fails to start), so silence is not proof.
+- Run it only when the `HookMap` is built, never while typing, or half-typed code would lock the editor.
+
 ### Keeping the position while typing
 
 Half-typed code is often unbalanced, so searching again on every keystroke could pick the wrong end.
 
 - Build the `HookMap` when the script is loaded.
 - On a card edit, replace the body with `EditorBuffer::replace_byte_range`, move that hook's end, and shift **every later hook** by the same amount. Without this, one half-typed hook would break all the cards after it.
-- Rebuild the map only when the script changes some other way: reload, a hook inserted or removed, or a `# @name` rename. Detect this with `EditorBuffer::revision()`.
+- Shift the map for **every change the card makes**, including inserting a hook and renaming an id. Rebuilding after an insert in one card would make the whole file read-only if another card is half-typed.
+- To support that, the map also tracks each `request(...)` object and its id string, not only hook bodies.
+- Rebuild only when the text changes some other way, such as a reload or an edit in the script file itself. Detect this with `EditorBuffer::revision()`.
 - If a script is saved while unbalanced, editing continues for as long as the file is open. After reopening it is read-only until fixed in the script file.
 
-### Indentation
+### Indentation and braces
 
-- Strip the shared indent for display and restore it on write. Blank lines stay blank.
-- If the body contains a multi-line template literal, show it unchanged, because re-indenting would change the string.
+Split the range between the braces into three parts:
+
+| Part | Example | Shown in the card |
+|---|---|---|
+| Opening | the newline after `{` | No |
+| Content | the code lines | Yes, without their shared indent |
+| Closing | the last newline and the indent before `}` | No |
+
+- Keep the opening and closing parts exactly as they are. Displayed line numbers then match the file.
+- Strip the shared indent from the content for display and restore it on write. Blank lines stay blank.
+- A hook on one line, such as `after(res) { check(res); }`, or an empty `{}` has no newlines to keep. Add them on the first edit that contains a newline or a `//` comment. Otherwise a trailing comment would swallow the closing brace.
+- If the content contains a multi-line template literal, show it unchanged, because re-indenting would change the string.
 - Opening or focusing a tab must never modify the file.
 
 ### Creating and removing hooks
@@ -118,6 +134,20 @@ Half-typed code is often unbalanced, so searching again on every keystroke could
 - **No sidecar yet:** `create_sidecar_for_http` can't be reused as is, because it opens the new file in place of the `.http` file and scaffolds hooks for every request. Add a variant that creates only this hook and loads it as the paired buffer.
 - New hooks use `before(req, ctx)` and `after(res, req, ctx)`, so every snippet has the names it needs.
 - **Emptied hook:** leave the empty hook in place. The tab shows starters and no dot.
+
+## Editor in the tabs
+
+Use the app's own `code_editor` for the hook tabs, not `egui::TextEdit` through `editor::show_slice` as the Body field does. It already has line numbers with a custom start, line markers, undo history, and snippet insertion. It also works with the existing JavaScript hover help and completion popup.
+
+It needs these changes:
+
+- **Its own text:** `code_editor::show` edits a whole `EditorBuffer`, so each open hook tab gets a small in-memory buffer holding only the displayed content. `EditorBuffer` has no constructor for this outside tests. This buffer is never saved; its edits go through `HookMap` into the script buffer.
+- **Read-only mode:** still allows selecting and copying.
+- **Height from content:** today it fills the available height. In a card it needs a minimum and a maximum, then scrolls.
+- **Completion per editor:** `CompletionPopupState` is keyed by file path, so two tabs on one script would clash. Key it by `egui::Id`.
+- **Completion context:** completion reads the hook's header to recognize renamed parameters, such as `after(response)`. The tab's text has no header, so pass the parameter names in. Leave out top-level items such as `beforeEach`.
+
+The Body tab keeps its current editor.
 
 ## Insert menu and starters
 
@@ -128,9 +158,13 @@ Half-typed code is often unbalanced, so searching again on every keystroke could
 
 ## Results in the card
 
-- Read them from the `HookReport` already kept with each request's response. Add no new storage.
+- Read them from the `HookReport` already kept with each request's response. Don't store results a second time.
+- `PanelResponseCache` can only `take` an entry, which removes it. Add a read-only `get` with the same signature check, so expanded cards that aren't active can show their own results. The active request's result is in `RequestSession::response`, not in the cache.
 - `TestResult.location` and `ScriptError.location` give a file and line. Show a failure in a tab only if its line falls inside that hook. Other failures stay in the response's **Scripts** tab.
 - Line numbers go stale once the script is edited. Hide the highlight and mark the result as from the last run until the next send.
+- To detect that, store a hash of the script text that was sent on `ResponseState`, captured when the request starts, and compare it with the current text.
+  - `is_dirty()` is not enough, because saving clears it while the results are still stale.
+  - `EditorBuffer::revision()` is not enough either. Reopening a file gives it a new revision, so valid results would look stale.
 - Never show secret values. Use the already masked report text.
 
 ## Build order
@@ -141,7 +175,7 @@ Each step is one pull request.
 
 - [ ] `script/hooks.rs`: `HookMap`, lookup, edit and shift
 - [ ] Fix nested template literals in `highlight/js.rs`
-- [ ] Share the token walk with `diagnostics.rs`
+- [ ] Share the token walk with `diagnostics.rs`, and add the compile-only check on load
 - [ ] Unit tests for every row in the table above, plus braces inside strings, comments, regexes, and template literals
 - [ ] `proptest` and Kani checks (see Testing)
 
@@ -149,6 +183,8 @@ Each step is one pull request.
 
 - [ ] `script_buffer` in `Workspace`: load, save, conflicts, file actions
 - [ ] Tabs in `cards/structured.rs`, with the open tab kept per `BlockId` in `cards/state.rs`
+- [ ] `code_editor`: read-only mode, height from content, in-memory buffer
+- [ ] `PanelResponseCache::get` and the sent-script hash on `ResponseState`
 - [ ] Hooks shown read-only, with results, failed lines, `<>` markers, and the footer link
 
 No script is written by the card in this step.
@@ -156,8 +192,8 @@ No script is written by the card in this step.
 ### 3. Edit existing hooks
 
 - [ ] `PendingEdit::SetHook { block_id, slot, body }` in `cards/edits.rs`
-- [ ] Script text in `BlockEditDraft`, with JavaScript highlighting and completion
-- [ ] Indentation handling
+- [ ] Hook tabs editable through `code_editor`, with completion keyed per editor and hover help
+- [ ] Indentation and brace handling
 - [ ] **Script not saved** state, with discard and reload
 - [ ] Unsaved-changes indicator and close dialog cover both files
 
@@ -181,14 +217,15 @@ Cards view can't edit `# @name` today, so step 5 also needs a small control for 
 1. Editing a hook leaves every byte outside its range identical.
 2. For balanced edits, the shifted map equals a freshly built one.
 3. Ranges always fall on UTF-8 character boundaries and inside the text.
-4. Stripping and restoring indentation without an edit returns the same text.
+4. Splitting and rejoining the opening, content, and closing parts without an edit returns the same text.
+5. Inserting a hook leaves every other tracked hook pointing at the same text, even if one is unbalanced.
 
 | Kind | Covers |
 |---|---|
-| `proptest` | Rules 1, 2, and 4 over generated scripts, including CRLF and non-ASCII text |
+| `proptest` | Rules 1, 2, 4, and 5 over generated scripts, including CRLF and non-ASCII text |
 | Kani | The range-shifting function: no overflow, ordering kept, bounds kept |
 | Core unit tests | Save order, a failure on the second file, outside changes, file rename and delete |
-| UI tests (`ui_tests/cards`, `ui_tests/scripts`) | Tabs, typing invalid code, a failed check, a blocked send, creating the first script, undo |
+| UI tests (`ui_tests/cards`, `ui_tests/scripts`) | Tabs, typing invalid code, a failed check, a blocked send, creating the first script, undo, results marked stale after an edit and a save |
 
 Before each pull request, run the CI sequence in `AGENTS.md`, including `cargo check -p reqdeck-core --locked`, which catches code that wrongly depends on `scripting`.
 
@@ -198,6 +235,7 @@ Before each pull request, run the CI sequence in `AGENTS.md`, including `cargo c
 |---|---|
 | Writing to the wrong part of a script | Read-only when unsure, rule 1 tests, and step 1 ships before any writing |
 | A new code path saves or checks only one buffer | Keep all saving inside `Workspace::save()` and review every `buffer()` caller in step 2 |
+| Changing `code_editor` breaks Raw view | New options default to today's behavior, and the existing `ui_tests/code_editor` tests must pass unchanged |
 | Slow typing in large files | Shift the map instead of re-scanning; reuse the existing editor caches |
 
 ## Out of scope
