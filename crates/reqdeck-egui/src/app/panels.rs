@@ -200,11 +200,10 @@ impl ReqDeckApp {
             ToolbarAction::ClearScriptVars => {
                 let was_sending = self.session.is_sending();
                 let session_gen_before = self.workspace.session_generation();
+                let env_before = self.workspace.selected_environment().map(Path::to_path_buf);
                 self.workspace.clear_script_vars();
-                let cleared = self.workspace.session_generation() != session_gen_before;
-                if cleared {
-                    self.session.reset_for_session_change(false);
-                }
+                let cleared = self
+                    .sync_session_after_workspace_change(session_gen_before, env_before.as_deref());
                 self.status = if was_sending && cleared {
                     "Session variables cleared · in-flight request cancelled".into()
                 } else {
@@ -379,14 +378,12 @@ impl ReqDeckApp {
         let had_session = !self.workspace.cached_responses().is_empty()
             || !self.workspace.script_vars().is_empty();
         let session_gen_before = self.workspace.session_generation();
+        let env_before = self.workspace.selected_environment().map(Path::to_path_buf);
         let clearing = selected_environment.is_none();
         let result = self.workspace.set_environment(selected_environment);
-        let session_changed =
-            result.is_ok() && self.workspace.session_generation() != session_gen_before;
-        if session_changed {
-            self.session.reset_for_session_change(false);
-        }
-        if result.is_ok() && self.sync_last_env() {
+        let session_changed = result.is_ok()
+            && self.sync_session_after_workspace_change(session_gen_before, env_before.as_deref());
+        if result.is_ok() {
             self.flush_state();
         }
         let message = match (clearing, had_session && session_changed) {
@@ -1006,9 +1003,7 @@ impl ReqDeckApp {
                 self.reconcile_active_buffer();
                 match self.workspace.create_sidecar_for_http(&http_path) {
                     Ok((sidecar, warning)) => {
-                        self.cards.on_file_opened(&sidecar);
-                        self.pending_raw_jump = None;
-                        self.focus_editor = true;
+                        self.on_active_file_changed(&sidecar, true);
                         self.session.response_identity = preserved_identity;
                         self.status = format!("Created {}", sidecar.display());
                         self.error = warning;

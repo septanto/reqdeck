@@ -19,7 +19,6 @@ use eframe::egui::{
 use reqdeck_core::json_tree::{JsonNode, JsonNodeKind, JsonRow, JsonRowKind, JsonTree};
 use std::sync::Arc;
 
-const JSON_ROW_HEIGHT: f32 = 20.0;
 const JSON_INDENT: f32 = 16.0;
 
 enum JsonRowAction {
@@ -37,6 +36,7 @@ struct JsonRowRenderCtx<'a> {
     p: &'a Palette,
     colors: &'a highlight::JsonColors,
     mono_font: &'a FontId,
+    row_height: f32,
     gutter: &'a GutterMetrics,
     row_width: f32,
     word_wrap: bool,
@@ -99,6 +99,7 @@ impl ResponseView {
             }
 
             let tree = &json.tree;
+            let row_height = theme::code_line_height(&mono_font);
             let char_w = mono_char_width(ui, &mono_font);
             let gutter = GutterMetrics::new(tree.total_lines(), &mono_font, char_w);
             let content_min_w = gutter.gutter_w + (json.max_row_chars as f32) * char_w + 24.0;
@@ -116,6 +117,7 @@ impl ResponseView {
                         p,
                         colors: &colors,
                         mono_font: &mono_font,
+                        row_height,
                         gutter: &gutter,
                         row_width,
                         word_wrap: true,
@@ -134,6 +136,7 @@ impl ResponseView {
                                 gutter.gutter_w,
                                 row_width,
                                 char_w,
+                                row_height,
                             ),
                             HeightMeasure::Exact => {
                                 compute_wrapped_prefix_y(ui, visible_rows, &render_ctx, char_w)
@@ -168,6 +171,7 @@ impl ResponseView {
                         p,
                         colors: &colors,
                         mono_font: &mono_font,
+                        row_height,
                         gutter: &gutter,
                         row_width,
                         word_wrap: false,
@@ -176,7 +180,7 @@ impl ResponseView {
                     VirtualizedList::new(viewport, origin_y, row_width).show_fixed(
                         ui,
                         total_rows,
-                        JSON_ROW_HEIGHT,
+                        row_height,
                         |ui, row_idx, visible| {
                             if let Some(row) = visible_rows.get(row_idx)
                                 && let Some(row_action) = show_json_row(
@@ -282,20 +286,21 @@ fn estimate_wrapped_prefix_y(
     gutter_w: f32,
     row_width: f32,
     char_w: f32,
+    row_height: f32,
 ) -> Vec<f32> {
     build_prefix_y(rows.len(), |i| {
         let row = &rows[i];
         let max_text_w = (row_width - gutter_w - (row.depth as f32) * JSON_INDENT - 6.0).max(40.0);
         match row.kind {
-            JsonRowKind::ContainerClose => JSON_ROW_HEIGHT,
+            JsonRowKind::ContainerClose => row_height,
             _ => {
                 let est_chars = tree.row_fast_ascii_len(row).unwrap_or(64);
                 let est_px = (est_chars as f32) * char_w;
                 if est_px + 24.0 <= max_text_w {
-                    JSON_ROW_HEIGHT
+                    row_height
                 } else {
                     let wrapped = (est_px / max_text_w).ceil().max(1.0);
-                    (wrapped * (JSON_ROW_HEIGHT - 2.0) + 4.0).max(JSON_ROW_HEIGHT)
+                    (wrapped * (row_height - 2.0) + 4.0).max(row_height)
                 }
             }
         }
@@ -359,13 +364,13 @@ fn compute_wrapped_prefix_y(
             (ctx.row_width - ctx.gutter.gutter_w - (row.depth as f32) * JSON_INDENT - 6.0)
                 .max(40.0);
         match ctx.tree.node(row.node_id) {
-            None => JSON_ROW_HEIGHT,
-            Some(_) if matches!(row.kind, JsonRowKind::ContainerClose) => JSON_ROW_HEIGHT,
+            None => ctx.row_height,
+            Some(_) if matches!(row.kind, JsonRowKind::ContainerClose) => ctx.row_height,
             Some(node) => {
                 if let Some(ascii_len) = ctx.tree.row_fast_ascii_len(row)
                     && (ascii_len as f32) * char_w + 24.0 <= max_text_w
                 {
-                    JSON_ROW_HEIGHT
+                    ctx.row_height
                 } else {
                     layout_json_row(ui, node, row.kind, ctx, max_text_w).1
                 }
@@ -514,9 +519,9 @@ fn layout_json_row(
                     || prefix_galley.size().x + 5.0 + badge_size.x + 5.0 + close_galley.size().x
                         > max_text_w);
             let row_h = if stacked {
-                (prefix_galley.size().y + 2.0 + badge_size.y + 4.0).max(JSON_ROW_HEIGHT)
+                (prefix_galley.size().y + 2.0 + badge_size.y + 4.0).max(ctx.row_height)
             } else {
-                JSON_ROW_HEIGHT
+                ctx.row_height
             };
             (
                 PreLaidRow::Collapsed {
@@ -533,9 +538,9 @@ fn layout_json_row(
             let job = build_row_job(node, kind, ctx.mono_font, ctx.colors, max_text_w);
             let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
             let row_h = if ctx.word_wrap {
-                (galley.size().y + 4.0).max(JSON_ROW_HEIGHT)
+                (galley.size().y + 4.0).max(ctx.row_height)
             } else {
-                JSON_ROW_HEIGHT
+                ctx.row_height
             };
             (PreLaidRow::Simple { galley }, row_h)
         }
@@ -876,7 +881,7 @@ fn show_json_row(
     };
     let (rect, response) = ui.allocate_exact_size(Vec2::new(ctx.row_width, row_h), sense);
     let hovered = response.hovered();
-    let first_cy = rect.top() + JSON_ROW_HEIGHT / 2.0;
+    let first_cy = rect.top() + ctx.row_height / 2.0;
     let content_x = rect.left() + gutter_w;
     let text_x = content_x + (row.depth as f32) * JSON_INDENT;
 

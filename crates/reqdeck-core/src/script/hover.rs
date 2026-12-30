@@ -22,6 +22,9 @@ pub fn resolve_hover_doc(text: &str, spans: &[Span], byte_offset: usize) -> Opti
     let raw = text.get(span.range.clone())?;
 
     if span.kind == TokenKind::Comment {
+        if !is_leading_comment_line(text, span.range.start) {
+            return None;
+        }
         let rest = raw.trim_start().strip_prefix("//")?.trim_start();
         for name in ["@timeout", "@memory"] {
             if let Some(after) = rest.strip_prefix(name)
@@ -48,6 +51,15 @@ pub fn resolve_hover_doc(text: &str, spans: &[Span], byte_offset: usize) -> Opti
     }
 
     catalog::lookup_global(ident).map(JsHoverDoc::Api)
+}
+
+fn is_leading_comment_line(text: &str, span_start: usize) -> bool {
+    let prefix = text.get(..span_start).unwrap_or("");
+    let prefix = crate::strip_utf8_bom(prefix);
+    prefix.lines().all(|line| {
+        let trimmed = line.trim();
+        trimmed.is_empty() || trimmed.starts_with("//")
+    })
 }
 
 fn ident_range_at(text: &str, byte_offset: usize) -> Option<(usize, usize)> {
@@ -246,6 +258,18 @@ expect(fn(a, "()")).toEqual(1);
             resolve_hover_doc(src, &spans, nested_expect),
             Some(JsHoverDoc::Api(a)) if a.receiver == ApiReceiver::Expect && a.name == "toEqual"
         ));
+
+        // Directive-like comments after executable code must not resolve as directives.
+        let body_comment = "beforeEach(() => {});\n// @timeout 500\n";
+        let body_spans = js_spans(body_comment);
+        assert!(
+            resolve_hover_doc(
+                body_comment,
+                &body_spans,
+                body_comment.find("@timeout").unwrap()
+            )
+            .is_none()
+        );
 
         // Exceeding MAX_BACKSCAN_BYTES inside `expect(...)` cleanly bails out instead of scanning forever.
         let huge = format!("expect({}).toBe(1);", "a".repeat(MAX_BACKSCAN_BYTES + 128));

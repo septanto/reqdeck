@@ -256,7 +256,7 @@ pub fn normalize_relative_file_in_workspace(base_file: &Path, reference: &str) -
         if has_windows_drive_prefix(segment) {
             bail!("File reference '{trimmed}' cannot contain a drive prefix");
         }
-        if segment.eq_ignore_ascii_case(".git") || segment.eq_ignore_ascii_case(".reqdeck") {
+        if is_reserved_name(OsStr::new(segment)) {
             bail!("Git internals and .reqdeck cache cannot be read");
         }
         stack.push(segment.to_owned());
@@ -911,12 +911,17 @@ pub fn decode_posix_relative(raw: &str) -> Option<PathBuf> {
     if raw.is_empty() || raw.contains('\0') {
         return None;
     }
-    if raw.starts_with('/') || raw.starts_with('\\') || raw.contains(':') {
+    if raw.starts_with('/') || raw.starts_with('\\') {
         return None;
     }
     let mut path = PathBuf::new();
     for segment in raw.split(['/', '\\']) {
-        if segment.is_empty() || segment == "." || segment == ".." {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || has_windows_drive_prefix(segment)
+            || is_reserved_name(OsStr::new(segment))
+        {
             return None;
         }
         path.push(segment);
@@ -971,6 +976,10 @@ mod tests {
             decode_posix_relative("auth/login.http"),
             Some(PathBuf::from("auth/login.http"))
         );
+        assert_eq!(
+            decode_posix_relative("v1:users.http"),
+            Some(PathBuf::from("v1:users.http"))
+        );
         for bad in [
             "",
             "/",
@@ -980,6 +989,9 @@ mod tests {
             "a/../b",
             "a//b",
             "a\0b",
+            ".git/config",
+            "sub/.GIT/config",
+            ".reqdeck/state.json",
         ] {
             assert_eq!(decode_posix_relative(bad), None, "should reject {bad:?}");
         }

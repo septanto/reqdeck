@@ -463,7 +463,8 @@ fn show_body_and_scripts(
                 CardTab::Script(slot) => env.scripts.has_hook(card.block, slot),
             };
             let label = tab.accessible_label();
-            if theme::card_tab(ui, tab.label(), label, tab == active, has_script, p).clicked() {
+            let dot_desc = has_script.then_some("Has a script");
+            if theme::card_tab(ui, tab.label(), label, tab == active, dot_desc, p).clicked() {
                 opened = Some(tab);
             }
         }

@@ -188,19 +188,25 @@ impl Workspace {
             let has_id = |other: &&parser::RequestBlock| other.request_id.as_deref() == Some(old);
             doc.blocks.iter().filter(has_id).count() == 1
         });
+        // Validate and stage the `.http` mutation before touching the sidecar so an
+        // error can never leave the `.http` buffer and `.http.js` sidecar out of sync.
+        let mut next_text = buffer.text().to_owned();
+        if !parser::set_request_id(&mut next_text, block, new) {
+            bail!("Could not update request name");
+        }
+        if let Some(old) = moved {
+            crate::response_ref::rename_references(&mut next_text, old, new);
+        }
         if let (Some(old), Some(Ok(script))) = (moved, &mut self.script) {
             script.rename_request(old, new)?;
         }
-        let updated = buffer.edit_text_if_changed(|_, text| {
-            let changed = parser::set_request_id(text, block, new);
-            if changed && let Some(old) = moved {
-                crate::response_ref::rename_references(text, old, new);
+        buffer.edit_text_if_changed(|_, text| {
+            let changed = *text != next_text;
+            if changed {
+                *text = next_text;
             }
             (changed, changed)
         });
-        if !updated {
-            bail!("Could not update request name");
-        }
         if let Some(old) = moved {
             self.session.rename_cached_response(buffer.path(), old, new);
         }
@@ -390,12 +396,7 @@ impl Workspace {
     }
 
     pub fn open(&mut self, path: &Path) -> Result<()> {
-        fs_safe::check_root_safe(path)?;
-        let root = path.canonicalize().context("Could not open workspace")?;
-        if !root.is_dir() {
-            bail!("Workspace must be a folder");
-        }
-        fs_safe::check_root_safe(&root)?;
+        let root = fs_safe::canonical_safe_root(path)?;
         let tree = explorer::scan(&root)?;
         let environments = env::discover(&root)?;
         self.save()?;
@@ -566,8 +567,8 @@ impl Workspace {
         self.save()?;
         // Sending reads the sidecar from disk, so show the same version.
         self.sync_script();
-        let buffer = self.buffer.as_ref().unwrap();
-        let root = self.root.as_ref().unwrap();
+        let buffer = self.buffer.as_ref().context("Select a .http file first")?;
+        let root = self.root.as_ref().context("Open a workspace first")?;
         prepare_request_from_source(
             SourceRequestContext {
                 root,
@@ -638,17 +639,28 @@ impl Workspace {
             bail!("Script sidecars can only be created for .http files");
         }
         let sidecar = script::discover::sidecar_path(http_path);
-        let request_ids: Vec<String> = self
-            .buffer
-            .as_ref()
-            .filter(|buf| buf.path() == http_path)
-            .map(|buf| {
+        let request_ids: Vec<String> =
+            if let Some(buf) = self.buffer.as_ref().filter(|buf| buf.path() == http_path) {
                 parser::parse(buf.text())
                     .into_iter()
                     .filter_map(|block| block.request_id)
                     .collect()
-            })
-            .unwrap_or_default();
+            } else if let Some(root) = &self.root
+                && let Ok(Some(source)) = fs_safe::read_workspace_utf8_optional(
+                    root,
+                    http_path,
+                    fs_safe::MAX_TEXT_FILE_BYTES,
+                    &http_path.display().to_string(),
+                    "8 MiB editable text file limit",
+                )
+            {
+                parser::parse(&source)
+                    .into_iter()
+                    .filter_map(|block| block.request_id)
+                    .collect()
+            } else {
+                Vec::new()
+            };
         let scaffold = script::discover::scaffold_sidecar(http_path, &request_ids);
         let warning = self.create_file_with_contents(&sidecar, &scaffold)?;
         Ok((sidecar, warning))
@@ -714,12 +726,13 @@ impl Workspace {
         let script_matches = self.script_path() == Some(ticket.path.as_path());
         let script_edited = script_matches && self.script_is_dirty();
         self.save()?;
-        let active = self
+        let active_buffer = self
             .buffer
             .as_ref()
-            .is_some_and(|buffer| buffer.path() == ticket.path);
-        let current_ticket = if active {
-            self.buffer.as_ref().unwrap().ensure_unchanged(root)?;
+            .filter(|buffer| buffer.path() == ticket.path);
+        let active = active_buffer.is_some();
+        let current_ticket = if let Some(buffer) = active_buffer {
+            buffer.ensure_unchanged(root)?;
             file_ops::ticket(root, &ticket.path)?
         } else if script_matches {
             if let Some(Ok(script)) = &self.script {
@@ -743,13 +756,17 @@ impl Workspace {
         ticket: &DirTicket,
     ) -> Result<(bool, DirTicket)> {
         let saved = self.save()?;
-        let buffer_in_dir = self
+        let buffer_in_dir = match self
             .buffer
             .as_ref()
-            .is_some_and(|buffer| buffer.path().starts_with(&ticket.path));
-        if buffer_in_dir {
-            self.buffer.as_ref().unwrap().ensure_unchanged(root)?;
-        }
+            .filter(|buffer| buffer.path().starts_with(&ticket.path))
+        {
+            Some(buffer) => {
+                buffer.ensure_unchanged(root)?;
+                true
+            }
+            None => false,
+        };
         let script_in_dir = match &self.script {
             Some(Ok(script)) if script.buffer().path().starts_with(&ticket.path) => {
                 script.buffer().ensure_unchanged(root)?;
@@ -790,11 +807,8 @@ impl Workspace {
         file_ops::check_ticket(&root, ticket)?;
         let (active, current_ticket) = self.refresh_file_ticket_after_save(&root, ticket)?;
         file_ops::rename(&root, &current_ticket, destination)?;
-        if active {
-            self.buffer
-                .as_mut()
-                .unwrap()
-                .set_path(destination.to_path_buf());
+        if active && let Some(buffer) = &mut self.buffer {
+            buffer.set_path(destination.to_path_buf());
         }
         Ok(self.finish_path_mutation(
             PathMutation::FileRenamed {

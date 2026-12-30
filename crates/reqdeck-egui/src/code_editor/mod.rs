@@ -702,6 +702,15 @@ pub fn show_with_tooltip(
     )
 }
 
+/// Map a diagnostic/marker line onto the line where it is displayed: markers hidden
+/// inside a collapsed fold surface on that fold's opener line.
+pub(super) fn marker_display_line(
+    fold_map: &reqdeck_core::code_editor::FoldMap,
+    line: usize,
+) -> usize {
+    fold_map.enclosing_collapsed_opener(line).unwrap_or(line)
+}
+
 /// Render the retained code editor with hover tooltips, optional diagnostic/runtime line
 /// markers, optional gutter action buttons, and optional key suppression while a floating
 /// completion popup is open.
@@ -789,7 +798,7 @@ pub fn show_with_options(
     {
         let matching: Vec<&EditorLineMarker> = line_markers
             .iter()
-            .filter(|m| m.line == hovered_line)
+            .filter(|m| marker_display_line(&state.fold_map, m.line) == hovered_line)
             .collect();
         if !matching.is_empty() {
             let palette = crate::theme::Palette::of(ui.ctx());

@@ -420,16 +420,41 @@ impl ReqDeckApp {
         }
     }
 
-    /// Unified file-open flow shared by Explorer clicks and the Quick Finder.
-    fn open_file(&mut self, path: &Path) -> Result<()> {
-        self.reconcile_active_buffer();
-        self.workspace.select(path)?;
+    /// Central state transition whenever the active editor file changes (file open, create,
+    /// jump, sidecar creation, or import). Ensures completion popups, paired-file metadata,
+    /// jump state, and card state stay consistently synchronized across all entry points.
+    pub(super) fn on_active_file_changed(&mut self, path: &Path, focus_editor: bool) {
         self.completion_popup.close();
         self.caches.invalidate_paired_http_meta();
         self.cards.on_file_opened(path);
         self.pending_raw_jump = None;
+        self.problem_jump = None;
+        self.focus_editor = focus_editor;
+    }
+
+    /// Synchronize session/response state and persisted last-environment after a workspace
+    /// mutation that may have switched or cleared the session or active environment.
+    pub(super) fn sync_session_after_workspace_change(
+        &mut self,
+        session_gen_before: u64,
+        env_before: Option<&Path>,
+    ) -> bool {
+        let session_changed = self.workspace.session_generation() != session_gen_before;
+        if session_changed {
+            self.session.reset_for_session_change(false);
+        }
+        if self.workspace.selected_environment() != env_before {
+            self.sync_last_env();
+        }
+        session_changed
+    }
+
+    /// Unified file-open flow shared by Explorer clicks and the Quick Finder.
+    fn open_file(&mut self, path: &Path) -> Result<()> {
         self.reconcile_active_buffer();
-        self.focus_editor = true;
+        self.workspace.select(path)?;
+        self.on_active_file_changed(path, true);
+        self.reconcile_active_buffer();
         self.flush_state();
         Ok(())
     }
@@ -601,6 +626,8 @@ impl ReqDeckApp {
         self.request_index.clear();
         self.caches.clear();
         self.code_editors.clear();
+        self.problems = panels::EditorProblems::default();
+        self.problem_jump = None;
         self.pending_raw_jump = None;
         self.session.reset_for_session_change(true);
         self.modal = None;
@@ -633,17 +660,23 @@ impl ReqDeckApp {
         if self.workspace.select(&target.path).is_err() {
             return;
         }
-        let Some(buffer) = self.workspace.buffer() else {
-            return;
+        let (open_path, doc, char_index_and_block) = {
+            let Some(buffer) = self.workspace.buffer() else {
+                return;
+            };
+            let open_path = buffer.path().to_path_buf();
+            let doc = parser::parse_document(buffer.text());
+            let resolved =
+                reqdeck_core::finder::resolve_request_block(&doc.blocks, &target).map(|idx| {
+                    let block = &doc.blocks[idx];
+                    let char_index = buffer.text()[..block.bytes.start].chars().count();
+                    (idx, char_index)
+                });
+            (open_path, doc, resolved)
         };
-        let open_path = buffer.path().to_path_buf();
-        let doc = parser::parse_document(buffer.text());
-        self.cards.on_file_opened(&open_path);
-        self.caches.invalidate_paired_http_meta();
-        if let Some(block_index) = reqdeck_core::finder::resolve_request_block(&doc.blocks, &target)
-        {
+        self.on_active_file_changed(&open_path, false);
+        if let Some((block_index, char_index)) = char_index_and_block {
             let block = &doc.blocks[block_index];
-            let char_index = buffer.text()[..block.bytes.start].chars().count();
             self.activate_block_in_open_buffer(open_path, true, char_index, block_index, block);
         }
     }
@@ -696,22 +729,27 @@ impl ReqDeckApp {
     ) -> Result<()> {
         self.reconcile_active_buffer();
         self.workspace.select(path)?;
-        let Some(buffer) = self.workspace.buffer() else {
-            anyhow::bail!("Could not open {}", path.display());
+        let (open_path, is_http, doc) = {
+            let Some(buffer) = self.workspace.buffer() else {
+                anyhow::bail!("Could not open {}", path.display());
+            };
+            (
+                buffer.path().to_path_buf(),
+                buffer.syntax_kind() == SyntaxKind::Http,
+                parser::parse_document(buffer.text()),
+            )
         };
-        let open_path = buffer.path().to_path_buf();
-        let is_http = buffer.syntax_kind() == SyntaxKind::Http;
-        let doc = parser::parse_document(buffer.text());
-        self.cards.on_file_opened(&open_path);
+        self.on_active_file_changed(&open_path, false);
 
         let Some(block_index) = resolve_index(&mut self.state, &doc) else {
-            self.pending_raw_jump = None;
-            self.focus_editor = false;
             anyhow::bail!("{}", missing_message());
         };
 
         let block = &doc.blocks[block_index];
-        let char_index = buffer.text()[..block.bytes.start].chars().count();
+        let char_index = self
+            .workspace
+            .buffer()
+            .map_or(0, |b| b.text()[..block.bytes.start].chars().count());
         let block_name =
             self.activate_block_in_open_buffer(open_path, is_http, char_index, block_index, block);
         self.error = None;

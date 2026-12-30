@@ -504,11 +504,11 @@ fn parse_long_flag(
         | "fail" | "fail-with-body" | "verbose" | "include" | "raw" | "ipv4" | "ipv6" => {}
         // Behavior-changing flags without arguments
         "insecure" => state.warn_flag_once(
-            "--insecure",
+            "insecure",
             "Ignored --insecure (-k); TLS certificate verification remains enabled in ReqDeck",
         ),
         "location" | "location-trusted" => state.warn_flag_once(
-            "--location",
+            "location",
             "Ignored --location (-L); ReqDeck's default redirect policy applies",
         ),
         // Known value-taking flags to consume cleanly so their value isn't treated as a URL
@@ -675,11 +675,11 @@ fn parse_short_cluster(
             // Silently ignored DevTools noise flags
             's' | 'S' | 'g' | 'N' | 'f' | 'v' | 'i' | '4' | '6' => {}
             'k' => state.warn_flag_once(
-                "-k",
+                "insecure",
                 "Ignored -k (--insecure); TLS certificate verification remains enabled in ReqDeck",
             ),
             'L' => state.warn_flag_once(
-                "-L",
+                "location",
                 "Ignored -L (--location); ReqDeck's default redirect policy applies",
             ),
             // Value-taking ignored short flags
@@ -1278,5 +1278,15 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn deduplicates_short_and_long_warning_aliases() {
+        let parsed = parse_curl(
+            "curl -k --insecure -L --location https://example.test",
+            &CurlParseOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(parsed.warnings.len(), 2, "{:?}", parsed.warnings);
     }
 }

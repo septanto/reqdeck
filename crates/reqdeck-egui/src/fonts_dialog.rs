@@ -31,6 +31,7 @@ struct FamilyPickerState {
     query: String,
     initialized: bool,
     cached_needle: String,
+    cached_source_ptr: usize,
     cached_source_len: usize,
     cached_show_default: bool,
     filtered_indices: Vec<usize>,
@@ -39,13 +40,16 @@ struct FamilyPickerState {
 impl FamilyPickerState {
     fn refresh(&mut self, default_lower: &str, entries: &[FontFamilyEntry]) {
         let needle = self.query.trim().to_ascii_lowercase();
+        let source_ptr = entries.as_ptr() as usize;
         if self.initialized
             && needle == self.cached_needle
+            && source_ptr == self.cached_source_ptr
             && entries.len() == self.cached_source_len
         {
             return;
         }
         self.initialized = true;
+        self.cached_source_ptr = source_ptr;
         self.cached_source_len = entries.len();
         self.cached_show_default = needle.is_empty() || default_lower.contains(&needle);
         self.filtered_indices.clear();

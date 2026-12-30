@@ -479,6 +479,11 @@ fn complete_placeholder(
                 None => ("", body_path),
             };
             let seg_start = ph.cursor - key_prefix.len();
+            let replace_range = if ph.has_closing_braces {
+                seg_start..ph.after_closing_braces
+            } else {
+                seg_start..ph.cursor
+            };
             let cached_keys =
                 cached_json_object_keys(ctx.cached_responses, target_file, &req_id, parent_path);
             let mut scored = Vec::new();
@@ -488,7 +493,11 @@ fn complete_placeholder(
                 };
                 if is_container {
                     // Keep cursor inside `{{...}}` for further drilling (`key.`).
-                    let insert = format!("{key}.");
+                    let (insert, caret) = if ph.has_closing_braces {
+                        (format!("{key}.}}}}"), key.len() + 1)
+                    } else {
+                        (format!("{key}."), key.len() + 1)
+                    };
                     scored.push((
                         score + 100,
                         CompletionItem {
@@ -496,17 +505,14 @@ fn complete_placeholder(
                             kind: CompletionKind::Property,
                             detail: "JSON object".to_owned(),
                             doc: format!("Nested object key in cached `#{req_id}` JSON response."),
-                            cursor_byte_offset: insert.len(),
+                            cursor_byte_offset: caret,
                             select_byte_len: 0,
                             insert_text: insert,
                         },
                     ));
                 } else {
-                    let insert = if ph.has_closing_braces {
-                        key.clone()
-                    } else {
-                        format!("{key}}}}}")
-                    };
+                    let insert = format!("{key}}}}}");
+                    let caret = insert.len();
                     scored.push((
                         score + 100,
                         CompletionItem {
@@ -514,14 +520,14 @@ fn complete_placeholder(
                             kind: CompletionKind::Property,
                             detail: "JSON field".to_owned(),
                             doc: format!("Key in cached `#{req_id}` JSON response (value hidden)."),
-                            cursor_byte_offset: insert.len(),
+                            cursor_byte_offset: caret,
                             select_byte_len: 0,
                             insert_text: insert,
                         },
                     ));
                 }
             }
-            return finish_list(seg_start..ph.cursor, scored);
+            return finish_list(replace_range, scored);
         }
 
         // 2c. `<target>.response.<selector>`
@@ -1254,6 +1260,10 @@ mod tests {
         let json_labels: Vec<&str> = json_list.items.iter().map(|i| i.label.as_str()).collect();
         assert!(json_labels.contains(&"id"));
         assert!(json_labels.contains(&"token"));
+        let token_item = json_list.items.iter().find(|i| i.label == "token").unwrap();
+        assert_eq!(json_list.replace_range, c_json..src_json.len());
+        assert_eq!(token_item.insert_text, "token}}");
+        assert_eq!(token_item.cursor_byte_offset, token_item.insert_text.len());
         assert!(json_list
             .items
             .iter()

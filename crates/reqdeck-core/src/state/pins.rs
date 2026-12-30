@@ -1,8 +1,5 @@
 use super::StateStore;
-use crate::{
-    fs_safe::PathMutation,
-    parser::{Document, RequestBlock, UNNAMED_REQUEST},
-};
+use crate::parser::{Document, RequestBlock, UNNAMED_REQUEST};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -308,45 +305,6 @@ impl StateStore {
                 if next != pin.block_index {
                     pin.block_index = next;
                     changed = true;
-                }
-            }
-        }
-        if changed {
-            self.pins_dirty = true;
-        }
-    }
-
-    pub fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
-        if mutation.is_noop() {
-            return;
-        }
-        let mut changed = false;
-        match mutation {
-            PathMutation::FileDeleted(_) | PathMutation::DirDeleted(_) => {
-                let before = self.pins.len();
-                self.pins.retain(|pin| !mutation.matches_deleted(&pin.path));
-                changed = self.pins.len() != before;
-                if self
-                    .last_request
-                    .as_ref()
-                    .is_some_and(|req| mutation.matches_deleted(&req.path))
-                {
-                    self.last_request = None;
-                    self.last_request_dirty = true;
-                }
-            }
-            PathMutation::FileRenamed { .. } | PathMutation::DirRenamed { .. } => {
-                for pin in &mut self.pins {
-                    if let Some(next) = mutation.rewrite(&pin.path) {
-                        pin.path = next;
-                        changed = true;
-                    }
-                }
-                if let Some(req) = &mut self.last_request
-                    && let Some(next) = mutation.rewrite(&req.path)
-                {
-                    req.path = next;
-                    self.last_request_dirty = true;
                 }
             }
         }

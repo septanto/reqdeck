@@ -274,6 +274,63 @@ impl StateStore {
         self.pending_trust_changes.clear();
         Ok(())
     }
+
+    pub fn apply_path_mutation(&mut self, mutation: crate::fs_safe::PathMutation<'_>) {
+        use crate::fs_safe::PathMutation;
+
+        if mutation.is_noop() {
+            return;
+        }
+        let mut pins_changed = false;
+        match mutation {
+            PathMutation::FileDeleted(_) | PathMutation::DirDeleted(_) => {
+                let before = self.pins.len();
+                self.pins.retain(|pin| !mutation.matches_deleted(&pin.path));
+                pins_changed = self.pins.len() != before;
+                if self
+                    .last_request
+                    .as_ref()
+                    .is_some_and(|req| mutation.matches_deleted(&req.path))
+                {
+                    self.last_request = None;
+                    self.last_request_dirty = true;
+                }
+                if self
+                    .last_env
+                    .as_ref()
+                    .is_some_and(|env| mutation.matches_deleted(env))
+                {
+                    self.last_env = None;
+                    self.last_env_dirty = true;
+                }
+            }
+            PathMutation::FileRenamed { .. } | PathMutation::DirRenamed { .. } => {
+                for pin in &mut self.pins {
+                    if let Some(next) = mutation.rewrite(&pin.path) {
+                        pin.path = next;
+                        pins_changed = true;
+                    }
+                }
+                if let Some(req) = &mut self.last_request
+                    && let Some(next) = mutation.rewrite(&req.path)
+                {
+                    req.path = next;
+                    self.last_request_dirty = true;
+                }
+                if let Some(env) = &self.last_env
+                    && let Some(next) = mutation.rewrite(env)
+                {
+                    let valid = crate::env::is_env_file_path(&next)
+                        && crate::fs_safe::encode_posix_relative(&next).is_some();
+                    self.last_env = valid.then_some(next);
+                    self.last_env_dirty = true;
+                }
+            }
+        }
+        if pins_changed {
+            self.pins_dirty = true;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1067,6 +1124,30 @@ mod tests {
         store.apply_path_mutation(PathMutation::FileDeleted(Path::new("security/signin.http")));
         assert!(store.last_request().is_none());
         assert!(store.last_request_dirty);
+
+        // `last_env` is also rewritten on rename and cleared on invalid rename or delete.
+        assert!(store.set_last_env(Some(PathBuf::from("env/dev.env"))));
+        store.last_env_dirty = false;
+        store.apply_path_mutation(PathMutation::FileRenamed {
+            old: Path::new("env/dev.env"),
+            new: Path::new("env/prod.env"),
+        });
+        assert_eq!(store.last_env(), Some(Path::new("env/prod.env")));
+        assert!(store.last_env_dirty);
+
+        store.last_env_dirty = false;
+        store.apply_path_mutation(PathMutation::FileRenamed {
+            old: Path::new("env/prod.env"),
+            new: Path::new("other/prod.env"),
+        });
+        assert_eq!(store.last_env(), None);
+        assert!(store.last_env_dirty);
+
+        assert!(store.set_last_env(Some(PathBuf::from("env/staging.env"))));
+        store.last_env_dirty = false;
+        store.apply_path_mutation(PathMutation::DirDeleted(Path::new("env")));
+        assert_eq!(store.last_env(), None);
+        assert!(store.last_env_dirty);
     }
 
     #[test]

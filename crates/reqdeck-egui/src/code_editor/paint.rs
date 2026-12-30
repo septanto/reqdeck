@@ -171,11 +171,7 @@ pub fn paint_editor(
             let mut worst: Option<MarkerSeverity> = None;
             for marker in args.line_markers {
                 // Markers hidden inside a collapsed fold surface on its opener line.
-                let shown_on = args
-                    .fold_map
-                    .enclosing_collapsed_opener(marker.line)
-                    .unwrap_or(marker.line);
-                if shown_on == line {
+                if super::marker_display_line(args.fold_map, marker.line) == line {
                     worst = Some(match worst {
                         Some(prev) => prev.min(marker.severity),
                         None => marker.severity,
@@ -311,7 +307,8 @@ pub fn paint_editor(
             && !preedit.text.is_empty()
         {
             let caret_in_line = args.selection.head.clamp(content.start, content.end);
-            let italic_comments = matches!(args.syntax, SyntaxKind::Http | SyntaxKind::Js);
+            let syntax_palette = super::galley_cache::editor_syntax_palette(palette.dark);
+            let italic_comments = super::galley_cache::editor_italic_comments(args.syntax);
             let mut job = egui::text::LayoutJob::default();
             job.wrap.max_width = args.metrics.wrap_width.unwrap_or(f32::INFINITY);
             if caret_in_line > content.start {
@@ -321,7 +318,7 @@ pub fn paint_editor(
                     cache.spans(),
                     content.start..caret_in_line,
                     args.font,
-                    &palette.syntax,
+                    &syntax_palette,
                     italic_comments,
                 );
             }
@@ -333,6 +330,7 @@ pub fn paint_editor(
                     color: palette.text,
                     background: palette.widget,
                     underline: Stroke::new(1.5, palette.accent),
+                    line_height: Some(crate::theme::code_line_height(args.font)),
                     ..Default::default()
                 },
             );
@@ -343,7 +341,7 @@ pub fn paint_editor(
                     cache.spans(),
                     caret_in_line..content.end,
                     args.font,
-                    &palette.syntax,
+                    &syntax_palette,
                     italic_comments,
                 );
             }

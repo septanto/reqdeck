@@ -509,19 +509,20 @@ pub fn text_link(
 
 /// Panel tab: plain text with a short accent underline when selected.
 pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui::Response {
-    tab_with_dot(ui, label, label, selected, false, 32.0, p)
+    tab_with_dot(ui, label, label, selected, None, 32.0, p)
 }
 
-/// Tab inside a card. `has_content` marks an unselected tab with a dot.
+/// Tab inside a card. When `dot_description` is `Some` and the tab is unselected, a small
+/// indicator dot is shown with that accessibility description.
 pub fn card_tab(
     ui: &mut egui::Ui,
     label: &str,
     accessible_label: &str,
     selected: bool,
-    has_content: bool,
+    dot_description: Option<&str>,
     p: &Palette,
 ) -> egui::Response {
-    let dot = has_content && !selected;
+    let dot = (!selected).then_some(dot_description).flatten();
     tab_with_dot(
         ui,
         label,
@@ -538,12 +539,13 @@ fn tab_with_dot(
     label: &str,
     accessible_label: &str,
     selected: bool,
-    dot: bool,
+    dot_description: Option<&str>,
     height: f32,
     p: &Palette,
 ) -> egui::Response {
     const DOT_GAP: f32 = 6.0;
     const DOT_SIZE: f32 = 5.0;
+    let dot = dot_description.is_some();
     let text = galley(ui, label, &FontId::proportional(13.0), Color32::PLACEHOLDER);
     let text_width = text.size().x;
     let width = text_width + if dot { DOT_GAP + DOT_SIZE } else { 0.0 };
@@ -591,9 +593,9 @@ fn tab_with_dot(
             accessible_label,
         )
     });
-    if dot {
+    if let Some(description) = dot_description {
         ui.ctx().accesskit_node_builder(response.id, |node| {
-            node.set_description("Has a script");
+            node.set_description(description);
         });
     }
     response

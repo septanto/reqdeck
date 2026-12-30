@@ -82,6 +82,7 @@ pub struct EditorBuffer {
     mixed_endings: Option<MixedEndings>,
     preferred_ending: &'static str,
     bom: bool,
+    in_memory: bool,
     revision: u64,
     dirty_cached: bool,
 }
@@ -228,6 +229,7 @@ impl EditorBuffer {
             }),
             preferred_ending,
             bom,
+            in_memory: false,
             revision: next_buffer_revision(),
             dirty_cached: false,
         })
@@ -308,6 +310,7 @@ impl EditorBuffer {
             mixed_endings: None,
             preferred_ending: "\n",
             bom: false,
+            in_memory: true,
             revision: next_buffer_revision(),
             dirty_cached: false,
         }
@@ -346,6 +349,9 @@ impl EditorBuffer {
     }
 
     pub fn ensure_unchanged(&self, root: &Path) -> Result<()> {
+        if self.in_memory {
+            bail!("In-memory buffers cannot be verified against disk");
+        }
         let disk_bytes = fs_safe::read_workspace_bytes_bounded(
             root,
             &self.path,
@@ -377,6 +383,9 @@ impl EditorBuffer {
     /// Run every check a save needs without writing anything, so several buffers can be
     /// checked before the first one is written. Returns `None` when nothing changed.
     pub(crate) fn prepare_save(&self, root: &Path) -> Result<Option<PendingSave>> {
+        if self.in_memory {
+            bail!("In-memory buffers cannot be saved");
+        }
         if !self.is_dirty() {
             return Ok(None);
         }
@@ -678,6 +687,23 @@ mod tests {
     mod props {
         use super::*;
         use proptest::prelude::*;
+
+        #[test]
+        fn in_memory_buffer_refuses_save_and_disk_check() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("api.http");
+            std::fs::write(&file, "GET https://example.test\n").unwrap();
+
+            let mut buf = EditorBuffer::in_memory("api.http", "GET https://example.test\n");
+            buf.edit_text(|text| text.push_str("# edited\n"));
+            assert!(buf.save(dir.path()).is_err());
+            assert!(buf.ensure_unchanged(dir.path()).is_err());
+            // Disk file remains untouched.
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "GET https://example.test\n"
+            );
+        }
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(64))]

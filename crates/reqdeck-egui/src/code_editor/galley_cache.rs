@@ -12,6 +12,18 @@ use std::{
     sync::Arc,
 };
 
+/// Syntax palette tuned for the code editor (uncolored URLs so method & vars stand out).
+pub(super) fn editor_syntax_palette(dark: bool) -> SyntaxPalette {
+    let mut palette = SyntaxPalette::new(dark);
+    palette.url = palette.plain;
+    palette
+}
+
+/// Whether comments are rendered in italics for `syntax` inside the code editor.
+pub(super) fn editor_italic_comments(syntax: SyntaxKind) -> bool {
+    syntax == SyntaxKind::Js
+}
+
 /// Maximum number of per-line galleys retained in memory before evicting oldest entries.
 const MAX_CACHED_LINES: usize = 1024;
 /// Number of entries kept after eviction so we don't thrash on every frame.
@@ -233,11 +245,8 @@ impl LineGalleyCache {
             return entry.clone();
         }
 
-        let mut palette = SyntaxPalette::new(dark);
-        // In running text the method and variables already mark the request line; a colored URL
-        // only competes with them.
-        palette.url = palette.plain;
-        let italic_comments = syntax == SyntaxKind::Js;
+        let palette = editor_syntax_palette(dark);
+        let italic_comments = editor_italic_comments(syntax);
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap_width.map(quantize_wrap_width).unwrap_or(f32::INFINITY);
         if line_range.is_empty() {

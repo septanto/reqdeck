@@ -140,8 +140,8 @@ impl CurlImportDialog {
     }
 
     pub fn show(&mut self, ctx: &egui::Context, workspace: &Workspace) -> Option<CurlImportAction> {
-        let ctrl_enter =
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        let ctrl_enter = self.can_import()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         let mut action = None;
 
         let (_, should_close) = theme::show_modal(

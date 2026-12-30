@@ -134,6 +134,7 @@ impl CodeEditorState {
         self.ime_preedit = None;
         self.preferred_x = None;
         self.max_unwrapped_width = 0.0;
+        self.height_table.clear();
         self.last_buffer_rev = Some(rev);
         self.last_text_hash = Some(text_hash);
     }
@@ -427,5 +428,43 @@ impl CodeEditorState {
         self.ime_preedit = None;
         self.scroll_request = Some(ScrollRequest::Center);
         changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_buffer_clears_height_table_on_same_line_count_external_edit() {
+        let mut buf = EditorBuffer::in_memory("a.http", "short\nline\n");
+        let mut state = CodeEditorState::default();
+        state.sync_buffer(&buf);
+        state.height_table.sync(
+            buf.text(),
+            &state.line_index,
+            buf.revision(),
+            100.0,
+            20.0,
+            8.0,
+        );
+        state.height_table.update_measured(0, 80.0);
+        assert_eq!(state.height_table.line_height(0), 80.0);
+
+        // External mutation keeping the exact same line count must clear stale wrapped heights.
+        buf.edit_text(|text| {
+            text.clear();
+            text.push_str("a\nb\n");
+        });
+        state.sync_buffer(&buf);
+        state.height_table.sync(
+            buf.text(),
+            &state.line_index,
+            buf.revision(),
+            100.0,
+            20.0,
+            8.0,
+        );
+        assert_eq!(state.height_table.line_height(0), 20.0);
     }
 }

@@ -200,25 +200,36 @@ pub(crate) fn format_request_hook(id: &str, status_expr: &str) -> String {
 ///
 /// Uses the JS highlighter lexer so comments and unrelated strings are ignored.
 pub fn registered_request_ids(source: &str) -> BTreeSet<String> {
+    use super::tokens::{tok_is, tokenize_non_trivia};
+
     let spans = js_spans(source);
+    let tokens = tokenize_non_trivia(source, &spans);
     let mut ids = BTreeSet::new();
+    let mut brace_depth = 0usize;
     let mut i = 0;
-    while i < spans.len() {
-        let span = &spans[i];
-        if span.kind == TokenKind::Variable
-            && source.get(span.range.clone()) == Some("request")
-            && !is_preceded_by_dot(source, &spans[..i])
-            && let Some(paren_idx) = next_non_trivia(source, &spans, i + 1)
-            && source
-                .get(spans[paren_idx].range.clone())
-                .is_some_and(|tok| tok.trim() == "(")
-            && let Some(arg_idx) = next_non_trivia(source, &spans, paren_idx + 1)
-            && spans[arg_idx].kind == TokenKind::String
-            && let Some(lit) = source.get(spans[arg_idx].range.clone())
-            && let Some(decoded) = decode_simple_js_string(lit)
+    while i < tokens.len() {
+        let tok = &tokens[i];
+        if tok.is("{") {
+            brace_depth += 1;
+            i += 1;
+            continue;
+        }
+        if tok.is("}") {
+            brace_depth = brace_depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        let preceded_by_dot = i > 0 && tokens[i - 1].is(".");
+        if brace_depth == 0
+            && !preceded_by_dot
+            && tok.is("request")
+            && tok_is(&tokens, i + 1, "(")
+            && let Some(arg) = tokens.get(i + 2)
+            && arg.kind == TokenKind::String
+            && let Some(decoded) = decode_simple_js_string(arg.text)
         {
             ids.insert(decoded);
-            i = arg_idx + 1;
+            i += 3;
             continue;
         }
         i += 1;
@@ -238,42 +249,6 @@ pub fn unhooked_request_ids(source: &str, paired_ids: &[String]) -> Vec<String> 
         }
     }
     out
-}
-
-fn is_preceded_by_dot(source: &str, preceding: &[crate::highlight::Span]) -> bool {
-    for span in preceding.iter().rev() {
-        if span.kind == TokenKind::Comment {
-            continue;
-        }
-        let Some(tok) = source.get(span.range.clone()) else {
-            return false;
-        };
-        let trimmed = tok.trim_end();
-        if trimmed.is_empty() {
-            continue;
-        }
-        return trimmed.ends_with('.');
-    }
-    false
-}
-
-fn next_non_trivia(
-    source: &str,
-    spans: &[crate::highlight::Span],
-    mut idx: usize,
-) -> Option<usize> {
-    while idx < spans.len() {
-        let span = &spans[idx];
-        if span.kind != TokenKind::Comment
-            && source
-                .get(span.range.clone())
-                .is_some_and(|tok| !tok.chars().all(char::is_whitespace))
-        {
-            return Some(idx);
-        }
-        idx += 1;
-    }
-    None
 }
 
 pub(super) fn decode_simple_js_string(literal: &str) -> Option<String> {
@@ -1281,6 +1256,7 @@ mod tests {
         let src = r#"
 // request("commented_out", {});
 obj.request("member_call", {});
+function helper() { request("nested_call", {}); }
 request("login", { after() {} });
 request('create_user', { before() {} });
 request(`quoted_id`, {});
@@ -1292,6 +1268,7 @@ request(`tmpl_${x}`, {});
         assert!(reg.contains("quoted_id"));
         assert!(!reg.contains("commented_out"));
         assert!(!reg.contains("member_call"));
+        assert!(!reg.contains("nested_call"));
 
         let paired = vec![
             "login".into(),
