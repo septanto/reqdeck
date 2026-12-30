@@ -10,10 +10,7 @@ use reqdeck_core::{
     http_lang::complete::{self as http_complete, HttpCompletionContext},
     script::complete::{self as js_complete, CompletionContext as JsCompletionContext},
 };
-use std::{
-    ops::Range,
-    path::{Path, PathBuf},
-};
+use std::ops::Range;
 
 const POPUP_WIDTH: f32 = 340.0;
 const POPUP_MAX_LIST_HEIGHT: f32 = 210.0;
@@ -42,11 +39,14 @@ impl CompletionProvider<'_> {
     }
 }
 
-/// Floating caret-anchored autocomplete state for Raw-mode JS and `.http` editing.
+/// Floating caret-anchored autocomplete state, shared by every code editor. It is open in at most
+/// one of them.
 #[derive(Default)]
 pub struct CompletionPopupState {
     active: bool,
-    buffer_path: PathBuf,
+    editor_id: Option<egui::Id>,
+    #[cfg(test)]
+    buffer_path: std::path::PathBuf,
     selected_index: usize,
     scroll_to_selected: bool,
     items: Vec<CompletionItem>,
@@ -55,7 +55,17 @@ pub struct CompletionPopupState {
 }
 
 impl CompletionPopupState {
-    pub fn is_active_for(&self, path: &Path) -> bool {
+    pub fn is_active_in(&self, editor_id: egui::Id) -> bool {
+        self.active && !self.items.is_empty() && self.editor_id == Some(editor_id)
+    }
+
+    /// Editor the popup belongs to, while it is open.
+    pub fn active_editor(&self) -> Option<egui::Id> {
+        self.editor_id.filter(|_| self.active)
+    }
+
+    #[cfg(test)]
+    pub fn is_active_for(&self, path: &std::path::Path) -> bool {
         self.active && !self.items.is_empty() && self.buffer_path == path
     }
 
@@ -87,7 +97,7 @@ impl CompletionPopupState {
         editor_state: &mut CodeEditorState,
         provider: CompletionProvider<'_>,
     ) -> bool {
-        if self.active && self.buffer_path != buffer.path() {
+        if self.active && self.editor_id != Some(editor_id) {
             self.close();
         }
         let editor_focused = ctx.memory(|m| m.has_focus(editor_id));
@@ -111,11 +121,11 @@ impl CompletionPopupState {
 
         if manual_trigger {
             self.dismissed_at_byte = None;
-            self.refresh(buffer, editor_state, provider);
+            self.refresh(editor_id, buffer, editor_state, provider);
             return false;
         }
 
-        if !self.is_active_for(buffer.path()) {
+        if !self.is_active_in(editor_id) {
             return false;
         }
 
@@ -174,7 +184,8 @@ impl CompletionPopupState {
         output: &CodeEditorOutput,
         provider: CompletionProvider<'_>,
     ) {
-        if self.active && self.buffer_path != buffer.path() {
+        let editor_id = output.response.id;
+        if self.active && self.editor_id != Some(editor_id) {
             self.close();
         }
         if !output.response.has_focus() {
@@ -190,21 +201,21 @@ impl CompletionPopupState {
         if output.changed {
             self.dismissed_at_byte = None;
             if editor_state.selection.is_empty()
-                && (self.is_active_for(buffer.path())
+                && (self.is_active_in(editor_id)
                     || provider.should_auto_trigger(
                         buffer.text(),
                         caret,
                         editor_state.cache.spans(),
                     ))
             {
-                self.refresh(buffer, editor_state, provider);
+                self.refresh(editor_id, buffer, editor_state, provider);
             } else {
                 self.close();
             }
             return;
         }
 
-        if self.is_active_for(buffer.path())
+        if self.is_active_in(editor_id)
             && (!editor_state.selection.is_empty()
                 || caret < self.replace_range.start
                 || caret > self.replace_range.end)
@@ -217,11 +228,12 @@ impl CompletionPopupState {
     pub fn show_popup(
         &mut self,
         ctx: &egui::Context,
+        editor_id: egui::Id,
         caret_rect: egui::Rect,
         buffer: &mut EditorBuffer,
         editor_state: &mut CodeEditorState,
     ) -> bool {
-        if !self.is_active_for(buffer.path()) {
+        if !self.is_active_in(editor_id) {
             return false;
         }
 
@@ -346,6 +358,7 @@ impl CompletionPopupState {
 
     fn refresh(
         &mut self,
+        editor_id: egui::Id,
         buffer: &EditorBuffer,
         editor_state: &CodeEditorState,
         provider: CompletionProvider<'_>,
@@ -356,7 +369,11 @@ impl CompletionPopupState {
         }
         if let Some(list) = provider.complete(buffer.text(), caret, editor_state.cache.spans()) {
             self.active = true;
-            self.buffer_path = buffer.path().to_path_buf();
+            self.editor_id = Some(editor_id);
+            #[cfg(test)]
+            {
+                self.buffer_path = buffer.path().to_path_buf();
+            }
             self.replace_range = list.replace_range;
             self.items = list.items;
             self.selected_index = self.selected_index.min(self.items.len().saturating_sub(1));

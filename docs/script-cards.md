@@ -2,7 +2,7 @@
 
 Edit a request's `before` and `after` scripts inside its card, without leaving Cards view.
 
-**Status:** steps 1 and 2 are written. Cards show each request's hooks and results, read-only.
+**Status:** steps 1 to 3 are written. Existing hooks can be edited in cards.
 **Design:** `reqdeck-ui.figcraft`, page **Card scripts**.
 
 ## What the user gets
@@ -125,8 +125,8 @@ Split the range between the braces into three parts:
 
 - Keep the opening and closing parts exactly as they are. Displayed line numbers then match the file.
 - Strip the shared indent from the content for display and restore it on write. Blank lines stay blank.
-- A hook on one line, such as `after(res) { check(res); }`, or an empty `{}` has no newlines to keep. Add them on the first edit that contains a newline or a `//` comment. Otherwise a trailing comment would swallow the closing brace.
-- If the content contains a multi-line template literal, show it unchanged, because re-indenting would change the string.
+- A hook on one line, such as `after(res) { check(res); }`, or an empty `{}` has no newlines to keep. Add them on the first edit that contains a newline or a `//` comment. Otherwise a trailing comment would swallow the closing brace. An empty hook gets them on its first edit.
+- If the content contains a multi-line template literal, show it unchanged, because re-indenting would change the string. If one is typed in the card, its lines are written without the shared indent.
 - Opening or focusing a tab must never modify the file.
 
 ### Creating and removing hooks
@@ -144,7 +144,7 @@ It needs these changes:
 
 - **Its own text:** `code_editor::show` edits a whole `EditorBuffer`, so each open hook tab gets a small in-memory buffer holding only the displayed content. `EditorBuffer` has no constructor for this outside tests. This buffer is never saved; its edits go through `HookMap` into the script buffer.
 - **Read-only mode:** still allows selecting and copying.
-- **Height from content:** today it fills the available height. In a card it needs a minimum and a maximum, then scrolls.
+- **Height from content:** today it fills the available height. In a card it is as tall as its code, like the Body field, and the card list scrolls.
 - **Completion per editor:** `CompletionPopupState` is keyed by file path, so two tabs on one script would clash. Key it by `egui::Id`.
 - **Completion context:** completion reads the hook's header to recognize renamed parameters, such as `after(response)`. The tab's text has no header, so pass the parameter names in. Leave out top-level items such as `beforeEach`.
 
@@ -192,12 +192,12 @@ No script is written by the card in this step.
 
 ### 3. Edit existing hooks
 
-- [ ] `PendingEdit::SetHook { block_id, slot, body }` in `cards/edits.rs`
-- [ ] Hook tabs editable through `code_editor`, with completion keyed per editor and hover help
-- [ ] Indentation and brace handling, with a `proptest` for rule 4
-- [ ] Keep original line endings when lines are added or removed in the middle of a file (see Risks)
-- [ ] **Script not saved** state, with discard and reload
-- [ ] Unsaved-changes indicator and close dialog cover both files
+- [x] `HookEdit { id, slot, body }`, collected while drawing the cards and applied with `Workspace::set_hook_body`
+- [x] Hook tabs editable through `code_editor`, with completion keyed per editor and hover help
+- [x] Indentation and brace handling, with a `proptest` for rule 4
+- [x] Keep original line endings when lines are added or removed in the middle of a file (see Risks)
+- [x] **Script not saved** state, with discard and reload
+- [x] Unsaved-changes indicator and close dialog cover both files
 
 ### 4. Create hooks
 
@@ -238,7 +238,7 @@ Before each pull request, run the CI sequence in `AGENTS.md`, including `cargo c
 | Writing to the wrong part of a script | Read-only when unsure, rule 1 tests, and step 1 ships before any writing |
 | A new code path saves or checks only one buffer | Keep all saving inside `Workspace::save()` and review every `buffer()` caller in step 2 |
 | Changing `code_editor` breaks Raw view | New options default to today's behavior, and the existing `ui_tests/code_editor` tests must pass unchanged |
-| Adding or removing lines changes line endings further down in a file that mixes CRLF and LF, because `EditorBuffer` remembers endings by line number. This already affects every editor in the app. | Fix it in `EditorBuffer` before step 3 writes scripts. Files with one kind of line ending are not affected. |
+| Adding or removing lines changes line endings further down in a file that mixes CRLF and LF, because `EditorBuffer` remembered endings by line number. This affected every editor in the app. | Fixed in step 3: endings now follow their lines through each edit. |
 | Slow typing in large files | Shift the map instead of re-scanning; reuse the existing editor caches |
 
 ## Out of scope

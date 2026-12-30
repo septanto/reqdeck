@@ -333,57 +333,200 @@ fn shift_body(body: Range<usize>, edited: &Range<usize>, new_len: usize) -> Rang
     }
 }
 
-/// A hook body arranged for display outside its script.
+/// A hook body arranged for editing outside its script. Built from the hook as it was found, so
+/// text the user doesn't touch is written back exactly as it was.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookText {
     /// The code lines, without the indent they share.
-    pub content: String,
-    /// 1-based script line of the first line of `content`.
+    content: String,
+    /// The same lines as written in the script.
+    raw: String,
+    /// Indent removed from `content`.
+    indent: String,
+    /// Text between the opening brace and the code.
+    opening: String,
+    /// Text between the code and the closing brace.
+    closing: String,
+    /// Both braces are on lines of their own.
+    own_lines: bool,
+    /// Indent of the line that opens the hook.
+    line_indent: String,
+    /// The hook was on one line, and the last edit moved its braces to their own lines.
+    expanded: bool,
+}
+
+/// Where the content of a [`HookText`] is in its script.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookPosition {
+    /// 1-based script line of the first line of the content.
     pub first_line: usize,
     /// The line that opens the hook, such as `after(res) {`. `None` when code follows the
     /// brace on the same line, or the closing brace doesn't have its own line.
     pub header: Option<String>,
 }
 
-/// Arrange the hook body at byte range `body` of `source` for display.
-pub fn hook_text(source: &str, body: &Range<usize>) -> HookText {
-    let text = &source[body.clone()];
-    let brace_line = source[..body.start].matches('\n').count() + 1;
-    let framed = text
-        .split_once('\n')
-        .filter(|(opening, _)| opening.trim().is_empty())
-        .and_then(|(_, rest)| match rest.rsplit_once('\n') {
-            Some((content, closing)) => closing.trim().is_empty().then_some(content),
-            None => rest.trim().is_empty().then_some(""),
-        });
-    match framed {
-        Some(content) => {
-            let line_start = source[..body.start].rfind('\n').map_or(0, |at| at + 1);
-            HookText {
-                content: strip_shared_indent(content),
-                first_line: brace_line + 1,
-                header: Some(source[line_start..body.start].trim().to_owned()),
+impl HookText {
+    /// Arrange the hook body at byte range `body` of `source`.
+    pub fn new(source: &str, body: &Range<usize>) -> Self {
+        let text = &source[body.clone()];
+        let line = opening_line(source, body.start);
+        let line_indent = line[..line.len() - line.trim_start().len()].to_owned();
+        let is_blank = |text: &str| text.trim().is_empty();
+        let first_break = text.find('\n').filter(|&at| is_blank(&text[..at]));
+        let last_break = text.rfind('\n').filter(|&at| is_blank(&text[at..]));
+        let (own_lines, range) = match first_break.zip(last_break) {
+            Some((first, last)) => (true, first + 1..last.max(first + 1)),
+            None => {
+                let start = text.len() - text.trim_start().len();
+                (false, start..start + text.trim().len())
             }
+        };
+        let raw = &text[range.clone()];
+        let indent = if own_lines { shared_indent(raw) } else { "" };
+        let content: Vec<&str> = raw
+            .split('\n')
+            .map(|line| line.strip_prefix(indent).unwrap_or(""))
+            .collect();
+        Self {
+            content: content.join("\n"),
+            raw: raw.to_owned(),
+            indent: indent.to_owned(),
+            opening: text[..range.start].to_owned(),
+            closing: text[range.end..].to_owned(),
+            own_lines,
+            line_indent,
+            expanded: false,
         }
-        None => {
-            let leading = &text[..text.len() - text.trim_start().len()];
-            HookText {
-                content: text.trim().to_owned(),
-                first_line: brace_line + leading.matches('\n').count(),
-                header: None,
+    }
+
+    pub fn content(&self) -> &str {
+        &self.content
+    }
+
+    /// The hook body to write once its content was edited to `content`.
+    pub fn edit(&mut self, content: &str) -> String {
+        self.expanded = false;
+        if content == self.content {
+            return format!("{}{}{}", self.opening, self.raw, self.closing);
+        }
+        // A trailing comment would hide a closing brace on the same line. This also matches
+        // `//` inside a string, where the line break does no harm.
+        let hides_brace = content.rsplit('\n').next().unwrap_or("").contains("//");
+        let break_line = format!("\n{}", self.line_indent);
+        if self.own_lines {
+            // The closing brace of an empty hook may directly follow the opening line break.
+            let closing = match self.closing.starts_with('\n') {
+                true => self.closing.clone(),
+                false => format!("\n{}", self.closing),
+            };
+            return format!(
+                "{}{}{closing}",
+                self.opening,
+                self.indented(content, &self.indent())
+            );
+        }
+        let was_one_line = !self.content.contains('\n');
+        self.expanded =
+            was_one_line && (self.content.is_empty() || hides_brace || content.contains('\n'));
+        if self.expanded {
+            let indent = format!("{}{}", self.line_indent, self.indent_unit());
+            return format!("\n{}{break_line}", self.indented(content, &indent));
+        }
+        let closing = if hides_brace {
+            &break_line
+        } else {
+            &self.closing
+        };
+        format!("{}{content}{closing}", self.opening)
+    }
+
+    /// Where the content is, once the last edited body is in `source` from byte `body_start`.
+    pub fn position(&self, source: &str, body_start: usize) -> HookPosition {
+        let opening_breaks = match self.expanded {
+            true => 1,
+            false => self.opening.matches('\n').count(),
+        };
+        HookPosition {
+            first_line: source[..body_start].matches('\n').count() + 1 + opening_breaks,
+            header: (self.own_lines || self.expanded)
+                .then(|| opening_line(source, body_start).trim().to_owned()),
+        }
+    }
+
+    fn indent_unit(&self) -> &str {
+        // Hooks are usually one level deep, so their own indent shows the style in use.
+        if self.line_indent.is_empty() {
+            "  "
+        } else {
+            &self.line_indent
+        }
+    }
+
+    /// Indent for lines added to a hook whose braces are on their own lines.
+    fn indent(&self) -> String {
+        if self.raw.trim().is_empty() {
+            format!("{}{}", self.line_indent, self.indent_unit())
+        } else {
+            self.indent.clone()
+        }
+    }
+
+    /// Indent the lines of `content`. Untouched lines are kept as they were, and lines that
+    /// start inside a string are left alone, because an indent would change the string.
+    fn indented(&self, content: &str, indent: &str) -> String {
+        let old: Vec<(&str, &str)> = self.content.split('\n').zip(self.raw.split('\n')).collect();
+        let lines: Vec<&str> = content.split('\n').collect();
+        // Moving a one-line hook to its own line changes the indent of its code too.
+        let limit = if self.expanded {
+            0
+        } else {
+            old.len().min(lines.len())
+        };
+        let head = (0..limit).take_while(|&i| old[i].0 == lines[i]).count();
+        let tail = (1..=limit - head)
+            .take_while(|&i| old[old.len() - i].0 == lines[lines.len() - i])
+            .count();
+        let spans = js_spans(content);
+        let mut output = String::with_capacity(content.len() + lines.len() * indent.len());
+        let mut start = 0;
+        for (i, line) in lines.iter().enumerate() {
+            if i > 0 {
+                output.push('\n');
             }
+            let in_string = spans.iter().any(|span| {
+                span.kind == TokenKind::String && span.range.start < start && start < span.range.end
+            });
+            if in_string {
+                output.push_str(line);
+            } else if i < head {
+                output.push_str(old[i].1);
+            } else if i >= lines.len() - tail {
+                output.push_str(old[i + old.len() - lines.len()].1);
+            } else if !line.is_empty() {
+                output.push_str(indent);
+                output.push_str(line);
+            }
+            start += line.len() + 1;
         }
+        output
     }
 }
 
-/// Remove the leading whitespace shared by every non-blank line. Code with a string that spans
-/// lines is kept as it is, because its indent can be part of the string.
-fn strip_shared_indent(code: &str) -> String {
+/// The part of the line holding byte `at` that comes before it.
+fn opening_line(source: &str, at: usize) -> &str {
+    &source[source[..at].rfind('\n').map_or(0, |line| line + 1)..at]
+}
+
+/// The leading whitespace shared by every non-blank line. Empty for code with a string that
+/// spans lines, because the indent can be part of the string.
+fn shared_indent(code: &str) -> &str {
     let spans_lines = js_spans(code)
         .iter()
         .any(|span| span.kind == TokenKind::String && code[span.range.clone()].contains('\n'));
-    let indent = code
-        .lines()
+    if spans_lines {
+        return "";
+    }
+    code.lines()
         .filter(|line| !line.trim().is_empty())
         .map(|line| &line[..line.len() - line.trim_start().len()])
         .reduce(|shared, indent| {
@@ -395,15 +538,7 @@ fn strip_shared_indent(code: &str) -> String {
             // Indents can hold non-ASCII spaces that share only their first bytes.
             &shared[..crate::code_editor::clamp_to_char_boundary(shared, len)]
         })
-        .unwrap_or("");
-    if spans_lines || indent.is_empty() {
-        return code.to_owned();
-    }
-    let lines: Vec<&str> = code
-        .split('\n')
-        .map(|line| line.strip_prefix(indent).unwrap_or(""))
-        .collect();
-    lines.join("\n")
+        .unwrap_or("")
 }
 
 /// Byte offset of the first syntax error QuickJS reports.
@@ -1134,8 +1269,9 @@ request("a", {
             let HookLookup::Found { body, .. } = lookup(source, "a", HookSlot::After) else {
                 panic!("expected an editable hook in {source:?}");
             };
-            let text = hook_text(source, &body);
-            (text.header, text.first_line, text.content)
+            let text = HookText::new(source, &body);
+            let position = text.position(source, body.start);
+            (position.header, position.first_line, text.content)
         };
         let header = Some("after(res) {".to_owned());
         assert_eq!(
@@ -1160,6 +1296,57 @@ request("a", {
         assert_eq!(
             text("request(\"a\", { after() { // note\n  x(); } });"),
             (None, 1, "// note\n  x();".to_owned())
+        );
+    }
+
+    #[test]
+    fn hook_text_edits_keep_the_style_of_the_hook() {
+        // Edits the `after` hook of `object`, and returns the hook with its first line number.
+        let edit = |object: &str, content: &str| {
+            let source = format!("request(\"a\", {object});");
+            let mut buf = buffer(&source);
+            let mut map = HookMap::new(&buf);
+            let HookLookup::Found { body, .. } = map.lookup("a", HookSlot::After) else {
+                panic!("expected an editable hook in {source:?}");
+            };
+            let mut text = HookText::new(&source, &body);
+            let new_body = text.edit(content);
+            map.set_body(&mut buf, "a", HookSlot::After, &new_body)
+                .unwrap();
+            let hook = buf.text()["request(\"a\", ".len()..buf.text().len() - 2].to_owned();
+            let line = text.position(buf.text(), body.start).first_line;
+            assert!(HookMap::new(&buf).scan.is_ok(), "{hook}");
+            (hook, line)
+        };
+
+        let block = "{\n  after(res) {\n    a();\n  \n    b();\n  },\n}";
+        assert_eq!(
+            edit(block, "a();\n\nif (x) {\n\n  c();\n}\nb();").0,
+            // The blank line that was there keeps its spaces.
+            "{\n  after(res) {\n    a();\n  \n    if (x) {\n\n      c();\n    }\n    b();\n  },\n}"
+        );
+        assert_eq!(edit(block, "").0, "{\n  after(res) {\n\n  },\n}");
+        // Lines inside a string are written exactly as shown.
+        assert_eq!(
+            edit(block, "a(`\n  x\n`);\nb();").0,
+            "{\n  after(res) {\n    a(`\n  x\n`);\n    b();\n  },\n}"
+        );
+
+        let expanded = |code: &str| (format!("{{\n  after(res) {{\n    {code}\n  }},\n}}"), 3);
+        for empty in ["{\n  after(res) {},\n}", "{\n  after(res) {\n  },\n}"] {
+            assert_eq!(edit(empty, "x();"), expanded("x();"));
+        }
+        let one_line = "{\n  after(res) { x(); },\n}";
+        assert_eq!(edit(one_line, "y();").0, "{\n  after(res) { y(); },\n}");
+        assert_eq!(edit(one_line, "x(); // }"), expanded("x(); // }"));
+        assert_eq!(edit(one_line, "x();\ny();"), expanded("x();\n    y();"));
+        assert_eq!(
+            edit("{ after() { x();\n y(); } }", "x();\n y(); // z").0,
+            "{ after() { x();\n y(); // z\n} }"
+        );
+        assert_eq!(
+            edit("{\n\tafter() {},\n}", "x();").0,
+            "{\n\tafter() {\n\t\tx();\n\t},\n}"
         );
     }
 
@@ -1248,6 +1435,42 @@ request("a", {
                         format!("{}{body}{}", &old[..range.start], &old[range.end..])
                     );
                     prop_assert_eq!(&map.scan, &HookMap::new(&buf).scan, "{}", buf.text());
+                }
+            }
+
+            #[test]
+            fn hook_text_is_lossless_and_shows_what_was_typed(
+                source in script(),
+                contents in prop::collection::vec(
+                    prop_oneof![balanced_body(), "[a-zé{}()\"`/\n ]{0,16}"],
+                    0..4,
+                ),
+            ) {
+                let map = HookMap::new(&buffer(&source));
+                for (id, slot) in slots() {
+                    let HookLookup::Found { body, .. } = map.lookup(&id, slot) else {
+                        continue;
+                    };
+                    let mut text = HookText::new(&source, &body);
+                    let original = text.content().to_owned();
+                    for content in &contents {
+                        let written = text.edit(content);
+                        // The body holds exactly the typed lines, whatever their indent.
+                        let code = |text: &str| -> Vec<String> {
+                            text.trim().split('\n').map(|line| line.trim().to_owned()).collect()
+                        };
+                        prop_assert_eq!(code(&written), code(content));
+                        // Nothing on the last line can hide the closing brace.
+                        prop_assert!(!written.rsplit('\n').next().unwrap().contains("//"));
+                        let new_source =
+                            format!("{}{written}{}", &source[..body.start], &source[body.end..]);
+                        let line = text.position(&new_source, body.start).first_line;
+                        if let Some(first) = content.split('\n').next() {
+                            let shown = new_source.split('\n').nth(line - 1).unwrap();
+                            prop_assert!(shown.contains(first.trim()), "{shown:?} {first:?}");
+                        }
+                    }
+                    prop_assert_eq!(text.edit(&original), &source[body]);
                 }
             }
 

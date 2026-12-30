@@ -553,6 +553,7 @@ impl ReqDeckApp {
             .as_deref()
             .map(reqdeck_core::http_lang::catalog::named_request_ids)
             .unwrap_or_default();
+        let mut hook_edits = Vec::new();
         let variable_inspector = prepared_variables.as_ref().map(|(_, lazy)| lazy);
 
         egui::CentralPanel::default()
@@ -717,6 +718,7 @@ impl ReqDeckApp {
                                 run_mode,
                                 last_reports: &last_reports,
                             },
+                            completion: &mut self.completion_popup,
                         };
                         let card_output = egui::Frame::new()
                             .inner_margin(egui::Margin::symmetric(theme::EDITOR_PAD_X, 0))
@@ -726,6 +728,7 @@ impl ReqDeckApp {
                             })
                             .inner;
                         block_mutations.extend(card_output.mutations);
+                        hook_edits = card_output.hook_edits;
                         match card_output.action {
                             Some(CardAction::Send(index)) => {
                                 card_send_index = Some(index);
@@ -746,6 +749,9 @@ impl ReqDeckApp {
                             }
                             Some(CardAction::OpenScript(location)) => {
                                 header_action = Some(EditorHeaderAction::OpenScript(location));
+                            }
+                            Some(CardAction::DiscardScriptEdits) => {
+                                header_action = Some(EditorHeaderAction::DiscardScriptEdits);
                             }
                             Some(CardAction::OpenImportCurl) => {
                                 self.open_curl_import_dialog();
@@ -796,6 +802,7 @@ impl ReqDeckApp {
                                         reqdeck_core::script::complete::CompletionContext {
                                             paired_request_ids,
                                             known_vars: known_vars.as_deref(),
+                                            hook: None,
                                         },
                                     ))
                                 } else if is_http {
@@ -813,8 +820,8 @@ impl ReqDeckApp {
                                 };
                                 let completion_enabled =
                                     completion_provider.is_some() && !modal_open;
-                                let was_popup_active = completion_enabled
-                                    && self.completion_popup.is_active_for(buffer.path());
+                                let was_popup_active =
+                                    completion_enabled && self.completion_popup.is_active_in(id);
                                 if let Some(provider) = completion_provider
                                     && !modal_open
                                 {
@@ -828,7 +835,7 @@ impl ReqDeckApp {
                                 }
                                 let suppress_completion_keys = was_popup_active
                                     || (completion_enabled
-                                        && self.completion_popup.is_active_for(buffer.path()));
+                                        && self.completion_popup.is_active_in(id));
                                 let gutter_actions: Vec<crate::code_editor::EditorGutterAction> =
                                     if is_http && let Some(doc) = cached_doc.as_deref() {
                                         editor_state.sync_buffer(buffer);
@@ -914,6 +921,7 @@ impl ReqDeckApp {
                                     );
                                     self.completion_popup.show_popup(
                                         ui.ctx(),
+                                        id,
                                         output.caret_rect,
                                         buffer,
                                         editor_state,
@@ -933,6 +941,15 @@ impl ReqDeckApp {
             self.caches.finish_variables(key, lazy);
         }
         self.workspace.set_cursor_index(cursor_index);
+        for edit in hook_edits {
+            if let Err(error) = self
+                .workspace
+                .set_hook_body(&edit.id, edit.slot, &edit.body)
+            {
+                self.error = Some(format!("{error:#}"));
+            }
+            ctx.request_repaint();
+        }
         let pin_renamed = self.apply_block_mutations(&block_mutations);
         if prefs_dirty {
             self.persist_ui_preferences();
@@ -955,6 +972,12 @@ impl ReqDeckApp {
             Some(EditorHeaderAction::OpenFile(path)) => {
                 let res = self.open_file(&path);
                 self.report(res, "File opened · previous buffer saved");
+                ctx.request_repaint();
+            }
+            Some(EditorHeaderAction::DiscardScriptEdits) => {
+                self.workspace.discard_script_edits();
+                self.error = None;
+                self.status = "Script reloaded".into();
                 ctx.request_repaint();
             }
             Some(EditorHeaderAction::OpenScript(location)) => {
@@ -1284,6 +1307,8 @@ fn block_content_lines(
 enum EditorHeaderAction {
     OpenFile(PathBuf),
     OpenScript(ScriptLocation),
+    /// Drop unsaved edits to the paired script and read it from disk again.
+    DiscardScriptEdits,
     CreateSidecar(PathBuf),
     /// Re-run the paired request of the open `.http.js` file.
     SendCurrent,

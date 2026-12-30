@@ -30,8 +30,8 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
-/// Read-only excerpt of a file shown inside other content. It is as tall as its text instead of
-/// filling the available height.
+/// Excerpt of a file shown inside other content. It is as tall as its text instead of filling
+/// the available height.
 #[derive(Clone, Copy)]
 pub struct EmbeddedView<'a> {
     pub first_line_number: usize,
@@ -39,6 +39,7 @@ pub struct EmbeddedView<'a> {
     pub last_line_number: usize,
     /// Accessible name of the editor.
     pub label: &'a str,
+    pub read_only: bool,
 }
 
 /// Position of the line-number gutter, for painting extra lines above or below the editor.
@@ -241,8 +242,12 @@ pub fn show(
         config.word_wrap.then_some(&mut state.height_table),
     );
 
-    let read_only = config.embedded.is_some();
-    let min_height = if read_only { 0.0 } else { available.y };
+    let read_only = config.embedded.is_some_and(|view| view.read_only);
+    let min_height = if config.embedded.is_some() {
+        0.0
+    } else {
+        available.y
+    };
     let desired_size = egui::vec2(
         metrics.content_width.max(available.x),
         metrics.total_height.max(min_height),
@@ -347,7 +352,7 @@ pub fn show(
             visible_lines: &visible_lines,
             selection: state.selection.clamp(buffer.text()),
             show_line_numbers: config.show_line_numbers,
-            show_active_line: !read_only,
+            show_active_line: !read_only && (config.embedded.is_none() || focused),
             focused,
             show_caret,
             ime_preedit: preedit_owned.as_deref().map(|text| ImePreedit { text }),

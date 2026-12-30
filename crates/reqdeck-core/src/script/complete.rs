@@ -10,7 +10,10 @@ use crate::{
         completion::{finish_list, match_score, score_snippet_completion},
     },
     highlight::{Span, TokenKind, is_js_ident_continue, span_at_byte},
-    script::catalog::{self, ApiDoc, ApiReceiver, expand_snippet, registered_request_ids},
+    script::{
+        catalog::{self, ApiDoc, ApiReceiver, expand_snippet, registered_request_ids},
+        hooks::HookSlot,
+    },
 };
 use fuzzy_matcher::skim::SkimMatcherV2;
 use std::{
@@ -25,6 +28,27 @@ pub struct CompletionContext<'a> {
     pub paired_request_ids: &'a [String],
     /// Known variable names (session, file `@var`, selected `env/*.env`) — names only, never values.
     pub known_vars: Option<&'a BTreeSet<String>>,
+    /// Set when the source is only the body of one request hook, not a whole script.
+    pub hook: Option<HookScope<'a>>,
+}
+
+/// The hook whose body is being completed.
+#[derive(Clone, Copy, Debug)]
+pub struct HookScope<'a> {
+    pub slot: HookSlot,
+    /// Parameter names, in order.
+    pub params: &'a [String],
+}
+
+impl HookScope<'_> {
+    fn receiver(&self, name: &str) -> Option<ApiReceiver> {
+        let receivers: &[ApiReceiver] = match self.slot {
+            HookSlot::Before => &[ApiReceiver::Req, ApiReceiver::Ctx],
+            HookSlot::After => &[ApiReceiver::Res, ApiReceiver::Req, ApiReceiver::Ctx],
+        };
+        let index = self.params.iter().position(|param| param == name)?;
+        receivers.get(index).copied()
+    }
 }
 
 const JS_TYPE_NAMES: &[&str] = &[
@@ -74,7 +98,7 @@ pub fn should_auto_trigger(source: &str, cursor_byte: usize, spans: &[Span]) -> 
                 return comment_directive_range(source, cursor, span).is_some();
             }
             TokenKind::String => {
-                return string_call_context(source, spans, span).is_some();
+                return string_call_context(source, spans, span, None).is_some();
             }
             _ => {}
         }
@@ -112,7 +136,9 @@ pub fn complete(
     // 1. Comment directive (`// @...`) or string literal context.
     if let Some(span) = span_covering_or_ending(spans, cursor) {
         if span.kind == TokenKind::Comment {
-            let range = comment_directive_range(source, cursor, span)?;
+            // Directives only work at the top of the script file.
+            let range =
+                comment_directive_range(source, cursor, span).filter(|_| ctx.hook.is_none())?;
             let prefix = &source[range.clone()];
             return complete_directives(prefix, range);
         }
@@ -121,7 +147,7 @@ pub fn complete(
             let inside_string =
                 cursor < span.range.end || !is_closed_string(&source[span.range.clone()]);
             if inside_string {
-                let call_ctx = string_call_context(source, spans, span)?;
+                let call_ctx = string_call_context(source, spans, span, ctx.hook)?;
                 let content_start = span.range.start + 1;
                 let prefix = &source[content_start..cursor];
                 let range = content_start..cursor;
@@ -137,13 +163,14 @@ pub fn complete(
 
     let before_ident = skip_trivia_backward(source, ident_start, spans);
     if before_ident > 0 && source.as_bytes()[before_ident - 1] == b'.' {
-        let (receiver, is_negated_expect) = resolve_member_receiver(source, ident_start, spans)?;
+        let (receiver, is_negated_expect) =
+            resolve_member_receiver(source, ident_start, spans, ctx.hook)?;
         return complete_members(receiver, is_negated_expect, prefix, replace_range);
     }
 
     // 3. Global / statement position.
     let indent = current_line_indent(source, ident_start);
-    complete_globals_and_snippets(prefix, replace_range, indent)
+    complete_globals_and_snippets(prefix, replace_range, indent, ctx.hook.is_some())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,7 +351,12 @@ fn match_paren_backward(source: &str, close_paren_end: usize, spans: &[Span]) ->
     None
 }
 
-fn string_call_context(source: &str, spans: &[Span], string_span: &Span) -> Option<StringCallKind> {
+fn string_call_context(
+    source: &str,
+    spans: &[Span],
+    string_span: &Span,
+    hook: Option<HookScope<'_>>,
+) -> Option<StringCallKind> {
     let before_str = skip_trivia_backward(source, string_span.range.start, spans);
     if before_str == 0 || source.as_bytes()[before_str - 1] != b'(' {
         return None;
@@ -339,7 +371,7 @@ fn string_call_context(source: &str, spans: &[Span], string_span: &Span) -> Opti
     // Check if callee is a member call (`receiver.method(`) or bare call (`request(`).
     let before_callee = skip_trivia_backward(source, call_start, spans);
     if before_callee > 0 && source.as_bytes()[before_callee - 1] == b'.' {
-        let (receiver, _) = resolve_member_receiver(source, call_start, spans)?;
+        let (receiver, _) = resolve_member_receiver(source, call_start, spans, hook)?;
         return match (receiver, callee) {
             (ApiReceiver::Vars, "get" | "require" | "set" | "unset") => {
                 Some(StringCallKind::VarName)
@@ -475,6 +507,7 @@ fn resolve_member_receiver(
     source: &str,
     ident_start: usize,
     spans: &[Span],
+    hook: Option<HookScope<'_>>,
 ) -> Option<(ApiReceiver, bool)> {
     let before_ident = skip_trivia_backward(source, ident_start, spans);
     if before_ident == 0 || source.as_bytes()[before_ident - 1] != b'.' {
@@ -522,7 +555,11 @@ fn resolve_member_receiver(
 
     // Check enclosing hook parameter aliases (e.g. `beforeEach((r, c) => { r. })`).
     let aliases = enclosing_hook_param_aliases(source, ident_start, spans);
-    aliases.get(recv_ident).copied().map(|r| (r, false))
+    aliases
+        .get(recv_ident)
+        .copied()
+        .or_else(|| hook?.receiver(recv_ident))
+        .map(|receiver| (receiver, false))
 }
 
 fn is_expect_call_ending_at(source: &str, close_paren_end: usize, spans: &[Span]) -> bool {
@@ -824,12 +861,14 @@ fn complete_globals_and_snippets(
     prefix: &str,
     replace_range: Range<usize>,
     indent: &str,
+    in_hook: bool,
 ) -> Option<CompletionList> {
     let matcher = SkimMatcherV2::default();
     let mut scored = Vec::new();
 
     for doc in catalog::all_api_docs() {
-        if doc.receiver != ApiReceiver::Global {
+        let registers_hooks = ["beforeEach", "afterEach", "onError", "request"].contains(&doc.name);
+        if doc.receiver != ApiReceiver::Global || (in_hook && registers_hooks) {
             continue;
         }
         let Some(score) = match_score(&matcher, doc.name, prefix) else {
@@ -839,6 +878,9 @@ fn complete_globals_and_snippets(
     }
 
     for snippet in catalog::all_snippets() {
+        if in_hook && snippet.top_level {
+            continue;
+        }
         if let Some((score, item)) = score_snippet_completion(
             &matcher,
             prefix,
@@ -964,6 +1006,38 @@ mod tests {
     }
 
     #[test]
+    fn hook_bodies_complete_their_own_parameters_but_no_top_level_items() {
+        let params = ["response".to_owned(), "r".to_owned()];
+        let labels = |source: &str, slot: HookSlot| -> Vec<String> {
+            let ctx = CompletionContext {
+                hook: Some(HookScope {
+                    slot,
+                    params: &params,
+                }),
+                ..CompletionContext::default()
+            };
+            complete(source, source.len(), &js_spans(source), ctx)
+                .map(|list| list.items.into_iter().map(|item| item.label).collect())
+                .unwrap_or_default()
+        };
+        let has = |labels: Vec<String>, label: &str| labels.iter().any(|item| item == label);
+        assert!(has(labels("response.", HookSlot::After), "json"));
+        assert!(has(labels("r.", HookSlot::After), "method"));
+        assert!(has(labels("response.", HookSlot::Before), "setHeader"));
+        assert!(labels("other.", HookSlot::After).is_empty());
+        assert!(has(labels("ex", HookSlot::After), "expect"));
+        for top_level in ["before", "after", "onErr", "reque"] {
+            for label in labels(top_level, HookSlot::After) {
+                assert!(
+                    !["beforeEach", "afterEach", "onError", "request"].contains(&label.as_str()),
+                    "{label}"
+                );
+            }
+        }
+        assert!(labels("// @t", HookSlot::Before).is_empty());
+    }
+
+    #[test]
     fn string_context_completions_cover_requests_vars_headers_and_types() {
         let paired = vec!["login".to_owned(), "listUsers".to_owned()];
         let known: BTreeSet<String> = ["api_token".to_owned(), "base_url".to_owned()]
@@ -972,6 +1046,7 @@ mod tests {
         let ctx = CompletionContext {
             paired_request_ids: &paired,
             known_vars: Some(&known),
+            hook: None,
         };
 
         // request("<prefix> ranks unhooked IDs above already-hooked IDs.

@@ -719,6 +719,32 @@ fn hook_code(h: &Harness<'_, ReqDeckApp>, label: &str) -> Option<String> {
         .and_then(|node| node.accesskit_node().value())
 }
 
+fn focus_hook(h: &mut Harness<'_, ReqDeckApp>, label: &str) {
+    h.get_all_by_role(Role::MultilineTextInput)
+        .find(|node| node.accesskit_node().label().as_deref() == Some(label))
+        .unwrap()
+        .click();
+    h.run_steps(2);
+}
+
+/// Type at the end of the script editor named `label`.
+fn append_to_hook(h: &mut Harness<'_, ReqDeckApp>, label: &str, text: &str) {
+    focus_hook(h, label);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::End);
+    h.run_steps(1);
+    h.event(egui::Event::Paste(text.into()));
+    h.run_steps(3);
+}
+
+fn paired_text<'a>(h: &'a Harness<'_, ReqDeckApp>) -> &'a str {
+    let script = h.state().workspace.paired_script().unwrap();
+    script
+        .map_err(|error| &error.message)
+        .unwrap()
+        .buffer()
+        .text()
+}
+
 #[test]
 fn card_tabs_show_each_requests_own_hooks() {
     let ws = script_card_workspace("http://127.0.0.1:9");
@@ -747,24 +773,6 @@ fn card_tabs_show_each_requests_own_hooks() {
             .is_some()
     );
 
-    // The editor takes focus for copying, but ignores typing.
-    h.get_all_by_role(Role::MultilineTextInput)
-        .find(|node| node.accesskit_node().label().as_deref() == Some("After response"))
-        .unwrap()
-        .click();
-    h.run_steps(2);
-    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
-    h.event(egui::Event::Text("x".into()));
-    h.event(egui::Event::Paste("y".into()));
-    h.key_press(egui::Key::Backspace);
-    h.run_steps(2);
-    assert!(
-        hook_code(&h, "After response")
-            .unwrap()
-            .starts_with("test(")
-    );
-    assert!(!h.state().workspace.has_unsaved_changes());
-
     // Collapse it; a hook defined elsewhere shows only the line responsible.
     click(&mut h, "Token");
     click(&mut h, "Shared");
@@ -773,6 +781,18 @@ fn card_tabs_show_each_requests_own_hooks() {
         hook_code(&h, "After response").as_deref(),
         Some("request(\"shared\", { after: checkToken });")
     );
+    // It takes focus for copying, but ignores typing.
+    focus_hook(&mut h, "After response");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("x".into()));
+    h.event(egui::Event::Paste("y".into()));
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(2);
+    assert_eq!(
+        hook_code(&h, "After response").as_deref(),
+        Some("request(\"shared\", { after: checkToken });")
+    );
+    assert!(!h.state().workspace.has_unsaved_changes());
     click(&mut h, "Before send");
     assert!(h.query_by_label("No script yet.").is_some());
 
@@ -883,4 +903,122 @@ fn unreadable_script_is_explained_in_the_card() {
         h.query_by_label("The script file could not be opened.")
             .is_some()
     );
+}
+
+#[test]
+fn hooks_edited_in_cards_change_only_their_own_lines_and_run_on_send() {
+    let server = TestServer::start(201, "text/plain", "ok").unwrap();
+    let ws = script_card_workspace(&server.url);
+    let sidecar = ws.path().join("api.http.js");
+    let mut h = tall_harness(ws.path());
+    trust(&mut h, ws.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Token");
+    click(&mut h, "Before send");
+    append_to_hook(&mut h, "Before send", "\nreq.setHeader(\"X-Two\", \"2\");");
+    let edited = HOOKS.replace(
+        "\"1\");\n",
+        "\"1\");\n    req.setHeader(\"X-Two\", \"2\");\n",
+    );
+    assert_eq!(paired_text(&h), edited);
+    assert!(h.query_by_label("· Unsaved changes").is_some());
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), HOOKS);
+
+    // Half-typed code in one hook leaves the other one editable, and undo still works after
+    // coming back to the tab.
+    append_to_hook(&mut h, "Before send", "\nif (x) {");
+    click(&mut h, "After response");
+    append_to_hook(&mut h, "After response", " // done");
+    assert!(paired_text(&h).contains("if (x) {\n  },\n"));
+    assert!(paired_text(&h).contains("    }); // done\n  },\n"));
+    click(&mut h, "Before send");
+    focus_hook(&mut h, "Before send");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Z);
+    h.run_steps(3);
+    let edited = edited.replace("    });\n  },", "    }); // done\n  },");
+    assert_eq!(paired_text(&h), edited);
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(2);
+    wait_for_response(&mut h);
+    assert_eq!(server.received().header("x-two"), Some("2"));
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), edited);
+
+    // Results of that run are out of date after the next edit, even once it is saved.
+    click(&mut h, "After response");
+    assert_eq!(card_results(&h, "1 passed"), 1);
+    append_to_hook(&mut h, "After response", "!");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::S);
+    h.run_steps(2);
+    assert!(!h.state().workspace.has_unsaved_changes());
+    assert!(h.query_by_label("Last run: 1 passed").is_some());
+}
+
+#[test]
+fn script_changed_outside_can_be_reloaded_from_the_card() {
+    let ws = script_card_workspace("http://127.0.0.1:9");
+    let sidecar = ws.path().join("api.http.js");
+    let mut h = tall_harness(ws.path());
+    trust(&mut h, ws.path());
+    click(&mut h, "api.http");
+    click(&mut h, "Token");
+    click(&mut h, "Before send");
+    append_to_hook(&mut h, "Before send", " // mine");
+    let theirs = HOOKS.replace("X-From-Card", "X-Theirs");
+    fs::write(&sidecar, &theirs).unwrap();
+
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::Enter);
+    h.run_steps(3);
+    assert!(h.state().session.http_worker.is_none());
+    assert!(
+        h.query_by_label("Not saved: api.http.js changed outside ReqDeck")
+            .is_some()
+    );
+    assert!(
+        h.query_by_label("Your edit is kept here. Sending is paused.")
+            .is_some()
+    );
+    assert!(hook_code(&h, "Before send").unwrap().ends_with("// mine"));
+    assert_eq!(fs::read_to_string(&sidecar).unwrap(), theirs);
+
+    click(&mut h, "Discard edit and reload");
+    assert_eq!(
+        hook_code(&h, "Before send").as_deref(),
+        Some("req.setHeader(\"X-Theirs\", \"1\");")
+    );
+    assert!(!h.state().workspace.has_unsaved_changes());
+    assert!(h.query_by_label("Open api.http.js").is_some());
+}
+
+#[test]
+fn card_hooks_complete_renamed_parameters() {
+    let ws = workspace(&[
+        ("a.http", "### A\n# @name a\nGET http://a.test\n"),
+        ("a.http.js", "request(\"a\", { before(outgoing) {} });\n"),
+    ]);
+    let mut h = tall_harness(ws.path());
+    click(&mut h, "a.http");
+    click(&mut h, "Before send");
+    focus_hook(&mut h, "Before send");
+    h.event(egui::Event::Text("outgoing".into()));
+    h.run_steps(1);
+    h.event(egui::Event::Text(".".into()));
+    h.run_steps(1);
+    h.event(egui::Event::Text("setH".into()));
+    h.run_steps(2);
+    assert_eq!(h.state().completion_popup.items()[0].label, "setHeader");
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(
+        paired_text(&h),
+        "request(\"a\", { before(outgoing) {\n  outgoing.setHeader()\n} });\n"
+    );
+
+    // The list closes with its editor.
+    h.event(egui::Event::Text("va".into()));
+    h.run_steps(2);
+    assert!(h.state().completion_popup.active_editor().is_some());
+    click(&mut h, "Request body");
+    h.run_steps(1);
+    assert!(h.state().completion_popup.active_editor().is_none());
 }

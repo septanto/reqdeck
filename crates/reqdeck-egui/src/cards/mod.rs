@@ -7,10 +7,11 @@ mod state;
 mod structured;
 
 use edits::{PendingEdit, apply_pending_edits};
-pub use scripts::{CardScripts, ScriptRunMode};
+pub use scripts::{CardScripts, HookEdit, ScriptRunMode};
 pub use state::{BlockId, EditorViewMode, FileCardState};
 
 use crate::{
+    completion_popup::CompletionPopupState,
     editor::{self, HighlightCache},
     theme::{self, ButtonTone, Palette, Tip as _},
     variable_tooltip::LazyVariables,
@@ -62,6 +63,8 @@ struct CardFrameState<'a> {
     file_state: &'a mut FileCardState,
     caches: &'a mut HashMap<egui::Id, (u64, HighlightCache)>,
     hook_editors: &'a mut HashMap<egui::Id, scripts::HookEditor>,
+    hook_edits: &'a mut Vec<HookEdit>,
+    completion: &'a mut CompletionPopupState,
     cursor_index: &'a mut usize,
     pending_focus_block: &'a mut Option<BlockId>,
     focus_editor: &'a mut bool,
@@ -114,6 +117,7 @@ pub enum CardAction {
     OpenImportCurl,
     CreateScript,
     OpenScript(ScriptLocation),
+    DiscardScriptEdits,
 }
 
 /// Structural request-block mutations produced by Cards view edits so `ReqDeckApp`
@@ -133,6 +137,8 @@ pub enum BlockMutation {
 pub struct CardShowOutput {
     pub action: Option<CardAction>,
     pub mutations: Vec<BlockMutation>,
+    /// Edits to the paired script, made in this frame.
+    pub hook_edits: Vec<HookEdit>,
 }
 
 pub struct CardShowContext<'a> {
@@ -153,6 +159,7 @@ pub struct CardShowContext<'a> {
     pub raw_word_wrap: bool,
     pub can_create_script: bool,
     pub scripts: CardScripts<'a>,
+    pub completion: &'a mut CompletionPopupState,
 }
 
 impl CardViewState {
@@ -315,6 +322,7 @@ impl CardViewState {
             raw_word_wrap,
             can_create_script,
             scripts,
+            completion,
         } = ctx;
 
         self.ensure_cache_file(root, buffer.path());
@@ -355,6 +363,7 @@ impl CardViewState {
             return CardShowOutput {
                 action,
                 mutations: Vec::new(),
+                hook_edits: Vec::new(),
             };
         }
 
@@ -426,10 +435,13 @@ impl CardViewState {
         });
 
         let mut body_action = None;
+        let mut hook_edits = Vec::new();
         let mut frame_state = CardFrameState {
             file_state,
             caches: &mut self.caches,
             hook_editors: &mut self.hook_editors,
+            hook_edits: &mut hook_edits,
+            completion,
             cursor_index,
             pending_focus_block: &mut self.pending_focus_block,
             focus_editor,
@@ -494,8 +506,7 @@ impl CardViewState {
         // Evict stale highlight caches for collapsed cards / removed headers.
         self.caches
             .retain(|_, (last_frame, _)| current_frame.saturating_sub(*last_frame) <= 2);
-        self.hook_editors
-            .retain(|_, editor| current_frame.saturating_sub(editor.last_frame) <= 2);
+        scripts::evict_hidden_editors(&mut self.hook_editors, current_frame, completion);
 
         // Clear any unconsumed focus request (e.g. when a multi-request file opens collapsed).
         *focus_editor = false;
@@ -517,6 +528,7 @@ impl CardViewState {
         CardShowOutput {
             action: frame_out.action.or(body_action).or(toolbar_action),
             mutations,
+            hook_edits,
         }
     }
 }

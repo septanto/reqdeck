@@ -14,6 +14,7 @@ pub struct PairedScript {
     buffer: EditorBuffer,
     hooks: HookMap,
     fingerprint: u64,
+    save_error: Option<String>,
 }
 
 /// A sidecar that exists but could not be opened.
@@ -37,6 +38,7 @@ impl PairedScript {
         Self {
             hooks: HookMap::new(&buffer),
             fingerprint: source_fingerprint(buffer.text()),
+            save_error: None,
             buffer,
         }
     }
@@ -52,6 +54,18 @@ impl PairedScript {
     /// [`source_fingerprint`] of the current text.
     pub fn fingerprint(&self) -> u64 {
         self.fingerprint
+    }
+
+    /// Why the last save failed, while the edits are still unsaved.
+    pub fn save_error(&self) -> Option<&str> {
+        self.save_error
+            .as_deref()
+            .filter(|_| self.buffer.is_dirty())
+    }
+
+    /// Remember whether a save succeeded, for [`Self::save_error`].
+    pub(crate) fn record_save<T>(&mut self, result: &Result<T>) {
+        self.save_error = result.as_ref().err().map(|error| format!("{error:#}"));
     }
 
     /// Replace the body of an existing hook. See [`HookMap::set_body`].

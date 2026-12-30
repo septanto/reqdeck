@@ -16,6 +16,7 @@ use crate::{
     response_ref::ResponseCache,
     script::{
         self, OverlayOp, ScriptVars,
+        hooks::HookSlot,
         paired::{PairedScript, PairedScriptError},
     },
 };
@@ -82,6 +83,33 @@ impl Workspace {
     /// Whether the open file or its sidecar has unsaved edits.
     pub fn has_unsaved_changes(&self) -> bool {
         self.buffer.as_ref().is_some_and(EditorBuffer::is_dirty) || self.script_is_dirty()
+    }
+
+    /// Edit a hook in the open file's sidecar, without saving it. Returns whether it changed.
+    pub fn set_hook_body(&mut self, id: &str, slot: HookSlot, body: &str) -> Result<bool> {
+        match &mut self.script {
+            Some(Ok(script)) => script.set_hook_body(id, slot, body),
+            _ => bail!("The script file is no longer open"),
+        }
+    }
+
+    /// Drop unsaved edits to the sidecar and read it from disk again.
+    pub fn discard_script_edits(&mut self) {
+        self.script = None;
+        self.sync_script();
+    }
+
+    /// Text of the open file and its sidecar, leaving out what is already saved.
+    pub fn unsaved_text(&self) -> String {
+        let script = match &self.script {
+            Some(Ok(script)) => Some(script.buffer()),
+            _ => None,
+        };
+        let unsaved: Vec<&str> = (self.buffer.iter().chain(script))
+            .filter(|buffer| buffer.is_dirty())
+            .map(EditorBuffer::text)
+            .collect();
+        unsaved.join("\n\n")
     }
 
     fn script_is_dirty(&self) -> bool {
@@ -297,8 +325,12 @@ impl Workspace {
             Some(buffer) => buffer.prepare_save(root)?,
             None => None,
         };
-        let pending_script = match &self.script {
-            Some(Ok(script)) => script.prepare_save(root)?,
+        let pending_script = match &mut self.script {
+            Some(Ok(script)) => {
+                let result = script.prepare_save(root);
+                script.record_save(&result);
+                result?
+            }
             _ => None,
         };
         let saved = pending.is_some();
@@ -307,7 +339,11 @@ impl Workspace {
             buffer.commit_save(pending)?;
         }
         let script_result = match (&mut self.script, pending_script) {
-            (Some(Ok(script)), Some(pending)) => script.commit_save(pending),
+            (Some(Ok(script)), Some(pending)) => {
+                let result = script.commit_save(pending);
+                script.record_save(&result);
+                result
+            }
             _ => Ok(()),
         };
         if saved
@@ -968,12 +1004,7 @@ mod tests {
     }
 
     fn edit_script(ws: &mut Workspace, body: &str) {
-        let Some(Ok(script)) = &mut ws.script else {
-            panic!("no sidecar is open");
-        };
-        script
-            .set_hook_body("a", script::hooks::HookSlot::After, body)
-            .unwrap();
+        ws.set_hook_body("a", HookSlot::After, body).unwrap();
     }
 
     fn edited_script(body: &str) -> String {
@@ -1035,10 +1066,22 @@ mod tests {
         assert!(ws.prepare_request_by_index_with_scripts(0, true).is_err());
         assert!(ws.select(Path::new("other.http")).is_err());
         ws.refresh().unwrap();
+        let unsaved = ws.unsaved_text();
+        assert!(unsaved.contains("X-Mine") && unsaved.contains("mine();"));
         assert_eq!(read("p.http"), http_before);
         assert_eq!(read("p.http.js"), "// theirs\n");
         assert_eq!(script(&ws).buffer().text(), edited_script(" mine(); "));
         assert!(ws.buffer().unwrap().text().contains("X-Mine"));
+        let error = script(&ws).save_error().unwrap();
+        assert!(error.contains("p.http.js changed outside"), "{error}");
+
+        // Discarding drops only the script edit, and saving works again.
+        ws.discard_script_edits();
+        assert_eq!(script(&ws).buffer().text(), "// theirs\n");
+        assert_eq!(script(&ws).save_error(), None);
+        assert!(ws.save().unwrap());
+        assert!(read("p.http").contains("X-Mine"));
+        assert!(ws.set_hook_body("a", HookSlot::After, "x").is_err());
     }
 
     #[test]

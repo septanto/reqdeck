@@ -1,5 +1,5 @@
 //! `Before send` and `After response` tabs of an expanded card: the request's own hooks from
-//! the paired `<file>.http.js`, with the results of its last run. Read-only.
+//! the paired `<file>.http.js`, with the results of its last run.
 
 use super::{CardAction, CardBlockView, CardFrameState, CardRenderEnv};
 use crate::{
@@ -7,6 +7,7 @@ use crate::{
         self, CodeEditorOptions, EditorLineMarker, EmbeddedView, MarkerSeverity,
         state::CodeEditorState,
     },
+    completion_popup::{CompletionPopupState, CompletionProvider},
     editor::EditorHighlightContext,
     theme::{self, Palette, Tip as _},
 };
@@ -16,8 +17,9 @@ use reqdeck_core::{
     parser::RequestBlock,
     script::{
         HookPhase, HookReport, ScriptErrorKind, ScriptLocation,
+        complete::{CompletionContext, HookScope},
         discover::sidecar_path,
-        hooks::{HookLookup, HookSlot, HookText, NotEditableReason, hook_text},
+        hooks::{HookLookup, HookPosition, HookSlot, HookText, NotEditableReason},
         paired::{PairedScript, PairedScriptError},
     },
 };
@@ -25,6 +27,16 @@ use std::collections::HashMap;
 
 /// Failures listed under the script. The rest stay in the response's `Scripts` tab.
 const MAX_LISTED_FAILURES: usize = 3;
+
+/// Script editors kept for hidden tabs, so switching back keeps their undo history.
+const MAX_RETAINED_EDITORS: usize = 32;
+
+/// A new body for one hook of the paired script.
+pub struct HookEdit {
+    pub id: String,
+    pub slot: HookSlot,
+    pub body: String,
+}
 
 /// What an expanded card shows below the headers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -219,7 +231,7 @@ fn hook_result(env: CardRenderEnv<'_>, block: &RequestBlock, slot: HookSlot) -> 
 
 /// What a script tab has to show.
 enum HookPane {
-    Code(HookText),
+    Code(Box<HookCode>),
     /// Code that can only be edited in the script file, as the single line responsible.
     ReadOnly {
         reason: NotEditableReason,
@@ -228,23 +240,38 @@ enum HookPane {
     Empty,
 }
 
-/// Retained editor of one script tab, rebuilt when the script or the request's id changes.
+struct HookCode {
+    text: HookText,
+    position: HookPosition,
+    params: Vec<String>,
+    /// Hook body in the script, as last read or written here.
+    body: String,
+}
+
+/// Retained editor of one script tab.
 pub(super) struct HookEditor {
-    pub last_frame: u64,
-    key: (u64, String),
+    last_frame: u64,
+    request_id: String,
+    script_revision: u64,
     pane: HookPane,
     buffer: EditorBuffer,
     state: CodeEditorState,
 }
 
 impl HookEditor {
-    fn new(script: &PairedScript, id: &str, slot: HookSlot, key: (u64, String)) -> Self {
+    fn new(script: &PairedScript, id: &str, slot: HookSlot) -> Self {
         let source = script.buffer().text();
-        let (pane, text) = match script.hooks().lookup(id, slot) {
-            HookLookup::Found { body, .. } if !source[body.clone()].trim().is_empty() => {
-                let text = hook_text(source, &body);
-                let content = text.content.clone();
-                (HookPane::Code(text), content)
+        let (pane, content) = match script.hooks().lookup(id, slot) {
+            HookLookup::Found { body, params } => {
+                let text = HookText::new(source, &body);
+                let content = text.content().to_owned();
+                let code = HookCode {
+                    position: text.position(source, body.start),
+                    text,
+                    params,
+                    body: source[body].to_owned(),
+                };
+                (HookPane::Code(Box::new(code)), content)
             }
             HookLookup::NotEditable { reason, at } => {
                 let start = source[..at].rfind('\n').map_or(0, |newline| newline + 1);
@@ -252,17 +279,58 @@ impl HookEditor {
                 let line = source[..start].matches('\n').count() + 1;
                 (HookPane::ReadOnly { reason, line }, code.to_owned())
             }
-            HookLookup::Found { .. } | HookLookup::Missing { .. } => {
-                (HookPane::Empty, String::new())
-            }
+            HookLookup::Missing { .. } => (HookPane::Empty, String::new()),
         };
         Self {
             last_frame: 0,
-            key,
+            request_id: id.to_owned(),
+            script_revision: script.buffer().revision(),
             pane,
-            buffer: EditorBuffer::in_memory(script.buffer().path(), text),
+            buffer: EditorBuffer::in_memory(script.buffer().path(), content),
             state: CodeEditorState::default(),
         }
+    }
+
+    /// Follow changes to the script. The editor is rebuilt, which clears its undo history,
+    /// only when something else changed this hook.
+    fn sync(&mut self, script: &PairedScript, id: &str, slot: HookSlot) {
+        let revision = script.buffer().revision();
+        if self.request_id == id && self.script_revision == revision {
+            return;
+        }
+        let source = script.buffer().text();
+        if self.request_id == id
+            && let HookPane::Code(code) = &mut self.pane
+            && let HookLookup::Found { body, params } = script.hooks().lookup(id, slot)
+            && source[body.clone()] == code.body
+        {
+            code.position = code.text.position(source, body.start);
+            code.params = params;
+            self.script_revision = revision;
+            return;
+        }
+        *self = Self::new(script, id, slot);
+    }
+}
+
+/// Free what hidden script editors don't need, and close a completion list whose editor is gone.
+pub(super) fn evict_hidden_editors(
+    editors: &mut HashMap<egui::Id, HookEditor>,
+    current_frame: u64,
+    completion: &mut CompletionPopupState,
+) {
+    let is_shown = |editor: &HookEditor| editor.last_frame == current_frame;
+    if completion
+        .active_editor()
+        .is_some_and(|id| !editors.get(&id).is_some_and(is_shown))
+    {
+        completion.close();
+    }
+    if editors.len() > MAX_RETAINED_EDITORS {
+        editors.retain(|_, editor| is_shown(editor));
+    }
+    for editor in editors.values_mut().filter(|editor| !is_shown(editor)) {
+        editor.state.clear_render_caches();
     }
 }
 
@@ -292,25 +360,29 @@ pub(super) fn show_script_tab(
         (Some(Ok(script)), Some(id)) => {
             let editor_id =
                 egui::Id::unique(("card_hook", env.root, env.buffer_path, card.block_id, slot));
-            let key = (script.buffer().revision(), id.to_owned());
             let editor = state
                 .hook_editors
                 .entry(editor_id)
-                .and_modify(|editor| {
-                    if editor.key != key {
-                        *editor = HookEditor::new(script, id, slot, key.clone());
-                    }
-                })
-                .or_insert_with(|| HookEditor::new(script, id, slot, key.clone()));
+                .or_insert_with(|| HookEditor::new(script, id, slot));
+            editor.sync(script, id, slot);
             editor.last_frame = env.current_frame;
+            let revision = editor.buffer.revision();
+            let label = CardTab::Script(slot).label();
             let response = match &editor.pane {
                 HookPane::Empty => {
                     show_empty_pane(ui, p, "No script yet.");
                     None
                 }
-                HookPane::Code(text) => {
-                    open_line = Some(text.first_line);
-                    let label = CardTab::Script(slot).label();
+                HookPane::Code(code) => {
+                    open_line = Some(code.position.first_line);
+                    let provider = CompletionProvider::Js(CompletionContext {
+                        paired_request_ids: &[],
+                        known_vars: env.known,
+                        hook: Some(HookScope {
+                            slot,
+                            params: &code.params,
+                        }),
+                    });
                     Some(show_code(
                         ui,
                         p,
@@ -318,17 +390,17 @@ pub(super) fn show_script_tab(
                         &mut editor.buffer,
                         &mut editor.state,
                         CodePane {
-                            first_line: text.first_line,
-                            header: text.header.as_deref(),
+                            first_line: code.position.first_line,
+                            header: code.position.header.as_deref(),
                             failures: &result.failures,
                             label,
+                            completion: Some((state.completion, provider)),
                         },
                     ))
                 }
                 &HookPane::ReadOnly { reason, line } => {
                     open_line = Some(line);
                     note = Some(format!("{}, so edit it in the file", reason.message()));
-                    let label = CardTab::Script(slot).label();
                     Some(show_code(
                         ui,
                         p,
@@ -340,14 +412,29 @@ pub(super) fn show_script_tab(
                             header: None,
                             failures: &[],
                             label,
+                            completion: None,
                         },
                     ))
                 }
             };
+            if editor.buffer.revision() != revision
+                && let HookPane::Code(code) = &mut editor.pane
+            {
+                code.body = code.text.edit(editor.buffer.text());
+                state.hook_edits.push(HookEdit {
+                    id: id.to_owned(),
+                    slot,
+                    body: code.body.clone(),
+                });
+            }
             if let Some(response) = response
                 && (response.gained_focus() || response.clicked())
             {
                 state.activate_block(env, card.block_id, card.block.body_bytes.start);
+            }
+            if let Some(error) = script.save_error() {
+                show_save_error(ui, p, state, error);
+                return;
             }
         }
     }
@@ -358,7 +445,38 @@ pub(super) fn show_script_tab(
         .filter(|_| env.scripts.script.is_some())
         .or(note)
         .or_else(|| file_hook_note(env, slot).map(str::to_owned));
-    show_footer(ui, p, env, state, note.as_deref(), open_line);
+    let sidecar = sidecar_path(env.buffer_path);
+    let name = sidecar.file_name().unwrap_or_default().to_string_lossy();
+    let (label, action) = if env.scripts.script.is_some() {
+        let location = ScriptLocation {
+            file: reqdeck_core::fs_safe::format_posix_path(&sidecar),
+            line: open_line.unwrap_or(1),
+        };
+        (format!("Open {name}"), CardAction::OpenScript(location))
+    } else {
+        (format!("Create {name}"), CardAction::CreateScript)
+    };
+    show_footer(ui, p, state, note.as_deref(), &label, action);
+}
+
+/// Shown in place of the results while the script can't be saved.
+fn show_save_error(ui: &mut egui::Ui, p: &Palette, state: &mut CardFrameState<'_>, error: &str) {
+    // The rest of the message repeats the footer.
+    let reason = error.split(". ").next().unwrap_or(error);
+    ui.add_space(8.0);
+    let text = egui::RichText::new(format!("Not saved: {reason}"))
+        .size(13.0)
+        .color(p.danger);
+    ui.add(egui::Label::new(text).wrap()).on_hover_text(error);
+    ui.add_space(8.0);
+    show_footer(
+        ui,
+        p,
+        state,
+        Some("Your edit is kept here. Sending is paused."),
+        "Discard edit and reload",
+        CardAction::DiscardScriptEdits,
+    );
 }
 
 fn run_mode_note(mode: ScriptRunMode) -> Option<&'static str> {
@@ -392,6 +510,8 @@ struct CodePane<'a> {
     header: Option<&'a str>,
     failures: &'a [HookFailure],
     label: &'a str,
+    /// Completion for editable code. `None` makes the code read-only.
+    completion: Option<(&'a mut CompletionPopupState, CompletionProvider<'a>)>,
 }
 
 fn show_code(
@@ -400,8 +520,16 @@ fn show_code(
     id: egui::Id,
     buffer: &mut EditorBuffer,
     state: &mut CodeEditorState,
-    pane: CodePane<'_>,
+    mut pane: CodePane<'_>,
 ) -> egui::Response {
+    let read_only = pane.completion.is_none();
+    let enabled = ui.is_enabled();
+    let mut completion_open = false;
+    if let Some((popup, provider)) = pane.completion.as_mut().filter(|_| enabled) {
+        completion_open = popup.is_active_in(id);
+        popup.handle_keys_before_editor(ui.ctx(), id, buffer, state, *provider);
+        completion_open |= popup.is_active_in(id);
+    }
     let line_count = buffer.text().matches('\n').count() + 1;
     let end_line = pane.first_line + line_count;
     let markers: Vec<EditorLineMarker> = pane
@@ -449,11 +577,12 @@ fn show_code(
                             line_markers: &markers,
                             gutter_actions: &[],
                             active_lines: None,
-                            suppress_completion_keys: false,
+                            suppress_completion_keys: completion_open,
                             embedded: Some(EmbeddedView {
                                 first_line_number: pane.first_line,
                                 last_line_number: end_line,
                                 label: pane.label,
+                                read_only,
                             }),
                         },
                     );
@@ -467,6 +596,10 @@ fn show_code(
                                 .gutter
                                 .paint_line(ui, rect, line, text, p.gutter_line_number());
                         }
+                    }
+                    if let Some((popup, provider)) = pane.completion.filter(|_| enabled) {
+                        popup.update_after_editor(buffer, state, &output, provider);
+                        popup.show_popup(ui.ctx(), id, output.caret_rect, buffer, state);
                     }
                     output.response
                 })
@@ -499,25 +632,14 @@ fn show_failures(ui: &mut egui::Ui, p: &Palette, result: &HookResult) {
 fn show_footer(
     ui: &mut egui::Ui,
     p: &Palette,
-    env: CardRenderEnv<'_>,
     state: &mut CardFrameState<'_>,
     note: Option<&str>,
-    line: Option<usize>,
+    link: &str,
+    action: CardAction,
 ) {
     ui.horizontal(|ui| {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let sidecar = sidecar_path(env.buffer_path);
-            let name = sidecar.file_name().unwrap_or_default().to_string_lossy();
-            let (label, action) = if env.scripts.script.is_some() {
-                let location = ScriptLocation {
-                    file: reqdeck_core::fs_safe::format_posix_path(&sidecar),
-                    line: line.unwrap_or(1),
-                };
-                (format!("Open {name}"), CardAction::OpenScript(location))
-            } else {
-                (format!("Create {name}"), CardAction::CreateScript)
-            };
-            if theme::text_link(ui, &label, 11.0, p.accent, p).clicked() {
+            if theme::text_link(ui, link, 11.0, p.accent, p).clicked() {
                 *state.action = Some(action);
             }
             if let Some(note) = note {
