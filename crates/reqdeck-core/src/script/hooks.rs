@@ -1216,7 +1216,9 @@ request('a', {
 
     #[test]
     fn reads_the_scaffold_and_example_scripts() {
+        // Git may check this file out with CRLF. The editor always works on LF text.
         let source = include_str!("../../../../examples/workspace/users.http.js");
+        let source = &source.replace("\r\n", "\n");
         assert!(
             found(source, "create_user", HookSlot::Before)
                 .0
