@@ -187,6 +187,10 @@ impl RequestSession {
             block,
         };
         let (old, new) = (key(old), key(new));
+        let displayed_matched = self
+            .response_identity
+            .as_ref()
+            .is_some_and(|identity| identity.key == old);
         for identity in self.response_identity.iter_mut().chain(
             self.http_worker
                 .iter_mut()
@@ -195,6 +199,11 @@ impl RequestSession {
             if identity.key == old {
                 identity.key = new.clone();
             }
+        }
+        if displayed_matched
+            && let (BlockKey::Named(old_id), BlockKey::Named(new_id)) = (&old.block, &new.block)
+        {
+            self.response.rename_cached_as(old_id, new_id);
         }
         // A response still on its way is cached under the new name.
         if let Some(worker) = &mut self.http_worker

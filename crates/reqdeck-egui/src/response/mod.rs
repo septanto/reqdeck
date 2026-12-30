@@ -458,6 +458,14 @@ impl ResponseView {
         self.derive_from_state();
     }
 
+    /// Update the cached request name shown in response metadata / Copy response ref after an
+    /// in-place `# @name` rename.
+    pub fn rename_cached_as(&mut self, old: &str, new: &str) {
+        if self.state.cached_as.as_deref() == Some(old) {
+            self.state.cached_as = Some(new.to_owned());
+        }
+    }
+
     /// Move the panel state out so it can be cached for the request it belongs to.
     /// The panel is left empty; call [`ResponseView::load_state`] right after.
     pub fn take_state(&mut self) -> ResponseState {

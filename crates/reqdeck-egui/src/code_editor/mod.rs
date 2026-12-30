@@ -300,6 +300,9 @@ pub fn show(
     // If the buffer changed this frame, re-sync lex/folds/height-table immediately so painting has zero lag.
     if input_result.changed {
         response.mark_changed();
+        if config.embedded.is_some() {
+            ui.ctx().request_repaint();
+        }
         sync_lex_and_folds(buffer, state, config);
         let has_gutter_items = !config.gutter_actions.is_empty() || !state.folds.is_empty();
         metrics = sync_and_compute_metrics(

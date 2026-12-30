@@ -33,6 +33,17 @@ pub struct EditorParts<'a> {
     pub cached_responses: &'a ResponseCache,
 }
 
+/// Outcome of [`Workspace::set_request_id`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestIdRename {
+    /// Previous `# @name` of the renamed block, if it had one.
+    pub old: Option<String>,
+    /// Whether this block uniquely owned `old`, so its script hooks, cached response, and
+    /// response references moved with it. `false` when the block was unnamed, unchanged, or
+    /// another block still shares `old`.
+    pub moved: bool,
+}
+
 /// Whether the request at `index` can be named `new`. The error says why not, in words for the
 /// user. `script` is the sidecar of the same file.
 pub fn check_request_id(
@@ -44,6 +55,12 @@ pub fn check_request_id(
     if !crate::response_ref::is_valid_request_id(new) {
         return Err("Use letters, numbers, _ or -, starting with a letter or _");
     }
+    let Some(block) = doc.blocks.get(index) else {
+        return Err("The request no longer exists");
+    };
+    if block.request_id.is_none() && block.layout.is_none() {
+        return Err("Fix this request before naming it");
+    }
     let others = || {
         let blocks = doc.blocks.iter().enumerate();
         blocks.filter_map(|(i, block)| block.request_id.as_deref().filter(|_| i != index))
@@ -51,10 +68,7 @@ pub fn check_request_id(
     if others().any(|id| id == new) {
         return Err("Another request in this file has this name");
     }
-    let old = doc
-        .blocks
-        .get(index)
-        .and_then(|block| block.request_id.as_deref());
+    let old = block.request_id.as_deref();
     match (old, script) {
         (Some(old), _) if old == new => Ok(()),
         (Some(_), Some(Err(_))) => Err("The script file could not be opened"),
@@ -154,8 +168,7 @@ impl Workspace {
 
     /// Set the `# @name` of a request in the open file, without saving it. A renamed request keeps
     /// its hooks, its cached response, and the `{{<name>.response...}}` references in this file.
-    /// Returns the old name.
-    pub fn set_request_id(&mut self, index: usize, new: &str) -> Result<Option<String>> {
+    pub fn set_request_id(&mut self, index: usize, new: &str) -> Result<RequestIdRename> {
         let buffer = (self.buffer.as_mut())
             .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
             .context("Open a .http file first")?;
@@ -168,7 +181,7 @@ impl Workspace {
         check_request_id(&doc, index, script, new).map_err(anyhow::Error::msg)?;
         let old = block.request_id.clone();
         if old.as_deref() == Some(new) {
-            return Ok(old);
+            return Ok(RequestIdRename { old, moved: false });
         }
         // Two requests can share a name by mistake. The other one then keeps everything.
         let moved = old.as_deref().filter(|&old| {
@@ -178,16 +191,24 @@ impl Workspace {
         if let (Some(old), Some(Ok(script))) = (moved, &mut self.script) {
             script.rename_request(old, new)?;
         }
-        buffer.edit_text(|text| {
-            parser::set_request_id(text, block, new);
-            if let Some(old) = moved {
+        let updated = buffer.edit_text_if_changed(|_, text| {
+            let changed = parser::set_request_id(text, block, new);
+            if changed && let Some(old) = moved {
                 crate::response_ref::rename_references(text, old, new);
             }
+            (changed, changed)
         });
+        if !updated {
+            bail!("Could not update request name");
+        }
         if let Some(old) = moved {
             self.session.rename_cached_response(buffer.path(), old, new);
         }
-        Ok(old)
+        let did_move = moved.is_some();
+        Ok(RequestIdRename {
+            old,
+            moved: did_move,
+        })
     }
 
     /// Drop unsaved edits to the sidecar and read it from disk again.
@@ -254,15 +275,11 @@ impl Workspace {
         if same_file && self.script_is_dirty() {
             return;
         }
-        if !script::discover::has_sidecar(root, self.buffer.as_ref().unwrap().path()) {
-            self.script = None;
-            return;
-        }
-        match (PairedScript::load(root, &path), &self.script) {
+        match (PairedScript::load_optional(root, &path), &self.script) {
             // Keep the open buffer, so its hook positions stay valid.
-            (Ok(loaded), Some(Ok(open)))
+            (Some(Ok(loaded)), Some(Ok(open)))
                 if same_file && open.buffer().same_file_contents(loaded.buffer()) => {}
-            (loaded, _) => self.script = Some(loaded),
+            (loaded, _) => self.script = loaded,
         }
     }
 
@@ -648,6 +665,11 @@ impl Workspace {
         {
             buffer.ensure_unchanged(&root)?;
         }
+        if let Some(Ok(script)) = &self.script
+            && script.buffer().path() == path
+        {
+            script.buffer().ensure_unchanged(&root)?;
+        }
         file_ops::ticket(&root, path)
     }
 
@@ -689,8 +711,8 @@ impl Workspace {
         root: &Path,
         ticket: &FileTicket,
     ) -> Result<(bool, FileTicket)> {
-        let script_edited =
-            self.script_path() == Some(ticket.path.as_path()) && self.script_is_dirty();
+        let script_matches = self.script_path() == Some(ticket.path.as_path());
+        let script_edited = script_matches && self.script_is_dirty();
         self.save()?;
         let active = self
             .buffer
@@ -699,9 +721,16 @@ impl Workspace {
         let current_ticket = if active {
             self.buffer.as_ref().unwrap().ensure_unchanged(root)?;
             file_ops::ticket(root, &ticket.path)?
-        } else if script_edited {
-            // Saving just wrote this file, so the old ticket no longer matches it.
-            file_ops::ticket(root, &ticket.path)?
+        } else if script_matches {
+            if let Some(Ok(script)) = &self.script {
+                script.buffer().ensure_unchanged(root)?;
+            }
+            if script_edited {
+                // Saving just wrote this file, so the old ticket no longer matches it.
+                file_ops::ticket(root, &ticket.path)?
+            } else {
+                ticket.clone()
+            }
         } else {
             ticket.clone()
         };
@@ -721,7 +750,14 @@ impl Workspace {
         if buffer_in_dir {
             self.buffer.as_ref().unwrap().ensure_unchanged(root)?;
         }
-        let current = if saved && buffer_in_dir {
+        let script_in_dir = match &self.script {
+            Some(Ok(script)) if script.buffer().path().starts_with(&ticket.path) => {
+                script.buffer().ensure_unchanged(root)?;
+                true
+            }
+            _ => false,
+        };
+        let current = if saved && (buffer_in_dir || script_in_dir) {
             file_ops::dir_ticket(root, &ticket.path)?
         } else {
             ticket.clone()
@@ -788,6 +824,11 @@ impl Workspace {
             && buffer.path().starts_with(path)
         {
             buffer.ensure_unchanged(&root)?;
+        }
+        if let Some(Ok(script)) = &self.script
+            && script.buffer().path().starts_with(path)
+        {
+            script.buffer().ensure_unchanged(&root)?;
         }
         file_ops::dir_ticket(&root, path)
     }
@@ -1207,11 +1248,12 @@ mod tests {
             fs::read_to_string(dir.path().join("other.http.js")).unwrap(),
             "request(\"b\", {\n  after(res, req, ctx) {\n    x();\n    y();\n  },\n});\n"
         );
-        assert!(
+        assert_eq!(
             ws.prepare_request_by_index_with_scripts(0, true)
                 .unwrap()
                 .script
-                .is_some()
+                .is_some(),
+            cfg!(feature = "scripting")
         );
 
         // A script that appeared in the meantime is never overwritten.
@@ -1265,7 +1307,13 @@ mod tests {
         }
         assert_eq!(ws.buffer().unwrap().text(), http);
 
-        assert_eq!(ws.set_request_id(0, "login").unwrap().as_deref(), Some("a"));
+        assert_eq!(
+            ws.set_request_id(0, "login").unwrap(),
+            RequestIdRename {
+                old: Some("a".into()),
+                moved: true,
+            }
+        );
         let renamed = http
             .replace("@name a", "@name login")
             .replace("{{a.", "{{login.");
@@ -1276,14 +1324,26 @@ mod tests {
         );
         assert!(ws.cached_responses().contains(file, "login"));
         assert!(!ws.cached_responses().contains(file, "a"));
-        assert_eq!(ws.set_request_id(2, "third").unwrap(), None);
+        assert_eq!(
+            ws.set_request_id(2, "third").unwrap(),
+            RequestIdRename {
+                old: None,
+                moved: false,
+            }
+        );
         ws.save().unwrap();
 
         // Renaming one of two requests that share a name leaves the other one's script alone.
         ws.buffer_mut()
             .unwrap()
             .edit_text(|text| *text = text.replace("@name b", "@name login"));
-        ws.set_request_id(1, "second").unwrap();
+        assert_eq!(
+            ws.set_request_id(1, "second").unwrap(),
+            RequestIdRename {
+                old: Some("login".into()),
+                moved: false,
+            }
+        );
         assert!(script(&ws).hooks().has_request("login"));
         assert!(ws.buffer().unwrap().text().contains("{{login.response"));
 
@@ -1303,8 +1363,81 @@ mod tests {
             fs::read_to_string(dir.path().join("p.http.js")).unwrap(),
             SCRIPT
         );
+        // Reverting back to clean clears the remembered save error so later small edits don't
+        // resurrect it.
+        edit_script(&mut ws, "\n    x();\n  ");
+        assert!(!ws.has_unsaved_changes());
+        assert_eq!(script(&ws).save_error(), None);
+        edit_script(&mut ws, "\n    y();\n  ");
+        assert_eq!(script(&ws).save_error(), None);
         edit_script(&mut ws, "");
         assert!(ws.save().unwrap());
+    }
+
+    #[test]
+    fn non_regular_or_symlink_sidecars_surface_error_instead_of_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("dir_case.http"), "GET http://a.test\n").unwrap();
+        fs::create_dir(dir.path().join("dir_case.http.js")).unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("dir_case.http")).unwrap();
+        assert!(matches!(ws.paired_script(), Some(Err(_))));
+
+        #[cfg(unix)]
+        {
+            fs::write(dir.path().join("target.js"), "request(\"a\", {});\n").unwrap();
+            fs::write(dir.path().join("link_case.http"), "GET http://a.test\n").unwrap();
+            std::os::unix::fs::symlink(
+                dir.path().join("target.js"),
+                dir.path().join("link_case.http.js"),
+            )
+            .unwrap();
+            ws.select(Path::new("link_case.http")).unwrap();
+            assert!(matches!(ws.paired_script(), Some(Err(_))));
+        }
+    }
+
+    #[test]
+    fn file_and_dir_actions_protect_externally_modified_clean_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("api")).unwrap();
+        fs::write(
+            dir.path().join("api/p.http"),
+            "### A\n# @name a\nGET http://a.test\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("api/p.http.js"), SCRIPT).unwrap();
+
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("api/p.http")).unwrap();
+        let file_ticket = ws.prepare_file_action(Path::new("api/p.http.js")).unwrap();
+        let dir_ticket = ws.prepare_dir_action(Path::new("api")).unwrap();
+
+        // Modify the clean paired sidecar on disk; file & folder actions must refuse.
+        fs::write(dir.path().join("api/p.http.js"), "// changed outside\n").unwrap();
+        assert!(ws.prepare_file_action(Path::new("api/p.http.js")).is_err());
+        assert!(ws.delete_file(&file_ticket).is_err());
+        assert!(ws.prepare_dir_action(Path::new("api")).is_err());
+        assert!(ws.delete_dir(&dir_ticket).is_err());
+        assert_eq!(
+            fs::read_to_string(dir.path().join("api/p.http.js")).unwrap(),
+            "// changed outside\n"
+        );
+    }
+
+    #[test]
+    fn broken_unnamed_block_is_refused_for_request_id() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("broken.http"), "### Broken\nGET\n").unwrap();
+        let mut ws = Workspace::default();
+        ws.open(dir.path()).unwrap();
+        ws.select(Path::new("broken.http")).unwrap();
+        let rev = ws.buffer().unwrap().revision();
+        assert!(ws.set_request_id(0, "fixed").is_err());
+        assert_eq!(ws.buffer().unwrap().revision(), rev);
     }
 
     #[test]

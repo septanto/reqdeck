@@ -6,11 +6,14 @@
 
 use super::{
     catalog::decode_simple_js_string,
+    discover::MAX_SCRIPT_BYTES,
     tokens::{ObjectEntry, Tok, object_entries, tok_is, tokenize_non_trivia},
 };
 use crate::{
     editor::EditorBuffer,
-    highlight::{Span, TokenKind, js_spans, possible_js_regex_end},
+    highlight::{
+        TokenKind, is_js_ident_start, js_lex_strict, js_spans, possible_js_regex_end, span_at_byte,
+    },
 };
 use anyhow::{Result, bail};
 use std::ops::Range;
@@ -98,7 +101,8 @@ pub enum HookLookup {
     Found {
         /// Byte range between the braces of the hook's function.
         body: Range<usize>,
-        /// Parameters declared as plain names, in order.
+        /// Positional parameter names: plain names keep their identifier, while destructured
+        /// or rest parameters are `""` so later parameters keep their argument index.
         params: Vec<String>,
     },
     Missing {
@@ -205,7 +209,11 @@ impl HookMap {
     /// compile is not editable at all. Nothing in the script is executed.
     pub fn new(buffer: &EditorBuffer) -> Self {
         let source = buffer.text();
-        let scan = scan(source);
+        let scan = if source.len() as u64 > MAX_SCRIPT_BYTES {
+            Err(Blocked::new(NotEditableReason::InvalidScript, 0))
+        } else {
+            scan(source)
+        };
         #[cfg(feature = "scripting")]
         let scan = scan.and_then(|scan| match syntax_error_at(source) {
             Some(at) => Err(Blocked::new(NotEditableReason::InvalidScript, at)),
@@ -230,11 +238,11 @@ impl HookMap {
             Ok(scan) => scan,
             Err(blocked) => return Err(blocked.reason.message()),
         };
+        if scan.dynamic.is_some() {
+            return Err(NotEditableReason::DynamicRegistration.message());
+        }
         let Some(request) = scan.requests.iter().find(|request| request.id == old) else {
-            return match scan.dynamic {
-                Some(_) => Err(NotEditableReason::DynamicRegistration.message()),
-                None => Ok(()),
-            };
+            return Ok(());
         };
         if (request.blocked).is_some_and(|b| b.reason == NotEditableReason::DuplicateRequest) {
             return Err(NotEditableReason::DuplicateRequest.message());
@@ -365,6 +373,9 @@ impl HookMap {
         if !self.is_current(buffer) {
             bail!("The script changed; its hooks must be located again before editing");
         }
+        if !crate::response_ref::is_valid_request_id(id) {
+            bail!("Invalid request name: {id}");
+        }
         let HookLookup::Missing { insert } = self.lookup(id, slot) else {
             bail!("`{}` for `{id}` can't be added here", slot.key());
         };
@@ -476,8 +487,7 @@ impl Scan {
         for request in &mut self.requests {
             shift(&mut request.insert_at);
             shift(&mut request.call_at);
-            shift(&mut request.id_range.start);
-            shift(&mut request.id_range.end);
+            request.id_range = shift_body(request.id_range.clone(), edited, new_len);
             if let Some(at) = &mut request.last_entry {
                 shift(at);
             }
@@ -689,8 +699,8 @@ impl HookText {
             if i > 0 {
                 output.push('\n');
             }
-            let in_string = spans.iter().any(|span| {
-                span.kind == TokenKind::String && span.range.start < start && start < span.range.end
+            let in_string = span_at_byte(&spans, start).is_some_and(|(_, span)| {
+                span.kind == TokenKind::String && span.range.start < start
             });
             if in_string {
                 output.push_str(line);
@@ -748,21 +758,24 @@ fn syntax_error_at(source: &str) -> Option<usize> {
 }
 
 fn scan(source: &str) -> std::result::Result<Scan, Blocked> {
+    if let Some(at) = source.find('\0') {
+        return Err(Blocked::new(NotEditableReason::InvalidScript, at));
+    }
     // Buffers use `\n` only. These end a line in JavaScript but not in our lexer, so a comment
     // could hide code from it.
     if let Some(at) = source.find(['\r', '\u{2028}', '\u{2029}']) {
         return Err(Blocked::new(NotEditableReason::AmbiguousScript, at));
     }
-    let spans = js_spans(source);
-    let tokens = tokenize_non_trivia(source, &spans);
+    let lex = js_lex_strict(source);
+    let tokens = tokenize_non_trivia(source, &lex.spans);
     // Checked first, because a misread regex can also look like an unclosed string.
-    if let Some(at) = ambiguous_slash(source, &tokens) {
+    if let Some(at) = ambiguous_slash(source, &tokens).or(lex.ambiguous_template_slash) {
         return Err(Blocked::new(NotEditableReason::AmbiguousScript, at));
     }
-    if let Some(at) = unterminated_literal(source, &spans) {
+    if let Some(at) = lex.unterminated {
         return Err(Blocked::new(NotEditableReason::InvalidScript, at));
     }
-    let pairs =
+    let (pairs, open_for_close) =
         match_brackets(&tokens).map_err(|at| Blocked::new(NotEditableReason::InvalidScript, at))?;
 
     let mut requests: Vec<RequestHooks> = Vec::new();
@@ -772,8 +785,11 @@ fn scan(source: &str) -> std::result::Result<Scan, Blocked> {
     let (mut before_each, mut after_each) = (false, false);
     let mut i = 0;
     while i < tokens.len() {
-        let is_call = tok_is(&tokens, i + 1, "(") && !(i > 0 && tokens[i - 1].is("."));
-        if is_call && tokens[i].is("request") && !touches_non_ascii(&tokens, i) {
+        let is_call = tok_is(&tokens, i + 1, "(")
+            && !(i > 0 && tokens[i - 1].is("."))
+            && !touches_non_ascii(&tokens, i)
+            && is_statement_start(source, &tokens, &open_for_close, i);
+        if is_call && tokens[i].is("request") {
             if let Some(request) = parse_registration(&tokens, &pairs, i, &mut inert) {
                 match requests.iter_mut().find(|other| other.id == request.id) {
                     Some(other) => {
@@ -793,7 +809,12 @@ fn scan(source: &str) -> std::result::Result<Scan, Blocked> {
         {
             before_each |= tokens[i].is("beforeEach");
             after_each |= tokens[i].is("afterEach");
-            if let Some(function) = parse_function(&tokens, &pairs, i + 2) {
+            if let Some(call_close) = pairs[i + 1]
+                && let Some(function) = parse_function(&tokens, &pairs, i + 2)
+                && (function.tokens.end == call_close
+                    || (tok_is(&tokens, function.tokens.end, ",")
+                        && function.tokens.end + 1 == call_close))
+            {
                 inert.push(function.tokens);
             }
         }
@@ -815,15 +836,80 @@ fn scan(source: &str) -> std::result::Result<Scan, Blocked> {
     })
 }
 
+/// Whether top-level token `i` is at the start of a standalone statement (not inside braceless
+/// control flow such as `if (x) request(...)`, `for (...) request(...)`, `else request(...)`,
+/// an arrow body `() => request(...)`, or a logical/conditional expression).
+fn is_statement_start(
+    source: &str,
+    tokens: &[Tok<'_>],
+    open_for_close: &[Option<usize>],
+    i: usize,
+) -> bool {
+    if i == 0 {
+        return true;
+    }
+    let prev = &tokens[i - 1];
+    if prev.is(";") || prev.is("}") {
+        return true;
+    }
+    if !source[prev.end()..tokens[i].start].contains('\n') {
+        return false;
+    }
+    if prev.is(")") {
+        let Some(open) = open_for_close[i - 1] else {
+            return false;
+        };
+        let is_control = open > 0
+            && ["if", "for", "while", "with"]
+                .iter()
+                .any(|kw| tokens[open - 1].is(kw));
+        return !is_control;
+    }
+    matches!(prev.kind, TokenKind::Number | TokenKind::String)
+        || prev.is("]")
+        || (prev.is_ident()
+            && !matches!(
+                prev.text,
+                "else"
+                    | "do"
+                    | "return"
+                    | "throw"
+                    | "case"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "new"
+                    | "await"
+                    | "yield"
+                    | "instanceof"
+                    | "export"
+                    | "default"
+            ))
+}
+
 /// Whether the token at `i` could register a request without a literal top-level call.
 fn is_dynamic_registration(tokens: &[Tok<'_>], i: usize) -> bool {
     let tok = &tokens[i];
+    if tok.kind == TokenKind::String {
+        // A top-level template literal `${...}` executes its expressions at load time.
+        return tok.text.starts_with('`')
+            && tok.text.contains("${")
+            && ["request", "eval", "Function", "globalThis", "this", "\\"]
+                .iter()
+                .any(|needle| tok.text.contains(needle));
+    }
     let after_dot = i > 0 && tokens[i - 1].is(".");
     if tok.is("request") {
         return !after_dot || (i > 1 && tokens[i - 2].is("this"));
     }
     // `\` outside a literal starts an escaped identifier, which could spell `request`.
-    tok.is("\\") || (!after_dot && ["eval", "Function", "globalThis"].iter().any(|n| tok.is(n)))
+    tok.is("\\")
+        || (!after_dot
+            && ["eval", "Function", "globalThis", "this"]
+                .iter()
+                .any(|n| tok.is(n)))
 }
 
 /// Whether the identifier at `i` is only the ASCII tail of a longer name such as `érequest`.
@@ -843,7 +929,7 @@ fn parse_registration(
     let id_tok = tokens
         .get(i + 2)
         .filter(|tok| tok.kind == TokenKind::String && !tok.text.contains('\\'))?;
-    let id = decode_simple_js_string(id_tok.text)?;
+    let id = decode_simple_js_string(id_tok.text).filter(|id| !id.trim().is_empty())?;
     if !tok_is(tokens, i + 3, ",") && i + 3 != call_close {
         return None;
     }
@@ -908,6 +994,14 @@ fn parse_registration(
             .into_iter()
             .find(|slot| slot.key() == key.name)
         else {
+            if key.name != "onError" {
+                // Unknown keys (notably `__proto__`, which inherits hooks at runtime) make the
+                // registration unsafe to edit from a card.
+                request.blocked = Some(Blocked::new(
+                    NotEditableReason::UnrecognizedRegistration,
+                    tokens[entry.start].start,
+                ));
+            }
             continue;
         };
         let at = tokens[entry.start].start;
@@ -985,37 +1079,43 @@ fn parse_parameters_and_body(
     })
 }
 
-/// Names of the parameters written as `name` or `name = default`.
+/// Positional parameter names: plain `name` or `name = default` keeps its identifier, while
+/// destructured or rest parameters become `""` so later parameters keep their argument index.
 fn parameter_names(tokens: &[Tok<'_>]) -> Vec<String> {
     let mut names = Vec::new();
     let mut depth = 0usize;
-    let mut at_start = true;
+    let mut start = 0usize;
+    let mut push_param = |slice: &[Tok<'_>]| {
+        if slice.is_empty() {
+            return;
+        }
+        let name = slice
+            .first()
+            .filter(|tok| tok.is_ident() && slice.get(1).is_none_or(|next| next.is("=")))
+            .map_or("", |tok| tok.text);
+        names.push(name.to_owned());
+    };
     for (i, tok) in tokens.iter().enumerate() {
         if tok.is("{") || tok.is("(") || tok.is("[") {
             depth += 1;
         } else if tok.is("}") || tok.is(")") || tok.is("]") {
-            depth -= 1;
+            depth = depth.saturating_sub(1);
         } else if depth == 0 && tok.is(",") {
-            at_start = true;
-            continue;
-        } else if at_start
-            && depth == 0
-            && tok.is_ident()
-            && tokens
-                .get(i + 1)
-                .is_none_or(|next| next.is(",") || next.is("="))
-        {
-            names.push(tok.text.to_owned());
+            push_param(&tokens[start..i]);
+            start = i + 1;
         }
-        at_start = false;
     }
+    push_param(&tokens[start..]);
     names
 }
 
-/// Pair every opening bracket with its closing one, by token index. Fails with the byte offset
-/// of the first bracket that has no partner.
-fn match_brackets(tokens: &[Tok<'_>]) -> std::result::Result<Vec<Option<usize>>, usize> {
+type BracketPairs = (Vec<Option<usize>>, Vec<Option<usize>>);
+
+/// Pair every opening bracket with its closing one, by token index, and return the inverse
+/// map (`open_for_close`). Fails with the byte offset of the first unmatched bracket.
+fn match_brackets(tokens: &[Tok<'_>]) -> std::result::Result<BracketPairs, usize> {
     let mut pairs = vec![None; tokens.len()];
+    let mut open_for_close = vec![None; tokens.len()];
     let mut open: Vec<usize> = Vec::new();
     for (i, tok) in tokens.iter().enumerate() {
         if tok.kind == TokenKind::String {
@@ -1032,82 +1132,89 @@ fn match_brackets(tokens: &[Tok<'_>]) -> std::result::Result<Vec<Option<usize>>,
             _ => continue,
         };
         match open.pop() {
-            Some(start) if tokens[start].text == expected => pairs[start] = Some(i),
+            Some(start) if tokens[start].text == expected => {
+                pairs[start] = Some(i);
+                open_for_close[i] = Some(start);
+            }
             _ => return Err(tok.start),
         }
     }
     match open.first() {
         Some(&unclosed) => Err(tokens[unclosed].start),
-        None => Ok(pairs),
+        None => Ok((pairs, open_for_close)),
     }
 }
 
-/// Byte offset of the first string, template, or block comment that is never closed.
-fn unterminated_literal(source: &str, spans: &[Span]) -> Option<usize> {
-    spans
-        .iter()
-        .find(|span| {
-            let text = &source[span.range.clone()];
-            match span.kind {
-                TokenKind::Comment => has_unclosed_block_comment(text),
-                TokenKind::String => !is_closed_literal(text),
-                _ => false,
-            }
-        })
-        .map(|span| span.range.start)
-}
-
-/// Whether a comment span ends inside a block comment. The lexer joins comments that touch, so
-/// one span can hold several.
-fn has_unclosed_block_comment(mut text: &str) -> bool {
-    while let Some(rest) = text.strip_prefix("/*") {
-        match rest.split_once("*/") {
-            Some((_, next)) => text = next,
-            None => return true,
-        }
-    }
-    false
-}
-
-/// Whether a string or template span ends with its own unescaped quote.
-fn is_closed_literal(text: &str) -> bool {
-    let quote = text.as_bytes()[0];
-    if quote == b'/' {
-        // The lexer only reports regexes that are closed.
-        return true;
-    }
-    let Some(inner) = text[1..].strip_suffix(char::from(quote)) else {
-        return false;
-    };
-    let escapes = inner.bytes().rev().take_while(|&b| b == b'\\').count();
-    escapes % 2 == 0
+/// Whether `tok` unambiguously forces a following `/` to be division rather than a regex literal.
+fn forces_division(tok: &Tok<'_>) -> bool {
+    matches!(tok.kind, TokenKind::Number | TokenKind::String)
+        || tok.is("]")
+        || (tok.is_ident()
+            && !matches!(
+                tok.text,
+                "return"
+                    | "throw"
+                    | "case"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "new"
+                    | "await"
+                    | "yield"
+                    | "else"
+                    | "do"
+                    | "break"
+                    | "continue"
+                    | "debugger"
+                    | "instanceof"
+                    | "export"
+                    | "default"
+            ))
 }
 
 /// Find a `/` that our lexer may have read wrongly as a regex or as division, where the other
-/// reading would change which quotes or brackets count as code.
+/// reading would change which quotes, brackets, or calls count as code.
 fn ambiguous_slash(source: &str, tokens: &[Tok<'_>]) -> Option<usize> {
-    (1..tokens.len())
+    (0..tokens.len())
         .find(|&i| {
             let tok = &tokens[i];
-            let previous = &tokens[i - 1];
-            let literal = if tok.is("/") {
-                // `if (x) /re/` and `} /re/` are regexes, but `(x) / y` is division.
-                if !previous.is(")") && !previous.is("}") {
+            let previous = i.checked_sub(1).map(|p| &tokens[p]);
+            if tok.is("/") {
+                if previous.is_some_and(forces_division) {
                     return false;
                 }
-                possible_js_regex_end(source, tok.start).map(|end| &source[tok.start..end])
+                let literal =
+                    possible_js_regex_end(source, tok.start).map(|end| &source[tok.start..end]);
+                literal.is_some_and(|text| !is_neutral(text))
             } else if tok.kind == TokenKind::String && tok.text.starts_with('/') {
+                let Some(previous) = previous else {
+                    return false;
+                };
                 let after_postfix = i > 1
                     && ((previous.is("+") && tokens[i - 2].is("+"))
                         || (previous.is("-") && tokens[i - 2].is("-")));
                 let after_name = previous.is_ident()
                     && (["of", "await", "yield"].iter().any(|w| previous.is(w))
                         || (i > 1 && tokens[i - 2].is(".")));
-                (after_postfix || after_name).then_some(tok.text)
+                if !(after_postfix || after_name) {
+                    return false;
+                }
+                // If this regex was actually division, identifiers or `(` inside it would be code
+                // (e.g. `i++ / request(id, {}) / 2`), hiding dynamic registrations.
+                let body = tok
+                    .text
+                    .rfind('/')
+                    .filter(|&end| end > 0)
+                    .map_or("", |end| &tok.text[1..end]);
+                !is_neutral(tok.text)
+                    || body
+                        .bytes()
+                        .any(|b| is_js_ident_start(b) || b == b'(' || !b.is_ascii())
             } else {
-                None
-            };
-            literal.is_some_and(|text| !is_neutral(text))
+                false
+            }
         })
         .map(|i| tokens[i].start)
 }
@@ -1170,7 +1277,7 @@ mod tests {
             ("'after'() { check(res); }", &[]),
             (
                 "after({ status }, req = {}, ...rest) { check(res); }",
-                &["req"],
+                &["", "req", ""],
             ),
         ] {
             for tail in ["", ","] {
@@ -1591,6 +1698,7 @@ request("a", {
         for source in [
             "request(\"a\", {});\nrequest(\"a\", {});",
             "for (const id of ids) request(id, {});",
+            "for (const id of ids) { request(id, {}); }\nrequest(\"a\", {});",
             "request(\"a\", {",
         ] {
             let mut buf = buffer(source);
@@ -1598,6 +1706,96 @@ request("a", {
             assert!(map.rename_request(&mut buf, "a", "c").is_err(), "{source}");
             assert_eq!(buf.text(), source);
         }
+    }
+
+    #[test]
+    fn sound_allowlist_blocks_ambiguous_templates_regexes_escapes_and_dynamic_forms() {
+        // Template `${...}` with ambiguous `/` must never swallow closing braces across hooks.
+        let template_slash = "request(\"a\", {\n  before(req) {\n    const s = `${(() => { if (x) /`/; })()}`;\n  },\n});\nfn(() => {\n  const t = `}` // `\n  ;\n});\n";
+        assert_eq!(
+            blocked(template_slash, "a", HookSlot::Before).0,
+            NotEditableReason::AmbiguousScript
+        );
+
+        // Regex literals after `do`, division `/`, and Unicode NBSP must not fabricate phantom hooks.
+        for safe_regex in [
+            "request(\"a\", {\n  before(req) {\n    do /}, after() {/.test(x); while (false);\n  },\n});\n",
+            "request(\"a\", {\n  before(req) {\n    const x = a / /}, after() {/.source.length;\n  },\n});\n",
+            "request(\"a\", {\n  before(req) {\n    const x = \u{00A0}/}, after() {/.test(x);\n  },\n});\n",
+        ] {
+            assert!(
+                matches!(
+                    lookup(safe_regex, "a", HookSlot::After),
+                    HookLookup::Missing { .. }
+                ),
+                "phantom after hook in {safe_regex:?}"
+            );
+        }
+
+        // Regex literals after `...` spread or `break\n` are rejected as ambiguous rather than sliced.
+        for ambiguous in [
+            "request(\"a\", {\n  before(req) {\n    const x = [.../}, after() {/.source];\n  },\n});\n",
+            "request(\"a\", {\n  before(req) {\n    for (;;) { break\n/}, after() {/.test(x); }\n  },\n});\n",
+            "let i = 1;\ni++ / request(id, { after() {} }) / 2;\n",
+        ] {
+            assert_eq!(
+                blocked(ambiguous, "a", HookSlot::Before).0,
+                NotEditableReason::AmbiguousScript,
+                "{ambiguous:?}"
+            );
+        }
+
+        // Escaped hook keys, `__proto__` inheritance, and unknown keys block the registration.
+        for unrecognized in [
+            "request(\"a\", {\n  after(res) { dead(); },\n  \"\\u0061fter\": realAfter,\n});\n",
+            "const shared = { after(res) {} };\nrequest(\"a\", { __proto__: shared });\n",
+        ] {
+            assert_eq!(
+                blocked(unrecognized, "a", HookSlot::After).0,
+                NotEditableReason::UnrecognizedRegistration,
+                "{unrecognized:?}"
+            );
+        }
+
+        // Adjacent templates, IIFEs inside file hooks, braceless control flow/arrows, top-level
+        // `this`, and top-level `${request(...)}` must be treated as dynamic registrations.
+        for dynamic in [
+            "request(`a``b`, { after() {} });",
+            "beforeEach(function () { request(\"a\", { after() {} }); return () => {}; }());",
+            "if (false) request(\"a\", { after() {} });",
+            "for (const x of xs) request(\"a\", { after() {} });",
+            "const f = () => request(\"a\", { after() {} });",
+            "this[\"request\"](\"a\", { after() {} });",
+            "const s = `${request(\"a\", { after() {} })}`;",
+        ] {
+            assert_eq!(
+                blocked(dynamic, "a", HookSlot::After).0,
+                NotEditableReason::DynamicRegistration,
+                "{dynamic:?}"
+            );
+        }
+
+        // Unclosed nested templates, unclosed inner quotes, and NUL bytes are invalid scripts.
+        for invalid in [
+            "const x = `${`y`",
+            "const x = `${\"open\n}`",
+            "request(\"a\", { after() {} });\n\0 broken",
+        ] {
+            assert_eq!(
+                blocked(invalid, "a", HookSlot::After).0,
+                NotEditableReason::InvalidScript,
+                "{invalid:?}"
+            );
+        }
+
+        // `insert_hook` rejects invalid request ids without modifying the buffer.
+        let mut buf = buffer("");
+        let mut map = HookMap::new(&buf);
+        assert!(
+            map.insert_hook(&mut buf, "bad\"id", HookSlot::After)
+                .is_err()
+        );
+        assert!(buf.text().is_empty());
     }
 
     #[test]

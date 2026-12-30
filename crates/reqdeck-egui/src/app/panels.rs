@@ -554,6 +554,7 @@ impl ReqDeckApp {
             .map(reqdeck_core::http_lang::catalog::named_request_ids)
             .unwrap_or_default();
         let mut hook_edits = Vec::new();
+        let mut pending_request_id: Option<(usize, String)> = None;
         let variable_inspector = prepared_variables.as_ref().map(|(_, lazy)| lazy);
 
         egui::CentralPanel::default()
@@ -729,6 +730,7 @@ impl ReqDeckApp {
                             .inner;
                         block_mutations.extend(card_output.mutations);
                         hook_edits = card_output.hook_edits;
+                        pending_request_id = card_output.set_request_id;
                         match card_output.action {
                             Some(CardAction::Send(index)) => {
                                 card_send_index = Some(index);
@@ -749,10 +751,6 @@ impl ReqDeckApp {
                             }
                             Some(CardAction::OpenScript(location)) => {
                                 header_action = Some(EditorHeaderAction::OpenScript(location));
-                            }
-                            Some(CardAction::SetRequestId { index, id }) => {
-                                header_action =
-                                    Some(EditorHeaderAction::SetRequestId { index, id });
                             }
                             Some(CardAction::DiscardScriptEdits) => {
                                 header_action = Some(EditorHeaderAction::DiscardScriptEdits);
@@ -963,6 +961,10 @@ impl ReqDeckApp {
             ctx.request_repaint();
         }
         let pin_renamed = self.apply_block_mutations(&block_mutations);
+        if let Some((index, id)) = pending_request_id {
+            self.set_request_id(index, &id);
+            ctx.request_repaint();
+        }
         if prefs_dirty {
             self.persist_ui_preferences();
         }
@@ -984,10 +986,6 @@ impl ReqDeckApp {
             Some(EditorHeaderAction::OpenFile(path)) => {
                 let res = self.open_file(&path);
                 self.report(res, "File opened · previous buffer saved");
-                ctx.request_repaint();
-            }
-            Some(EditorHeaderAction::SetRequestId { index, id }) => {
-                self.set_request_id(index, &id);
                 ctx.request_repaint();
             }
             Some(EditorHeaderAction::DiscardScriptEdits) => {
@@ -1325,10 +1323,6 @@ enum EditorHeaderAction {
     OpenScript(ScriptLocation),
     /// Drop unsaved edits to the paired script and read it from disk again.
     DiscardScriptEdits,
-    SetRequestId {
-        index: usize,
-        id: String,
-    },
     CreateSidecar(PathBuf),
     /// Re-run the paired request of the open `.http.js` file.
     SendCurrent,
@@ -1571,14 +1565,15 @@ fn show_mode_toggle(
         return;
     }
     out.prefs_changed = true;
-    if prefs.editor_mode == EditorViewMode::Raw
-        && let Some(index) = buffer.edit_text_if_changed(|path, text| {
+    if prefs.editor_mode == EditorViewMode::Raw {
+        cards.cancel_request_id_rename();
+        if let Some(index) = buffer.edit_text_if_changed(|path, text| {
             let renamed = cards.commit_active_rename(path, text);
             let changed = renamed.is_some();
             (renamed, changed)
-        })
-    {
-        out.mutations.push(BlockMutation::Renamed { index });
+        }) {
+            out.mutations.push(BlockMutation::Renamed { index });
+        }
     }
     ui.ctx().request_repaint();
 }

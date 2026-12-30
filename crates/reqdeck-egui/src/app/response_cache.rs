@@ -130,7 +130,12 @@ impl PanelResponseCache {
     }
 
     pub fn rename_key(&mut self, old: &ResponseKey, new: ResponseKey) {
-        if let Some(entry) = self.detach(old) {
+        if let Some(mut entry) = self.detach(old) {
+            if let (BlockKey::Named(old_id), BlockKey::Named(new_id)) = (&old.block, &new.block)
+                && entry.state.cached_as.as_deref() == Some(old_id.as_str())
+            {
+                entry.state.cached_as = Some(new_id.clone());
+            }
             self.detach(&new);
             self.attach(new, entry);
         }

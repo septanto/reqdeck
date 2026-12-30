@@ -302,7 +302,9 @@ pub(super) fn decode_simple_js_string(literal: &str) -> Option<String> {
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
-                other => out.push(other),
+                // Reject `\u`, `\x`, octal, line continuations, and any other escape sequence so
+                // callers never decode a different key/ID than JavaScript evaluates at runtime.
+                _ => return None,
             }
         } else {
             out.push(ch);

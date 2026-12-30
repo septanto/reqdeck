@@ -258,20 +258,35 @@ pub fn is_valid_request_id(id: &str) -> bool {
 /// Point the `{{<old>.response...}}` placeholders in `text` to `new`. Returns how many changed.
 /// References to requests in other files are left alone.
 pub fn rename_references(text: &mut String, old: &str, new: &str) -> usize {
+    if old.is_empty() || old == new {
+        return 0;
+    }
     let mut output = String::with_capacity(text.len());
     let mut copied = 0;
+    let mut cursor = 0;
     let mut count = 0;
-    for (open, _) in text.match_indices("{{") {
-        let inner = text[open + 2..].trim_start_matches([' ', '\t']);
-        let start = text.len() - inner.len();
-        let is_reference = start >= copied
-            && (inner.strip_prefix(old)).is_some_and(|rest| rest.starts_with(".response."));
-        if is_reference {
+    while let Some(rel_open) = text[cursor..].find("{{") {
+        let open = cursor + rel_open;
+        let after_open = open + 2;
+        let Some(rel_close) = text[after_open..].find("}}") else {
+            break;
+        };
+        let close = after_open + rel_close;
+        let inner = &text[after_open..close];
+        let trimmed = inner.trim();
+        let matches = matches!(
+            ResponseRef::parse(trimmed),
+            Ok(Some(parsed)) if parsed.file.is_none() && parsed.request_id == old
+        );
+        if matches {
+            let trimmed_start = inner.len() - inner.trim_start().len();
+            let start = after_open + trimmed_start;
             output.push_str(&text[copied..start]);
             output.push_str(new);
             copied = start + old.len();
             count += 1;
         }
+        cursor = close + 2;
     }
     if count > 0 {
         output.push_str(&text[copied..]);
@@ -1146,5 +1161,24 @@ mod tests {
         };
         let err = format!("{:#}", extract_uncached(&second, &broken_yaml).unwrap_err());
         assert!(err.contains("not valid YAML"), "err={err}");
+    }
+
+    #[test]
+    fn rename_references_rewrites_only_balanced_same_file_placeholders() {
+        let mut text = concat!(
+            "Authorization: Bearer {{ old.response.body.token }}\n",
+            "X-Multi: {{\n  old.response.headers.X-Id\n}}\n",
+            "X-Other: {{other.http#old.response.body.token}}\n",
+            "X-FilePrefix: {{old.response.http#x.response.body.token}}\n",
+            "X-Unclosed: {{old.response.body.token\n",
+        )
+        .to_owned();
+        assert_eq!(rename_references(&mut text, "", "ignored"), 0);
+        assert_eq!(rename_references(&mut text, "old", "new_id"), 2);
+        assert!(text.contains("{{ new_id.response.body.token }}"));
+        assert!(text.contains("{{\n  new_id.response.headers.X-Id\n}}"));
+        assert!(text.contains("{{other.http#old.response.body.token}}"));
+        assert!(text.contains("{{old.response.http#x.response.body.token}}"));
+        assert!(text.contains("X-Unclosed: {{old.response.body.token\n"));
     }
 }

@@ -545,7 +545,6 @@ pub(super) fn show_script_tab(
         pane.completion = Some((state.completion, provider));
         pane.starters = Some((slot, params));
     }
-    let is_draft = matches!(editor.pane, HookPane::Draft);
     let output = show_code(
         ui,
         p,
@@ -592,16 +591,13 @@ pub(super) fn show_script_tab(
     }
     show_failures(ui, p, &result);
     ui.add_space(8.0);
-    // What the first edit does matters more than how scripts run.
+    // Keep draft / read-only explanations ahead of general script-run notes.
     let run_note = run_mode_note(env.scripts.run_mode)
         .filter(|_| script.is_some())
         .map(str::to_owned);
-    let note = if is_draft {
-        note.or(run_note)
-    } else {
-        run_note.or(note)
-    }
-    .or_else(|| file_hook_note(env, slot).map(str::to_owned));
+    let note = note
+        .or(run_note)
+        .or_else(|| file_hook_note(env, slot).map(str::to_owned));
     let link = script.map(|_| open_script_link(&sidecar, open_line));
     show_footer(ui, p, state, note.as_deref(), link);
 }
@@ -835,10 +831,18 @@ fn show_starters(
                 .iter()
                 .find(|snippet| snippet.trigger == trigger)
                 .expect("starters are in the catalog");
-            let enabled = snippet.missing_param(params).is_none();
+            let missing = snippet.missing_param(params);
+            let enabled = missing.is_none();
+            let tip = match missing {
+                Some(name) => format!(
+                    "Needs `{name}`. Add it to {}(…) in the script file.",
+                    slot.key()
+                ),
+                None => snippet.description.to_owned(),
+            };
             let tone = ButtonTone::Secondary;
             if theme::text_button(ui, label, tone, false, enabled, p)
-                .tip(snippet.description, None)
+                .tip(&tip, None)
                 .clicked()
                 && enabled
             {

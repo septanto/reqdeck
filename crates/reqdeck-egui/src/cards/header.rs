@@ -38,6 +38,7 @@ pub(super) struct CardHeaderParams<'a> {
 #[derive(Default)]
 pub(super) struct CardHeaderOutcome {
     pub action: Option<CardAction>,
+    pub set_request_id: Option<(usize, String)>,
     pub toggled: bool,
     pub start_rename: Option<RenameTarget>,
     pub commit_rename: bool,
@@ -249,12 +250,14 @@ pub(super) fn show_card_header(
                                         out.commit_rename = true;
                                         let id = rename.draft.trim().to_owned();
                                         if id != rename.initial {
-                                            out.action = Some(CardAction::SetRequestId { index, id });
+                                            out.set_request_id = Some((index, id));
                                         }
                                     }
                                     RenameOutcome::Cancel => out.cancel_rename = true,
                                 }
-                                if let Some(problem) = problem.filter(|_| !rename.draft.is_empty()) {
+                                if let Some(problem) = problem
+                                    .filter(|_| !rename.draft.is_empty() || !rename.initial.is_empty())
+                                {
                                     let text = egui::RichText::new(problem).small().color(p.danger);
                                     ui.add(egui::Label::new(text).selectable(false).truncate())
                                         .tip(problem, None);
@@ -416,11 +419,13 @@ fn show_inline_rename_field(
     if !just_focused {
         if escape_pressed {
             return RenameOutcome::Cancel;
-        } else if problem.is_some() && output.response.lost_focus() {
-            if !enter_pressed {
-                return RenameOutcome::Cancel;
+        } else if problem.is_some() {
+            if output.response.lost_focus() {
+                if !enter_pressed {
+                    return RenameOutcome::Cancel;
+                }
+                output.response.request_focus();
             }
-            output.response.request_focus();
         } else if output.response.lost_focus() || (output.response.has_focus() && enter_pressed) {
             return RenameOutcome::Commit;
         }

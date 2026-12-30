@@ -336,12 +336,10 @@ impl ReqDeckApp {
             .ensure_reconciled_document(&self.workspace, &mut self.state)
     }
 
-    /// Synchronize pinned requests after structural block edits in the active `.http` buffer.
-    /// Returns `true` when any pin metadata changed.
     /// Name the request at `index` of the open file, keeping its hooks and responses.
     pub(super) fn set_request_id(&mut self, index: usize, id: &str) {
-        let old = match self.workspace.set_request_id(index, id) {
-            Ok(old) => old,
+        let rename = match self.workspace.set_request_id(index, id) {
+            Ok(rename) => rename,
             Err(error) => {
                 self.error = Some(format!("{error:#}"));
                 return;
@@ -350,16 +348,21 @@ impl ReqDeckApp {
         let Some(path) = self.workspace.buffer().map(|b| b.path().to_path_buf()) else {
             return;
         };
-        let old_key = match old {
-            Some(old) => BlockKey::Named(old),
-            None => BlockKey::Position(self.cards.stable_block_id(&path, index)),
+        let old_key = match rename.old {
+            Some(old) if rename.moved => Some(BlockKey::Named(old)),
+            Some(_) => None,
+            None => Some(BlockKey::Position(self.cards.stable_block_id(&path, index))),
         };
-        self.session
-            .rename_block(&path, old_key, BlockKey::Named(id.to_owned()));
+        if let Some(old_key) = old_key {
+            self.session
+                .rename_block(&path, old_key, BlockKey::Named(id.to_owned()));
+        }
         self.error = None;
         self.status = format!("Request named @{id}");
     }
 
+    /// Synchronize pinned requests after structural block edits in the active `.http` buffer.
+    /// Returns `true` when any pin metadata changed.
     pub(super) fn apply_block_mutations(&mut self, mutations: &[BlockMutation]) -> bool {
         if mutations.is_empty() {
             return false;
@@ -421,6 +424,7 @@ impl ReqDeckApp {
     fn open_file(&mut self, path: &Path) -> Result<()> {
         self.reconcile_active_buffer();
         self.workspace.select(path)?;
+        self.completion_popup.close();
         self.caches.invalidate_paired_http_meta();
         self.cards.on_file_opened(path);
         self.pending_raw_jump = None;
@@ -591,6 +595,7 @@ impl ReqDeckApp {
     fn open_workspace(&mut self, path: &Path) -> Result<()> {
         self.reconcile_active_buffer();
         self.workspace.open(path)?;
+        self.completion_popup.close();
         self.cards.clear();
         self.explorer_ui.reset();
         self.request_index.clear();

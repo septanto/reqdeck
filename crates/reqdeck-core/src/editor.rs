@@ -170,6 +170,29 @@ impl EditorBuffer {
             &relative.display().to_string(),
             limit_label,
         )?;
+        Self::from_original_bytes(relative, original_bytes)
+    }
+
+    pub(crate) fn load_bounded_optional(
+        root: &Path,
+        relative: &Path,
+        max_bytes: u64,
+        limit_label: &str,
+    ) -> Result<Option<Self>> {
+        let Some(original_bytes) = fs_safe::read_workspace_bytes_bounded_optional(
+            root,
+            relative,
+            max_bytes,
+            &relative.display().to_string(),
+            limit_label,
+        )?
+        else {
+            return Ok(None);
+        };
+        Self::from_original_bytes(relative, original_bytes).map(Some)
+    }
+
+    fn from_original_bytes(relative: &Path, original_bytes: Vec<u8>) -> Result<Self> {
         let source = std::str::from_utf8(&original_bytes).context("File is not UTF-8 text")?;
         if source.contains('\0') {
             bail!("Binary files cannot be edited");
@@ -386,7 +409,8 @@ impl EditorBuffer {
     /// Write a save checked by [`Self::prepare_save`] on this unmodified buffer.
     pub(crate) fn commit_save(&mut self, pending: PendingSave) -> Result<()> {
         // Replace atomically, so a failed or interrupted write never truncates the file.
-        fs_safe::write_atomic(&pending.path, &pending.bytes, true)?;
+        fs_safe::write_atomic(&pending.path, &pending.bytes, true)
+            .with_context(|| format!("Could not save {}", self.path.display()))?;
         self.original_bytes = pending.bytes;
         self.saved_text.clone_from(&self.text);
         if let Some(endings) = &mut self.mixed_endings {

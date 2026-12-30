@@ -26,7 +26,9 @@ pub enum CompletionProvider<'a> {
 impl CompletionProvider<'_> {
     fn should_auto_trigger(self, source: &str, cursor_byte: usize, spans: &[Span]) -> bool {
         match self {
-            Self::Js(_) => js_complete::should_auto_trigger(source, cursor_byte, spans),
+            Self::Js(ctx) => {
+                js_complete::should_auto_trigger_in_scope(source, cursor_byte, spans, ctx.hook)
+            }
             Self::Http(_) => http_complete::should_auto_trigger(source, cursor_byte),
         }
     }
@@ -97,10 +99,10 @@ impl CompletionPopupState {
         editor_state: &mut CodeEditorState,
         provider: CompletionProvider<'_>,
     ) -> bool {
-        if self.active && self.editor_id != Some(editor_id) {
+        let editor_focused = ctx.memory(|m| m.has_focus(editor_id));
+        if editor_focused && self.active && self.editor_id != Some(editor_id) {
             self.close();
         }
-        let editor_focused = ctx.memory(|m| m.has_focus(editor_id));
         let now_ms = (ctx.input(|i| i.time).max(0.0) * 1000.0) as u64;
 
         // Manual trigger: Ctrl+Space opens completions even on a 0-char prefix.
@@ -185,15 +187,11 @@ impl CompletionPopupState {
         provider: CompletionProvider<'_>,
     ) {
         let editor_id = output.response.id;
+        if !output.response.has_focus() {
+            return;
+        }
         if self.active && self.editor_id != Some(editor_id) {
             self.close();
-        }
-        if !output.response.has_focus() {
-            if !self.active {
-                return;
-            }
-            // Keep open only if pointer is interacting with the popup itself (handled in show_popup).
-            return;
         }
 
         let caret = editor_state.selection.head;

@@ -25,13 +25,23 @@ pub struct PairedScriptError {
 }
 
 impl PairedScript {
-    pub(crate) fn load(root: &Path, path: &Path) -> std::result::Result<Self, PairedScriptError> {
-        EditorBuffer::load_bounded(root, path, MAX_SCRIPT_BYTES, "1 MiB script file limit")
-            .map(Self::new)
-            .map_err(|error| PairedScriptError {
+    pub(crate) fn load_optional(
+        root: &Path,
+        path: &Path,
+    ) -> Option<std::result::Result<Self, PairedScriptError>> {
+        match EditorBuffer::load_bounded_optional(
+            root,
+            path,
+            MAX_SCRIPT_BYTES,
+            "1 MiB script file limit",
+        ) {
+            Ok(None) => None,
+            Ok(Some(buffer)) => Some(Ok(Self::new(buffer))),
+            Err(error) => Some(Err(PairedScriptError {
                 path: path.to_path_buf(),
                 message: format!("{error:#}"),
-            })
+            })),
+        }
     }
 
     fn new(buffer: EditorBuffer) -> Self {
@@ -73,6 +83,9 @@ impl PairedScript {
         let changed = self.hooks.set_body(&mut self.buffer, id, slot, body)?;
         if changed {
             self.fingerprint = source_fingerprint(self.buffer.text());
+            if !self.buffer.is_dirty() {
+                self.save_error = None;
+            }
         }
         Ok(changed)
     }
@@ -85,6 +98,9 @@ impl PairedScript {
             self.hooks.set_body(&mut self.buffer, id, slot, &body)?;
         }
         self.fingerprint = source_fingerprint(self.buffer.text());
+        if !self.buffer.is_dirty() {
+            self.save_error = None;
+        }
         Ok(())
     }
 
@@ -92,6 +108,9 @@ impl PairedScript {
     pub fn rename_request(&mut self, old: &str, new: &str) -> Result<()> {
         if self.hooks.rename_request(&mut self.buffer, old, new)? {
             self.fingerprint = source_fingerprint(self.buffer.text());
+            if !self.buffer.is_dirty() {
+                self.save_error = None;
+            }
         }
         Ok(())
     }

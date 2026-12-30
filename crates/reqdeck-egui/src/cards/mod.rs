@@ -126,19 +126,11 @@ pub struct CardViewState {
 pub enum CardAction {
     Send(usize),
     TogglePin(usize),
-    CopyCurl {
-        index: usize,
-        resolve: bool,
-    },
+    CopyCurl { index: usize, resolve: bool },
     OpenImportCurl,
     CreateScript,
     OpenScript(ScriptLocation),
     DiscardScriptEdits,
-    /// Set the `# @name` of the request at `index`, here and in the script.
-    SetRequestId {
-        index: usize,
-        id: String,
-    },
 }
 
 /// Structural request-block mutations produced by Cards view edits so `ReqDeckApp`
@@ -159,6 +151,9 @@ pub enum BlockMutation {
 #[derive(Default)]
 pub struct CardShowOutput {
     pub action: Option<CardAction>,
+    /// `# @name` rename committed from a card header in this frame (kept separate from `action`
+    /// so blurring onto Send / Pin / OpenScript never drops the clicked button).
+    pub set_request_id: Option<(usize, String)>,
     pub mutations: Vec<BlockMutation>,
     /// Edits to the paired script, made in this frame.
     pub hook_edits: Vec<HookEdit>,
@@ -282,6 +277,17 @@ impl CardViewState {
         parser::rename_block(text, block, &state.draft).then_some(block_index)
     }
 
+    /// Close an open inline `@name` field when leaving Cards view so it cannot remain stuck open.
+    pub fn cancel_request_id_rename(&mut self) {
+        if self
+            .renaming
+            .as_ref()
+            .is_some_and(|state| state.target == RenameTarget::RequestId)
+        {
+            self.renaming = None;
+        }
+    }
+
     /// Stable runtime id for the block at `index` in `path`, creating ids as needed.
     ///
     /// Used by the session-scoped response panel cache so a response follows its request
@@ -365,6 +371,7 @@ impl CardViewState {
 
         if file_state.raw_fallback {
             self.renaming = None;
+            completion.close();
             let action = show_raw_fallback(
                 ui,
                 &p,
@@ -389,6 +396,7 @@ impl CardViewState {
             );
             return CardShowOutput {
                 action,
+                set_request_id: None,
                 mutations: Vec::new(),
                 hook_edits: Vec::new(),
             };
@@ -556,6 +564,7 @@ impl CardViewState {
 
         CardShowOutput {
             action: frame_out.action.or(body_action).or(toolbar_action),
+            set_request_id: frame_out.set_request_id,
             mutations,
             hook_edits,
         }
@@ -757,6 +766,7 @@ struct CardListRenderCtx<'a> {
 #[derive(Default)]
 struct CardListOutcome {
     action: Option<CardAction>,
+    set_request_id: Option<(usize, String)>,
     start_rename: Option<(BlockId, RenameTarget)>,
     commit_rename: bool,
     cancel_rename: bool,
@@ -887,6 +897,9 @@ fn show_card_item(
                         last_title_click,
                     },
                 );
+                if let Some(set_request_id) = hdr.set_request_id {
+                    out.set_request_id = Some(set_request_id);
+                }
                 if let Some(hdr_action) = hdr.action {
                     if matches!(hdr_action, CardAction::Send(_)) {
                         if let Some(focused) = ui.ctx().memory(|m| m.focused()) {

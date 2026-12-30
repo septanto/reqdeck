@@ -1241,3 +1241,154 @@ fn unnamed_requests_get_a_name_from_the_card_menu() {
         "### First\n# @name first\nGET http://a.test\n"
     );
 }
+
+#[test]
+fn multi_card_script_completion_stays_open_and_accepts_in_both_cards() {
+    let ws = workspace(&[
+        (
+            "api.http",
+            "### One\n# @name one\nGET http://one.test\n\n### Two\n# @name two\nGET http://two.test\n",
+        ),
+        (
+            "api.http.js",
+            "request(\"one\", {\n  before(req) {\n    \n  },\n});\nrequest(\"two\", {\n  before(req) {\n    \n  },\n});\n",
+        ),
+    ]);
+    let mut h = tall_harness(ws.path());
+    click(&mut h, "api.http");
+    click(&mut h, "One");
+    click(&mut h, "Two");
+    // Open Before send on both cards simultaneously.
+    for idx in 0..2 {
+        h.query_all_by_label("Before send")
+            .filter(|node| node.accesskit_node().role() == Role::Button)
+            .nth(idx)
+            .unwrap()
+            .click();
+        h.run_steps(2);
+    }
+
+    let focus_nth_editor = |h: &mut Harness<'_, ReqDeckApp>, idx: usize| {
+        h.get_all_by_role(Role::MultilineTextInput)
+            .filter(|node| node.accesskit_node().label().as_deref() == Some("Before send"))
+            .nth(idx)
+            .unwrap()
+            .click();
+        h.run_steps(2);
+    };
+
+    // Card 1: type `req.setH` and accept with Enter while Card 2's script tab is also open.
+    focus_nth_editor(&mut h, 0);
+    h.event(egui::Event::Text("req.setH".into()));
+    h.run_steps(3);
+    assert!(
+        h.state()
+            .completion_popup
+            .items()
+            .iter()
+            .any(|item| item.label == "setHeader"),
+        "popup should remain open for Card 1 when Card 2 also renders a script tab"
+    );
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(paired_text(&h).contains("req.setHeader("));
+
+    // Card 2: type `req.setQ` and accept with Enter while Card 1's script tab is also open.
+    focus_nth_editor(&mut h, 1);
+    h.event(egui::Event::Text("req.setQ".into()));
+    h.run_steps(3);
+    assert!(
+        h.state()
+            .completion_popup
+            .items()
+            .iter()
+            .any(|item| item.label == "setQuery"),
+        "popup should remain open for Card 2 when Card 1 also renders a script tab"
+    );
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(paired_text(&h).contains("req.setQuery("));
+}
+
+#[test]
+fn read_only_hook_reason_remains_visible_when_untrusted_or_scripts_disabled() {
+    let ws = script_card_workspace("http://unused.test");
+    let mut h = tall_harness(ws.path());
+    // Workspace is untrusted by default.
+    click(&mut h, "api.http");
+    click(&mut h, "Shared");
+    click(&mut h, "After response");
+    assert!(
+        h.query_by_label("This hook isn't written out in place, so edit it in the file")
+            .is_some(),
+        "untrusted workspace must not hide the read-only hook reason"
+    );
+
+    // Turning scripts off must also keep the read-only reason visible.
+    h.state_mut().scripts_enabled = false;
+    h.run_steps(2);
+    assert!(
+        h.query_by_label("This hook isn't written out in place, so edit it in the file")
+            .is_some(),
+        "disabled scripts must not hide the read-only hook reason"
+    );
+}
+
+#[test]
+fn inline_request_name_blur_keeps_send_clears_on_raw_and_updates_cached_as() {
+    let server = TestServer::start(200, "application/json", r#"{"token":"ok"}"#).unwrap();
+    let ws = workspace(&[
+        (
+            "api.http",
+            &format!("### Token\n# @name get_token\nGET {}/token\n", server.url),
+        ),
+        (
+            "api.http.js",
+            "request(\"get_token\", {\n  after(res) {\n    expect(res.status).toBe(200);\n  },\n});\n",
+        ),
+    ]);
+    let mut h = tall_harness(ws.path());
+    trust(&mut h, ws.path());
+    click(&mut h, "api.http");
+
+    // Clearing an existing @name to empty shows the validation problem immediately.
+    click(&mut h, "@get_token");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.key_press(egui::Key::Backspace);
+    h.run_steps(2);
+    assert!(
+        h.query_by_label("Use letters, numbers, _ or -, starting with a letter or _")
+            .is_some()
+    );
+
+    // Switching to Raw mode cancels the inline @name field so it does not stick open on return.
+    click(&mut h, "Raw");
+    click(&mut h, "Cards");
+    assert!(h.query_by_label("@get_token").is_some());
+
+    // Editing @get_token -> @auth and clicking Send directly commits the rename AND sends.
+    click(&mut h, "@get_token");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("auth".into()));
+    h.run_steps(2);
+    click(&mut h, "Send");
+    wait_for_response(&mut h);
+    assert!(h.query_by_label("@auth").is_some());
+    assert!(paired_text(&h).contains("request(\"auth\", {"));
+    assert_eq!(
+        h.state().session.response.cached_as.as_deref(),
+        Some("auth")
+    );
+
+    // Renaming after a response arrived updates `cached_as` so Copy response ref stays valid.
+    click(&mut h, "@auth");
+    h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+    h.event(egui::Event::Text("session_auth".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(
+        h.state().session.response.cached_as.as_deref(),
+        Some("session_auth")
+    );
+}

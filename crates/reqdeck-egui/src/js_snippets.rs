@@ -152,31 +152,47 @@ pub fn show_hook_insert_button(
             (Vec::new(), groups)
         },
         |ui, query, any_shown, chosen| {
-            show_api_reference(ui, query, any_shown, chosen, Some(params), p);
+            show_api_reference(ui, query, any_shown, chosen, Some((slot, params)), p);
         },
     )
 }
 
-/// Sections of the searchable API reference. For a hook, `hook_params` limits it to what works
-/// inside that hook.
+/// Sections of the searchable API reference. For a hook, `hook` limits it to what works inside
+/// that hook slot and parameter list.
 fn show_api_reference(
     ui: &mut egui::Ui,
     query: &str,
     any_shown: &mut bool,
     chosen: &mut Option<SnippetInsertion>,
-    hook_params: Option<&[String]>,
+    hook: Option<(HookSlot, &[String])>,
     p: &Palette,
 ) {
     let is_top_level = |doc: &catalog::ApiDoc| {
         doc.receiver == ApiReceiver::Global
             && matches!(doc.name, "beforeEach" | "afterEach" | "onError" | "request")
     };
+    let is_before_only_req = |doc: &catalog::ApiDoc| {
+        doc.receiver == ApiReceiver::Req
+            && matches!(
+                doc.name,
+                "setHeader"
+                    | "addHeader"
+                    | "removeHeader"
+                    | "setQuery"
+                    | "removeQuery"
+                    | "setBody"
+                    | "setJson"
+                    | "abort"
+            )
+    };
     let has_param =
-        |name: &str| hook_params.is_none_or(|params| params.iter().any(|param| param == name));
+        |name: &str| hook.is_none_or(|(_, params)| params.iter().any(|param| param == name));
     for receiver in ApiReceiver::ALL {
         let in_scope = match receiver {
             ApiReceiver::Req => has_param("req"),
-            ApiReceiver::Res => has_param("res"),
+            ApiReceiver::Res => {
+                hook.is_none_or(|(slot, _)| slot == HookSlot::After) && has_param("res")
+            }
             ApiReceiver::Ctx => has_param("ctx"),
             _ => true,
         };
@@ -189,7 +205,9 @@ fn show_api_reference(
             .iter()
             .filter(|doc| {
                 doc.receiver == receiver
-                    && !(hook_params.is_some() && is_top_level(doc))
+                    && !(hook.is_some() && is_top_level(doc))
+                    && !(hook.is_some_and(|(slot, _)| slot == HookSlot::After)
+                        && is_before_only_req(doc))
                     && (query.is_empty()
                         || receiver_matches
                         || contains_ascii_case_insensitive(doc.name, query)
@@ -218,7 +236,7 @@ fn show_api_reference(
         }
     }
 
-    if hook_params.is_some() {
+    if hook.is_some() {
         // Directives only work at the top of the script file.
         return;
     }

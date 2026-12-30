@@ -78,6 +78,10 @@ pub(super) fn tokenize_non_trivia<'a>(source: &'a str, spans: &[Span]) -> Vec<To
             } else {
                 let ch = slice[i..].chars().next().expect("valid UTF-8");
                 let len = ch.len_utf8();
+                if ch.is_whitespace() {
+                    i += len;
+                    continue;
+                }
                 out.push(Tok {
                     text: &slice[i..i + len],
                     start: span.range.start + i,
