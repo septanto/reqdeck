@@ -214,7 +214,7 @@ impl CloseFailedModal {
             |ui, p| {
                 ui.label(
                     egui::RichText::new(
-                        "Your edits are still in the buffer. Keep editing to recover them,",
+                        "Your edits are still open here. Keep editing to recover them,",
                     )
                     .color(p.text),
                 );
@@ -223,7 +223,7 @@ impl CloseFailedModal {
                         .color(p.text),
                 );
                 ui.add_space(4.0);
-                if ui.button("Copy buffer to clipboard").clicked() {
+                if ui.button("Copy unsaved text").clicked() {
                     outcome.copy_buffer = true;
                 }
                 ui.add_space(6.0);
@@ -685,10 +685,8 @@ impl ReqDeckApp {
 
     fn handle_close_failed_modal(&mut self, ctx: &egui::Context, modal: CloseFailedModal) {
         let outcome = modal.show(ctx);
-        if outcome.copy_buffer
-            && let Some(buffer) = self.workspace.buffer()
-        {
-            ctx.copy_text(buffer.text().to_owned());
+        if outcome.copy_buffer {
+            ctx.copy_text(self.workspace.unsaved_text());
         }
         if outcome.discard_and_close {
             self.discard_on_exit = true;

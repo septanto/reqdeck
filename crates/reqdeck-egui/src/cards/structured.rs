@@ -1,5 +1,6 @@
 use super::{
-    CardBlockView, CardFrameState, CardRenderEnv, PendingEdit, headers_table::show_headers_table,
+    CardBlockView, CardFrameState, CardRenderEnv, CardTab, PendingEdit,
+    headers_table::show_headers_table, scripts,
 };
 use crate::{
     editor::{self, EditBuffer, HighlightCache, SliceConfig, SliceSyntax, VariableFieldConfig},
@@ -172,7 +173,7 @@ pub(super) fn show_structured_card_body(
     ui.add_space(16.0);
     show_headers_table(ui, p, env, state, card, req);
     ui.add_space(16.0);
-    show_request_body(ui, p, env, state, card, req);
+    show_body_and_scripts(ui, p, env, state, card, req);
 }
 
 /// Inner height of the method and URL bar; its border adds two pixels.
@@ -436,6 +437,82 @@ fn show_method_and_url(
     }
 }
 
+/// `Body`, `Before send`, and `After response` tabs with the open one below them.
+fn show_body_and_scripts(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    env: CardRenderEnv<'_>,
+    state: &mut CardFrameState<'_>,
+    card: CardBlockView<'_>,
+    req: &Request,
+) {
+    let block_id = card.block_id;
+    let active = state.file_state.tab(block_id);
+    let show_body = parser::editable_request_body(env.source, card.block).is_some()
+        || is_write_method(&req.method)
+        || state.file_state.is_id_body_shown(block_id);
+    let mut opened = None;
+    let mut add_body = false;
+    let mut insertion = None;
+    ui.horizontal(|ui| {
+        ui.set_min_height(theme::CONTROL_HEIGHT);
+        ui.spacing_mut().item_spacing.x = 16.0;
+        for tab in CardTab::ALL {
+            let has_script = match tab {
+                CardTab::Body => false,
+                CardTab::Script(slot) => env.scripts.has_hook(card.block, slot),
+            };
+            let label = tab.accessible_label();
+            if theme::card_tab(ui, tab.label(), label, tab == active, has_script, p).clicked() {
+                opened = Some(tab);
+            }
+        }
+        match active {
+            CardTab::Body if !show_body => {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    add_body =
+                        theme::text_button(ui, "Add body", ButtonTone::Ghost, false, true, p)
+                            .clicked();
+                });
+            }
+            CardTab::Body => {}
+            CardTab::Script(slot) => {
+                scripts::show_result_summary(ui, p, env, card.block, slot);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let filter = &mut *state.api_ref_filter;
+                    insertion = scripts::show_insert_button(ui, p, env, card, slot, filter);
+                });
+            }
+        }
+    });
+    if let Some(tab) = opened {
+        state.activate_block(env, block_id, card.block.body_bytes.start);
+        state.file_state.tabs.insert(block_id, tab);
+        ui.ctx().request_repaint();
+    }
+    if add_body {
+        state.activate_block(env, block_id, card.block.body_bytes.start);
+        state.file_state.set_id_body_shown(block_id);
+        state
+            .file_state
+            .drafts
+            .entry(block_id)
+            .or_default()
+            .focus_body = true;
+    }
+    match active {
+        CardTab::Body if show_body => {
+            ui.add_space(8.0);
+            show_request_body(ui, p, env, state, card, req);
+        }
+        CardTab::Body => {}
+        CardTab::Script(slot) => {
+            ui.add_space(8.0);
+            scripts::show_script_tab(ui, p, env, state, card, slot, insertion);
+        }
+    }
+}
+
 fn show_request_body(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -448,100 +525,70 @@ fn show_request_body(
     let block_byte_start = card.block.body_bytes.start;
 
     let editable_body = parser::editable_request_body(env.source, card.block);
-    let has_body = editable_body.is_some();
-    let show_body =
-        has_body || is_write_method(&req.method) || state.file_state.is_id_body_shown(block_id);
     let json_content_type = headers_json_content_type(&req.headers);
 
-    if show_body {
-        let initial_body = state
-            .file_state
-            .drafts
-            .get(&block_id)
-            .and_then(|d| d.body.as_deref())
-            .or(editable_body)
-            .unwrap_or("");
-        let multipart_boundary = reqdeck_core::body::extract_multipart_boundary(&req.headers);
+    let initial_body = state
+        .file_state
+        .drafts
+        .get(&block_id)
+        .and_then(|d| d.body.as_deref())
+        .or(editable_body)
+        .unwrap_or("");
+    let multipart_boundary = reqdeck_core::body::extract_multipart_boundary(&req.headers);
 
-        theme::section(ui, "Body");
-        ui.add_space(8.0);
-
-        let body_out = show_card_multiline_field(
-            ui,
-            p,
-            state.caches,
-            CardMultilineField {
-                editor_id: egui::Id::unique((
-                    "card_body_editor",
-                    env.root,
-                    env.buffer_path,
-                    block_id,
-                )),
-                hscroll_id: egui::Id::unique((
-                    "card_body_hscroll",
-                    env.root,
-                    env.buffer_path,
-                    block_id,
-                )),
-                syntax: SliceSyntax::Body {
-                    json_content_type,
-                    multipart_boundary,
-                },
-                initial: initial_body,
-                min_rows: 3,
-                hint_text: Some("Request body…"),
-                env,
+    let body_out = show_card_multiline_field(
+        ui,
+        p,
+        state.caches,
+        CardMultilineField {
+            editor_id: egui::Id::unique(("card_body_editor", env.root, env.buffer_path, block_id)),
+            hscroll_id: egui::Id::unique((
+                "card_body_hscroll",
+                env.root,
+                env.buffer_path,
+                block_id,
+            )),
+            syntax: SliceSyntax::Body {
+                json_content_type,
+                multipart_boundary,
             },
-        );
-        let output = body_out.text_edit;
+            initial: initial_body,
+            min_rows: 3,
+            hint_text: Some("Request body…"),
+            env,
+        },
+    );
+    let output = body_out.text_edit;
 
-        if state
-            .file_state
-            .drafts
-            .get_mut(&block_id)
-            .is_some_and(|d| std::mem::take(&mut d.focus_body))
-        {
-            output.response.request_focus();
-        }
-        if output.response.gained_focus() || output.response.clicked() {
-            state.activate_block(env, block_id, block_byte_start);
-        }
+    if state
+        .file_state
+        .drafts
+        .get_mut(&block_id)
+        .is_some_and(|d| std::mem::take(&mut d.focus_body))
+    {
+        output.response.request_focus();
+    }
+    if output.response.gained_focus() || output.response.clicked() {
+        state.activate_block(env, block_id, block_byte_start);
+    }
 
-        if output.response.lost_focus()
-            && let Some(draft) = state.file_state.drafts.get_mut(&block_id)
-        {
-            draft.body = None;
-        }
+    if output.response.lost_focus()
+        && let Some(draft) = state.file_state.drafts.get_mut(&block_id)
+    {
+        draft.body = None;
+    }
 
-        if let Some(body_text) = body_out.changed {
-            let trimmed = parser::trim_trailing_body_whitespace(&body_text);
-            if trimmed.is_empty() {
-                state.file_state.set_id_body_shown(block_id);
-            }
-            let new_body = trimmed.to_owned();
-            let draft = state.file_state.drafts.entry(block_id).or_default();
-            draft.body = (body_text != new_body).then_some(body_text);
-            state
-                .pending_edits
-                .push(PendingEdit::SetBody { block_id, new_body });
+    if let Some(body_text) = body_out.changed {
+        let trimmed = parser::trim_trailing_body_whitespace(&body_text);
+        if trimmed.is_empty() {
+            state.file_state.set_id_body_shown(block_id);
         }
-    } else {
-        ui.horizontal(|ui| {
-            ui.set_min_height(theme::CONTROL_HEIGHT);
-            theme::section(ui, "Body");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if theme::text_button(ui, "Add body", ButtonTone::Ghost, false, true, p).clicked() {
-                    state.activate_block(env, block_id, block_byte_start);
-                    state.file_state.set_id_body_shown(block_id);
-                    state
-                        .file_state
-                        .drafts
-                        .entry(block_id)
-                        .or_default()
-                        .focus_body = true;
-                }
-            });
-        });
+        let new_body = trimmed.to_owned();
+        let draft = state.file_state.drafts.entry(block_id).or_default();
+        draft.body = (body_text != new_body).then_some(body_text);
+        state
+            .pending_edits
+            .push(PendingEdit::SetBody { block_id, new_body });
     }
 }
 

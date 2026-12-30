@@ -1,4 +1,5 @@
 use crate::{
+    explorer::{ROW_GAP, ROW_HEIGHT},
     icons,
     theme::{self, Palette},
 };
@@ -33,7 +34,7 @@ pub fn show(
     let header_label = format!("Pinned ({})", pins.len());
     let header_width = ui.available_width().max(1.0);
     let (header_rect, header_resp) =
-        ui.allocate_exact_size(egui::vec2(header_width, 28.0), egui::Sense::click());
+        ui.allocate_exact_size(egui::vec2(header_width, ROW_HEIGHT), egui::Sense::click());
     if header_resp.hovered() {
         ui.painter().rect_filled(
             header_rect,
@@ -88,13 +89,13 @@ pub fn show(
     }
 
     if is_open {
-        ui.add_space(4.0);
+        ui.add_space(ROW_GAP);
         egui::ScrollArea::vertical()
             .id_salt("pinned_requests_scroll")
             .max_height(180.0)
             .auto_shrink([false, true])
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.spacing_mut().item_spacing.y = ROW_GAP;
                 let count = pins.len();
                 for (index, pin) in pins.iter().enumerate() {
                     let is_active = active == Some((pin.path.as_path(), pin.block_index));
@@ -123,8 +124,8 @@ pub fn show(
                                 .inner_margin(egui::Margin {
                                     left: 8,
                                     right: 8,
-                                    top: 3,
-                                    bottom: 3,
+                                    top: 2,
+                                    bottom: 2,
                                 })
                                 .show(ui, |ui| {
                                     let inner_w = (ui.available_width()).max(1.0);
@@ -145,7 +146,7 @@ pub fn show(
                                         let name_text =
                                             egui::RichText::new(&pin.name).color(p.text);
                                         ui.allocate_ui_with_layout(
-                                            egui::vec2(label_w, 22.0),
+                                            egui::vec2(label_w, ROW_HEIGHT - 4.0),
                                             egui::Layout::left_to_right(egui::Align::Center),
                                             |ui| {
                                                 ui.set_width(label_w);

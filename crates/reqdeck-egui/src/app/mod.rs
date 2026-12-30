@@ -207,12 +207,14 @@ impl ReqDeckApp {
         }
     }
 
-    pub(super) fn jump_to_script_location(&mut self, location: ScriptLocation) {
+    /// Open a script at a line, keeping the paired request's response visible. Returns whether
+    /// it opened.
+    pub(super) fn open_script_at(&mut self, location: &ScriptLocation) -> bool {
         let preserved_identity = self.session.response_identity.clone();
         let target_path = PathBuf::from(&location.file);
         if let Err(error) = self.open_file(&target_path) {
             self.error = Some(format!("{error:#}"));
-            return;
+            return false;
         }
         let target_line = location.line.saturating_sub(1);
         let char_index = self
@@ -226,8 +228,15 @@ impl ReqDeckApp {
             char_index,
         });
         self.focus_editor = true;
-        // Keep the paired `.http` response / Scripts report visible while fixing the error.
         self.session.response_identity = preserved_identity;
+        true
+    }
+
+    pub(super) fn jump_to_script_location(&mut self, location: ScriptLocation) {
+        if !self.open_script_at(&location) {
+            return;
+        }
+        // Keep the Scripts report visible while fixing the error.
         self.session.response.set_tab(ResponseTab::Scripts);
         self.status = format!("Jumped to {location}");
     }
@@ -327,6 +336,31 @@ impl ReqDeckApp {
             .ensure_reconciled_document(&self.workspace, &mut self.state)
     }
 
+    /// Name the request at `index` of the open file, keeping its hooks and responses.
+    pub(super) fn set_request_id(&mut self, index: usize, id: &str) {
+        let rename = match self.workspace.set_request_id(index, id) {
+            Ok(rename) => rename,
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                return;
+            }
+        };
+        let Some(path) = self.workspace.buffer().map(|b| b.path().to_path_buf()) else {
+            return;
+        };
+        let old_key = match rename.old {
+            Some(old) if rename.moved => Some(BlockKey::Named(old)),
+            Some(_) => None,
+            None => Some(BlockKey::Position(self.cards.stable_block_id(&path, index))),
+        };
+        if let Some(old_key) = old_key {
+            self.session
+                .rename_block(&path, old_key, BlockKey::Named(id.to_owned()));
+        }
+        self.error = None;
+        self.status = format!("Request named @{id}");
+    }
+
     /// Synchronize pinned requests after structural block edits in the active `.http` buffer.
     /// Returns `true` when any pin metadata changed.
     pub(super) fn apply_block_mutations(&mut self, mutations: &[BlockMutation]) -> bool {
@@ -338,8 +372,13 @@ impl ReqDeckApp {
         };
         let mut pins_changed = false;
         let mut doc: Option<Arc<parser::Document>> = None;
-        for &mutation in mutations {
-            match mutation {
+        for mutation in mutations {
+            match *mutation {
+                BlockMutation::Named { index, ref id } => {
+                    let old = BlockKey::Position(self.cards.stable_block_id(&path, index));
+                    let new = BlockKey::Named(id.clone());
+                    self.session.rename_block(&path, old, new);
+                }
                 BlockMutation::Inserted { after_index, delta } => match after_index {
                     Some(idx) => self.state.on_blocks_inserted(&path, idx, delta),
                     None => self.state.on_blocks_prepended(&path, delta),
@@ -385,6 +424,7 @@ impl ReqDeckApp {
     fn open_file(&mut self, path: &Path) -> Result<()> {
         self.reconcile_active_buffer();
         self.workspace.select(path)?;
+        self.completion_popup.close();
         self.caches.invalidate_paired_http_meta();
         self.cards.on_file_opened(path);
         self.pending_raw_jump = None;
@@ -555,6 +595,7 @@ impl ReqDeckApp {
     fn open_workspace(&mut self, path: &Path) -> Result<()> {
         self.reconcile_active_buffer();
         self.workspace.open(path)?;
+        self.completion_popup.close();
         self.cards.clear();
         self.explorer_ui.reset();
         self.request_index.clear();
@@ -1482,7 +1523,7 @@ impl ReqDeckApp {
 
         let send_requested = self.handle_shortcuts_and_close(&ctx);
         let modal_open = self.modal.is_some();
-        let buffer_dirty = self.workspace.buffer().is_some_and(EditorBuffer::is_dirty);
+        let buffer_dirty = self.workspace.has_unsaved_changes();
 
         self.show_toolbar(ui, &ctx, modal_open, &p);
         self.show_status_bar(ui, buffer_dirty, &p);

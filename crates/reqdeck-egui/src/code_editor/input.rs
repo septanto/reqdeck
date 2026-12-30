@@ -30,6 +30,7 @@ pub(crate) struct InputContext<'a> {
     pub content_origin: egui::Pos2,
     pub viewport_rect: egui::Rect,
     pub suppress_completion_keys: bool,
+    pub read_only: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -88,6 +89,9 @@ pub(crate) fn handle_input(
 
     let events = ui.input(|i| i.events.clone());
     for event in events {
+        if ctx.read_only && !is_read_only_event(&event) {
+            continue;
+        }
         state.refresh_stale_folds(buffer);
         match event {
             Event::Copy => {
@@ -126,6 +130,26 @@ pub(crate) fn handle_input(
     }
 
     InputResult { changed }
+}
+
+/// Whether `event` only copies, selects, or moves the caret.
+fn is_read_only_event(event: &Event) -> bool {
+    match event {
+        Event::Copy => true,
+        Event::Key { key, modifiers, .. } => match key {
+            Key::A => modifiers.command,
+            Key::ArrowLeft
+            | Key::ArrowRight
+            | Key::ArrowUp
+            | Key::ArrowDown
+            | Key::Home
+            | Key::End
+            | Key::PageUp
+            | Key::PageDown => true,
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn handle_pointer_input(

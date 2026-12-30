@@ -559,6 +559,23 @@ pub fn read_workspace_bytes_bounded(
     read_file_bytes_bounded(file, max_bytes, display_name, limit_desc)
 }
 
+/// Open and read up to `max_bytes` raw bytes from an optional workspace-relative regular file
+/// without following symlinks at any path component (using `openat` + `O_NOFOLLOW` on Linux).
+/// Returns `Ok(None)` only when the file or an intermediate directory does not exist; symlinks,
+/// directories, unreadable files, and oversized files return `Err`.
+pub fn read_workspace_bytes_bounded_optional(
+    root: &Path,
+    relative: &Path,
+    max_bytes: u64,
+    display_name: &str,
+    limit_desc: &str,
+) -> Result<Option<Vec<u8>>> {
+    let Some(file) = open_workspace_file_no_follow_optional(root, relative, display_name)? else {
+        return Ok(None);
+    };
+    read_file_bytes_bounded(file, max_bytes, display_name, limit_desc).map(Some)
+}
+
 /// Lightweight file metadata stamp used by in-memory caches (such as the workspace request index)
 /// to avoid re-reading unchanged files.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

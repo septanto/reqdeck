@@ -10,6 +10,7 @@ pub mod state;
 use eframe::egui::{self, FontId};
 use galley_cache::{LexRequest, LineGalleyCache};
 use input::InputContext;
+pub use layout::code_row_height;
 use layout::{
     EditorMetrics, EditorMetricsInput, LayoutQuery, LineHeightTable, hovered_byte_at_pos,
 };
@@ -29,6 +30,59 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::time::Duration;
 
+/// Excerpt of a file shown inside other content. It is as tall as its text instead of filling
+/// the available height.
+#[derive(Clone, Copy)]
+pub struct EmbeddedView<'a> {
+    pub first_line_number: usize,
+    /// Highest line number the gutter must have room for.
+    pub last_line_number: usize,
+    pub show_line_numbers: bool,
+    /// Accessible name of the editor.
+    pub label: &'a str,
+    pub read_only: bool,
+}
+
+/// Position of the line-number gutter, for painting extra lines above or below the editor.
+#[derive(Clone, Copy)]
+pub struct GutterGeometry {
+    number_right: f32,
+    text_left: f32,
+}
+
+impl GutterGeometry {
+    /// Left edge of the code.
+    pub fn text_left(&self) -> f32 {
+        self.text_left
+    }
+
+    /// Paint a numbered line of code in `rect`, aligned with the editor's own lines.
+    pub fn paint_line(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        number: usize,
+        text: &str,
+        color: egui::Color32,
+    ) {
+        let font = egui::TextStyle::Monospace.resolve(ui.style());
+        ui.painter().text(
+            egui::pos2(self.number_right, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            number.to_string(),
+            layout::gutter_number_font(&font),
+            color,
+        );
+        ui.painter().text(
+            egui::pos2(self.text_left, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            text,
+            font,
+            color,
+        );
+    }
+}
+
 /// Configuration for rendering the retained code editor viewport.
 pub struct CodeEditorConfig<'a> {
     pub id: egui::Id,
@@ -47,6 +101,7 @@ pub struct CodeEditorConfig<'a> {
     pub gutter_actions: &'a [EditorGutterAction],
     pub active_lines: Option<Range<usize>>,
     pub suppress_completion_keys: bool,
+    pub embedded: Option<EmbeddedView<'a>>,
 }
 
 /// Output from rendering a frame of the interactive retained code editor.
@@ -56,6 +111,7 @@ pub struct CodeEditorOutput {
     pub caret_rect: egui::Rect,
     pub hovered_byte: Option<usize>,
     pub clicked_gutter_action: Option<usize>,
+    pub gutter: GutterGeometry,
     hovered_marker_line: Option<(usize, bool)>,
 }
 
@@ -192,9 +248,15 @@ pub fn show(
         config.word_wrap.then_some(&mut state.height_table),
     );
 
+    let read_only = config.embedded.is_some_and(|view| view.read_only);
+    let min_height = if config.embedded.is_some() {
+        0.0
+    } else {
+        available.y
+    };
     let desired_size = egui::vec2(
         metrics.content_width.max(available.x),
-        metrics.total_height.max(available.y),
+        metrics.total_height.max(min_height),
     );
     let (rect, _) = ui.allocate_exact_size(desired_size, egui::Sense::hover());
     let text_rect = egui::Rect::from_min_max(
@@ -217,6 +279,7 @@ pub fn show(
         content_origin: rect.min,
         viewport_rect,
         suppress_completion_keys: config.suppress_completion_keys,
+        read_only,
     };
     let input_result = input::handle_input(ui, &response, buffer, state, &input_ctx);
 
@@ -225,7 +288,7 @@ pub fn show(
             mem.set_focus_lock_filter(
                 response.id,
                 egui::EventFilter {
-                    tab: true,
+                    tab: !read_only,
                     horizontal_arrows: true,
                     vertical_arrows: true,
                     escape: config.suppress_completion_keys,
@@ -237,6 +300,9 @@ pub fn show(
     // If the buffer changed this frame, re-sync lex/folds/height-table immediately so painting has zero lag.
     if input_result.changed {
         response.mark_changed();
+        if config.embedded.is_some() {
+            ui.ctx().request_repaint();
+        }
         sync_lex_and_folds(buffer, state, config);
         let has_gutter_items = !config.gutter_actions.is_empty() || !state.folds.is_empty();
         metrics = sync_and_compute_metrics(
@@ -272,8 +338,9 @@ pub fn show(
     let focused = response.has_focus();
     let now = ui.input(|i| i.time);
     let elapsed = (now - state.last_activity_time).max(0.0);
-    let show_caret = focused && (elapsed < 0.5 || ((elapsed * 2.0) as u64).is_multiple_of(2));
-    if focused {
+    let show_caret =
+        focused && !read_only && (elapsed < 0.5 || ((elapsed * 2.0) as u64).is_multiple_of(2));
+    if focused && !read_only {
         ui.ctx().request_repaint_after(Duration::from_millis(500));
     }
 
@@ -294,6 +361,7 @@ pub fn show(
             visible_lines: &visible_lines,
             selection: state.selection.clamp(buffer.text()),
             show_line_numbers: config.show_line_numbers,
+            show_active_line: !read_only && (config.embedded.is_none() || focused),
             focused,
             show_caret,
             ime_preedit: preedit_owned.as_deref().map(|text| ImePreedit { text }),
@@ -310,7 +378,7 @@ pub fn show(
             .max(paint_result.max_visible_line_width);
     }
 
-    if focused {
+    if focused && !read_only {
         let should_interrupt = std::mem::take(&mut state.ime_interrupt);
         ui.ctx().output_mut(|out| {
             out.ime = Some(egui::output::IMEOutput {
@@ -574,7 +642,10 @@ pub fn show(
     });
     ui.ctx().accesskit_node_builder(response.id, |builder| {
         builder.set_role(egui::accesskit::Role::MultilineTextInput);
-        builder.set_label("Code editor");
+        builder.set_label(config.embedded.map_or("Code editor", |view| view.label));
+        if read_only {
+            builder.set_read_only();
+        }
     });
     CodeEditorOutput {
         response,
@@ -582,6 +653,12 @@ pub fn show(
         caret_rect: paint_result.caret_rect,
         hovered_byte,
         clicked_gutter_action,
+        gutter: GutterGeometry {
+            number_right: rect.left() + metrics.gutter_width
+                - layout::GUTTER_RIGHT_PAD
+                - metrics.gutter_action_width,
+            text_left: rect.left() + metrics.text_x_offset,
+        },
         hovered_marker_line,
     }
 }
@@ -595,6 +672,7 @@ pub struct CodeEditorOptions<'a> {
     pub gutter_actions: &'a [EditorGutterAction],
     pub active_lines: Option<Range<usize>>,
     pub suppress_completion_keys: bool,
+    pub embedded: Option<EmbeddedView<'a>>,
 }
 
 /// Render the retained code editor with JS API / `.http` / `{{variable}}` hover tooltips
@@ -619,6 +697,7 @@ pub fn show_with_tooltip(
             gutter_actions: &[],
             active_lines: None,
             suppress_completion_keys: false,
+            embedded: None,
         },
     )
 }
@@ -640,6 +719,7 @@ pub fn show_with_options(
         gutter_actions,
         active_lines,
         suppress_completion_keys,
+        embedded,
     } = options;
     let syntax = buffer.syntax_kind();
     let current_file = buffer.path().to_path_buf();
@@ -658,14 +738,15 @@ pub fn show_with_options(
         known_rev: highlight.known_rev,
         responses,
         responses_rev: highlight.responses_rev,
-        first_line_number: 1,
-        min_gutter_digits: 1,
-        show_line_numbers: true,
+        first_line_number: embedded.map_or(1, |view| view.first_line_number),
+        min_gutter_digits: embedded.map_or(1, |view| view.last_line_number.to_string().len()),
+        show_line_numbers: embedded.is_none_or(|view| view.show_line_numbers),
         word_wrap: highlight.word_wrap,
         line_markers,
         gutter_actions,
         active_lines,
         suppress_completion_keys,
+        embedded,
     };
     let output = show(ui, buffer, state, &config);
     let mut tooltip_shown = false;
@@ -825,6 +906,7 @@ fn show_readonly(
             visible_lines: &visible_lines,
             selection: selection.clamp(text),
             show_line_numbers: config.show_line_numbers,
+            show_active_line: true,
             focused: response.has_focus(),
             show_caret: response.has_focus(),
             ime_preedit: None::<ImePreedit<'_>>,
@@ -886,6 +968,7 @@ mod tests {
             gutter_actions: &[],
             active_lines: None,
             suppress_completion_keys: false,
+            embedded: None,
         };
 
         // Frame 1: top of 10,000-line file in a 400x300 viewport.
@@ -1007,6 +1090,7 @@ mod tests {
             gutter_actions: &[],
             active_lines: None,
             suppress_completion_keys: false,
+            embedded: None,
         };
 
         ctx.run_ui(make_input(400.0, 300.0), |ui| {
@@ -1205,6 +1289,7 @@ mod tests {
                     gutter_actions: &[],
                     active_lines: None,
                     suppress_completion_keys: false,
+                    embedded: None,
                 };
                 let out = show(ui, buffer, state, &config);
                 changed = out.changed;

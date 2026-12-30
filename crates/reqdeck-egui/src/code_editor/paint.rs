@@ -80,6 +80,8 @@ pub struct PaintArgs<'a> {
     pub visible_lines: &'a [usize],
     pub selection: Selection,
     pub show_line_numbers: bool,
+    /// Tint the line that holds the caret.
+    pub show_active_line: bool,
     pub focused: bool,
     pub show_caret: bool,
     pub ime_preedit: Option<ImePreedit<'a>>,
@@ -125,7 +127,7 @@ pub fn paint_editor(
 
     // 2. Active-line subtle highlight
     let caret_line = args.line_index.byte_to_line(args.selection.head);
-    if args.visible_lines.contains(&caret_line) {
+    if args.show_active_line && args.visible_lines.contains(&caret_line) {
         let line_top =
             args.metrics
                 .line_top(caret_line, height_table.as_deref_mut(), args.fold_map);

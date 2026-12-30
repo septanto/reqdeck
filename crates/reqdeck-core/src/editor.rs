@@ -78,22 +78,121 @@ pub struct EditorBuffer {
     text: String,
     saved_text: String,
     original_bytes: Vec<u8>,
-    endings: Vec<&'static str>,
+    /// `None` when every line ends with `preferred_ending`.
+    mixed_endings: Option<MixedEndings>,
     preferred_ending: &'static str,
     bom: bool,
     revision: u64,
     dirty_cached: bool,
 }
 
+/// Line endings of a file that mixes LF and CRLF, one entry per `\n` in the text.
+struct MixedEndings {
+    current: Vec<&'static str>,
+    /// Endings of `saved_text`.
+    saved: Vec<&'static str>,
+}
+
+impl MixedEndings {
+    /// Match `current` to `new` after an edit of `old` that left the first `prefix` and last
+    /// `suffix` bytes alone. Lines outside the edit keep their endings.
+    fn realign(
+        &mut self,
+        old: &str,
+        new: &str,
+        prefix: usize,
+        suffix: usize,
+        preferred: &'static str,
+    ) {
+        let (old, new) = (old.as_bytes(), new.as_bytes());
+        // Narrow the edit to the bytes that really differ.
+        let limit = old.len().min(new.len());
+        let prefix = prefix
+            + old[prefix..limit - suffix]
+                .iter()
+                .zip(&new[prefix..limit - suffix])
+                .take_while(|(a, b)| a == b)
+                .count();
+        let suffix = suffix
+            + old[..old.len() - suffix]
+                .iter()
+                .rev()
+                .zip(new[..new.len() - suffix].iter().rev())
+                .take(limit - suffix - prefix)
+                .take_while(|(a, b)| a == b)
+                .count();
+        let newlines = |bytes: &[u8]| bytes.iter().filter(|&&b| b == b'\n').count();
+        let head = newlines(&old[..prefix]);
+        let tail = self.current.len() - newlines(&old[old.len() - suffix..]);
+        let added = newlines(&new[prefix..new.len() - suffix]);
+        let edited: Vec<_> = (head..head + added)
+            .map(|i| {
+                let old_ending = self.current[..tail].get(i);
+                old_ending.copied().unwrap_or(preferred)
+            })
+            .collect();
+        self.current.splice(head..tail, edited);
+    }
+}
+
+/// Encoded file contents that passed every check in [`EditorBuffer::prepare_save`].
+pub(crate) struct PendingSave {
+    path: PathBuf,
+    bytes: Vec<u8>,
+}
+
+impl PendingSave {
+    pub(crate) fn len(&self) -> usize {
+        self.bytes.len()
+    }
+}
+
 impl EditorBuffer {
     pub fn load(root: &Path, relative: &Path) -> Result<Self> {
-        let original_bytes = fs_safe::read_workspace_bytes_bounded(
+        Self::load_bounded(
             root,
             relative,
             fs_safe::MAX_TEXT_FILE_BYTES,
-            &relative.display().to_string(),
             "8 MiB editable text file limit",
+        )
+    }
+
+    pub(crate) fn load_bounded(
+        root: &Path,
+        relative: &Path,
+        max_bytes: u64,
+        limit_label: &str,
+    ) -> Result<Self> {
+        let original_bytes = fs_safe::read_workspace_bytes_bounded(
+            root,
+            relative,
+            max_bytes,
+            &relative.display().to_string(),
+            limit_label,
         )?;
+        Self::from_original_bytes(relative, original_bytes)
+    }
+
+    pub(crate) fn load_bounded_optional(
+        root: &Path,
+        relative: &Path,
+        max_bytes: u64,
+        limit_label: &str,
+    ) -> Result<Option<Self>> {
+        let Some(original_bytes) = fs_safe::read_workspace_bytes_bounded_optional(
+            root,
+            relative,
+            max_bytes,
+            &relative.display().to_string(),
+            limit_label,
+        )?
+        else {
+            return Ok(None);
+        };
+        Self::from_original_bytes(relative, original_bytes).map(Some)
+    }
+
+    fn from_original_bytes(relative: &Path, original_bytes: Vec<u8>) -> Result<Self> {
         let source = std::str::from_utf8(&original_bytes).context("File is not UTF-8 text")?;
         if source.contains('\0') {
             bail!("Binary files cannot be edited");
@@ -116,13 +215,17 @@ impl EditorBuffer {
         } else {
             "\n"
         };
+        let mixed = crlf_count > 0 && crlf_count < endings.len();
         let text = source.replace("\r\n", "\n");
         Ok(Self {
             path: relative.to_path_buf(),
             saved_text: text.clone(),
             text,
             original_bytes,
-            endings,
+            mixed_endings: mixed.then(|| MixedEndings {
+                current: endings.clone(),
+                saved: endings,
+            }),
             preferred_ending,
             bom,
             revision: next_buffer_revision(),
@@ -144,8 +247,9 @@ impl EditorBuffer {
 
     /// Mutate the buffer text in place and record the modification.
     pub fn edit_text<R>(&mut self, f: impl FnOnce(&mut String) -> R) -> R {
+        let old = self.text_before_edit();
         let result = f(&mut self.text);
-        self.mark_modified();
+        self.mark_modified(old.as_deref(), 0, 0);
         result
     }
 
@@ -156,9 +260,10 @@ impl EditorBuffer {
         &mut self,
         f: impl FnOnce(&Path, &mut String) -> (R, bool),
     ) -> R {
+        let old = self.text_before_edit();
         let (result, changed) = f(&self.path, &mut self.text);
         if changed {
-            self.mark_modified();
+            self.mark_modified(old.as_deref(), 0, 0);
         }
         result
     }
@@ -178,13 +283,21 @@ impl EditorBuffer {
         if &self.text[range.clone()] == replacement {
             return false;
         }
+        let old = self.text_before_edit();
+        let (prefix, suffix) = (range.start, self.text.len() - range.end);
         self.text.replace_range(range, replacement);
-        self.mark_modified();
+        self.mark_modified(old.as_deref(), prefix, suffix);
         true
     }
 
     #[cfg(test)]
     pub(crate) fn from_str_for_test(path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
+        Self::in_memory(path, text)
+    }
+
+    /// Buffer over `text` that has no file of its own, for showing part of a document in the
+    /// code editor. `path` only selects the syntax. Never save it.
+    pub fn in_memory(path: impl Into<PathBuf>, text: impl Into<String>) -> Self {
         let text = text.into();
         let original_bytes = text.as_bytes().to_vec();
         Self {
@@ -192,7 +305,7 @@ impl EditorBuffer {
             saved_text: text.clone(),
             text,
             original_bytes,
-            endings: Vec::new(),
+            mixed_endings: None,
             preferred_ending: "\n",
             bom: false,
             revision: next_buffer_revision(),
@@ -204,11 +317,24 @@ impl EditorBuffer {
         self.revision
     }
 
+    /// Copy of the text, needed only to keep track of mixed line endings through an edit.
+    fn text_before_edit(&self) -> Option<String> {
+        self.mixed_endings.is_some().then(|| self.text.clone())
+    }
+
     /// Record that `self.text` was modified, advancing the monotonic revision counter
-    /// and refreshing the cached dirty flag.
-    fn mark_modified(&mut self) {
+    /// and refreshing the cached dirty flag. The edit left the first `prefix` and last `suffix`
+    /// bytes of `old` alone.
+    fn mark_modified(&mut self, old: Option<&str>, prefix: usize, suffix: usize) {
         self.revision = next_buffer_revision();
         self.dirty_cached = self.text != self.saved_text;
+        if let (Some(endings), Some(old)) = (&mut self.mixed_endings, old) {
+            if self.dirty_cached {
+                endings.realign(old, &self.text, prefix, suffix, self.preferred_ending);
+            } else {
+                endings.current.clone_from(&endings.saved);
+            }
+        }
     }
 
     pub fn syntax_kind(&self) -> SyntaxKind {
@@ -237,8 +363,22 @@ impl EditorBuffer {
     }
 
     pub fn save(&mut self, root: &Path) -> Result<bool> {
+        match self.prepare_save(root)? {
+            Some(pending) => self.commit_save(pending).map(|()| true),
+            None => Ok(false),
+        }
+    }
+
+    /// Whether `other` was loaded from or last saved as exactly the same bytes.
+    pub(crate) fn same_file_contents(&self, other: &Self) -> bool {
+        self.original_bytes == other.original_bytes
+    }
+
+    /// Run every check a save needs without writing anything, so several buffers can be
+    /// checked before the first one is written. Returns `None` when nothing changed.
+    pub(crate) fn prepare_save(&self, root: &Path) -> Result<Option<PendingSave>> {
         if !self.is_dirty() {
-            return Ok(false);
+            return Ok(None);
         }
         if self.text.contains('\0') {
             bail!("Binary files cannot be edited");
@@ -263,12 +403,21 @@ impl EditorBuffer {
                 self.path.display()
             );
         }
+        Ok(Some(PendingSave { path, bytes }))
+    }
+
+    /// Write a save checked by [`Self::prepare_save`] on this unmodified buffer.
+    pub(crate) fn commit_save(&mut self, pending: PendingSave) -> Result<()> {
         // Replace atomically, so a failed or interrupted write never truncates the file.
-        fs_safe::write_atomic(&path, &bytes, true)?;
-        self.original_bytes = bytes;
+        fs_safe::write_atomic(&pending.path, &pending.bytes, true)
+            .with_context(|| format!("Could not save {}", self.path.display()))?;
+        self.original_bytes = pending.bytes;
         self.saved_text.clone_from(&self.text);
+        if let Some(endings) = &mut self.mixed_endings {
+            endings.saved.clone_from(&endings.current);
+        }
         self.dirty_cached = false;
-        Ok(true)
+        Ok(())
     }
 
     fn encoded_text(&self) -> Vec<u8> {
@@ -280,10 +429,9 @@ impl EditorBuffer {
             if let Some(line) = part.strip_suffix('\n') {
                 output.push_str(line);
                 output.push_str(
-                    self.endings
-                        .get(i)
-                        .copied()
-                        .unwrap_or(self.preferred_ending),
+                    self.mixed_endings
+                        .as_ref()
+                        .map_or(self.preferred_ending, |endings| endings.current[i]),
                 );
             } else {
                 output.push_str(part);
@@ -319,6 +467,33 @@ mod tests {
             );
             assert!(!buffer.is_dirty());
         }
+    }
+
+    #[test]
+    fn mixed_line_endings_stay_with_their_lines() {
+        let original = "a\r\nb\nc\r\nd\r\ne\n";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("test.http");
+        fs::write(&path, original).unwrap();
+        let mut buffer = EditorBuffer::load(dir.path(), Path::new("test.http")).unwrap();
+
+        // Whichever way the text is edited, only the touched line changes.
+        buffer.replace_byte_range(1..1, "\nnew");
+        assert_eq!(buffer.encoded_text(), b"a\r\nnew\r\nb\nc\r\nd\r\ne\n");
+        buffer.edit_text(|text| *text = text.replace("b\n", ""));
+        assert_eq!(buffer.encoded_text(), b"a\r\nnew\r\nc\r\nd\r\ne\n");
+
+        // Undoing every edit restores the file exactly.
+        buffer.edit_text(|text| *text = original.replace("\r\n", "\n"));
+        assert!(!buffer.is_dirty());
+        assert_eq!(buffer.encoded_text(), original.as_bytes());
+
+        buffer.replace_byte_range(0..2, "");
+        buffer.save(dir.path()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"b\nc\r\nd\r\ne\n");
+        buffer.replace_byte_range(0..0, "x");
+        buffer.save(dir.path()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"xb\nc\r\nd\r\ne\n");
     }
 
     #[test]
@@ -533,6 +708,31 @@ mod tests {
                 prop_assert!(!buffer.is_dirty());
                 prop_assert_eq!(buffer.encoded_text(), raw.as_bytes());
                 prop_assert!(!buffer.text().contains("\r\n"));
+            }
+
+            #[test]
+            fn edits_never_change_line_endings_elsewhere(
+                before in prop::collection::vec(("[aé]{0,2}", any::<bool>()), 0..5),
+                replaced in prop::collection::vec(("[aé]{0,2}", any::<bool>()), 0..4),
+                after in prop::collection::vec(("[aé]{0,2}", any::<bool>()), 0..5),
+                replacement in "[aé\n]{0,6}",
+            ) {
+                let raw = |lines: &[(String, bool)]| -> String {
+                    let ending = |crlf: bool| if crlf { "\r\n" } else { "\n" };
+                    lines.iter().map(|(line, crlf)| format!("{line}{}", ending(*crlf))).collect()
+                };
+                let (before, replaced, after) = (raw(&before), raw(&replaced), raw(&after));
+                let dir = tempfile::tempdir().unwrap();
+                fs::write(dir.path().join("p.http"), format!("{before}{replaced}{after}")).unwrap();
+                let mut buffer = EditorBuffer::load(dir.path(), Path::new("p.http")).unwrap();
+
+                let start = before.replace("\r\n", "\n").len();
+                let end = start + replaced.replace("\r\n", "\n").len();
+                buffer.replace_byte_range(start..end, &replacement);
+                let encoded = String::from_utf8(buffer.encoded_text()).unwrap();
+                prop_assert!(encoded.starts_with(&before) && encoded.ends_with(&after));
+                let middle = &encoded[before.len()..encoded.len() - after.len()];
+                prop_assert_eq!(middle.replace("\r\n", "\n"), replacement);
             }
 
             #[test]

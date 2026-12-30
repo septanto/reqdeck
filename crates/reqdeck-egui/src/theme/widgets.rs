@@ -509,8 +509,55 @@ pub fn text_link(
 
 /// Panel tab: plain text with a short accent underline when selected.
 pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui::Response {
+    tab_with_dot(ui, label, label, selected, false, 32.0, p)
+}
+
+/// Tab inside a card. `has_content` marks an unselected tab with a dot.
+pub fn card_tab(
+    ui: &mut egui::Ui,
+    label: &str,
+    accessible_label: &str,
+    selected: bool,
+    has_content: bool,
+    p: &Palette,
+) -> egui::Response {
+    let dot = has_content && !selected;
+    tab_with_dot(
+        ui,
+        label,
+        accessible_label,
+        selected,
+        dot,
+        CONTROL_HEIGHT,
+        p,
+    )
+}
+
+fn tab_with_dot(
+    ui: &mut egui::Ui,
+    label: &str,
+    accessible_label: &str,
+    selected: bool,
+    dot: bool,
+    height: f32,
+    p: &Palette,
+) -> egui::Response {
+    const DOT_GAP: f32 = 6.0;
+    const DOT_SIZE: f32 = 5.0;
     let text = galley(ui, label, &FontId::proportional(13.0), Color32::PLACEHOLDER);
-    let (rect, response) = ui.allocate_exact_size(Vec2::new(text.size().x, 32.0), Sense::click());
+    let text_width = text.size().x;
+    let width = text_width + if dot { DOT_GAP + DOT_SIZE } else { 0.0 };
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    if dot {
+        ui.painter().circle_filled(
+            egui::pos2(
+                rect.left() + text_width + DOT_GAP + DOT_SIZE / 2.0,
+                rect.center().y,
+            ),
+            DOT_SIZE / 2.0,
+            p.accent,
+        );
+    }
     paint_focus_ring(
         ui.painter(),
         rect.expand2(Vec2::new(3.0, -2.0)),
@@ -537,8 +584,18 @@ pub fn tab(ui: &mut egui::Ui, label: &str, selected: bool, p: &Palette) -> egui:
             .rect_filled(underline, CornerRadius::same(1), p.accent);
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            ui.is_enabled(),
+            selected,
+            accessible_label,
+        )
     });
+    if dot {
+        ui.ctx().accesskit_node_builder(response.id, |node| {
+            node.set_description("Has a script");
+        });
+    }
     response
 }
 

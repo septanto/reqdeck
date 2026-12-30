@@ -3,10 +3,10 @@ mod format;
 mod parse;
 
 pub use edit::{
-    add_request_header, append_http_block, append_request, editable_request_body,
+    add_request_header, add_request_id, append_http_block, append_request, editable_request_body,
     explicit_block_title, remove_request_header, rename_block, replace_block_body,
-    replace_preamble, set_request_body, set_request_header, set_request_method, set_request_url,
-    validate_header_name, validate_request_url,
+    replace_preamble, set_request_body, set_request_header, set_request_id, set_request_method,
+    set_request_url, validate_header_name, validate_request_url,
 };
 pub use format::HttpBlockFormat;
 pub(crate) use parse::{HttpLineKind, scan_http_lines};
@@ -154,6 +154,51 @@ pub fn block_at_cursor(blocks: &[RequestBlock], line: usize) -> Option<&RequestB
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changed_request_ids_keep_the_rest_of_their_line() {
+        let mut text =
+            "### One\n# @namespace x\n//  @name   old  \r\nGET https://a.test\n\n# @name body\n"
+                .to_owned();
+        let block = &parse(&text)[0];
+        assert!(!set_request_id(&mut text, block, "old"));
+        assert!(!set_request_id(&mut text, block, "not valid"));
+        assert!(set_request_id(&mut text, block, "new_id"));
+        assert_eq!(
+            text,
+            "### One\n# @namespace x\n//  @name   new_id  \r\nGET https://a.test\n\n# @name body\n"
+        );
+        let mut unnamed = "GET https://a.test".to_owned();
+        let block = &parse(&unnamed)[0];
+        assert!(set_request_id(&mut unnamed, block, "a"));
+        assert_eq!(unnamed, "# @name a\nGET https://a.test");
+    }
+
+    #[test]
+    fn added_request_ids_belong_to_their_block() {
+        for source in [
+            "GET https://a.test\n",
+            "@v = 1\n\nhttps://a.test",
+            "### One\n# note\n@v = 1\n\nPOST https://a.test\r\nA: b\r\n\r\nbody\r\n\r\n### Two\nGET https://b.test\n",
+        ] {
+            let mut text = source.to_owned();
+            for index in 0..parse(source).len() {
+                let id = format!("id{index}");
+                let block = &parse(&text)[index];
+                assert!(!add_request_id(&mut text, block, "not valid"));
+                assert!(add_request_id(&mut text, block, &id));
+                let blocks = parse(&text);
+                assert_eq!(blocks[index].request_id, Some(id.clone()), "{text}");
+                assert!(blocks[index].request.is_ok());
+                assert!(!add_request_id(&mut text, &blocks[index], "again"));
+            }
+            let without: String = text
+                .split_inclusive('\n')
+                .filter(|line| !line.starts_with("# @name"))
+                .collect();
+            assert_eq!(without, source);
+        }
+    }
 
     #[test]
     fn parses_named_blocks_headers_and_literal_body() {
