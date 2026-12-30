@@ -2,6 +2,7 @@ use super::super::{
     HookExecution, HookPhase, HookReport, MAX_SCRIPT_BODY_BYTES, ScriptError, ScriptErrorKind,
     ScriptExecutionContext, ScriptOutcome, ScriptPlan,
     js::{self, InterruptController},
+    source_fingerprint,
 };
 use super::{
     bindings::{install_host_and_prelude, map_js},
@@ -189,6 +190,7 @@ fn execute_with_script(
         Ok(parts) => parts,
         Err(err) => {
             let mut report = HookReport {
+                source_fingerprint: Some(source_fingerprint(&plan.source)),
                 script_path: Some(plan.path),
                 ..HookReport::default()
             };
@@ -382,7 +384,7 @@ fn execute_with_script(
                 );
             }
             interrupt.reset_deadline(plan.limits.timeout);
-            host_state.borrow_mut().begin_hook();
+            host_state.borrow_mut().begin_hook(phase);
             let started = Instant::now();
             let hook_result = call_bridge_void(
                 &ctx,
@@ -579,7 +581,7 @@ fn execute_with_script(
                 continue;
             }
             interrupt.reset_deadline(plan.limits.timeout);
-            host_state.borrow_mut().begin_hook();
+            host_state.borrow_mut().begin_hook(phase);
             let started = Instant::now();
             let hook_result = call_bridge_void(
                 &ctx,

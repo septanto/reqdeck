@@ -2,13 +2,16 @@ mod edits;
 mod header;
 mod headers_table;
 mod preamble;
+mod scripts;
 mod state;
 mod structured;
 
 use edits::{PendingEdit, apply_pending_edits};
+pub use scripts::{CardScripts, HookChange, HookEdit, ScriptRunMode};
 pub use state::{BlockId, EditorViewMode, FileCardState};
 
 use crate::{
+    completion_popup::CompletionPopupState,
     editor::{self, HighlightCache},
     theme::{self, ButtonTone, Palette, Tip as _},
     variable_tooltip::LazyVariables,
@@ -20,6 +23,7 @@ use reqdeck_core::{
     fs_safe::PathMutation,
     highlight::ResponseHighlightContext,
     parser::{self, Document, RequestBlock},
+    script::ScriptLocation,
 };
 use std::{
     collections::{BTreeSet, HashMap},
@@ -27,6 +31,7 @@ use std::{
 };
 
 use header::CardHeaderParams;
+use scripts::CardTab;
 
 /// Immutable per-frame environment shared across preamble, card bodies, header tables,
 /// and multiline card editors.
@@ -42,6 +47,8 @@ struct CardRenderEnv<'a> {
     response_highlight: ResponseHighlightContext<'a>,
     responses_rev: u64,
     current_frame: u64,
+    doc: &'a Document,
+    scripts: CardScripts<'a>,
 }
 
 /// Per-card immutable identity/state passed into expanded card body renderers.
@@ -56,10 +63,16 @@ struct CardBlockView<'a> {
 struct CardFrameState<'a> {
     file_state: &'a mut FileCardState,
     caches: &'a mut HashMap<egui::Id, (u64, HighlightCache)>,
+    hook_editors: &'a mut HashMap<egui::Id, scripts::HookEditor>,
+    hook_edits: &'a mut Vec<HookEdit>,
+    completion: &'a mut CompletionPopupState,
+    api_ref_filter: &'a mut String,
     cursor_index: &'a mut usize,
     pending_focus_block: &'a mut Option<BlockId>,
     focus_editor: &'a mut bool,
     pending_edits: &'a mut Vec<PendingEdit>,
+    /// Action requested from inside a card body.
+    action: &'a mut Option<CardAction>,
 }
 
 impl CardFrameState<'_> {
@@ -74,9 +87,18 @@ impl CardFrameState<'_> {
     }
 }
 
+/// What an inline field in a card header edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RenameTarget {
+    Title,
+    /// The `# @name` of the request.
+    RequestId,
+}
+
 pub(super) struct RenameState {
     pub path: PathBuf,
     pub block_id: BlockId,
+    pub target: RenameTarget,
     pub draft: String,
     pub initial: String,
     pub needs_focus: bool,
@@ -86,6 +108,9 @@ pub(super) struct RenameState {
 pub struct CardViewState {
     per_file: HashMap<PathBuf, FileCardState>,
     caches: HashMap<egui::Id, (u64, HighlightCache)>,
+    hook_editors: HashMap<egui::Id, scripts::HookEditor>,
+    /// Search text of the script API reference.
+    api_ref_filter: String,
     frame_counter: u64,
     cached_file: Option<(Option<PathBuf>, PathBuf)>,
     pending_focus_block: Option<BlockId>,
@@ -104,11 +129,13 @@ pub enum CardAction {
     CopyCurl { index: usize, resolve: bool },
     OpenImportCurl,
     CreateScript,
+    OpenScript(ScriptLocation),
+    DiscardScriptEdits,
 }
 
 /// Structural request-block mutations produced by Cards view edits so `ReqDeckApp`
 /// synchronizes pins and caches through a single handler.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BlockMutation {
     /// New `###` blocks were inserted after `after_index` (or prepended before index 0 when `None`).
     Inserted {
@@ -117,12 +144,19 @@ pub enum BlockMutation {
     },
     /// The `###` heading of block `index` was renamed inline.
     Renamed { index: usize },
+    /// `# @name <id>` was added to block `index`, which had no name.
+    Named { index: usize, id: String },
 }
 
 #[derive(Default)]
 pub struct CardShowOutput {
     pub action: Option<CardAction>,
+    /// `# @name` rename committed from a card header in this frame (kept separate from `action`
+    /// so blurring onto Send / Pin / OpenScript never drops the clicked button).
+    pub set_request_id: Option<(usize, String)>,
     pub mutations: Vec<BlockMutation>,
+    /// Edits to the paired script, made in this frame.
+    pub hook_edits: Vec<HookEdit>,
 }
 
 pub struct CardShowContext<'a> {
@@ -142,12 +176,15 @@ pub struct CardShowContext<'a> {
     pub pinned_blocks: &'a BTreeSet<usize>,
     pub raw_word_wrap: bool,
     pub can_create_script: bool,
+    pub scripts: CardScripts<'a>,
+    pub completion: &'a mut CompletionPopupState,
 }
 
 impl CardViewState {
     pub fn clear(&mut self) {
         self.per_file.clear();
         self.caches.clear();
+        self.hook_editors.clear();
         self.cached_file = None;
         self.pending_focus_block = None;
         self.pending_scroll_block = None;
@@ -218,6 +255,7 @@ impl CardViewState {
             .is_some_and(|(_, path)| mutation.affects(path))
         {
             self.caches.clear();
+            self.hook_editors.clear();
             self.cached_file = None;
         }
     }
@@ -225,6 +263,10 @@ impl CardViewState {
     /// Commit any active inline title rename for `path` into `text`, returning the renamed block
     /// index if `text` changed.
     pub fn commit_active_rename(&mut self, path: &Path, text: &mut String) -> Option<usize> {
+        if (self.renaming.as_ref()).is_some_and(|state| state.target == RenameTarget::RequestId) {
+            // Its field stays open until it is committed or cancelled.
+            return None;
+        }
         let state = self.renaming.take()?;
         if state.path != path || state.draft == state.initial {
             return None;
@@ -233,6 +275,17 @@ impl CardViewState {
         let doc = parser::parse_document(text);
         let block = doc.blocks.get(block_index)?;
         parser::rename_block(text, block, &state.draft).then_some(block_index)
+    }
+
+    /// Close an open inline `@name` field when leaving Cards view so it cannot remain stuck open.
+    pub fn cancel_request_id_rename(&mut self) {
+        if self
+            .renaming
+            .as_ref()
+            .is_some_and(|state| state.target == RenameTarget::RequestId)
+        {
+            self.renaming = None;
+        }
     }
 
     /// Stable runtime id for the block at `index` in `path`, creating ids as needed.
@@ -275,6 +328,7 @@ impl CardViewState {
         let key = (root.map(Path::to_path_buf), path.to_path_buf());
         if self.cached_file.as_ref() != Some(&key) {
             self.caches.clear();
+            self.hook_editors.clear();
             self.cached_file = Some(key);
         }
     }
@@ -300,6 +354,8 @@ impl CardViewState {
             pinned_blocks,
             raw_word_wrap,
             can_create_script,
+            scripts,
+            completion,
         } = ctx;
 
         self.ensure_cache_file(root, buffer.path());
@@ -315,6 +371,7 @@ impl CardViewState {
 
         if file_state.raw_fallback {
             self.renaming = None;
+            completion.close();
             let action = show_raw_fallback(
                 ui,
                 &p,
@@ -339,7 +396,9 @@ impl CardViewState {
             );
             return CardShowOutput {
                 action,
+                set_request_id: None,
                 mutations: Vec::new(),
+                hook_edits: Vec::new(),
             };
         }
 
@@ -399,6 +458,8 @@ impl CardViewState {
             },
             responses_rev,
             current_frame,
+            doc,
+            scripts,
         };
         let show_preamble = doc.preamble.as_ref().is_some_and(|preamble| {
             let query = file_state.filter.trim();
@@ -409,13 +470,20 @@ impl CardViewState {
                     .any(|name| contains_ascii_case_insensitive(name, query))
         });
 
+        let mut body_action = None;
+        let mut hook_edits = Vec::new();
         let mut frame_state = CardFrameState {
             file_state,
             caches: &mut self.caches,
+            hook_editors: &mut self.hook_editors,
+            hook_edits: &mut hook_edits,
+            completion,
+            api_ref_filter: &mut self.api_ref_filter,
             cursor_index,
             pending_focus_block: &mut self.pending_focus_block,
             focus_editor,
             pending_edits: &mut pending_edits,
+            action: &mut body_action,
         };
         let mut frame_out = CardListOutcome::default();
         let now = ui.input(|i| i.time);
@@ -475,6 +543,7 @@ impl CardViewState {
         // Evict stale highlight caches for collapsed cards / removed headers.
         self.caches
             .retain(|_, (last_frame, _)| current_frame.saturating_sub(*last_frame) <= 2);
+        scripts::evict_hidden_editors(&mut self.hook_editors, current_frame, completion);
 
         // Clear any unconsumed focus request (e.g. when a multi-request file opens collapsed).
         *focus_editor = false;
@@ -494,8 +563,10 @@ impl CardViewState {
         );
 
         CardShowOutput {
-            action: frame_out.action.or(toolbar_action),
+            action: frame_out.action.or(body_action).or(toolbar_action),
+            set_request_id: frame_out.set_request_id,
             mutations,
+            hook_edits,
         }
     }
 }
@@ -695,7 +766,8 @@ struct CardListRenderCtx<'a> {
 #[derive(Default)]
 struct CardListOutcome {
     action: Option<CardAction>,
-    start_rename: Option<BlockId>,
+    set_request_id: Option<(usize, String)>,
+    start_rename: Option<(BlockId, RenameTarget)>,
     commit_rename: bool,
     cancel_rename: bool,
 }
@@ -748,10 +820,13 @@ fn show_card_item(
     let is_active = state.file_state.active_block == Some(block_id);
     let is_sending = list.sending_block == Some(index);
     let is_pinned = list.pinned_blocks.contains(&index);
-    let is_renaming = renaming.as_ref().is_some_and(|r| r.block_id == block_id);
+    let renaming_target = renaming
+        .as_ref()
+        .filter(|r| r.block_id == block_id)
+        .map(|r| r.target);
 
     if list.enable_culling
-        && !is_renaming
+        && renaming_target.is_none()
         && *pending_scroll_block != Some(block_id)
         && *state.pending_focus_block != Some(block_id)
         && !(*state.focus_editor && is_active)
@@ -812,13 +887,19 @@ fn show_card_item(
                         is_sending,
                         any_sending: list.any_sending,
                         is_pinned,
-                        is_renaming,
+                        renaming_target,
+                        doc: env.doc,
+                        scripts: env.scripts,
+                        has_script: env.scripts.has_request(block),
                         cached_responses: env.response_highlight.cached_responses,
                         now: list.now,
                         renaming,
                         last_title_click,
                     },
                 );
+                if let Some(set_request_id) = hdr.set_request_id {
+                    out.set_request_id = Some(set_request_id);
+                }
                 if let Some(hdr_action) = hdr.action {
                     if matches!(hdr_action, CardAction::Send(_)) {
                         if let Some(focused) = ui.ctx().memory(|m| m.focused()) {
@@ -828,8 +909,8 @@ fn show_card_item(
                     }
                     out.action = Some(hdr_action);
                 }
-                if hdr.start_rename {
-                    out.start_rename = Some(block_id);
+                if let Some(target) = hdr.start_rename {
+                    out.start_rename = Some((block_id, target));
                 }
                 if hdr.commit_rename {
                     out.commit_rename = true;
@@ -920,7 +1001,10 @@ fn apply_frame_edits(
     } else if frame_out.commit_rename
         && let Some(state) = renaming.take()
     {
-        if state.draft != state.initial && file_state.index_of(state.block_id).is_some() {
+        if state.target == RenameTarget::Title
+            && state.draft != state.initial
+            && file_state.index_of(state.block_id).is_some()
+        {
             committed_rename = Some((state.block_id, state.draft));
         }
         ctx.request_repaint();
@@ -947,14 +1031,17 @@ fn apply_frame_edits(
         activate_appended_block(file_state, buffer, cursor_index, new_idx, new_id);
     }
 
-    if let Some(block_id) = frame_out.start_rename
+    if let Some((block_id, target)) = frame_out.start_rename
         && let Some(index) = file_state.index_of(block_id)
     {
         let fresh = buffer_mutated.then(|| parser::parse_document(buffer.text()));
         let active_doc = fresh.as_ref().unwrap_or(doc);
         let block = active_doc.blocks.get(index);
         let initial = block
-            .and_then(|block| parser::explicit_block_title(buffer.text(), block))
+            .and_then(|block| match target {
+                RenameTarget::Title => parser::explicit_block_title(buffer.text(), block),
+                RenameTarget::RequestId => block.request_id.as_deref(),
+            })
             .unwrap_or("")
             .to_owned();
         let byte_start = block.map_or(0, |block| block.bytes.start);
@@ -968,6 +1055,7 @@ fn apply_frame_edits(
         *renaming = Some(RenameState {
             path: buffer.path().to_path_buf(),
             block_id,
+            target,
             draft: initial.clone(),
             initial,
             needs_focus: true,

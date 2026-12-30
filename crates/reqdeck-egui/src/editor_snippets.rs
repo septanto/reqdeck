@@ -21,6 +21,8 @@ pub struct SnippetMenuEntry<'a> {
     pub description: &'a str,
     pub template: &'a str,
     pub top_level: bool,
+    /// Why the snippet can't be used here. `None` when it can.
+    pub disabled: Option<String>,
 }
 
 /// A named category of static snippets inside an Insert menu.
@@ -95,10 +97,14 @@ pub fn show_insert_menu<'a>(
                         }
                         theme::dropdown_section(ui, group.label, p);
                         for snippet in group.items {
-                            let resp = theme::dropdown_item(ui, snippet.label, None, true, p)
-                                .on_hover_ui(|ui| {
+                            let enabled = snippet.disabled.is_none();
+                            let resp = theme::dropdown_item(ui, snippet.label, None, enabled, p);
+                            let resp = match snippet.disabled {
+                                Some(reason) => resp.tip(reason, None),
+                                None => resp.on_hover_ui(|ui| {
                                     snippet_preview(ui, snippet.description, snippet.template, p)
-                                });
+                                }),
+                            };
                             if resp.clicked() {
                                 chosen = Some(SnippetInsertion {
                                     template: snippet.template.to_owned(),

@@ -1,4 +1,4 @@
-use super::structured::BlockEditDraft;
+use super::{scripts::CardTab, structured::BlockEditDraft};
 use std::{
     collections::{BTreeSet, HashMap},
     sync::atomic::{AtomicU64, Ordering},
@@ -23,6 +23,8 @@ pub struct FileCardState {
     pub(super) block_ids: Vec<BlockId>,
     pub(super) expanded_blocks: BTreeSet<BlockId>,
     pub(super) body_shown_blocks: BTreeSet<BlockId>,
+    /// Open tab of each expanded card, when it isn't the default.
+    pub(super) tabs: HashMap<BlockId, CardTab>,
     pub(super) active_block: Option<BlockId>,
     pub filter: String,
     /// Stay in raw editor fallback while the user is actively typing in a
@@ -70,6 +72,7 @@ impl FileCardState {
         self.expanded_blocks.remove(&id);
         self.body_shown_blocks.remove(&id);
         self.drafts.remove(&id);
+        self.tabs.remove(&id);
         self.card_heights.remove(&id);
         self.expanded_card_heights.remove(&id);
         if self.active_block == Some(id) {
@@ -120,6 +123,10 @@ impl FileCardState {
 
     pub(super) fn set_id_body_shown(&mut self, id: BlockId) {
         self.body_shown_blocks.insert(id);
+    }
+
+    pub(super) fn tab(&self, id: BlockId) -> CardTab {
+        self.tabs.get(&id).copied().unwrap_or_default()
     }
 
     pub fn active_block_index(&self) -> Option<usize> {

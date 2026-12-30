@@ -114,11 +114,31 @@ impl PanelResponseCache {
         );
     }
 
+    /// Cached state for `identity`, left in place. `None` when the block's signature changed.
+    pub fn get(&self, identity: &RequestIdentity) -> Option<&ResponseState> {
+        self.entries
+            .get(&identity.key)
+            .filter(|entry| entry.signature == identity.signature)
+            .map(|entry| &entry.state)
+    }
+
     /// Take the cached state for `identity`. An entry whose signature no longer matches
     /// the block is dropped instead of being shown for a request that has changed.
     pub fn take(&mut self, identity: &RequestIdentity) -> Option<ResponseState> {
         let entry = self.detach(&identity.key)?;
         (entry.signature == identity.signature).then_some(entry.state)
+    }
+
+    pub fn rename_key(&mut self, old: &ResponseKey, new: ResponseKey) {
+        if let Some(mut entry) = self.detach(old) {
+            if let (BlockKey::Named(old_id), BlockKey::Named(new_id)) = (&old.block, &new.block)
+                && entry.state.cached_as.as_deref() == Some(old_id.as_str())
+            {
+                entry.state.cached_as = Some(new_id.clone());
+            }
+            self.detach(&new);
+            self.attach(new, entry);
+        }
     }
 
     pub fn clear(&mut self) {

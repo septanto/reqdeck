@@ -407,6 +407,16 @@ request("check", {
             Some("checks.http.js")
         );
         assert!(report.tests[2].passed);
+        assert!(
+            report
+                .tests
+                .iter()
+                .all(|test| test.phase == HookPhase::RequestAfter)
+        );
+        let Some(Ok(script)) = ws.paired_script() else {
+            panic!("sidecar is open");
+        };
+        assert_eq!(report.source_fingerprint, Some(script.fingerprint()));
         let err = first_error(&report).expect("bare expect failure recorded");
         assert_eq!(err.kind, ScriptErrorKind::Assertion);
         assert_eq!(

@@ -10,7 +10,9 @@ pub use http::{
 #[cfg(test)]
 pub(crate) use js::is_js_reqdeck_global;
 pub use js::js_spans;
-pub(crate) use js::{is_js_ident_continue, is_js_ident_start};
+pub(crate) use js::{
+    is_js_ident_continue, is_js_ident_start, js_lex_strict, possible_js_regex_end,
+};
 pub use json::json_spans;
 pub use markup::markup_spans;
 pub use yaml::yaml_spans;

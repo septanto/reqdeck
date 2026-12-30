@@ -1,9 +1,13 @@
-use super::response_cache::{PanelResponseCache, RequestIdentity};
+use super::response_cache::{BlockKey, PanelResponseCache, RequestIdentity, ResponseKey};
 use crate::response::ResponseView;
-use reqdeck_core::{fs_safe::PathMutation, response::ResponseState, script::ScriptOutcome};
+use reqdeck_core::{
+    fs_safe::PathMutation,
+    response::ResponseState,
+    script::{HookReport, ScriptOutcome},
+};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -102,6 +106,15 @@ impl RequestSession {
             == identity.map(|identity| &identity.key)
     }
 
+    /// Script report of the last run of `identity`, whether or not the panel shows it.
+    pub(super) fn script_report_for(&self, identity: &RequestIdentity) -> Option<&HookReport> {
+        if self.is_displaying(Some(identity)) {
+            self.response.script_report()
+        } else {
+            self.panel_cache.get(identity)?.script_report.as_ref()
+        }
+    }
+
     /// Move a completed response (or script report) into the session cache before switching away.
     pub(super) fn stash_displayed_response(&mut self) {
         let Some(identity) = self.response_identity.take() else {
@@ -165,6 +178,41 @@ impl RequestSession {
             self.switch_response_panel(identity);
         }
         self.response.set_pre_send_error(origin_prefix, message);
+    }
+
+    /// Keep the responses of a request whose identity changed, without a change to the request.
+    pub(super) fn rename_block(&mut self, path: &Path, old: BlockKey, new: BlockKey) {
+        let key = |block| ResponseKey {
+            path: path.to_path_buf(),
+            block,
+        };
+        let (old, new) = (key(old), key(new));
+        let displayed_matched = self
+            .response_identity
+            .as_ref()
+            .is_some_and(|identity| identity.key == old);
+        for identity in self.response_identity.iter_mut().chain(
+            self.http_worker
+                .iter_mut()
+                .filter_map(|worker| worker.identity.as_mut()),
+        ) {
+            if identity.key == old {
+                identity.key = new.clone();
+            }
+        }
+        if displayed_matched
+            && let (BlockKey::Named(old_id), BlockKey::Named(new_id)) = (&old.block, &new.block)
+        {
+            self.response.rename_cached_as(old_id, new_id);
+        }
+        // A response still on its way is cached under the new name.
+        if let Some(worker) = &mut self.http_worker
+            && (worker.identity.as_ref()).is_some_and(|identity| identity.key == new)
+            && let BlockKey::Named(id) = &new.block
+        {
+            worker.request_id = Some(id.clone());
+        }
+        self.panel_cache.rename_key(&old, new);
     }
 
     pub(super) fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
@@ -268,10 +316,9 @@ impl RequestSession {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::response_cache::{BlockKey, ResponseKey};
     use proptest::prelude::*;
     use reqdeck_core::http::HttpResponse;
-    use std::{path::Path, time::Duration};
+    use std::time::Duration;
 
     const PATHS: &[&str] = &["auth/a.http", "auth/b.http", "api/c.http"];
     const BLOCKS: &[&str] = &["req1", "req2"];

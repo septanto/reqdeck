@@ -3,6 +3,7 @@
 //! Kept in sync with `prelude.js` and `docs/scripting.md`. Powers hover tooltips,
 //! the Snippets menu, Quick API Reference popover, and autocomplete.
 
+use super::hooks::HookSlot;
 pub use crate::code_editor::snippet::{ExpandedSnippet, expand_snippet};
 use crate::highlight::{TokenKind, js_spans};
 use std::collections::BTreeSet;
@@ -135,6 +136,21 @@ pub struct SnippetTemplate {
     pub description: &'static str,
     pub body: &'static str,
     pub top_level: bool,
+    /// Request hooks the snippet is meant for. Empty for top-level snippets.
+    pub slots: &'static [HookSlot],
+}
+
+impl SnippetTemplate {
+    /// Name used by the snippet that isn't in a hook's `params`, if any.
+    pub fn missing_param(&self, params: &[String]) -> Option<&'static str> {
+        ["req", "res", "ctx"].into_iter().find(|&name| {
+            let used = self.body.match_indices(name).any(|(at, _)| {
+                self.body[at + name.len()..].starts_with('.')
+                    && !self.body[..at].ends_with(|ch: char| ch.is_alphanumeric() || ch == '.')
+            });
+            used && !params.iter().any(|param| param == name)
+        })
+    }
 }
 
 pub fn all_api_docs() -> &'static [ApiDoc] {
@@ -286,7 +302,9 @@ pub(super) fn decode_simple_js_string(literal: &str) -> Option<String> {
                 'n' => out.push('\n'),
                 'r' => out.push('\r'),
                 't' => out.push('\t'),
-                other => out.push(other),
+                // Reject `\u`, `\x`, octal, line continuations, and any other escape sequence so
+                // callers never decode a different key/ID than JavaScript evaluates at runtime.
+                _ => return None,
             }
         } else {
             out.push(ch);
@@ -997,6 +1015,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Run before every request in this .http file",
         body: "beforeEach((req, ctx) => {\n  $0\n});",
         top_level: true,
+        slots: &[],
     },
     SnippetTemplate {
         label: "afterEach hook",
@@ -1005,6 +1024,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Run after every HTTP response in this .http file",
         body: "afterEach((res, req, ctx) => {\n  log(`${req.method} ${req.url} -> ${res.status} (${res.elapsedMs} ms)`);$0\n});",
         top_level: true,
+        slots: &[],
     },
     SnippetTemplate {
         label: "onError hook",
@@ -1013,6 +1033,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Run when a request fails at the transport/network layer",
         body: "onError((err, req, ctx) => {\n  console.error(`${req.method} ${req.url} failed: ${err}`);$0\n});",
         top_level: true,
+        slots: &[],
     },
     SnippetTemplate {
         label: "request(id, { before, after })",
@@ -1021,6 +1042,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Per-request hooks matching `# @name <id>`",
         body: "request(\"${0:request_id}\", {\n  before(req) {\n    \n  },\n  after(res) {\n    expect(res.status).toBe(200);\n  },\n});",
         top_level: true,
+        slots: &[],
     },
     // ── Assertions & Tests ────────────────────────────────────────────────────
     SnippetTemplate {
@@ -1030,6 +1052,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Named test asserting 200 status and a JSON property",
         body: "test(\"${0:returns valid response}\", () => {\n  expect(res.status).toBe(200);\n  expect(res.json()).toHaveKey(\"id\");\n});",
         top_level: false,
+        slots: &[HookSlot::After],
     },
     SnippetTemplate {
         label: "Assert status is 200 or 201",
@@ -1038,6 +1061,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Check HTTP status code is in a set of expected values",
         body: "expect(res.status).toBeOneOf([${0:200, 201}]);",
         top_level: false,
+        slots: &[HookSlot::After],
     },
     SnippetTemplate {
         label: "Assert response time < ms",
@@ -1046,6 +1070,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Check response elapsed time is under a threshold",
         body: "expect(res.elapsedMs).toBeLessThan(${0:1000});",
         top_level: false,
+        slots: &[HookSlot::After],
     },
     // ── Variables ─────────────────────────────────────────────────────────────
     SnippetTemplate {
@@ -1055,6 +1080,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Save a response JSON field to session variables",
         body: "vars.set(\"${0:token}\", res.json().access_token);",
         top_level: false,
+        slots: &[HookSlot::After],
     },
     SnippetTemplate {
         label: "Require variable (throws if missing)",
@@ -1063,6 +1089,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Read a required variable from session, file @var, or env/*.env",
         body: "const ${0:token} = vars.require(\"token\");",
         top_level: false,
+        slots: &HookSlot::ALL,
     },
     SnippetTemplate {
         label: "Guard request against prod env",
@@ -1071,6 +1098,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Abort before sending when the active environment is prod",
         body: "if (ctx.env === \"${0:prod}\") {\n  req.abort(\"Refusing to run against prod\");\n}",
         top_level: false,
+        slots: &[HookSlot::Before],
     },
     // ── Headers & Query ───────────────────────────────────────────────────────
     SnippetTemplate {
@@ -1080,6 +1108,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Attach Authorization: Bearer header from session/env var",
         body: "req.setHeader(\"Authorization\", `Bearer ${vars.require(\"${0:token}\")}`);",
         top_level: false,
+        slots: &[HookSlot::Before],
     },
     SnippetTemplate {
         label: "Set X-Request-Id UUID header",
@@ -1088,6 +1117,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Attach a fresh UUID v4 tracing header",
         body: "req.setHeader(\"${0:X-Request-Id}\", crypto.uuid());",
         top_level: false,
+        slots: &[HookSlot::Before],
     },
     SnippetTemplate {
         label: "Set or clear pagination cursor query",
@@ -1096,6 +1126,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Attach cursor query param if saved in vars, else remove it",
         body: "const cursor = vars.get(\"${0:next_cursor}\");\nif (cursor) {\n  req.setQuery(\"cursor\", cursor);\n} else {\n  req.removeQuery(\"cursor\");\n}",
         top_level: false,
+        slots: &[HookSlot::Before],
     },
     // ── Auth & Crypto ─────────────────────────────────────────────────────────
     SnippetTemplate {
@@ -1105,6 +1136,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Sign timestamp + method + body with HMAC-SHA256",
         body: "const ts = String(Math.floor(now() / 1000));\nconst secret = vars.require(\"${0:API_SIGNING_SECRET}\");\nconst payload = `${ts}.${req.method}.${req.body || \"\"}`;\nreq.setHeader(\"X-Timestamp\", ts);\nreq.setHeader(\"X-Signature\", crypto.hmacSha256(secret, payload));",
         top_level: false,
+        slots: &[HookSlot::Before],
     },
     SnippetTemplate {
         label: "Basic Auth header (base64)",
@@ -1113,6 +1145,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Encode username:password with Base64 for Authorization header",
         body: "const creds = base64.encode(`${vars.require(\"${0:API_USER}\")}:${vars.require(\"API_PASS\")}`);\nreq.setHeader(\"Authorization\", `Basic ${creds}`);",
         top_level: false,
+        slots: &[HookSlot::Before],
     },
     // ── Directives ────────────────────────────────────────────────────────────
     SnippetTemplate {
@@ -1122,6 +1155,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Lower per-hook timeout limit (50–2000 ms)",
         body: "// @timeout ${0:1500}",
         top_level: true,
+        slots: &[],
     },
     SnippetTemplate {
         label: "// @memory 32",
@@ -1130,6 +1164,7 @@ const SNIPPETS: &[SnippetTemplate] = &[
         description: "Lower QuickJS runtime memory limit (8–64 MiB)",
         body: "// @memory ${0:32}",
         top_level: true,
+        slots: &[],
     },
 ];
 
@@ -1167,6 +1202,38 @@ mod tests {
                 "{name} is missing from catalog API_DOCS"
             );
         }
+    }
+
+    #[test]
+    fn hook_snippets_work_with_the_parameters_of_new_hooks() {
+        for snippet in all_snippets() {
+            assert_eq!(
+                snippet.slots.is_empty(),
+                snippet.top_level,
+                "{}",
+                snippet.label
+            );
+            for slot in snippet.slots {
+                let params: Vec<String> = slot
+                    .default_params()
+                    .iter()
+                    .map(|&name| name.to_owned())
+                    .collect();
+                assert_eq!(snippet.missing_param(&params), None, "{}", snippet.label);
+            }
+        }
+        let find = |trigger: &str| {
+            all_snippets()
+                .iter()
+                .find(|s| s.trigger == trigger)
+                .unwrap()
+        };
+        assert_eq!(
+            find("guardProd").missing_param(&["req".to_owned()]),
+            Some("ctx")
+        );
+        assert_eq!(find("bearer").missing_param(&["r".to_owned()]), Some("req"));
+        assert_eq!(find("varsRequire").missing_param(&[]), None);
     }
 
     #[test]

@@ -51,6 +51,7 @@ fn menu_group(
                     description: snippet.description,
                     template: snippet.body,
                     top_level: snippet.top_level,
+                    disabled: None,
                 })
             })
             .collect(),

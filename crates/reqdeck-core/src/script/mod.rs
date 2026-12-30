@@ -11,9 +11,12 @@ pub mod catalog;
 pub mod complete;
 pub mod diagnostics;
 pub mod discover;
+pub mod hooks;
 pub mod hover;
 #[cfg(feature = "scripting")]
 pub mod js;
+pub mod paired;
+mod tokens;
 
 use crate::{
     env,
@@ -91,6 +94,19 @@ impl ScriptPlan {
     pub fn posix_path(&self) -> String {
         crate::fs_safe::format_posix_path(&self.path)
     }
+}
+
+/// Hash of a script's text that ignores a leading BOM and CRLF, so the text of an
+/// [`crate::editor::EditorBuffer`] and the file it came from hash the same. Only compare
+/// values from the same process.
+pub fn source_fingerprint(source: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut hasher = std::hash::DefaultHasher::new();
+    for part in crate::strip_utf8_bom(source).split("\r\n") {
+        hasher.write(part.as_bytes());
+        hasher.write_u8(b'\n');
+    }
+    hasher.finish()
 }
 
 /// Send-time snapshot of variable, cache, and file metadata needed by the script worker.
@@ -316,6 +332,8 @@ pub struct TestResult {
     pub passed: bool,
     pub error: Option<String>,
     pub location: Option<ScriptLocation>,
+    /// Hook that ran the test, or [`HookPhase::Load`] for the script's top level.
+    pub phase: HookPhase,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -329,6 +347,8 @@ pub struct HookExecution {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HookReport {
     pub script_path: Option<PathBuf>,
+    /// [`source_fingerprint`] of the script that ran, to tell whether it changed since.
+    pub source_fingerprint: Option<u64>,
     pub hooks: Vec<HookExecution>,
     pub logs: Vec<LogEntry>,
     pub logs_truncated: bool,

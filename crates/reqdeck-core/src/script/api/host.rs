@@ -2,7 +2,7 @@ use super::super::{
     HookExecution, HookPhase, HookReport, LogEntry, LogLevel, MAX_LOG_BYTES, MAX_LOG_ENTRIES,
     MAX_TEST_BYTES, MAX_TEST_ENTRIES, MAX_WARNING_BYTES, MAX_WARNING_ENTRIES, OverlayOp,
     ScriptError, ScriptErrorKind, ScriptExecutionContext, ScriptOutcome, ScriptPlan, ScriptVars,
-    TestResult, js,
+    TestResult, js, source_fingerprint,
 };
 use crate::{env, http, response_ref::ResponseCache};
 use anyhow::{Context as _, Result, bail};
@@ -22,6 +22,7 @@ pub(super) struct HostState {
     secret_mask_cache: Vec<String>,
     observed_secrets: BTreeSet<String>,
     pub(super) report: HookReport,
+    current_phase: HookPhase,
     log_bytes: usize,
     test_bytes: usize,
     warning_bytes: usize,
@@ -53,8 +54,10 @@ impl HostState {
             observed_secrets: BTreeSet::new(),
             report: HookReport {
                 script_path: Some(plan.path.clone()),
+                source_fingerprint: Some(source_fingerprint(&plan.source)),
                 ..HookReport::default()
             },
+            current_phase: HookPhase::Load,
             log_bytes: 0,
             test_bytes: 0,
             warning_bytes: 0,
@@ -85,7 +88,8 @@ impl HostState {
         self.secret_mask_cache = mask;
     }
 
-    pub(super) fn begin_hook(&mut self) {
+    pub(super) fn begin_hook(&mut self, phase: HookPhase) {
+        self.current_phase = phase;
         self.staged_overlay = Some(self.working_overlay.clone());
         self.staged_ops.clear();
     }
@@ -240,6 +244,7 @@ impl HostState {
             serde_json::from_str(raw_json).context("Invalid test result payload")?;
         let secrets = &self.secret_mask_cache;
         let filename = &self.script_filename;
+        let phase = self.current_phase;
         push_capped(
             &mut self.report.tests,
             &mut self.test_bytes,
@@ -261,6 +266,7 @@ impl HostState {
                         passed: parsed.passed,
                         error,
                         location,
+                        phase,
                     },
                 )
             },
