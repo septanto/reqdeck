@@ -123,7 +123,6 @@ pub fn show(
                             egui::Frame::new()
                                 .inner_margin(egui::Margin {
                                     left: 8,
-                                    // Same gap as above and below the unpin button.
                                     right: 3,
                                     top: 2,
                                     bottom: 2,
@@ -131,7 +130,6 @@ pub fn show(
                                 .show(ui, |ui| {
                                     let inner_w = (ui.available_width()).max(1.0);
                                     ui.set_min_width(inner_w);
-                                    // The row's right edge, however short the name is cut.
                                     let inner_right = ui.max_rect().right();
                                     let row_inner = ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 0.0;
