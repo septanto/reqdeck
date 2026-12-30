@@ -370,3 +370,38 @@ fn pin_jump_miss_cleans_up_pending_jump_and_workspace_switch_clears_highlight_ca
         "Switching workspaces must clear retained code editor caches"
     );
 }
+
+#[test]
+fn pinned_and_file_rows_share_the_same_compact_spacing() {
+    let dir = workspace(&[
+        (
+            "a.http",
+            "### First\nGET https://api.test/1\n\n### Second\nGET https://api.test/2\n",
+        ),
+        ("b.http", "GET https://api.test/3\n"),
+        ("c.http", "GET https://api.test/4\n"),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "a.http");
+    for _ in 0..2 {
+        h.get_all_by_label("Pin").next().unwrap().click();
+        h.run_steps(3);
+    }
+    assert!(h.query_by_label("Pinned (2)").is_some());
+
+    // The sidebar row is the tallest widget with this label on the left side.
+    let row = |label: &str| {
+        h.get_all_by_label(label)
+            .map(|node| node.rect())
+            .filter(|rect| rect.max.x < 300.0)
+            .max_by(|a, b| a.height().total_cmp(&b.height()))
+            .unwrap()
+    };
+    for (upper, lower) in [("First", "Second"), ("b.http", "c.http")] {
+        let (upper, lower) = (row(upper), row(lower));
+        assert!(
+            (upper.height() - 26.0).abs() < 0.5 && (lower.min.y - upper.max.y - 2.0).abs() < 0.5,
+            "rows should be 26px tall and 2px apart: {upper:?}, {lower:?}"
+        );
+    }
+}

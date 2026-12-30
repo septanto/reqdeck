@@ -13,8 +13,11 @@ pub const ALERT_CIRCLE: &str = "\u{e077}";
 pub const CHECK: &str = "\u{e06c}";
 pub const CHEVRON_DOWN: &str = "\u{e06d}";
 pub const CHEVRON_RIGHT: &str = "\u{e06f}";
+pub const CIRCLE: &str = "\u{e076}";
 pub const CODE: &str = "\u{e093}";
 pub const COPY: &str = "\u{e09e}";
+pub const FILE: &str = "\u{e0c0}";
+pub const FILE_KEY: &str = "\u{e31d}";
 pub const GLOBE: &str = "\u{e0e8}";
 pub const MENU: &str = "\u{e115}";
 pub const PANEL_LEFT_CLOSE: &str = "\u{e21c}";
@@ -23,6 +26,7 @@ pub const PIN: &str = "\u{e259}";
 pub const PLAY: &str = "\u{e13c}";
 pub const PLUS: &str = "\u{e13d}";
 pub const SEARCH: &str = "\u{e151}";
+pub const TEXT_WRAP: &str = "\u{e248}";
 pub const X: &str = "\u{e1b2}";
 
 pub fn family() -> FontFamily {
@@ -104,8 +108,11 @@ mod tests {
                 CHECK,
                 CHEVRON_DOWN,
                 CHEVRON_RIGHT,
+                CIRCLE,
                 CODE,
                 COPY,
+                FILE,
+                FILE_KEY,
                 GLOBE,
                 MENU,
                 PANEL_LEFT_CLOSE,
@@ -114,6 +121,7 @@ mod tests {
                 PLAY,
                 PLUS,
                 SEARCH,
+                TEXT_WRAP,
                 X,
             ] {
                 assert!(

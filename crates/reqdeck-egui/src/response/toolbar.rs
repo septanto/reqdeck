@@ -182,7 +182,7 @@ impl ResponseView {
                 tabs_w += 6.0 + theme::text_size(ui, text, &small_font).x;
             }
         }
-        let actions = 2.0 + if can_filter { 1.0 } else { 0.0 };
+        let actions = 2.0 + f32::from(can_filter) + f32::from(self.can_wrap());
         let actions_w = actions * theme::CONTROL_HEIGHT + (actions - 1.0) * 4.0;
         let (status_w, metrics_w) = status.as_ref().map_or((0.0, 0.0), |s| {
             (
@@ -302,7 +302,17 @@ impl ResponseView {
         }
     }
 
-    /// `⋯`, copy, and search, laid out right to left.
+    /// Whether the body on screen has lines that can wrap.
+    fn can_wrap(&self) -> bool {
+        self.state.tab == ResponseTab::Body
+            && self.state.response.is_some()
+            && !matches!(
+                self.active_body_renderer(),
+                BodyRenderer::Table | BodyRenderer::Image
+            )
+    }
+
+    /// `⋯`, copy, wrap, and search, laid out right to left.
     fn show_actions(
         &mut self,
         ui: &mut egui::Ui,
@@ -331,6 +341,23 @@ impl ResponseView {
             .clicked()
         {
             copy_text = self.state.copy_text();
+        }
+
+        if self.can_wrap()
+            && theme::toolbar_icon_button(
+                ui,
+                icons::TEXT_WRAP,
+                "Wrap response",
+                self.word_wrap,
+                true,
+                p,
+            )
+            .tip("Wrap lines", None)
+            .clicked()
+        {
+            self.word_wrap = !self.word_wrap;
+            self.body_view.invalidate_wrapped_heights();
+            self.raw_view.wrapped_heights = None;
         }
 
         if can_filter {
@@ -380,18 +407,6 @@ impl ResponseView {
                 }
                 if theme::dropdown_item(ui, "Collapse all", None, can_collapse, p).clicked() {
                     self.collapse_all_body_folds();
-                    ui.close();
-                }
-                let wrap_supported = !matches!(
-                    self.active_body_renderer(),
-                    BodyRenderer::Table | BodyRenderer::Image
-                );
-                if wrap_supported
-                    && theme::dropdown_check_item(ui, "Wrap lines", self.word_wrap, p).clicked()
-                {
-                    self.word_wrap = !self.word_wrap;
-                    self.body_view.invalidate_wrapped_heights();
-                    self.raw_view.wrapped_heights = None;
                     ui.close();
                 }
                 if self.has_formatted_view()

@@ -206,7 +206,7 @@ fn response_panel_folds_json_filters_and_shows_headers() {
 
     // The menu holds view options and enables only what applies.
     assert!(!menu_item_enabled(&mut h, RESPONSE_MENU, "Expand all"));
-    for item in ["Collapse all", "Wrap lines", "View raw", "Move to right"] {
+    for item in ["Collapse all", "View raw", "Move to right"] {
         assert!(menu_item_enabled(&mut h, RESPONSE_MENU, item), "{item}");
     }
 
@@ -302,7 +302,7 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
     );
 
     // Enable Word wrap: long JSON string wraps onto multiple lines inside the panel width.
-    click_in_menu(&mut h, RESPONSE_MENU, "Wrap lines");
+    click(&mut h, "Wrap response");
     assert!(h.state().session.response.word_wrap);
     let wrapped_rect = h.get_by_label(&row_label).rect();
     assert!(
@@ -324,7 +324,7 @@ fn response_word_wrap_wraps_long_json_and_raw_lines_to_fit_panel_width() {
 
     // Disabling Word wrap restores single-line JSON rows.
     click_in_menu(&mut h, RESPONSE_MENU, "View raw");
-    click_in_menu(&mut h, RESPONSE_MENU, "Wrap lines");
+    click(&mut h, "Wrap response");
     assert!(!h.state().session.response.word_wrap);
     let restored_rect = h.get_by_label(&row_label).rect();
     assert!(
@@ -998,6 +998,7 @@ fn response_panel_previews_png_and_svg_images_and_falls_back_to_hex() {
     assert!(h.query_by_label("PNG · 1×1").is_some());
     assert!(h.query_by_label("Fit").is_some());
     assert!(h.query_by_label("1:1").is_some());
+    assert!(h.query_by_label("Wrap response").is_none());
 
     // Raw view shows the hex preview of the binary body.
     click_in_menu(&mut h, RESPONSE_MENU, "View raw");
@@ -1186,7 +1187,7 @@ fn sse_word_wrap_recomputes_event_heights_and_yaml_response_refs_chain_end_to_en
         (event_step_y - unwrapped_first_h).abs() < 0.5,
         "expected SSE event step ({event_step_y}) to match prefix_y[1] ({unwrapped_first_h})"
     );
-    click_in_menu(&mut h, RESPONSE_MENU, "Wrap lines");
+    click(&mut h, "Wrap response");
     h.run_steps(2);
     let wrapped_total = h
         .state()
@@ -1419,14 +1420,16 @@ fn narrow_response_header_wraps_without_overlap() {
     // A narrow pane moves the tabs below the status without overlap, inside the window.
     let status = h.get_by_label("200 OK").rect();
     let filter = h.get_by_label("Filter response").rect();
+    let wrap = h.get_by_label("Wrap response").rect();
     let copy = h.get_by_label("Copy").rect();
     let menu = h.get_by_label(RESPONSE_MENU).rect();
     assert!(
         status.max.x <= filter.min.x
-            && filter.max.x <= copy.min.x
+            && filter.max.x <= wrap.min.x
+            && wrap.max.x <= copy.min.x
             && copy.max.x <= menu.min.x
             && menu.max.x <= 760.0,
-        "status row should not overlap: status={status:?}, filter={filter:?}, copy={copy:?}, menu={menu:?}"
+        "status row should not overlap: status={status:?}, filter={filter:?}, wrap={wrap:?}, copy={copy:?}, menu={menu:?}"
     );
     let tabs = [
         tab_rect(&h, "Body"),
