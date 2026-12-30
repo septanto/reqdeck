@@ -123,13 +123,14 @@ pub fn show(
                             egui::Frame::new()
                                 .inner_margin(egui::Margin {
                                     left: 8,
-                                    right: 8,
+                                    right: 3,
                                     top: 2,
                                     bottom: 2,
                                 })
                                 .show(ui, |ui| {
                                     let inner_w = (ui.available_width()).max(1.0);
                                     ui.set_min_width(inner_w);
+                                    let inner_right = ui.max_rect().right();
                                     let row_inner = ui.horizontal(|ui| {
                                         ui.spacing_mut().item_spacing.x = 0.0;
                                         let badge =
@@ -140,7 +141,7 @@ pub fn show(
                                         }
                                         attach_context_menu(&badge, index, count, &mut action);
 
-                                        let reserve_unpin = if show_unpin { 22.0 } else { 0.0 };
+                                        let reserve_unpin = if show_unpin { 24.0 } else { 5.0 };
                                         let label_w =
                                             (ui.available_width() - reserve_unpin).max(20.0);
                                         let name_text =
@@ -163,7 +164,7 @@ pub fn show(
                                     let btn_size = egui::Vec2::splat(20.0);
                                     let btn_rect = egui::Rect::from_min_size(
                                         egui::pos2(
-                                            row_inner.response.rect.right() - btn_size.x,
+                                            inner_right - btn_size.x,
                                             row_inner.response.rect.center().y - btn_size.y / 2.0,
                                         ),
                                         btn_size,
