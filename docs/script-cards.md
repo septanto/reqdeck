@@ -2,7 +2,7 @@
 
 Edit a request's `before` and `after` scripts inside its card, without leaving Cards view.
 
-**Status:** planned, no code written yet.
+**Status:** step 1 (hook locator) is written. Nothing uses it yet.
 **Design:** `reqdeck-ui.figcraft`, page **Card scripts**.
 
 ## What the user gets
@@ -68,12 +68,13 @@ pub enum HookLookup {
     /// `body` is the byte range between the hook's braces.
     Found { body: Range<usize>, params: Vec<String> },
     Missing { insert: InsertPoint },
-    NotEditable { reason: NotEditableReason, line: usize },
+    /// `at` is the byte offset of the code responsible.
+    NotEditable { reason: NotEditableReason, at: usize },
 }
 
 pub enum InsertPoint {
     /// Inside an existing `request("id", { ... })`.
-    InRequest { at: usize },
+    InRequest { at: usize, needs_comma: bool },
     /// No registration for this id yet.
     NewRequest { at: usize },
 }
@@ -89,9 +90,9 @@ Scan the file once into a `HookMap` holding every request's hooks, then look up 
 | `async` hooks, repeated keys, duplicate request ids | NotEditable |
 | `request("id", hooks)` with a variable, or `...shared` in the object | NotEditable |
 | Computed ids, `request` inside a loop or function, or `request` aliased | NotEditable where the hook would otherwise be Missing |
-| Unbalanced braces | NotEditable for the whole file |
+| Unbalanced braces, or a slash that could be either a regex or division and would change the brace count | NotEditable for the whole file |
 
-**Known lexer gap:** `highlight/js.rs` ends a template literal at the next backtick, so one nested inside `${...}` is split wrongly and braces after it can be miscounted. Fix this in step 1, before relying on brace matching.
+Uses of the name `request` inside a hook, such as `after(res, request)`, don't count as dynamic. Hooks run after registration has finished.
 
 The computed-id row matters: reporting Missing there could insert a second registration, and duplicate ids are an error at run time.
 
@@ -108,7 +109,7 @@ Half-typed code is often unbalanced, so searching again on every keystroke could
 - Build the `HookMap` when the script is loaded.
 - On a card edit, replace the body with `EditorBuffer::replace_byte_range`, move that hook's end, and shift **every later hook** by the same amount. Without this, one half-typed hook would break all the cards after it.
 - Shift the map for **every change the card makes**, including inserting a hook and renaming an id. Rebuilding after an insert in one card would make the whole file read-only if another card is half-typed.
-- To support that, the map also tracks each `request(...)` object and its id string, not only hook bodies.
+- `HookMap::set_body` does this for body edits, and refuses to write if the map is out of date. Step 4 adds inserting and step 5 adds renaming.
 - Rebuild only when the text changes some other way, such as a reload or an edit in the script file itself. Detect this with `EditorBuffer::revision()`.
 - If a script is saved while unbalanced, editing continues for as long as the file is open. After reopening it is read-only until fixed in the script file.
 
@@ -173,11 +174,11 @@ Each step is one pull request.
 
 ### 1. Hook locator (core only)
 
-- [ ] `script/hooks.rs`: `HookMap`, lookup, edit and shift
-- [ ] Fix nested template literals in `highlight/js.rs`
-- [ ] Share the token walk with `diagnostics.rs`, and add the compile-only check on load
-- [ ] Unit tests for every row in the table above, plus braces inside strings, comments, regexes, and template literals
-- [ ] `proptest` and Kani checks (see Testing)
+- [x] `script/hooks.rs`: `HookMap`, lookup, edit and shift
+- [x] Fix nested template literals in `highlight/js.rs`
+- [x] Share the token walk with `diagnostics.rs`, and add the compile-only check on load
+- [x] Unit tests for every row in the table above, plus braces inside strings, comments, regexes, and template literals
+- [x] `proptest` and Kani checks (see Testing)
 
 ### 2. Paired buffer and read-only tabs
 
@@ -193,13 +194,14 @@ No script is written by the card in this step.
 
 - [ ] `PendingEdit::SetHook { block_id, slot, body }` in `cards/edits.rs`
 - [ ] Hook tabs editable through `code_editor`, with completion keyed per editor and hover help
-- [ ] Indentation and brace handling
+- [ ] Indentation and brace handling, with a `proptest` for rule 4
+- [ ] Keep original line endings when lines are added or removed in the middle of a file (see Risks)
 - [ ] **Script not saved** state, with discard and reload
 - [ ] Unsaved-changes indicator and close dialog cover both files
 
 ### 4. Create hooks
 
-- [ ] Insert a missing hook or `request(...)` block
+- [ ] Insert a missing hook or `request(...)` block, with a `proptest` for rule 5
 - [ ] Add `# @name` and create the sidecar on first edit
 - [ ] Starters and the filtered Insert menu
 
@@ -236,6 +238,7 @@ Before each pull request, run the CI sequence in `AGENTS.md`, including `cargo c
 | Writing to the wrong part of a script | Read-only when unsure, rule 1 tests, and step 1 ships before any writing |
 | A new code path saves or checks only one buffer | Keep all saving inside `Workspace::save()` and review every `buffer()` caller in step 2 |
 | Changing `code_editor` breaks Raw view | New options default to today's behavior, and the existing `ui_tests/code_editor` tests must pass unchanged |
+| Adding or removing lines changes line endings further down in a file that mixes CRLF and LF, because `EditorBuffer` remembers endings by line number. This already affects every editor in the app. | Fix it in `EditorBuffer` before step 3 writes scripts. Files with one kind of line ending are not affected. |
 | Slow typing in large files | Shift the map instead of re-scanning; reuse the existing editor caches |
 
 ## Out of scope

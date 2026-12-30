@@ -6,11 +6,12 @@
 
 use crate::{
     code_editor::LineIndex,
-    highlight::{Span, TokenKind, is_js_ident_continue, is_js_ident_start, js_spans},
+    highlight::{Span, TokenKind, js_spans},
     script::{
         MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
         catalog::decode_simple_js_string,
         discover::{DirectiveKind, MAX_MEMORY_MIB, MIN_MEMORY_MIB, scan_leading_directives},
+        tokens::{Tok, object_entries, tok_is, tokenize_non_trivia},
     },
 };
 use std::collections::BTreeSet;
@@ -118,67 +119,6 @@ fn check_directives(source: &str, diags: &mut Vec<ScriptDiagnostic>) {
             _ => {}
         }
     }
-}
-
-/// Lightweight non-trivia token slice extracted from `js_spans` for static hook checks.
-#[derive(Clone, Debug)]
-struct Tok<'a> {
-    text: &'a str,
-    start: usize,
-    kind: TokenKind,
-}
-
-fn tokenize_non_trivia<'a>(source: &'a str, spans: &[Span]) -> Vec<Tok<'a>> {
-    let mut out = Vec::new();
-    for span in spans {
-        if span.kind == TokenKind::Comment {
-            continue;
-        }
-        let Some(slice) = source.get(span.range.clone()) else {
-            continue;
-        };
-        if span.kind == TokenKind::String {
-            out.push(Tok {
-                text: slice,
-                start: span.range.start,
-                kind: TokenKind::String,
-            });
-            continue;
-        }
-
-        // Split plain/punctuation spans into individual punctuation symbols and identifiers
-        // so `request("id", {` yields clean tokens `request`, `(`, `"id"`, `,`, `{`.
-        let bytes = slice.as_bytes();
-        let mut i = 0;
-        while i < bytes.len() {
-            if bytes[i].is_ascii_whitespace() {
-                i += 1;
-                continue;
-            }
-            if is_js_ident_start(bytes[i]) {
-                let s = i;
-                i += 1;
-                while i < bytes.len() && is_js_ident_continue(bytes[i]) {
-                    i += 1;
-                }
-                out.push(Tok {
-                    text: &slice[s..i],
-                    start: span.range.start + s,
-                    kind: span.kind,
-                });
-            } else {
-                let ch = slice[i..].chars().next().expect("valid UTF-8");
-                let len = ch.len_utf8();
-                out.push(Tok {
-                    text: &slice[i..i + len],
-                    start: span.range.start + i,
-                    kind: TokenKind::Plain,
-                });
-                i += len;
-            }
-        }
-    }
-    out
 }
 
 fn check_static_hooks(
@@ -294,109 +234,47 @@ fn inspect_request_hook_object(
     line_index: &LineIndex,
     diags: &mut Vec<ScriptDiagnostic>,
 ) {
-    let mut i = open_brace_idx + 1;
-    let mut depth = 1usize;
-    let mut expect_key = true;
-
-    while i < tokens.len() && depth > 0 {
-        let tok = &tokens[i];
-        match tok.text {
-            "{" | "(" | "[" => {
-                depth += 1;
-                expect_key = false;
-                i += 1;
-                continue;
-            }
-            "}" | ")" | "]" => {
-                depth -= 1;
-                if depth == 1 && tok.text == "}" {
-                    // End of a method body `{ ... }` inside the hook object.
-                    expect_key = true;
-                }
-                i += 1;
-                continue;
-            }
-            "," if depth == 1 => {
-                expect_key = true;
-                i += 1;
-                continue;
-            }
-            _ => {}
-        }
-
-        if depth == 1 && expect_key {
-            let mut key_idx = i;
-            let mut method_is_async = false;
-            if tok.text == "async"
-                && tokens
-                    .get(i + 1)
-                    .is_some_and(|next| next.text != ":" && next.text != "(")
-            {
-                method_is_async = true;
-                key_idx = i + 1;
-            }
-
-            if let Some(key_tok) = tokens.get(key_idx) {
-                let key_name = if key_tok.kind == TokenKind::String {
-                    decode_simple_js_string(key_tok.text)
-                } else if key_tok
-                    .text
-                    .as_bytes()
-                    .first()
-                    .is_some_and(|&b| is_js_ident_start(b))
-                {
-                    Some(key_tok.text.to_owned())
-                } else {
-                    None
-                };
-
-                if let Some(name) = key_name {
-                    let is_valid = matches!(name.as_str(), "before" | "after" | "onError");
-                    if !is_valid {
-                        let line = line_index.byte_to_line(key_tok.start) + 1;
-                        diags.push(ScriptDiagnostic {
-                            line,
-                            severity: DiagnosticSeverity::Error,
-                            code: "request.unknown-hook",
-                            message: format!(
-                                "Unknown hook key `{name}` in `request(...)`; expected `before`, `after`, or `onError`."
-                            ),
-                        });
-                    }
-                    if method_is_async {
-                        let line = line_index.byte_to_line(tok.start) + 1;
-                        diags.push(ScriptDiagnostic {
-                            line,
-                            severity: DiagnosticSeverity::Error,
-                            code: "hook.async",
-                            message: "ReqDeck script hooks must be synchronous; async hooks fail at runtime."
-                                .to_owned(),
-                        });
-                    } else if tokens.get(key_idx + 1).is_some_and(|t| t.text == ":")
-                        && tokens.get(key_idx + 2).is_some_and(|t| t.text == "async")
-                    {
-                        let line = line_index.byte_to_line(tokens[key_idx + 2].start) + 1;
-                        diags.push(ScriptDiagnostic {
-                            line,
-                            severity: DiagnosticSeverity::Error,
-                            code: "hook.async",
-                            message: "ReqDeck script hooks must be synchronous; async hooks fail at runtime."
-                                .to_owned(),
-                        });
-                    }
-                }
-            }
-            expect_key = false;
-            i = key_idx + 1;
+    for entry in object_entries(tokens, open_brace_idx) {
+        let Some(key) = entry.key(tokens) else {
             continue;
+        };
+        let name = &key.name;
+        if !matches!(name.as_str(), "before" | "after" | "onError") {
+            diags.push(ScriptDiagnostic {
+                line: line_index.byte_to_line(tokens[key.index].start) + 1,
+                severity: DiagnosticSeverity::Error,
+                code: "request.unknown-hook",
+                message: format!(
+                    "Unknown hook key `{name}` in `request(...)`; expected `before`, `after`, or `onError`."
+                ),
+            });
         }
-
-        i += 1;
+        let async_idx = if key.async_method {
+            Some(entry.start)
+        } else {
+            (tok_is(tokens, key.index + 1, ":") && tok_is(tokens, key.index + 2, "async"))
+                .then_some(key.index + 2)
+        };
+        if let Some(async_idx) = async_idx {
+            diags.push(ScriptDiagnostic {
+                line: line_index.byte_to_line(tokens[async_idx].start) + 1,
+                severity: DiagnosticSeverity::Error,
+                code: "hook.async",
+                message: "ReqDeck script hooks must be synchronous; async hooks fail at runtime."
+                    .to_owned(),
+            });
+        }
     }
 }
 
+/// Report the first syntax error QuickJS finds, without executing anything. Also reports
+/// nothing when the check itself can't run, so silence is not proof of a valid script.
 #[cfg(feature = "scripting")]
-fn check_syntax_compile_only(source: &str, script_path: &str, diags: &mut Vec<ScriptDiagnostic>) {
+pub(super) fn check_syntax_compile_only(
+    source: &str,
+    script_path: &str,
+    diags: &mut Vec<ScriptDiagnostic>,
+) {
     use crate::script::{DEFAULT_STACK_BYTES, ScriptLimits, discover, js};
     use rquickjs::{CatchResultExt, qjs};
     use std::{

@@ -1,0 +1,1248 @@
+//! Locates the `before` and `after` hooks of each `request("<id>", { ... })` in a
+//! `<file>.http.js` sidecar, so Cards view can edit one hook without touching the rest.
+//!
+//! This is a strict allowlist, not a JavaScript parser: any shape that is not fully
+//! recognized is reported as [`HookLookup::NotEditable`], and the caller must not write to it.
+
+use super::{
+    catalog::decode_simple_js_string,
+    tokens::{ObjectEntry, Tok, object_entries, tok_is, tokenize_non_trivia},
+};
+use crate::{
+    editor::EditorBuffer,
+    highlight::{Span, TokenKind, js_spans, possible_js_regex_end},
+};
+use anyhow::{Result, bail};
+use std::ops::Range;
+
+/// A hook that Cards view can edit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HookSlot {
+    Before,
+    After,
+}
+
+impl HookSlot {
+    pub const ALL: [Self; 2] = [Self::Before, Self::After];
+
+    /// Key of this hook in `request("<id>", { ... })`.
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Before => "before",
+            Self::After => "after",
+        }
+    }
+}
+
+/// Why a hook can only be edited in the script file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NotEditableReason {
+    /// The script has a syntax error or unbalanced brackets.
+    InvalidScript,
+    /// The script contains code whose brackets can't be matched reliably.
+    AmbiguousScript,
+    /// The same id is registered more than once.
+    DuplicateRequest,
+    /// `before` or `after` appears more than once in the same registration.
+    DuplicateHook,
+    /// The registration is not a plain `request("<id>", { ... })`.
+    UnrecognizedRegistration,
+    /// The hook is not a function with a `{ ... }` body written in place.
+    NotInline,
+    Async,
+    /// `request` is also called or passed around in a way that can't be read statically, so
+    /// adding a hook could register the same id twice.
+    DynamicRegistration,
+}
+
+impl NotEditableReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::InvalidScript => "The script has a syntax error",
+            Self::AmbiguousScript => "The script has code the card can't read reliably",
+            Self::DuplicateRequest => "This request is registered more than once",
+            Self::DuplicateHook => "This hook is defined more than once",
+            Self::UnrecognizedRegistration => "This request's hooks aren't written out in place",
+            Self::NotInline => "This hook isn't written out in place",
+            Self::Async => "Async hooks aren't supported",
+            Self::DynamicRegistration => "The script registers requests from code",
+        }
+    }
+}
+
+/// Where a missing hook can be added, as a byte offset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InsertPoint {
+    /// Inside the existing `request("<id>", { ... })`, right after its last entry.
+    InRequest {
+        at: usize,
+        /// A `,` must be written before the new hook.
+        needs_comma: bool,
+    },
+    /// At the end of the script, as a new `request("<id>", { ... })`. The script may not end
+    /// with a line break.
+    NewRequest { at: usize },
+}
+
+/// Result of [`HookMap::lookup`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HookLookup {
+    Found {
+        /// Byte range between the braces of the hook's function.
+        body: Range<usize>,
+        /// Parameters declared as plain names, in order.
+        params: Vec<String>,
+    },
+    Missing {
+        insert: InsertPoint,
+    },
+    NotEditable {
+        reason: NotEditableReason,
+        /// Byte offset of the code responsible.
+        at: usize,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Blocked {
+    reason: NotEditableReason,
+    at: usize,
+}
+
+impl Blocked {
+    fn new(reason: NotEditableReason, at: usize) -> Self {
+        Self { reason, at }
+    }
+}
+
+impl From<Blocked> for HookLookup {
+    fn from(blocked: Blocked) -> Self {
+        Self::NotEditable {
+            reason: blocked.reason,
+            at: blocked.at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum SlotState {
+    #[default]
+    Missing,
+    Found {
+        body: Range<usize>,
+        params: Vec<String>,
+    },
+    Blocked(Blocked),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RequestHooks {
+    id: String,
+    before: SlotState,
+    after: SlotState,
+    insert_at: usize,
+    needs_comma: bool,
+    /// Applies to the whole registration, whatever the state of each slot.
+    blocked: Option<Blocked>,
+}
+
+impl RequestHooks {
+    fn slot(&self, slot: HookSlot) -> &SlotState {
+        match slot {
+            HookSlot::Before => &self.before,
+            HookSlot::After => &self.after,
+        }
+    }
+
+    fn slot_mut(&mut self, slot: HookSlot) -> &mut SlotState {
+        match slot {
+            HookSlot::Before => &mut self.before,
+            HookSlot::After => &mut self.after,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Scan {
+    requests: Vec<RequestHooks>,
+    /// First use of `request` that can't be read statically.
+    dynamic: Option<usize>,
+    /// Length of the scanned text.
+    len: usize,
+}
+
+/// Position of every request hook in one script.
+///
+/// Built once from a buffer, then kept in step with the card's own edits by
+/// [`HookMap::set_body`]. It is deliberately not rebuilt while the user types: half-typed code
+/// is often unbalanced, and a new scan could pick the wrong closing brace.
+#[derive(Clone, Debug)]
+pub struct HookMap {
+    revision: u64,
+    scan: std::result::Result<Scan, Blocked>,
+}
+
+impl HookMap {
+    /// Locate the hooks in `buffer`. With the `scripting` feature, a script that QuickJS can't
+    /// compile is not editable at all. Nothing in the script is executed.
+    pub fn new(buffer: &EditorBuffer) -> Self {
+        let source = buffer.text();
+        let scan = scan(source);
+        #[cfg(feature = "scripting")]
+        let scan = scan.and_then(|scan| match syntax_error_at(source) {
+            Some(at) => Err(Blocked::new(NotEditableReason::InvalidScript, at)),
+            None => Ok(scan),
+        });
+        Self {
+            revision: buffer.revision(),
+            scan,
+        }
+    }
+
+    /// Whether the map still describes `buffer`. When it doesn't, the text was changed by
+    /// something other than this map, and a new map is needed.
+    pub fn is_current(&self, buffer: &EditorBuffer) -> bool {
+        self.revision == buffer.revision()
+    }
+
+    pub fn lookup(&self, id: &str, slot: HookSlot) -> HookLookup {
+        let scan = match &self.scan {
+            Ok(scan) => scan,
+            Err(blocked) => return (*blocked).into(),
+        };
+        let Some(request) = scan.requests.iter().find(|request| request.id == id) else {
+            return match scan.dynamic {
+                Some(at) => Blocked::new(NotEditableReason::DynamicRegistration, at).into(),
+                None => HookLookup::Missing {
+                    insert: InsertPoint::NewRequest { at: scan.len },
+                },
+            };
+        };
+        if let Some(blocked) = request.blocked {
+            return blocked.into();
+        }
+        match request.slot(slot) {
+            SlotState::Missing => HookLookup::Missing {
+                insert: InsertPoint::InRequest {
+                    at: request.insert_at,
+                    needs_comma: request.needs_comma,
+                },
+            },
+            SlotState::Found { body, params } => HookLookup::Found {
+                body: body.clone(),
+                params: params.clone(),
+            },
+            SlotState::Blocked(blocked) => (*blocked).into(),
+        }
+    }
+
+    /// Replace the text between the braces of an existing hook in `buffer`, and move every
+    /// tracked position to match. `new_body` may be half-typed code. Returns whether the
+    /// buffer changed.
+    ///
+    /// Fails without changing anything if the map is out of date or the hook isn't editable.
+    pub fn set_body(
+        &mut self,
+        buffer: &mut EditorBuffer,
+        id: &str,
+        slot: HookSlot,
+        new_body: &str,
+    ) -> Result<bool> {
+        if !self.is_current(buffer) {
+            bail!("The script changed; its hooks must be located again before editing");
+        }
+        let HookLookup::Found { body, .. } = self.lookup(id, slot) else {
+            bail!("`{}` for `{id}` can't be edited here", slot.key());
+        };
+        if !buffer.replace_byte_range(body.clone(), new_body) {
+            return Ok(false);
+        }
+        if let Ok(scan) = &mut self.scan {
+            scan.apply_body_edit(&body, new_body.len());
+        }
+        self.revision = buffer.revision();
+        Ok(true)
+    }
+}
+
+impl Scan {
+    /// Move every tracked position after the hook body `edited` was replaced by `new_len` bytes.
+    fn apply_body_edit(&mut self, edited: &Range<usize>, new_len: usize) {
+        let shift = |offset: &mut usize| *offset = shift_offset(*offset, edited, new_len);
+        for request in &mut self.requests {
+            shift(&mut request.insert_at);
+            if let Some(blocked) = &mut request.blocked {
+                shift(&mut blocked.at);
+            }
+            for slot in HookSlot::ALL {
+                match request.slot_mut(slot) {
+                    SlotState::Missing => {}
+                    SlotState::Blocked(blocked) => shift(&mut blocked.at),
+                    SlotState::Found { body, .. } => {
+                        *body = shift_body(body.clone(), edited, new_len);
+                    }
+                }
+            }
+        }
+        if let Some(at) = &mut self.dynamic {
+            shift(at);
+        }
+        shift(&mut self.len);
+    }
+}
+
+/// Move `offset` after `edited` was replaced by `new_len` bytes. Offsets inside the replaced
+/// text move to its start.
+fn shift_offset(offset: usize, edited: &Range<usize>, new_len: usize) -> usize {
+    if offset <= edited.start {
+        offset
+    } else if offset >= edited.end {
+        offset - edited.end + edited.start + new_len
+    } else {
+        edited.start
+    }
+}
+
+/// Move a hook body after `edited`, itself a hook body, was replaced by `new_len` bytes. Hook
+/// bodies never overlap or touch, because each one is enclosed in its own braces.
+fn shift_body(body: Range<usize>, edited: &Range<usize>, new_len: usize) -> Range<usize> {
+    if body == *edited {
+        body.start..body.start + new_len
+    } else {
+        shift_offset(body.start, edited, new_len)..shift_offset(body.end, edited, new_len)
+    }
+}
+
+/// Byte offset of the first syntax error QuickJS reports.
+#[cfg(feature = "scripting")]
+fn syntax_error_at(source: &str) -> Option<usize> {
+    let mut diags = Vec::new();
+    super::diagnostics::check_syntax_compile_only(source, "", &mut diags);
+    let line = diags.first()?.line;
+    let index = crate::code_editor::LineIndex::from_text(source);
+    Some(index.line_start(line - 1).unwrap_or(0))
+}
+
+fn scan(source: &str) -> std::result::Result<Scan, Blocked> {
+    // Buffers use `\n` only. These end a line in JavaScript but not in our lexer, so a comment
+    // could hide code from it.
+    if let Some(at) = source.find(['\r', '\u{2028}', '\u{2029}']) {
+        return Err(Blocked::new(NotEditableReason::AmbiguousScript, at));
+    }
+    let spans = js_spans(source);
+    let tokens = tokenize_non_trivia(source, &spans);
+    // Checked first, because a misread regex can also look like an unclosed string.
+    if let Some(at) = ambiguous_slash(source, &tokens) {
+        return Err(Blocked::new(NotEditableReason::AmbiguousScript, at));
+    }
+    if let Some(at) = unterminated_literal(source, &spans) {
+        return Err(Blocked::new(NotEditableReason::InvalidScript, at));
+    }
+    let pairs =
+        match_brackets(&tokens).map_err(|at| Blocked::new(NotEditableReason::InvalidScript, at))?;
+
+    let mut requests: Vec<RequestHooks> = Vec::new();
+    // Token ranges that can't register a request while the script loads: `request` calls
+    // already read, and the bodies of hooks.
+    let mut inert: Vec<Range<usize>> = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let is_call = tok_is(&tokens, i + 1, "(") && !(i > 0 && tokens[i - 1].is("."));
+        if is_call && tokens[i].is("request") && !touches_non_ascii(&tokens, i) {
+            if let Some(request) = parse_registration(&tokens, &pairs, i, &mut inert) {
+                match requests.iter_mut().find(|other| other.id == request.id) {
+                    Some(other) => {
+                        other.blocked = Some(Blocked::new(
+                            NotEditableReason::DuplicateRequest,
+                            tokens[i].start,
+                        ));
+                    }
+                    None => requests.push(request),
+                }
+                inert.push(i..i + 3);
+            }
+        } else if is_call
+            && ["beforeEach", "afterEach", "onError"]
+                .iter()
+                .any(|name| tokens[i].is(name))
+            && let Some(function) = parse_function(&tokens, &pairs, i + 2)
+        {
+            inert.push(function.tokens);
+        }
+        // Only top-level calls register hooks, so step over every other bracketed group. The
+        // arguments of a recognized `request` call are covered by `inert`.
+        i = pairs[i].map_or(i, |close| close.max(i)) + 1;
+    }
+
+    let dynamic = (0..tokens.len())
+        .filter(|&i| is_dynamic_registration(&tokens, i))
+        .find(|i| !inert.iter().any(|range| range.contains(i)))
+        .map(|i| tokens[i].start);
+    Ok(Scan {
+        requests,
+        dynamic,
+        len: source.len(),
+    })
+}
+
+/// Whether the token at `i` could register a request without a literal top-level call.
+fn is_dynamic_registration(tokens: &[Tok<'_>], i: usize) -> bool {
+    let tok = &tokens[i];
+    let after_dot = i > 0 && tokens[i - 1].is(".");
+    if tok.is("request") {
+        return !after_dot || (i > 1 && tokens[i - 2].is("this"));
+    }
+    // `\` outside a literal starts an escaped identifier, which could spell `request`.
+    tok.is("\\") || (!after_dot && ["eval", "Function", "globalThis"].iter().any(|n| tok.is(n)))
+}
+
+/// Whether the identifier at `i` is only the ASCII tail of a longer name such as `érequest`.
+fn touches_non_ascii(tokens: &[Tok<'_>], i: usize) -> bool {
+    i > 0 && tokens[i - 1].end() == tokens[i].start && !tokens[i - 1].text.is_ascii()
+}
+
+/// Read the `request("<id>", ...)` call whose name is at token `i`. Returns `None` when the id
+/// isn't a plain string.
+fn parse_registration(
+    tokens: &[Tok<'_>],
+    pairs: &[Option<usize>],
+    i: usize,
+    inert: &mut Vec<Range<usize>>,
+) -> Option<RequestHooks> {
+    let call_close = pairs[i + 1]?;
+    let id_tok = tokens
+        .get(i + 2)
+        .filter(|tok| tok.kind == TokenKind::String && !tok.text.contains('\\'))?;
+    let id = decode_simple_js_string(id_tok.text)?;
+    if !tok_is(tokens, i + 3, ",") && i + 3 != call_close {
+        return None;
+    }
+    let mut request = RequestHooks {
+        id,
+        before: SlotState::Missing,
+        after: SlotState::Missing,
+        insert_at: tokens[i].start,
+        needs_comma: false,
+        blocked: None,
+    };
+
+    let open = i + 4;
+    let object_close = tok_is(tokens, open, "{").then(|| pairs[open]).flatten();
+    let Some(object_close) = object_close.filter(|&close| {
+        close + 1 == call_close || (tok_is(tokens, close + 1, ",") && close + 2 == call_close)
+    }) else {
+        request.blocked = Some(Blocked::new(
+            NotEditableReason::UnrecognizedRegistration,
+            tokens[i].start,
+        ));
+        return Some(request);
+    };
+
+    let last = &tokens[object_close - 1];
+    request.insert_at = last.end();
+    request.needs_comma = object_close - 1 > open && !last.is(",");
+    for entry in object_entries(tokens, open) {
+        let Some(key) = entry.key(tokens) else {
+            // A spread, computed key, or accessor could define or override any hook.
+            request.blocked = Some(Blocked::new(
+                NotEditableReason::UnrecognizedRegistration,
+                tokens[entry.start].start,
+            ));
+            continue;
+        };
+        let next = key.index + 1;
+        let function = if tok_is(tokens, next, ":") {
+            parse_function(tokens, pairs, next + 1)
+        } else if tok_is(tokens, next, "(") {
+            parse_parameters_and_body(tokens, pairs, next, false)
+        } else if next == entry.end {
+            None
+        } else {
+            request.blocked = Some(Blocked::new(
+                NotEditableReason::UnrecognizedRegistration,
+                tokens[entry.start].start,
+            ));
+            continue;
+        }
+        // Reject anything after the function, such as `.bind(x)`.
+        .filter(|function| function.tokens.end == entry.end);
+
+        if let Some(function) = &function {
+            inert.push(function.tokens.clone());
+        }
+        let Some(slot) = HookSlot::ALL
+            .into_iter()
+            .find(|slot| slot.key() == key.name)
+        else {
+            continue;
+        };
+        let at = tokens[entry.start].start;
+        let state = if *request.slot(slot) != SlotState::Missing {
+            SlotState::Blocked(Blocked::new(NotEditableReason::DuplicateHook, at))
+        } else if key.async_method || is_async_value(tokens, &entry, next) {
+            SlotState::Blocked(Blocked::new(NotEditableReason::Async, at))
+        } else if let Some(function) = function {
+            SlotState::Found {
+                body: function.body,
+                params: function.params,
+            }
+        } else {
+            SlotState::Blocked(Blocked::new(NotEditableReason::NotInline, at))
+        };
+        *request.slot_mut(slot) = state;
+    }
+    Some(request)
+}
+
+/// Whether an entry's value, after the `:` at `colon`, starts with `async`.
+fn is_async_value(tokens: &[Tok<'_>], entry: &ObjectEntry, colon: usize) -> bool {
+    tok_is(tokens, colon, ":")
+        && tok_is(tokens, colon + 1, "async")
+        // `after: async` alone refers to a variable of that name.
+        && colon + 2 < entry.end
+}
+
+struct Function {
+    params: Vec<String>,
+    /// Byte range between the body's braces.
+    body: Range<usize>,
+    /// Token range from the parameters to the closing brace.
+    tokens: Range<usize>,
+}
+
+/// Read a function or arrow function with a braced body, starting at token `i`.
+fn parse_function(tokens: &[Tok<'_>], pairs: &[Option<usize>], i: usize) -> Option<Function> {
+    if tok_is(tokens, i, "function") {
+        let named = tokens.get(i + 1).is_some_and(Tok::is_ident);
+        return parse_parameters_and_body(tokens, pairs, i + 1 + usize::from(named), false);
+    }
+    parse_parameters_and_body(tokens, pairs, i, true)
+}
+
+fn parse_parameters_and_body(
+    tokens: &[Tok<'_>],
+    pairs: &[Option<usize>],
+    i: usize,
+    arrow: bool,
+) -> Option<Function> {
+    let first = tokens.get(i)?;
+    let (params, mut open) = if first.is("(") {
+        let close = pairs[i]?;
+        (parameter_names(&tokens[i + 1..close]), close + 1)
+    } else if arrow && first.is_ident() {
+        (vec![first.text.to_owned()], i + 1)
+    } else {
+        return None;
+    };
+    if arrow {
+        if !tok_is(tokens, open, "=") || !tok_is(tokens, open + 1, ">") {
+            return None;
+        }
+        open += 2;
+    }
+    if !tok_is(tokens, open, "{") {
+        return None;
+    }
+    let close = pairs[open]?;
+    Some(Function {
+        params,
+        body: tokens[open].end()..tokens[close].start,
+        tokens: i..close + 1,
+    })
+}
+
+/// Names of the parameters written as `name` or `name = default`.
+fn parameter_names(tokens: &[Tok<'_>]) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut depth = 0usize;
+    let mut at_start = true;
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.is("{") || tok.is("(") || tok.is("[") {
+            depth += 1;
+        } else if tok.is("}") || tok.is(")") || tok.is("]") {
+            depth -= 1;
+        } else if depth == 0 && tok.is(",") {
+            at_start = true;
+            continue;
+        } else if at_start
+            && depth == 0
+            && tok.is_ident()
+            && tokens
+                .get(i + 1)
+                .is_none_or(|next| next.is(",") || next.is("="))
+        {
+            names.push(tok.text.to_owned());
+        }
+        at_start = false;
+    }
+    names
+}
+
+/// Pair every opening bracket with its closing one, by token index. Fails with the byte offset
+/// of the first bracket that has no partner.
+fn match_brackets(tokens: &[Tok<'_>]) -> std::result::Result<Vec<Option<usize>>, usize> {
+    let mut pairs = vec![None; tokens.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.kind == TokenKind::String {
+            continue;
+        }
+        let expected = match tok.text {
+            "{" | "(" | "[" => {
+                open.push(i);
+                continue;
+            }
+            "}" => "{",
+            ")" => "(",
+            "]" => "[",
+            _ => continue,
+        };
+        match open.pop() {
+            Some(start) if tokens[start].text == expected => pairs[start] = Some(i),
+            _ => return Err(tok.start),
+        }
+    }
+    match open.first() {
+        Some(&unclosed) => Err(tokens[unclosed].start),
+        None => Ok(pairs),
+    }
+}
+
+/// Byte offset of the first string, template, or block comment that is never closed.
+fn unterminated_literal(source: &str, spans: &[Span]) -> Option<usize> {
+    spans
+        .iter()
+        .find(|span| {
+            let text = &source[span.range.clone()];
+            match span.kind {
+                TokenKind::Comment => has_unclosed_block_comment(text),
+                TokenKind::String => !is_closed_literal(text),
+                _ => false,
+            }
+        })
+        .map(|span| span.range.start)
+}
+
+/// Whether a comment span ends inside a block comment. The lexer joins comments that touch, so
+/// one span can hold several.
+fn has_unclosed_block_comment(mut text: &str) -> bool {
+    while let Some(rest) = text.strip_prefix("/*") {
+        match rest.split_once("*/") {
+            Some((_, next)) => text = next,
+            None => return true,
+        }
+    }
+    false
+}
+
+/// Whether a string or template span ends with its own unescaped quote.
+fn is_closed_literal(text: &str) -> bool {
+    let quote = text.as_bytes()[0];
+    if quote == b'/' {
+        // The lexer only reports regexes that are closed.
+        return true;
+    }
+    let Some(inner) = text[1..].strip_suffix(char::from(quote)) else {
+        return false;
+    };
+    let escapes = inner.bytes().rev().take_while(|&b| b == b'\\').count();
+    escapes % 2 == 0
+}
+
+/// Find a `/` that our lexer may have read wrongly as a regex or as division, where the other
+/// reading would change which quotes or brackets count as code.
+fn ambiguous_slash(source: &str, tokens: &[Tok<'_>]) -> Option<usize> {
+    (1..tokens.len())
+        .find(|&i| {
+            let tok = &tokens[i];
+            let previous = &tokens[i - 1];
+            let literal = if tok.is("/") {
+                // `if (x) /re/` and `} /re/` are regexes, but `(x) / y` is division.
+                if !previous.is(")") && !previous.is("}") {
+                    return false;
+                }
+                possible_js_regex_end(source, tok.start).map(|end| &source[tok.start..end])
+            } else if tok.kind == TokenKind::String && tok.text.starts_with('/') {
+                let after_postfix = i > 1
+                    && ((previous.is("+") && tokens[i - 2].is("+"))
+                        || (previous.is("-") && tokens[i - 2].is("-")));
+                let after_name = previous.is_ident()
+                    && (["of", "await", "yield"].iter().any(|w| previous.is(w))
+                        || (i > 1 && tokens[i - 2].is(".")));
+                (after_postfix || after_name).then_some(tok.text)
+            } else {
+                None
+            };
+            literal.is_some_and(|text| !is_neutral(text))
+        })
+        .map(|i| tokens[i].start)
+}
+
+/// Whether `text` reads the same as a regex or as code: no quotes or comments, and every
+/// bracket closed in order.
+fn is_neutral(text: &str) -> bool {
+    let mut open = Vec::new();
+    for b in text.bytes() {
+        match b {
+            b'"' | b'\'' | b'`' | b'\\' => return false,
+            b'(' => open.push(b')'),
+            b'[' => open.push(b']'),
+            b'{' => open.push(b'}'),
+            b')' | b']' | b'}' if open.pop() != Some(b) => return false,
+            _ => {}
+        }
+    }
+    open.is_empty() && !text[1..].contains("/*") && !text[1..].contains("//")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn buffer(source: &str) -> EditorBuffer {
+        EditorBuffer::from_str_for_test("api.http.js", source)
+    }
+
+    fn lookup(source: &str, id: &str, slot: HookSlot) -> HookLookup {
+        HookMap::new(&buffer(source)).lookup(id, slot)
+    }
+
+    /// Body text and parameters of an editable hook.
+    #[track_caller]
+    fn found<'a>(source: &'a str, id: &str, slot: HookSlot) -> (&'a str, Vec<String>) {
+        match lookup(source, id, slot) {
+            HookLookup::Found { body, params } => (&source[body], params),
+            other => panic!("expected an editable hook in {source:?}, got {other:?}"),
+        }
+    }
+
+    /// Reason and the source text it points at.
+    #[track_caller]
+    fn blocked<'a>(source: &'a str, id: &str, slot: HookSlot) -> (NotEditableReason, &'a str) {
+        match lookup(source, id, slot) {
+            HookLookup::NotEditable { reason, at } => (reason, &source[at..]),
+            other => panic!("expected a read-only hook in {source:?}, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn finds_every_inline_function_form() {
+        for (hook, params) in [
+            ("after(res) { check(res); }", &["res"][..]),
+            ("after: (res, req) => { check(res); }", &["res", "req"]),
+            ("after: res => { check(res); }", &["res"]),
+            ("after: function (res) { check(res); }", &["res"]),
+            ("after: function named(res) { check(res); }", &["res"]),
+            ("'after'() { check(res); }", &[]),
+            (
+                "after({ status }, req = {}, ...rest) { check(res); }",
+                &["req"],
+            ),
+        ] {
+            for tail in ["", ","] {
+                let source =
+                    format!("request(\"a\", {{ before() {{}}, {hook}{tail} onError() {{}} }});");
+                // Without a comma between entries the script is invalid.
+                if tail.is_empty() {
+                    assert!(matches!(
+                        lookup(&source, "a", HookSlot::After),
+                        HookLookup::NotEditable { .. }
+                    ));
+                    continue;
+                }
+                let (body, names) = found(&source, "a", HookSlot::After);
+                assert_eq!(body, " check(res); ");
+                assert_eq!(names, params);
+                assert_eq!(found(&source, "a", HookSlot::Before).0, "");
+            }
+        }
+    }
+
+    #[test]
+    fn reads_hooks_past_brackets_in_literals_and_comments() {
+        let source = r#"
+// request("a", { after() {
+/* } */
+request('a', {
+  before(req) {
+    const s = "}" + '{' + `} ${`{ ${req.url}`} }`;
+    if (/[{"]/.test(s)) { /* } */ }
+    // }
+  },
+  after(res) { ok(res.elapsedMs / 2 / 1); },
+},);
+"#;
+        let (body, _) = found(source, "a", HookSlot::Before);
+        assert!(body.starts_with("\n    const s") && body.ends_with("// }\n  "));
+        assert_eq!(
+            found(source, "a", HookSlot::After).0,
+            " ok(res.elapsedMs / 2 / 1); "
+        );
+    }
+
+    #[test]
+    fn reads_the_scaffold_and_example_scripts() {
+        let source = include_str!("../../../../examples/workspace/users.http.js");
+        assert!(
+            found(source, "create_user", HookSlot::Before)
+                .0
+                .contains("last_user_id")
+        );
+        assert!(
+            found(source, "get_user", HookSlot::After)
+                .0
+                .contains("returns user record")
+        );
+        assert!(matches!(
+            lookup(source, "get_user", HookSlot::Before),
+            HookLookup::Missing {
+                insert: InsertPoint::InRequest {
+                    needs_comma: false,
+                    ..
+                }
+            }
+        ));
+    }
+
+    #[test]
+    fn hooks_not_written_in_place_are_read_only() {
+        use NotEditableReason::*;
+        for (hooks, reason) in [
+            ("{ after: checkToken }", NotInline),
+            ("{ after }", NotInline),
+            ("{ after: (res) => check(res) }", NotInline),
+            ("{ after: function* (res) {} }", NotInline),
+            ("{ after: function (res) {}.bind(null) }", NotInline),
+            ("{ after: wrap((res) => {}) }", NotInline),
+            ("{ async after(res) {} }", Async),
+            ("{ after: async (res) => {} }", Async),
+            ("{ after: async function (res) {} }", Async),
+            ("{ after() {}, after() {} }", DuplicateHook),
+            ("{ after() {}, 'after': check }", DuplicateHook),
+            ("{ after() {}, ...shared }", UnrecognizedRegistration),
+            ("{ after() {}, ['after']: x }", UnrecognizedRegistration),
+            ("{ get after() { return x; } }", UnrecognizedRegistration),
+            ("{ *after() {} }", UnrecognizedRegistration),
+            ("shared", UnrecognizedRegistration),
+            ("{ after() {} }.shared", UnrecognizedRegistration),
+            ("make({ after() {} })", UnrecognizedRegistration),
+        ] {
+            let source = format!("request(\"a\", {hooks});\nrequest(\"b\", {{ after() {{}} }});");
+            assert_eq!(blocked(&source, "a", HookSlot::After).0, reason, "{source}");
+            // Other requests in the file are unaffected.
+            assert_eq!(found(&source, "b", HookSlot::After).0, "", "{source}");
+        }
+
+        let source = "request('a', { after() {} });\nrequest(\"a\", { before() {} });";
+        let (reason, at) = blocked(source, "a", HookSlot::Before);
+        assert_eq!(reason, DuplicateRequest);
+        assert!(at.starts_with("request(\"a\""));
+    }
+
+    #[test]
+    fn unreadable_scripts_are_read_only_as_a_whole() {
+        use NotEditableReason::*;
+        let hook = "request(\"a\", { after() {} });";
+        for (code, reason) in [
+            ("if (x) {", InvalidScript),
+            ("foo(];", InvalidScript),
+            ("}", InvalidScript),
+            ("const s = \"open;", InvalidScript),
+            ("const s = `open ${x;", InvalidScript),
+            ("/* open", InvalidScript),
+            ("/* closed *//* open", InvalidScript),
+            ("if (x) /\"/.test(x);", AmbiguousScript),
+            ("if (x) /[{]/.test(x);", AmbiguousScript),
+            ("{}\n/[//]/.test(x);", AmbiguousScript),
+            ("i++ / '/' / 2;", AmbiguousScript),
+            ("// a\rfoo();", AmbiguousScript),
+            ("// a\u{2028}foo();", AmbiguousScript),
+        ] {
+            let source = format!("{hook}\n{code}\n");
+            assert_eq!(
+                blocked(&source, "a", HookSlot::After).0,
+                reason,
+                "{source:?}"
+            );
+            assert!(matches!(
+                lookup(&source, "new", HookSlot::After),
+                HookLookup::NotEditable { .. }
+            ));
+        }
+        // Comments that touch are read one by one.
+        let source = format!("{hook}\n/* {{ */// }}\n/**//* }} */\n");
+        found(&source, "a", HookSlot::After);
+        // Ordinary division is not ambiguous.
+        let source = format!("{hook}\nconst x = (a + b) / (c) / 2, y = i++ / 2 / 3;\n");
+        found(&source, "a", HookSlot::After);
+    }
+
+    #[test]
+    fn missing_hooks_report_where_to_insert() {
+        for (source, before_insert, needs_comma) in [
+            ("request(\"a\", {});", "request(\"a\", {", false),
+            (
+                "request(\"a\", { before() {} });",
+                "request(\"a\", { before() {}",
+                true,
+            ),
+            (
+                "request(\"a\", { before() {}, // note\n});",
+                "request(\"a\", { before() {},",
+                false,
+            ),
+        ] {
+            assert_eq!(
+                lookup(source, "a", HookSlot::After),
+                HookLookup::Missing {
+                    insert: InsertPoint::InRequest {
+                        at: before_insert.len(),
+                        needs_comma,
+                    }
+                }
+            );
+        }
+        for source in ["", "// @timeout 1500\n", "request(\"b\", {});"] {
+            assert_eq!(
+                lookup(source, "a", HookSlot::After),
+                HookLookup::Missing {
+                    insert: InsertPoint::NewRequest { at: source.len() }
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn registrations_made_from_code_block_only_new_requests() {
+        for code in [
+            "for (const id of ids) { request(id, hooks); }",
+            "function add() { request(\"x\", {}); }",
+            "request(prefix + \"x\", {});",
+            "request(\"\\x61\", {});",
+            "request(`${x}`, {});",
+            "const register = request;",
+            "this.request(\"x\", {});",
+            "globalThis[name](\"x\", {});",
+            "eval(code);",
+            "r\\u0065quest(\"x\", {});",
+        ] {
+            let source = format!("{code}\nrequest(\"a\", {{ after() {{}} }});");
+            let map = HookMap {
+                revision: 0,
+                scan: scan(&source),
+            };
+            assert!(
+                matches!(
+                    map.lookup("new", HookSlot::After),
+                    HookLookup::NotEditable {
+                        reason: NotEditableReason::DynamicRegistration,
+                        at,
+                    } if at < code.len()
+                ),
+                "{source}"
+            );
+            assert!(matches!(
+                map.lookup("a", HookSlot::After),
+                HookLookup::Found { .. }
+            ));
+            assert!(matches!(
+                map.lookup("a", HookSlot::Before),
+                HookLookup::Missing { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn hook_code_named_request_does_not_block_new_requests() {
+        let source = r#"
+beforeEach((request) => { request.setHeader("a", "b"); });
+request("a", {
+  before(request) { request.setQuery("a", "b"); },
+  after: (res, request) => { log(request.url, api.request); },
+  onError(err, request) { log(request.url); },
+});
+"#;
+        assert!(matches!(
+            lookup(source, "new", HookSlot::After),
+            HookLookup::Missing { .. }
+        ));
+    }
+
+    #[cfg(feature = "scripting")]
+    #[test]
+    fn scripts_quickjs_cannot_compile_are_read_only() {
+        let source = "request(\"a\", { after() {} });\nconst = 1;\n";
+        let (reason, at) = blocked(source, "a", HookSlot::After);
+        assert_eq!(reason, NotEditableReason::InvalidScript);
+        assert_eq!(at, "const = 1;\n");
+    }
+
+    #[test]
+    fn half_typed_hook_keeps_every_other_hook_editable() {
+        let mut buf = buffer(
+            "request(\"a\", { before() {}, after() { x(); } });\nrequest(\"b\", { after() { y(); } });\n",
+        );
+        let mut map = HookMap::new(&buf);
+        assert!(
+            map.set_body(&mut buf, "a", HookSlot::Before, " if (é) { ")
+                .unwrap()
+        );
+        assert!(
+            map.set_body(&mut buf, "b", HookSlot::After, " z(\"}")
+                .unwrap()
+        );
+        assert!(map.set_body(&mut buf, "a", HookSlot::After, "").unwrap());
+        assert!(!map.set_body(&mut buf, "a", HookSlot::After, "").unwrap());
+        assert_eq!(
+            buf.text(),
+            "request(\"a\", { before() { if (é) { }, after() {} });\nrequest(\"b\", { after() { z(\"}} });\n"
+        );
+        // A map built from the same half-typed text can't be trusted with anything.
+        assert!(matches!(
+            HookMap::new(&buf).lookup("b", HookSlot::After),
+            HookLookup::NotEditable { .. }
+        ));
+    }
+
+    #[test]
+    fn set_body_refuses_stale_maps_and_read_only_hooks() {
+        let source = "request(\"a\", { after: check });\nrequest(\"b\", { after() {} });\n";
+        let mut buf = buffer(source);
+        let mut map = HookMap::new(&buf);
+        assert!(map.set_body(&mut buf, "a", HookSlot::After, "x").is_err());
+        assert!(map.set_body(&mut buf, "b", HookSlot::Before, "x").is_err());
+        assert_eq!(buf.text(), source);
+
+        buf.edit_text(|text| text.insert(0, '\n'));
+        assert!(!map.is_current(&buf));
+        assert!(map.set_body(&mut buf, "b", HookSlot::After, "x").is_err());
+        assert_eq!(buf.text(), format!("\n{source}"));
+    }
+
+    mod proptests {
+        use super::*;
+        use proptest::prelude::*;
+
+        /// Valid hook bodies, including brackets hidden in literals and non-ASCII text.
+        fn balanced_body() -> impl Strategy<Value = String> {
+            prop::collection::vec(
+                prop::sample::select(vec![
+                    "\n    ",
+                    " ",
+                    "check(res);",
+                    "if (a) { b(); }",
+                    "log(\"}\");",
+                    "log('é{');",
+                    "log(`} ${`{ ${x}`}`);",
+                    "// }\n",
+                    "/* { */",
+                    "x = /[}\"]/g;",
+                    "y = (a) / b / 2;",
+                ]),
+                0..6,
+            )
+            .prop_map(|parts| parts.concat())
+        }
+
+        fn hook_text(form: usize, key: &str, body: &str) -> String {
+            match form {
+                0 => format!("{key}(res) {{{body}}}"),
+                1 => format!("{key}: (res) => {{{body}}}"),
+                2 => format!("{key}: function (res) {{{body}}}"),
+                _ => format!("{key}: shared"),
+            }
+        }
+
+        fn script() -> impl Strategy<Value = String> {
+            let hook = || proptest::option::of((0usize..4, balanced_body()));
+            prop::collection::vec((hook(), hook(), any::<bool>()), 1..4).prop_map(|requests| {
+                let mut out = String::from("// é {\nbeforeEach((req) => { log(\"(\"); });\n");
+                for (i, (before, after, swap)) in requests.into_iter().enumerate() {
+                    let mut hooks: Vec<String> = [("before", before), ("after", after)]
+                        .into_iter()
+                        .filter_map(|(key, hook)| {
+                            hook.map(|(form, body)| hook_text(form, key, &body))
+                        })
+                        .collect();
+                    if swap {
+                        hooks.reverse();
+                    }
+                    out.push_str(&format!(
+                        "request(\"r{i}\", {{\n  {}\n}});\n",
+                        hooks.join(",\n  ")
+                    ));
+                }
+                out
+            })
+        }
+
+        fn slots() -> impl Iterator<Item = (String, HookSlot)> {
+            (0..3).flat_map(|i| HookSlot::ALL.map(|slot| (format!("r{i}"), slot)))
+        }
+
+        proptest! {
+            #[test]
+            fn balanced_edits_match_a_fresh_scan_and_keep_other_text(
+                source in script(),
+                edits in prop::collection::vec((0usize..3, any::<bool>(), balanced_body()), 1..5),
+            ) {
+                let mut buf = buffer(&source);
+                let mut map = HookMap::new(&buf);
+                prop_assert!(map.scan.is_ok(), "{source}");
+                for (i, before, body) in edits {
+                    let slot = if before { HookSlot::Before } else { HookSlot::After };
+                    let id = format!("r{i}");
+                    let old = buf.text().to_owned();
+                    let HookLookup::Found { body: range, .. } = map.lookup(&id, slot) else {
+                        prop_assert!(map.set_body(&mut buf, &id, slot, &body).is_err());
+                        prop_assert_eq!(buf.text(), old);
+                        continue;
+                    };
+                    map.set_body(&mut buf, &id, slot, &body).unwrap();
+                    prop_assert_eq!(
+                        buf.text(),
+                        format!("{}{body}{}", &old[..range.start], &old[range.end..])
+                    );
+                    prop_assert_eq!(&map.scan, &HookMap::new(&buf).scan, "{}", buf.text());
+                }
+            }
+
+            #[test]
+            fn arbitrary_edits_keep_every_other_hook_intact(
+                source in script(),
+                edits in prop::collection::vec((0usize..3, any::<bool>(), "[a-zé{}()\"`/\n ]{0,12}"), 1..5),
+            ) {
+                let mut buf = buffer(&source);
+                let mut map = HookMap::new(&buf);
+                for (i, before, body) in edits {
+                    let edited = (
+                        format!("r{i}"),
+                        if before { HookSlot::Before } else { HookSlot::After },
+                    );
+                    let old = buf.text().to_owned();
+                    let old_map = map.clone();
+                    if map.set_body(&mut buf, &edited.0, edited.1, &body).is_err() {
+                        continue;
+                    }
+                    for (id, slot) in slots() {
+                        match (old_map.lookup(&id, slot), map.lookup(&id, slot)) {
+                            (
+                                HookLookup::Found { body: was, .. },
+                                HookLookup::Found { body: now, .. },
+                            ) => {
+                                // `get` also checks bounds and UTF-8 boundaries.
+                                let expected = if (&id, slot) == (&edited.0, edited.1) {
+                                    body.as_str()
+                                } else {
+                                    &old[was]
+                                };
+                                prop_assert_eq!(buf.text().get(now), Some(expected));
+                            }
+                            (
+                                HookLookup::NotEditable { at: was, .. },
+                                HookLookup::NotEditable { at: now, .. },
+                            ) => prop_assert_eq!(&buf.text()[now..][..5], &old[was..][..5]),
+                            (HookLookup::Missing { .. }, HookLookup::Missing { .. }) => {}
+                            (was, now) => prop_assert!(false, "{was:?} became {now:?}"),
+                        }
+                    }
+                }
+            }
+
+            #[test]
+            fn scanning_arbitrary_text_never_panics_and_stays_in_bounds(
+                source in prop_oneof![
+                    any::<String>(),
+                    prop::collection::vec(
+                        prop::sample::select(vec![
+                            "request", "(", ")", "\"a\"", ",", "{", "}", "before", "after", ":",
+                            "=", ">", "function", "async", "...", "[", "]", "`", "${", "/", "'",
+                            "\\", "é", "\n", " ", "*", "+",
+                        ]),
+                        0..40,
+                    )
+                    .prop_map(|parts| parts.concat()),
+                ],
+            ) {
+                let map = HookMap { revision: 0, scan: scan(&source) };
+                for id in ["a", "new"] {
+                    for slot in HookSlot::ALL {
+                        match map.lookup(id, slot) {
+                            HookLookup::Found { body, .. } => {
+                                prop_assert!(source.get(body.clone()).is_some());
+                                prop_assert_eq!(source[..body.start].chars().next_back(), Some('{'));
+                                prop_assert_eq!(source[body.end..].chars().next(), Some('}'));
+                            }
+                            HookLookup::Missing {
+                                insert: InsertPoint::InRequest { at, .. }
+                                    | InsertPoint::NewRequest { at },
+                            }
+                            | HookLookup::NotEditable { at, .. } => {
+                                prop_assert!(source.get(at..).is_some());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+
+    /// Any text a buffer can hold is far below this, so sums can't overflow.
+    const MAX_LEN: usize = isize::MAX as usize;
+
+    fn any_range() -> Range<usize> {
+        let start: usize = kani::any();
+        let end: usize = kani::any();
+        kani::assume(start <= end && end <= MAX_LEN);
+        start..end
+    }
+
+    #[kani::proof]
+    fn shifted_offsets_stay_ordered_and_in_bounds() {
+        let edited = any_range();
+        let len: usize = kani::any();
+        let new_len: usize = kani::any();
+        kani::assume(edited.end <= len && len <= MAX_LEN && new_len <= MAX_LEN);
+        let after_len = len - (edited.end - edited.start) + new_len;
+
+        let a: usize = kani::any();
+        let b: usize = kani::any();
+        kani::assume(a <= b && b <= len);
+        let (shifted_a, shifted_b) = (
+            shift_offset(a, &edited, new_len),
+            shift_offset(b, &edited, new_len),
+        );
+        assert!(shifted_a <= shifted_b);
+        assert!(shifted_b <= after_len);
+        // Text outside the edit keeps its distance to the nearer end of the script.
+        if a <= edited.start {
+            assert_eq!(shifted_a, a);
+        }
+        if b > edited.start && b >= edited.end {
+            assert_eq!(after_len - shifted_b, len - b);
+        }
+    }
+
+    #[kani::proof]
+    fn shifted_bodies_keep_their_length() {
+        let edited = any_range();
+        let body = any_range();
+        let new_len: usize = kani::any();
+        kani::assume(new_len <= MAX_LEN);
+        // Hook bodies are separated by at least their own braces.
+        kani::assume(body == edited || body.end < edited.start || edited.end < body.start);
+
+        let shifted = shift_body(body.clone(), &edited, new_len);
+        let expected = if body == edited {
+            new_len
+        } else {
+            body.end - body.start
+        };
+        assert_eq!(shifted.end - shifted.start, expected);
+    }
+}
