@@ -86,7 +86,7 @@ impl StateStore {
             .position(|pin| pin.path == path && pin.block_index == block_index)
         {
             self.pins.remove(pos);
-            self.pins_dirty = true;
+            self.dirty.pins = true;
             false
         } else {
             self.pins.push(PinnedRequest::from_block(
@@ -94,7 +94,7 @@ impl StateStore {
                 block_index,
                 block,
             ));
-            self.pins_dirty = true;
+            self.dirty.pins = true;
             true
         }
     }
@@ -102,7 +102,7 @@ impl StateStore {
     pub fn unpin_at(&mut self, pin_index: usize) -> bool {
         if pin_index < self.pins.len() {
             self.pins.remove(pin_index);
-            self.pins_dirty = true;
+            self.dirty.pins = true;
             true
         } else {
             false
@@ -112,7 +112,7 @@ impl StateStore {
     pub fn move_up(&mut self, pin_index: usize) -> bool {
         if pin_index > 0 && pin_index < self.pins.len() {
             self.pins.swap(pin_index - 1, pin_index);
-            self.pins_dirty = true;
+            self.dirty.pins = true;
             true
         } else {
             false
@@ -124,7 +124,7 @@ impl StateStore {
             && next < self.pins.len()
         {
             self.pins.swap(pin_index, next);
-            self.pins_dirty = true;
+            self.dirty.pins = true;
             true
         } else {
             false
@@ -232,7 +232,7 @@ impl StateStore {
         }
 
         if changed {
-            self.pins_dirty = true;
+            self.dirty.pins = true;
         }
         changed
     }
@@ -268,7 +268,7 @@ impl StateStore {
             }
         }
         if changed {
-            self.pins_dirty = true;
+            self.dirty.pins = true;
         }
         changed
     }
@@ -289,7 +289,7 @@ impl StateStore {
             }
         }
         if changed {
-            self.pins_dirty = true;
+            self.dirty.pins = true;
         }
     }
 
@@ -309,7 +309,7 @@ impl StateStore {
             }
         }
         if changed {
-            self.pins_dirty = true;
+            self.dirty.pins = true;
         }
     }
 }

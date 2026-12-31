@@ -1,67 +1,23 @@
 //! Parse a pasted `curl` command into a ReqDeck [`Request`].
 
 use super::{CurlImportResult, CurlParseOptions, shell::tokenize_shell_command};
-use crate::parser::{self, Request};
+use crate::{
+    body::MultipartPartContent,
+    importer::{
+        RFC3986_UNRESERVED_ENCODE_SET, RenderedMultipartPart, render_multipart_parts, slugify,
+    },
+    parser::{self, Request},
+};
 use anyhow::{Result, bail};
 use base64::Engine as _;
-use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
+use percent_encoding::utf8_percent_encode;
 use std::collections::BTreeSet;
-
-const DEFAULT_MULTIPART_BOUNDARY: &str = "ReqDeckBoundary";
-
-/// RFC 3986 unreserved characters are left intact; everything else is percent-encoded
-/// for `--data-urlencode` and `--url-query`.
-const QUERY_ENCODE_SET: &AsciiSet = &CONTROLS
-    .add(b' ')
-    .add(b'!')
-    .add(b'"')
-    .add(b'#')
-    .add(b'$')
-    .add(b'%')
-    .add(b'&')
-    .add(b'\'')
-    .add(b'(')
-    .add(b')')
-    .add(b'*')
-    .add(b'+')
-    .add(b',')
-    .add(b'/')
-    .add(b':')
-    .add(b';')
-    .add(b'<')
-    .add(b'=')
-    .add(b'>')
-    .add(b'?')
-    .add(b'@')
-    .add(b'[')
-    .add(b'\\')
-    .add(b']')
-    .add(b'^')
-    .add(b'`')
-    .add(b'{')
-    .add(b'|')
-    .add(b'}');
 
 #[derive(Clone, Debug)]
 struct DataEntry {
     value: String,
     is_file: bool,
     from_json_flag: bool,
-}
-
-#[derive(Clone, Debug)]
-struct FormPart {
-    name: String,
-    content: FormPartContent,
-    filename: Option<String>,
-    content_type: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-enum FormPartContent {
-    Text(String),
-    BinaryFile(String),
-    TemplateFile(String),
 }
 
 #[derive(Default)]
@@ -81,7 +37,7 @@ struct ParseState {
     url_queries: Vec<String>,
     data_entries: Vec<DataEntry>,
     upload_file: Option<String>,
-    form_parts: Vec<FormPart>,
+    form_parts: Vec<RenderedMultipartPart>,
     used_json_flag: bool,
     warnings: Vec<String>,
     warned_flags: BTreeSet<String>,
@@ -223,9 +179,9 @@ impl ParseState {
         }
 
         if literal_string {
-            self.form_parts.push(FormPart {
+            self.form_parts.push(RenderedMultipartPart {
                 name,
-                content: FormPartContent::Text(rest.to_owned()),
+                content: MultipartPartContent::Text(rest.to_owned()),
                 filename: None,
                 content_type: None,
             });
@@ -246,9 +202,9 @@ impl ParseState {
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned)
                 });
-                self.form_parts.push(FormPart {
+                self.form_parts.push(RenderedMultipartPart {
                     name,
-                    content: FormPartContent::BinaryFile(clean_path),
+                    content: MultipartPartContent::BinaryFile(clean_path),
                     filename: default_name,
                     content_type,
                 });
@@ -259,17 +215,17 @@ impl ParseState {
                 self.warnings.push(format!(
                     "Multipart template file '{clean_path}' was imported as '<@ {clean_path}' — ensure the path is workspace-relative"
                 ));
-                self.form_parts.push(FormPart {
+                self.form_parts.push(RenderedMultipartPart {
                     name,
-                    content: FormPartContent::TemplateFile(clean_path),
+                    content: MultipartPartContent::TemplateFile(clean_path),
                     filename,
                     content_type,
                 });
             }
         } else {
-            self.form_parts.push(FormPart {
+            self.form_parts.push(RenderedMultipartPart {
                 name,
-                content: FormPartContent::Text(value_part.to_owned()),
+                content: MultipartPartContent::Text(value_part.to_owned()),
                 filename,
                 content_type,
             });
@@ -278,7 +234,7 @@ impl ParseState {
 }
 
 fn percent_encode_query(value: &str) -> String {
-    utf8_percent_encode(value, QUERY_ENCODE_SET).to_string()
+    utf8_percent_encode(value, RFC3986_UNRESERVED_ENCODE_SET).to_string()
 }
 
 fn is_form_param_segment(seg: &str) -> bool {
@@ -330,7 +286,7 @@ fn parse_form_params(raw: &str) -> (&str, Option<String>, Option<String>) {
     (&raw[..main_end], filename, content_type)
 }
 
-fn unquote_simple(val: &str) -> String {
+pub(super) fn unquote_simple(val: &str) -> String {
     if val.len() >= 2 && val.starts_with('"') && val.ends_with('"') {
         val[1..val.len() - 1].replace("\\\"", "\"")
     } else {
@@ -825,38 +781,36 @@ fn finalize_request(mut state: ParseState, options: &CurlParseOptions) -> Result
     let has_data = !body_data_entries.is_empty();
 
     let body: Option<String> = if has_form {
-        let boundary = match crate::body::extract_multipart_boundary(&state.headers) {
-            Some(existing) => existing,
-            None => {
-                let fallback = DEFAULT_MULTIPART_BOUNDARY.to_owned();
-                if let Some((name, value)) = state
-                    .headers
-                    .iter_mut()
-                    .rev()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+        let existing_boundary = crate::body::extract_multipart_boundary(&state.headers);
+        let (boundary, rendered) =
+            render_multipart_parts(existing_boundary.as_deref(), &state.form_parts);
+        if existing_boundary.is_none() {
+            if let Some((name, value)) = state
+                .headers
+                .iter_mut()
+                .rev()
+                .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+            {
+                let media = value.split(';').next().unwrap_or(value).trim();
+                if media.len() > "multipart/".len()
+                    && media[.."multipart/".len()].eq_ignore_ascii_case("multipart/")
                 {
-                    let media = value.split(';').next().unwrap_or(value).trim();
-                    if media.len() > "multipart/".len()
-                        && media[.."multipart/".len()].eq_ignore_ascii_case("multipart/")
-                    {
-                        let trimmed = value.trim_end().trim_end_matches(';').trim_end();
-                        *value = format!("{trimmed}; boundary={fallback}");
-                    } else {
-                        state.warnings.push(format!(
-                            "Replaced non-multipart '{name}: {value}' header with multipart/form-data for -F form fields"
-                        ));
-                        *value = format!("multipart/form-data; boundary={fallback}");
-                    }
+                    let trimmed = value.trim_end().trim_end_matches(';').trim_end();
+                    *value = format!("{trimmed}; boundary={boundary}");
                 } else {
-                    state.headers.push((
-                        "Content-Type".into(),
-                        format!("multipart/form-data; boundary={fallback}"),
+                    state.warnings.push(format!(
+                        "Replaced non-multipart '{name}: {value}' header with multipart/form-data for -F form fields"
                     ));
+                    *value = format!("multipart/form-data; boundary={boundary}");
                 }
-                fallback
+            } else {
+                state.headers.push((
+                    "Content-Type".into(),
+                    format!("multipart/form-data; boundary={boundary}"),
+                ));
             }
-        };
-        Some(render_multipart_body(&boundary, &state.form_parts))
+        }
+        Some(rendered)
     } else if let Some(upload_path) = state.upload_file {
         Some(format!("< {upload_path}"))
     } else if has_data {
@@ -985,46 +939,6 @@ fn finalize_request(mut state: ParseState, options: &CurlParseOptions) -> Result
     })
 }
 
-fn render_multipart_body(boundary: &str, parts: &[FormPart]) -> String {
-    let mut out = String::new();
-    for part in parts {
-        out.push_str("--");
-        out.push_str(boundary);
-        out.push('\n');
-        let escaped_name = part.name.replace('"', "\\\"");
-        if let Some(filename) = &part.filename {
-            let escaped_fn = filename.replace('"', "\\\"");
-            out.push_str(&format!(
-                "Content-Disposition: form-data; name=\"{escaped_name}\"; filename=\"{escaped_fn}\"\n"
-            ));
-        } else {
-            out.push_str(&format!(
-                "Content-Disposition: form-data; name=\"{escaped_name}\"\n"
-            ));
-        }
-        if let Some(ct) = &part.content_type {
-            out.push_str(&format!("Content-Type: {ct}\n"));
-        }
-        out.push('\n');
-        match &part.content {
-            FormPartContent::Text(text) => out.push_str(text),
-            FormPartContent::BinaryFile(path) => {
-                out.push_str("< ");
-                out.push_str(path);
-            }
-            FormPartContent::TemplateFile(path) => {
-                out.push_str("<@ ");
-                out.push_str(path);
-            }
-        }
-        out.push('\n');
-    }
-    out.push_str("--");
-    out.push_str(boundary);
-    out.push_str("--");
-    out
-}
-
 fn derive_title_and_filename(method: &str, url: &str) -> (String, String) {
     let without_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
     let without_query = without_scheme
@@ -1049,7 +963,7 @@ fn derive_title_and_filename(method: &str, url: &str) -> (String, String) {
         .rev()
         .find(|seg| !seg.is_empty() && !seg.contains("{{"));
     let slug_source = last_segment.unwrap_or(host);
-    let slug = crate::openapi::slugify(slug_source, "imported");
+    let slug = slugify(slug_source, "imported");
     (title, format!("{slug}.http"))
 }
 
@@ -1229,7 +1143,7 @@ mod tests {
         .unwrap();
         let boundary =
             crate::body::extract_multipart_boundary(&no_boundary.request.headers).unwrap();
-        assert_eq!(boundary, DEFAULT_MULTIPART_BOUNDARY);
+        assert_eq!(boundary, "ReqDeckBoundary");
         assert_eq!(no_boundary.request.headers.len(), 1);
 
         let wrong_ct = parse_curl(
@@ -1288,5 +1202,19 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parsed.warnings.len(), 2, "{:?}", parsed.warnings);
+    }
+
+    #[test]
+    fn multipart_avoids_boundary_collision_and_escapes_disposition() {
+        let parsed = parse_curl(
+            "curl -F 'field\\name=contains ReqDeckBoundary inside' https://example.test/up",
+            &CurlParseOptions::default(),
+        )
+        .unwrap();
+        let boundary = crate::body::extract_multipart_boundary(&parsed.request.headers).unwrap();
+        assert_ne!(boundary, "ReqDeckBoundary");
+        let body = parsed.request.body.as_deref().unwrap();
+        assert!(body.contains(&format!("--{boundary}\n")), "{body}");
+        assert!(body.contains("name=\"field\\\\name\""), "{body}");
     }
 }

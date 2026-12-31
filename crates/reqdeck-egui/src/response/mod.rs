@@ -19,7 +19,7 @@ use reqdeck_core::{
     csv_table::CsvTable,
     http::HttpResponse,
     json_tree::{JsonRow, JsonTree},
-    response::{PreparedBody, ResponseState, ResponseTab},
+    response::{PreparedResponseBody, ResponseState, ResponseTab},
     response_format::ResponseFormat,
     script::{HookReport, ScriptLocation},
     sse::SseStream,
@@ -372,7 +372,7 @@ impl ResponseView {
 
         if let Some(prepared) = response.prepared.as_ref() {
             match prepared {
-                PreparedBody::Markup(document) => {
+                PreparedResponseBody::Markup(document) => {
                     let (folds, targets) = reqdeck_core::markup::precompute_folds(document);
                     self.body_view = BodyViewState::Code(Box::new(CodeViewState::new(
                         Arc::from(document.text.as_str()),
@@ -381,19 +381,19 @@ impl ResponseView {
                     )));
                     return;
                 }
-                PreparedBody::Yaml {
+                PreparedResponseBody::Yaml {
                     tree: Some(tree), ..
                 } => {
                     self.body_view =
                         BodyViewState::Json(Box::new(JsonViewState::new(tree.clone())));
                     return;
                 }
-                PreparedBody::Yaml { tree: None, .. } => {}
-                PreparedBody::Table(table) => {
+                PreparedResponseBody::Yaml { tree: None, .. } => {}
+                PreparedResponseBody::Table(table) => {
                     self.body_view = BodyViewState::Table(TableViewState::new(table.clone()));
                     return;
                 }
-                PreparedBody::Events(events) => {
+                PreparedResponseBody::Events(events) => {
                     self.body_view = BodyViewState::Sse(SseViewState::new(events.clone()));
                     return;
                 }
@@ -844,10 +844,10 @@ mod tests {
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
         let format = resolve_format(&headers, body, false);
-        let (pretty_json, json_tree) = if format == ResponseFormat::Json {
+        let json_tree = if format == ResponseFormat::Json {
             prepare_json(body)
         } else {
-            (None, None)
+            None
         };
         let prepared = prepare_body(format, body, header_content_type(&headers));
         let mut state = ResponseState::default();
@@ -860,7 +860,6 @@ mod tests {
                 elapsed: Duration::ZERO,
                 headers,
                 body: body.to_vec(),
-                pretty_json,
                 json_tree,
                 format,
                 prepared,

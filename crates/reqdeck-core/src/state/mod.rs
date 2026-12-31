@@ -21,6 +21,34 @@ use std::{
 };
 
 #[derive(Default)]
+struct DirtyFlags {
+    ui: bool,
+    pins: bool,
+    last_env: bool,
+    last_request: bool,
+}
+
+impl DirtyFlags {
+    fn any(&self) -> bool {
+        self.ui || self.pins || self.last_env || self.last_request
+    }
+
+    fn any_workspace(&self) -> bool {
+        self.pins || self.last_env || self.last_request
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+
+    fn clear_workspace(&mut self) {
+        self.pins = false;
+        self.last_env = false;
+        self.last_request = false;
+    }
+}
+
+#[derive(Default)]
 pub struct StateStore {
     storage_path: Option<PathBuf>,
     last_workspace: Option<PathBuf>,
@@ -31,10 +59,7 @@ pub struct StateStore {
     last_request: Option<RequestTarget>,
     trusted_workspaces: BTreeSet<String>,
     pending_trust_changes: BTreeMap<String, bool>,
-    ui_dirty: bool,
-    pins_dirty: bool,
-    last_env_dirty: bool,
-    last_request_dirty: bool,
+    dirty: DirtyFlags,
     load_warning: Option<String>,
     /// Retained from `with_storage_path` so the immediate startup `open_workspace`
     /// does not re-read `state.json` a second (or third) time.
@@ -96,7 +121,7 @@ impl StateStore {
         });
         if self.last_env != sanitized {
             self.last_env = sanitized;
-            self.last_env_dirty = true;
+            self.dirty.last_env = true;
             true
         } else {
             false
@@ -112,7 +137,7 @@ impl StateStore {
             target.filter(|req| crate::fs_safe::encode_posix_relative(&req.path).is_some());
         if self.last_request != sanitized {
             self.last_request = sanitized;
-            self.last_request_dirty = true;
+            self.dirty.last_request = true;
             true
         } else {
             false
@@ -127,7 +152,7 @@ impl StateStore {
         let prefs = prefs.sanitized();
         if self.ui != prefs {
             self.ui = prefs;
-            self.ui_dirty = true;
+            self.dirty.ui = true;
             true
         } else {
             false
@@ -205,9 +230,7 @@ impl StateStore {
         self.pins = next_ws.pins;
         self.last_env = next_ws.last_env;
         self.last_request = next_ws.last_request;
-        self.pins_dirty = false;
-        self.last_env_dirty = false;
-        self.last_request_dirty = false;
+        self.dirty.clear_workspace();
         if last_workspace_changed {
             self.last_workspace = Some(canonical);
         }
@@ -217,19 +240,11 @@ impl StateStore {
 
     /// Persist pending changes atomically, preserving other workspaces in `state.json`.
     pub fn flush(&mut self) -> Result<()> {
-        if !self.ui_dirty
-            && !self.pins_dirty
-            && !self.last_env_dirty
-            && !self.last_request_dirty
-            && self.pending_trust_changes.is_empty()
-        {
+        if !self.dirty.any() && self.pending_trust_changes.is_empty() {
             return Ok(());
         }
         let Some(storage) = &self.storage_path else {
-            self.ui_dirty = false;
-            self.pins_dirty = false;
-            self.last_env_dirty = false;
-            self.last_request_dirty = false;
+            self.dirty.clear();
             self.pending_trust_changes.clear();
             return Ok(());
         };
@@ -237,21 +252,21 @@ impl StateStore {
             LoadOutcome::Loaded(disk) => disk,
             LoadOutcome::Missing | LoadOutcome::Corrupt(_) => DiskState::default(),
         };
-        if self.ui_dirty {
+        if self.dirty.ui {
             disk.ui = self.ui.clone();
         }
-        if (self.pins_dirty || self.last_env_dirty || self.last_request_dirty)
+        if self.dirty.any_workspace()
             && let Some(root) = &self.workspace_root
         {
             let key = workspace_key(root);
             let entry = disk.workspaces.entry(key.clone()).or_default();
-            if self.pins_dirty {
+            if self.dirty.pins {
                 entry.pins = self.pins.clone();
             }
-            if self.last_env_dirty {
+            if self.dirty.last_env {
                 entry.last_env = self.last_env.clone();
             }
-            if self.last_request_dirty {
+            if self.dirty.last_request {
                 entry.last_request = self.last_request.clone();
             }
             if entry.is_empty() {
@@ -267,10 +282,7 @@ impl StateStore {
         }
         save_disk_state(storage, &disk)?;
         self.initial_disk = None;
-        self.ui_dirty = false;
-        self.pins_dirty = false;
-        self.last_env_dirty = false;
-        self.last_request_dirty = false;
+        self.dirty.clear();
         self.pending_trust_changes.clear();
         Ok(())
     }
@@ -293,7 +305,7 @@ impl StateStore {
                     .is_some_and(|req| mutation.matches_deleted(&req.path))
                 {
                     self.last_request = None;
-                    self.last_request_dirty = true;
+                    self.dirty.last_request = true;
                 }
                 if self
                     .last_env
@@ -301,7 +313,7 @@ impl StateStore {
                     .is_some_and(|env| mutation.matches_deleted(env))
                 {
                     self.last_env = None;
-                    self.last_env_dirty = true;
+                    self.dirty.last_env = true;
                 }
             }
             PathMutation::FileRenamed { .. } | PathMutation::DirRenamed { .. } => {
@@ -315,7 +327,7 @@ impl StateStore {
                     && let Some(next) = mutation.rewrite(&req.path)
                 {
                     req.path = next;
-                    self.last_request_dirty = true;
+                    self.dirty.last_request = true;
                 }
                 if let Some(env) = &self.last_env
                     && let Some(next) = mutation.rewrite(env)
@@ -323,12 +335,12 @@ impl StateStore {
                     let valid = crate::env::is_env_file_path(&next)
                         && crate::fs_safe::encode_posix_relative(&next).is_some();
                     self.last_env = valid.then_some(next);
-                    self.last_env_dirty = true;
+                    self.dirty.last_env = true;
                 }
             }
         }
         if pins_changed {
-            self.pins_dirty = true;
+            self.dirty.pins = true;
         }
     }
 }
@@ -685,12 +697,12 @@ mod tests {
             old: path,
             new: path,
         });
-        assert!(!store.pins_dirty);
+        assert!(!store.dirty.pins);
         store.apply_path_mutation(PathMutation::DirRenamed {
             old: Path::new("api"),
             new: Path::new("api"),
         });
-        assert!(!store.pins_dirty);
+        assert!(!store.dirty.pins);
 
         // Deleting Alpha shifts Beta onto index 0. Alpha must NOT stay on index 0 and collide.
         let after_delete = sample_doc("### Beta\nGET https://api.test/b\n");
@@ -882,7 +894,7 @@ mod tests {
         let doc = sample_doc("### Ping\nGET https://api.test/ping\n");
         store.workspace_root = Some(fs::canonicalize(&ws_a).unwrap());
         store.toggle(Path::new("api.http"), 0, &doc.blocks[0]);
-        assert!(store.pins_dirty);
+        assert!(store.dirty.pins);
 
         // open_workspace must propagate flush error and keep existing workspace + dirty pins intact.
         assert!(store.open_workspace(&ws_b).is_err());
@@ -891,7 +903,7 @@ mod tests {
             Some(fs::canonicalize(&ws_a).unwrap().as_path())
         );
         assert_eq!(store.pins().len(), 1);
-        assert!(store.pins_dirty);
+        assert!(store.dirty.pins);
     }
 
     #[test]
@@ -1097,7 +1109,7 @@ mod tests {
     fn apply_path_mutation_updates_and_clears_last_request() {
         let mut store = StateStore::with_storage_path(None);
         assert!(store.set_last_request(Some(sample_target("auth/login.http", "Login"))));
-        store.last_request_dirty = false;
+        store.dirty.last_request = false;
 
         store.apply_path_mutation(PathMutation::DirRenamed {
             old: Path::new("auth"),
@@ -1107,9 +1119,9 @@ mod tests {
             store.last_request().map(|r| r.path.as_path()),
             Some(Path::new("security/login.http"))
         );
-        assert!(store.last_request_dirty);
+        assert!(store.dirty.last_request);
 
-        store.last_request_dirty = false;
+        store.dirty.last_request = false;
         store.apply_path_mutation(PathMutation::FileRenamed {
             old: Path::new("security/login.http"),
             new: Path::new("security/signin.http"),
@@ -1118,36 +1130,36 @@ mod tests {
             store.last_request().map(|r| r.path.as_path()),
             Some(Path::new("security/signin.http"))
         );
-        assert!(store.last_request_dirty);
+        assert!(store.dirty.last_request);
 
-        store.last_request_dirty = false;
+        store.dirty.last_request = false;
         store.apply_path_mutation(PathMutation::FileDeleted(Path::new("security/signin.http")));
         assert!(store.last_request().is_none());
-        assert!(store.last_request_dirty);
+        assert!(store.dirty.last_request);
 
         // `last_env` is also rewritten on rename and cleared on invalid rename or delete.
         assert!(store.set_last_env(Some(PathBuf::from("env/dev.env"))));
-        store.last_env_dirty = false;
+        store.dirty.last_env = false;
         store.apply_path_mutation(PathMutation::FileRenamed {
             old: Path::new("env/dev.env"),
             new: Path::new("env/prod.env"),
         });
         assert_eq!(store.last_env(), Some(Path::new("env/prod.env")));
-        assert!(store.last_env_dirty);
+        assert!(store.dirty.last_env);
 
-        store.last_env_dirty = false;
+        store.dirty.last_env = false;
         store.apply_path_mutation(PathMutation::FileRenamed {
             old: Path::new("env/prod.env"),
             new: Path::new("other/prod.env"),
         });
         assert_eq!(store.last_env(), None);
-        assert!(store.last_env_dirty);
+        assert!(store.dirty.last_env);
 
         assert!(store.set_last_env(Some(PathBuf::from("env/staging.env"))));
-        store.last_env_dirty = false;
+        store.dirty.last_env = false;
         store.apply_path_mutation(PathMutation::DirDeleted(Path::new("env")));
         assert_eq!(store.last_env(), None);
-        assert!(store.last_env_dirty);
+        assert!(store.dirty.last_env);
     }
 
     #[test]
@@ -1166,13 +1178,13 @@ mod tests {
         store.workspace_root = Some(fs::canonicalize(&ws_a).unwrap());
         assert!(store.set_last_env(Some(PathBuf::from("env/dev.env"))));
         assert!(store.set_last_request(Some(req.clone())));
-        assert!(store.last_env_dirty);
-        assert!(store.last_request_dirty);
+        assert!(store.dirty.last_env);
+        assert!(store.dirty.last_request);
 
         assert!(store.open_workspace(&ws_b).is_err());
         assert_eq!(store.last_env(), Some(Path::new("env/dev.env")));
         assert_eq!(store.last_request(), Some(&req));
-        assert!(store.last_env_dirty);
-        assert!(store.last_request_dirty);
+        assert!(store.dirty.last_env);
+        assert!(store.dirty.last_request);
     }
 }

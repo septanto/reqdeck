@@ -353,6 +353,7 @@ where
         request_id: None,
         query_lines: &query_lines,
         commented_query_lines: &commented_query_lines,
+        commented_headers: &[],
         eol: "\n",
     })
 }
@@ -598,24 +599,13 @@ fn escape_http_separators(
     label: &str,
     context: &str,
 ) -> String {
-    let mut had_separator = false;
-    let sanitized: Vec<String> = raw_text
-        .split('\n')
-        .map(|line| {
-            if line.trim_start().starts_with("###") {
-                had_separator = true;
-                line.replacen("###", "## #", 1)
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect();
+    let (sanitized, had_separator) = crate::importer::escape_http_separators(raw_text);
     if had_separator {
         resolver.warn(format!(
             "{label} in {context} contained a '###' line that was escaped to avoid splitting the .http block"
         ));
     }
-    sanitized.join("\n")
+    sanitized
 }
 
 fn schema_is_binary(resolver: &mut Resolver<'_>, raw_schema: &Value, context: &str) -> bool {
@@ -680,7 +670,12 @@ fn render_multipart_request_body(
     media_type_obj: &Value,
     context: &str,
 ) -> (Option<String>, Option<String>) {
-    let mut rendered_parts: Vec<String> = Vec::new();
+    use crate::{
+        body::MultipartPartContent,
+        importer::{RenderedMultipartPart, escape_disposition_param, render_multipart_parts},
+    };
+
+    let mut parts: Vec<RenderedMultipartPart> = Vec::new();
     let mut placeholders: Vec<String> = Vec::new();
 
     if let Some(raw_schema) = media_type_obj.get("schema") {
@@ -696,17 +691,15 @@ fn render_multipart_request_body(
                 {
                     continue;
                 }
-                let escaped_name = collapse_whitespace(prop_name)
-                    .replace('\\', "\\\\")
-                    .replace('"', "\\\"");
                 if schema_is_binary(resolver, &prop_schema, context) {
                     let filename = format!("{}.bin", slugify(prop_name, "file"));
                     let rel = format!("./{filename}");
-                    rendered_parts.push(format!(
-                        "Content-Disposition: form-data; name=\"{escaped_name}\"; filename=\"{filename}\"\n\
-                         Content-Type: application/octet-stream\n\n\
-                         < {rel}\n"
-                    ));
+                    parts.push(RenderedMultipartPart {
+                        name: prop_name.clone(),
+                        filename: Some(filename),
+                        content_type: Some("application/octet-stream".into()),
+                        content: MultipartPartContent::BinaryFile(rel.clone()),
+                    });
                     placeholders.push(rel);
                 } else {
                     let value = synthesize_schema_with_budget(
@@ -720,25 +713,31 @@ fn render_multipart_request_body(
                         Value::Object(_) | Value::Array(_) => {
                             let pretty = serde_json::to_string_pretty(&value)
                                 .unwrap_or_else(|_| "{}".into());
-                            rendered_parts.push(format!(
-                                "Content-Disposition: form-data; name=\"{escaped_name}\"\n\
-                                 Content-Type: application/json\n\n\
-                                 {pretty}\n"
-                            ));
+                            parts.push(RenderedMultipartPart {
+                                name: prop_name.clone(),
+                                filename: None,
+                                content_type: Some("application/json".into()),
+                                content: MultipartPartContent::Text(pretty),
+                            });
                         }
                         Value::String(s) => {
+                            let escaped_name = escape_disposition_param(prop_name);
                             let label = format!("Example multipart part '{escaped_name}'");
                             let sanitized = escape_http_separators(resolver, &s, &label, context);
-                            rendered_parts.push(format!(
-                                "Content-Disposition: form-data; name=\"{escaped_name}\"\n\n\
-                                 {sanitized}\n",
-                            ));
+                            parts.push(RenderedMultipartPart {
+                                name: prop_name.clone(),
+                                filename: None,
+                                content_type: None,
+                                content: MultipartPartContent::Text(sanitized),
+                            });
                         }
                         other => {
-                            rendered_parts.push(format!(
-                                "Content-Disposition: form-data; name=\"{escaped_name}\"\n\n\
-                                 {other}\n"
-                            ));
+                            parts.push(RenderedMultipartPart {
+                                name: prop_name.clone(),
+                                filename: None,
+                                content_type: None,
+                                content: MultipartPartContent::Text(other.to_string()),
+                            });
                         }
                     }
                 }
@@ -746,31 +745,17 @@ fn render_multipart_request_body(
         }
     }
 
-    if rendered_parts.is_empty() {
-        rendered_parts.push(
-            "Content-Disposition: form-data; name=\"file\"; filename=\"file.bin\"\n\
-             Content-Type: application/octet-stream\n\n\
-             < ./file.bin\n"
-                .into(),
-        );
+    if parts.is_empty() {
+        parts.push(RenderedMultipartPart {
+            name: "file".into(),
+            filename: Some("file.bin".into()),
+            content_type: Some("application/octet-stream".into()),
+            content: MultipartPartContent::BinaryFile("./file.bin".into()),
+        });
         placeholders.push("./file.bin".into());
     }
 
-    // Pick a boundary that does not appear anywhere inside the rendered parts so
-    // example values can never inject a fake boundary line.
-    let mut boundary = String::from("ReqDeckBoundary");
-    let mut suffix = 1usize;
-    while rendered_parts.iter().any(|part| part.contains(&boundary)) {
-        boundary = format!("ReqDeckBoundary{suffix}");
-        suffix += 1;
-    }
-
-    let mut body = String::new();
-    for part in &rendered_parts {
-        body.push_str(&format!("--{boundary}\n"));
-        body.push_str(part);
-    }
-    body.push_str(&format!("--{boundary}--"));
+    let (boundary, body) = render_multipart_parts(None, &parts);
     if !placeholders.is_empty() {
         resolver.warn(format!(
             "Replace placeholder file path(s) in {context}: {}",
@@ -809,27 +794,13 @@ fn is_json_media_type(mt: &str) -> bool {
         == Some(crate::response_format::ResponseFormat::Json)
 }
 
-/// Bytes left unencoded by `application/x-www-form-urlencoded` (space is then replaced with `+`).
-const FORM_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~')
-    .remove(b' ');
-
-/// Bytes left unencoded in URL query parameter names and values.
-const QUERY_ENCODE_SET: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
-
 fn query_urlencode(input: &str) -> String {
-    percent_encoding::utf8_percent_encode(input, QUERY_ENCODE_SET).to_string()
+    percent_encoding::utf8_percent_encode(input, crate::importer::RFC3986_UNRESERVED_ENCODE_SET)
+        .to_string()
 }
 
 fn form_urlencode(input: &str) -> String {
-    percent_encoding::utf8_percent_encode(input, FORM_ENCODE_SET)
+    percent_encoding::utf8_percent_encode(input, crate::importer::FORM_SPACE_PLUS_ENCODE_SET)
         .to_string()
         .replace(' ', "+")
 }

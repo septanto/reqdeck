@@ -32,7 +32,7 @@ impl CachedResponse {
 /// Never persisted to disk.
 #[derive(Clone, Debug, Default)]
 pub struct ResponseCache {
-    entries: BTreeMap<PathBuf, BTreeMap<String, CachedResponse>>,
+    entries: BTreeMap<PathBuf, BTreeMap<String, Arc<CachedResponse>>>,
     count: usize,
     order: VecDeque<(PathBuf, String)>,
     total_bytes: usize,
@@ -60,7 +60,7 @@ impl ResponseCache {
         Arc::clone(&self.keys_snapshot)
     }
 
-    fn remove_entry(&mut self, file: &Path, request_id: &str) -> Option<CachedResponse> {
+    fn remove_entry(&mut self, file: &Path, request_id: &str) -> Option<Arc<CachedResponse>> {
         let by_id = self.entries.get_mut(file)?;
         let removed = by_id.remove(request_id)?;
         if by_id.is_empty() {
@@ -72,6 +72,10 @@ impl ResponseCache {
     }
 
     pub fn insert(&mut self, file: PathBuf, request_id: String, response: CachedResponse) {
+        self.insert_arc(file, request_id, Arc::new(response));
+    }
+
+    fn insert_arc(&mut self, file: PathBuf, request_id: String, response: Arc<CachedResponse>) {
         let body_len = response.body.len();
         let removed_old = if self.remove_entry(&file, &request_id).is_some() {
             self.order.retain(|(existing_file, existing_id)| {
@@ -106,7 +110,7 @@ impl ResponseCache {
     }
 
     pub fn get(&self, file: &Path, request_id: &str) -> Option<&CachedResponse> {
-        self.entries.get(file)?.get(request_id)
+        self.entries.get(file)?.get(request_id).map(Arc::as_ref)
     }
 
     pub fn contains(&self, file: &Path, request_id: &str) -> bool {
@@ -117,7 +121,7 @@ impl ResponseCache {
         self.entries.iter().flat_map(|(path, by_id)| {
             by_id
                 .iter()
-                .map(move |(id, response)| (path.as_path(), id.as_str(), response))
+                .map(move |(id, response)| (path.as_path(), id.as_str(), response.as_ref()))
         })
     }
 
@@ -143,10 +147,15 @@ impl ResponseCache {
 
     /// Move the response of `old` to `new`, replacing any response `new` already has.
     pub fn rename_id(&mut self, file: &Path, old: &str, new: &str) {
-        if let Some(response) = self.get(file, old).cloned() {
-            self.remove(file, old);
-            self.insert(file.to_path_buf(), new.to_owned(), response);
+        if old == new {
+            return;
         }
+        let Some(response) = self.remove_entry(file, old) else {
+            return;
+        };
+        self.order
+            .retain(|(existing_file, existing_id)| !(existing_file == file && existing_id == old));
+        self.insert_arc(file.to_path_buf(), new.to_owned(), response);
     }
 
     pub fn clear(&mut self) {

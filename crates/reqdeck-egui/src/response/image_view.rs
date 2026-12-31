@@ -478,7 +478,6 @@ mod tests {
                 elapsed: std::time::Duration::from_millis(1),
                 headers: vec![("content-type".into(), "image/svg+xml".into())],
                 body: svg.to_vec(),
-                pretty_json: None,
                 json_tree: None,
                 format: ResponseFormat::Image(ImageFormat::Svg),
                 prepared: reqdeck_core::response::prepare_body(

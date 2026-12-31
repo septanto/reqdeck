@@ -200,33 +200,46 @@ impl EditorBuffer {
         }
         let (bom_len, source) = crate::split_utf8_bom(source);
         let bom = bom_len > 0;
-        let endings: Vec<_> = source
-            .match_indices('\n')
-            .map(|(i, _)| {
-                if i > 0 && source.as_bytes()[i - 1] == b'\r' {
-                    "\r\n"
-                } else {
-                    "\n"
-                }
-            })
-            .collect();
-        let crlf_count = endings.iter().filter(|&&ending| ending == "\r\n").count();
-        let preferred_ending = if crlf_count > endings.len() / 2 {
+        let mut total_newlines = 0usize;
+        let mut crlf_count = 0usize;
+        for (i, _) in source.match_indices('\n') {
+            total_newlines += 1;
+            if i > 0 && source.as_bytes()[i - 1] == b'\r' {
+                crlf_count += 1;
+            }
+        }
+        let preferred_ending = if crlf_count > total_newlines / 2 {
             "\r\n"
         } else {
             "\n"
         };
-        let mixed = crlf_count > 0 && crlf_count < endings.len();
-        let text = source.replace("\r\n", "\n");
+        let mixed_endings = (crlf_count > 0 && crlf_count < total_newlines).then(|| {
+            let endings: Vec<&'static str> = source
+                .match_indices('\n')
+                .map(|(i, _)| {
+                    if i > 0 && source.as_bytes()[i - 1] == b'\r' {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    }
+                })
+                .collect();
+            MixedEndings {
+                current: endings.clone(),
+                saved: endings,
+            }
+        });
+        let text = if crlf_count > 0 {
+            source.replace("\r\n", "\n")
+        } else {
+            source.to_owned()
+        };
         Ok(Self {
             path: relative.to_path_buf(),
             saved_text: text.clone(),
             text,
             original_bytes,
-            mixed_endings: mixed.then(|| MixedEndings {
-                current: endings.clone(),
-                saved: endings,
-            }),
+            mixed_endings,
             preferred_ending,
             bom,
             in_memory: false,
@@ -430,7 +443,8 @@ impl EditorBuffer {
     }
 
     fn encoded_text(&self) -> Vec<u8> {
-        let mut output = String::new();
+        let extra = usize::from(self.bom) * crate::UTF8_BOM.len_utf8();
+        let mut output = String::with_capacity(self.text.len() + extra);
         if self.bom {
             output.push(crate::UTF8_BOM);
         }

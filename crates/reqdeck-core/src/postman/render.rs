@@ -8,13 +8,19 @@ use super::{
     },
 };
 use crate::{
+    body::MultipartPartContent,
     env,
-    openapi::{sanitize_var_name, slugify, validate_target_paths},
+    importer::{
+        ENV_SECRET_GUIDANCE_FOOTER, POSTMAN_FORM_ENCODE_SET, RFC3986_UNRESERVED_ENCODE_SET,
+        RenderedMultipartPart, collapse_whitespace, deduplicate_slug, escape_disposition_param,
+        render_multipart_parts, sanitize_var_name, slugify, truncate_chars, validate_target_paths,
+    },
+    parser::{self, HttpBlockFormat, Request},
     script::discover::sidecar_path,
 };
 use anyhow::Result;
 use base64::Engine as _;
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use percent_encoding::{AsciiSet, utf8_percent_encode};
 use serde_json::{Map, Value};
 use std::{
     collections::{HashMap, HashSet},
@@ -23,19 +29,8 @@ use std::{
 
 const MAX_DESCRIPTION_CHARS: usize = 200;
 
-/// RFC 3986 unreserved characters left unencoded in query parameter keys/values.
-const QUERY_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
-
-/// Form-urlencoded characters left unencoded.
-const FORM_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'*');
+const QUERY_ENCODE_SET: &percent_encoding::AsciiSet = RFC3986_UNRESERVED_ENCODE_SET;
+const FORM_ENCODE_SET: &percent_encoding::AsciiSet = POSTMAN_FORM_ENCODE_SET;
 
 struct PlanBuilder<'a> {
     collection: &'a PostmanCollection,
@@ -321,21 +316,12 @@ where
     let title = collapse_whitespace(&item.name);
     let context = format!("{} ({})", title, req.method);
 
-    let mut out = String::new();
-    out.push_str(&format!("### {title}\n"));
-
-    if let Some(id) = request_id {
-        out.push_str(&format!("# @name {id}\n"));
-    }
-
+    let mut comments = Vec::new();
     let description = req.description.as_deref().or(item.description.as_deref());
     if let Some(desc) = description {
         let collapsed = collapse_whitespace(desc);
         if !collapsed.is_empty() && collapsed != title {
-            out.push_str(&format!(
-                "# {}\n",
-                truncate_chars(&collapsed, MAX_DESCRIPTION_CHARS)
-            ));
+            comments.push(truncate_chars(&collapsed, MAX_DESCRIPTION_CHARS));
         }
     }
 
@@ -352,7 +338,6 @@ where
 
     let mut auth_header: Option<(String, String)> = None;
     let mut auth_query: Option<(String, String)> = None;
-    let mut auth_comment: Option<String> = None;
 
     if let Some(auth) = effective_auth {
         match auth {
@@ -394,9 +379,8 @@ where
                             } else {
                                 safe_pass.as_str()
                             };
-                            auth_comment = Some(format!(
-                                "# Basic auth (base64 of {safe_user}:{comment_pass})"
-                            ));
+                            comments
+                                .push(format!("Basic auth (base64 of {safe_user}:{comment_pass})"));
                         }
                     } else {
                         let encoded = base64::engine::general_purpose::STANDARD
@@ -437,18 +421,13 @@ where
                 warnings.push(format!(
                     "Auth type '{kind}' in {context} is not automatically converted; configure manually"
                 ));
-                auth_comment = Some(format!("# Auth: {kind} (configure manually)"));
+                comments.push(format!("Auth: {kind} (configure manually)"));
             }
         }
     }
 
-    if let Some(comment) = auth_comment {
-        out.push_str(&comment);
-        out.push('\n');
-    }
-
     // Build URL and query continuation lines.
-    let (base_url, query_lines) = render_url_and_query(
+    let (base_url, active_query_lines, commented_query_lines) = render_url_and_query(
         &req.url,
         auth_query.as_ref(),
         blank_secrets,
@@ -456,18 +435,21 @@ where
         declare_var,
         warnings,
     );
-    out.push_str(&format!("{} {}\n", req.method, base_url));
-    for qline in query_lines {
-        out.push_str(&qline);
-        out.push('\n');
-    }
 
     // Prepare body first so we know if we need to infer a Content-Type header (and boundary).
     let (inferred_ct, body_text) = render_body(req.body.as_ref(), &context, warnings);
 
-    // Emit headers.
+    // Validate and collect headers.
+    let mut headers: Vec<(String, String)> = Vec::new();
+    let mut commented_headers: Vec<(String, String)> = Vec::new();
     if let Some((k, v)) = auth_header {
-        out.push_str(&format!("{k}: {v}\n"));
+        if parser::validate_header_name(&k).is_none() {
+            headers.push((k, v));
+        } else {
+            warnings.push(format!(
+                "Skipped invalid auth header name '{k}' in {context}"
+            ));
+        }
     }
 
     let has_content_type = req
@@ -482,25 +464,36 @@ where
         }
         let val = collapse_whitespace(&header.value);
         if header.enabled {
-            out.push_str(&format!("{key}: {val}\n"));
+            if parser::validate_header_name(&key).is_none() {
+                headers.push((key, val));
+            } else {
+                warnings.push(format!("Skipped invalid header name '{key}' in {context}"));
+            }
         } else {
-            out.push_str(&format!("# {key}: {val}\n"));
+            commented_headers.push((key, val));
         }
     }
 
     if !has_content_type && let Some(ct) = inferred_ct {
-        out.push_str(&format!("Content-Type: {ct}\n"));
+        headers.push(("Content-Type".into(), ct));
     }
 
-    if let Some(body) = body_text {
-        out.push('\n');
-        out.push_str(&body);
-        if !body.ends_with('\n') {
-            out.push('\n');
-        }
-    }
-
-    out
+    let request = Request {
+        method: req.method.clone(),
+        url: base_url,
+        version: None,
+        headers,
+        body: body_text,
+    };
+    request.format_http_block(&HttpBlockFormat {
+        title: Some(&title),
+        comments: &comments,
+        request_id,
+        query_lines: &active_query_lines,
+        commented_query_lines: &commented_query_lines,
+        commented_headers: &commented_headers,
+        eol: "\n",
+    })
 }
 
 fn sanitize_secret_value(
@@ -535,7 +528,7 @@ fn render_url_and_query<F>(
     context: &str,
     declare_var: &mut F,
     warnings: &mut Vec<String>,
-) -> (String, Vec<String>)
+) -> (String, Vec<String>, Vec<String>)
 where
     F: FnMut(String, String),
 {
@@ -579,7 +572,8 @@ where
         }
     }
 
-    let mut query_lines = Vec::new();
+    let mut active_query_lines = Vec::new();
+    let mut commented_query_lines = Vec::new();
     if has_structured_query {
         let mut first_enabled = !base.contains('?');
         for param in &url.query {
@@ -590,22 +584,19 @@ where
             if param.enabled {
                 let prefix = if first_enabled { '?' } else { '&' };
                 first_enabled = false;
-                query_lines.push(format_query_line(prefix, &key, &param.value));
+                active_query_lines.push(format_query_line(prefix, &key, &param.value));
             } else {
                 let prefix = if first_enabled { '?' } else { '&' };
-                query_lines.push(format!(
-                    "# {}",
-                    format_query_line(prefix, &key, &param.value)
-                ));
+                commented_query_lines.push(format_query_line(prefix, &key, &param.value));
             }
         }
         if let Some((key, val)) = auth_query {
             let prefix = if first_enabled { '?' } else { '&' };
-            query_lines.push(format_query_line(prefix, key, val));
+            active_query_lines.push(format_query_line(prefix, key, val));
         }
     }
 
-    (base, query_lines)
+    (base, active_query_lines, commented_query_lines)
 }
 
 fn strip_query_from_url(raw: &str) -> &str {
@@ -651,6 +642,10 @@ fn reconstruct_base_url(url: &PostmanUrl) -> String {
             out.push('/');
         }
         out.push_str(&joined);
+    }
+    if let Some(hash) = url.hash.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        out.push('#');
+        out.push_str(hash);
     }
     out
 }
@@ -804,13 +799,10 @@ fn render_formdata_body(
         return (None, None);
     }
 
-    let mut rendered_parts: Vec<String> = Vec::with_capacity(enabled.len());
+    let mut parts: Vec<RenderedMultipartPart> = Vec::with_capacity(enabled.len());
     let mut placeholders: Vec<String> = Vec::new();
 
     for param in enabled {
-        let escaped_name = collapse_whitespace(&param.key)
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
         let content_type = param
             .content_type
             .as_deref()
@@ -820,54 +812,32 @@ fn render_formdata_body(
             let fallback = format!("{}.bin", slugify(&param.key, "file"));
             let filename = file_placeholder_name(param.src.as_deref(), &fallback);
             let rel = format!("./{filename}");
-            let ct = content_type
-                .as_deref()
-                .unwrap_or("application/octet-stream");
-            rendered_parts.push(format!(
-                "Content-Disposition: form-data; name=\"{escaped_name}\"; filename=\"{filename}\"\n\
-                 Content-Type: {ct}\n\n\
-                 < {rel}\n"
-            ));
+            let ct = content_type.unwrap_or_else(|| "application/octet-stream".into());
+            parts.push(RenderedMultipartPart {
+                name: param.key.clone(),
+                filename: Some(filename),
+                content_type: Some(ct),
+                content: MultipartPartContent::BinaryFile(rel.clone()),
+            });
             placeholders.push(rel);
         } else {
+            let escaped_name = escape_disposition_param(&param.key);
             let sanitized = escape_http_separators(
                 &param.value.replace("\r\n", "\n"),
                 &format!("Multipart field '{escaped_name}'"),
                 context,
                 warnings,
             );
-            if let Some(ct) = content_type {
-                rendered_parts.push(format!(
-                    "Content-Disposition: form-data; name=\"{escaped_name}\"\n\
-                     Content-Type: {ct}\n\n\
-                     {sanitized}\n"
-                ));
-            } else {
-                rendered_parts.push(format!(
-                    "Content-Disposition: form-data; name=\"{escaped_name}\"\n\n\
-                     {sanitized}\n"
-                ));
-            }
+            parts.push(RenderedMultipartPart {
+                name: param.key.clone(),
+                filename: None,
+                content_type,
+                content: MultipartPartContent::Text(sanitized),
+            });
         }
     }
 
-    let mut boundary = "ReqDeckBoundary".to_owned();
-    let mut suffix = 1usize;
-    while rendered_parts.iter().any(|part| part.contains(&boundary)) {
-        boundary = format!("ReqDeckBoundary{suffix}");
-        suffix += 1;
-    }
-
-    let mut body = String::new();
-    for part in rendered_parts {
-        body.push_str("--");
-        body.push_str(&boundary);
-        body.push('\n');
-        body.push_str(&part);
-    }
-    body.push_str("--");
-    body.push_str(&boundary);
-    body.push_str("--");
+    let (boundary, body) = render_multipart_parts(None, &parts);
 
     if !placeholders.is_empty() {
         warnings.push(format!(
@@ -904,24 +874,13 @@ fn escape_http_separators(
     context: &str,
     warnings: &mut Vec<String>,
 ) -> String {
-    let mut had_separator = false;
-    let sanitized: Vec<String> = raw_text
-        .split('\n')
-        .map(|line| {
-            if line.trim_start().starts_with("###") {
-                had_separator = true;
-                line.replacen("###", "## #", 1)
-            } else {
-                line.to_owned()
-            }
-        })
-        .collect();
+    let (sanitized, had_separator) = crate::importer::escape_http_separators(raw_text);
     if had_separator {
         warnings.push(format!(
             "{label} in {context} contained a '###' line that was escaped to avoid splitting the .http block"
         ));
     }
-    sanitized.join("\n")
+    sanitized
 }
 
 fn render_env_file(
@@ -1025,9 +984,7 @@ fn render_env_file(
         ));
     }
 
-    out.push_str(
-        "\n# Supply secrets via explicit {{$env.VAR}} placeholders (e.g. token={{$env.API_TOKEN}}) or a gitignored env/*.env file.\n",
-    );
+    out.push_str(ENV_SECRET_GUIDANCE_FOOTER);
     out
 }
 
@@ -1206,27 +1163,4 @@ fn sanitize_request_id(name: &str) -> String {
     } else {
         trimmed
     }
-}
-
-fn deduplicate_slug(base: &str, used: &mut HashSet<String>) -> String {
-    let mut candidate = base.to_owned();
-    let mut suffix = 2usize;
-    while !used.insert(candidate.clone()) {
-        candidate = format!("{base}-{suffix}");
-        suffix += 1;
-    }
-    candidate
-}
-
-fn collapse_whitespace(input: &str) -> String {
-    input.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn truncate_chars(input: &str, max_chars: usize) -> String {
-    let mut chars = input.chars();
-    let mut out: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
-        out.push('…');
-    }
-    out
 }

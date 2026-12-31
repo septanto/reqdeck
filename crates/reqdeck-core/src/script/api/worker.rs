@@ -466,7 +466,7 @@ fn execute_with_script(
         };
 
         let effective_body = if final_payload.body_overridden {
-            crate::body::PreparedBody::Inline
+            crate::body::PreparedRequestBody::Inline
         } else {
             prepared_body
         };

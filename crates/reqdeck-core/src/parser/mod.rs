@@ -892,6 +892,7 @@ mod tests {
             request_id: Some("createUser"),
             query_lines: &["?dryRun=false".into()],
             commented_query_lines: &["&verbose=true".into()],
+            commented_headers: &[],
             eol: "\n",
         });
         let doc = parse_document(&rendered);

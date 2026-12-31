@@ -497,13 +497,6 @@ pub fn read_utf8_bounded(
     display_name: &str,
     limit_desc: &str,
 ) -> Result<String> {
-    let metadata = fs::metadata(path).with_context(|| format!("Could not read {display_name}"))?;
-    if !metadata.is_file() {
-        bail!("{display_name} is not a regular file");
-    }
-    if metadata.len() > max_bytes {
-        bail!("{display_name} exceeds the {limit_desc}");
-    }
     let file = fs::File::open(path).with_context(|| format!("Could not open {display_name}"))?;
     read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)
 }
@@ -516,17 +509,6 @@ pub fn read_bytes_bounded_optional(
     display_name: &str,
     limit_desc: &str,
 ) -> Result<Option<Vec<u8>>> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("Could not read {display_name}")),
-    };
-    if !metadata.is_file() {
-        bail!("{display_name} is not a regular file");
-    }
-    if metadata.len() > max_bytes {
-        bail!("{display_name} exceeds the {limit_desc}");
-    }
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
