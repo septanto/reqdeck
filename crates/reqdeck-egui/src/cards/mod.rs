@@ -12,7 +12,7 @@ pub use state::{BlockId, EditorViewMode, FileCardState};
 
 use crate::{
     completion_popup::CompletionPopupState,
-    editor::{self, HighlightCache},
+    editor::HighlightCache,
     theme::{self, ButtonTone, Palette, Tip as _},
     variable_tooltip::LazyVariables,
 };
@@ -43,7 +43,7 @@ struct CardRenderEnv<'a> {
     source: &'a str,
     known: Option<&'a BTreeSet<String>>,
     known_rev: u64,
-    variables: Option<&'a LazyVariables>,
+    variables: Option<&'a LazyVariables<'a>>,
     response_highlight: ResponseHighlightContext<'a>,
     responses_rev: u64,
     current_frame: u64,
@@ -166,7 +166,7 @@ pub struct CardShowContext<'a> {
     pub raw_editor: &'a mut crate::code_editor::state::CodeEditorState,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: u64,
-    pub variables: Option<&'a LazyVariables>,
+    pub variables: Option<&'a LazyVariables<'a>>,
     pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
     pub responses_rev: u64,
     pub cursor_index: &'a mut usize,
@@ -206,7 +206,7 @@ impl CardViewState {
         let state = self.per_file.entry(path.to_path_buf()).or_default();
         state.initialized = true;
         state.raw_fallback = false;
-        if !block_matches_filter(block, &state.filter) {
+        if !block.matches_filter(&state.filter) {
             state.filter.clear();
         }
         let id = state.ensure_id(block_index);
@@ -402,7 +402,7 @@ impl CardViewState {
             };
         }
 
-        let matching = matching_block_indices(file_state, doc, buffer_rev);
+        let (matching_filter, matching) = take_matching_block_indices(file_state, doc, buffer_rev);
         if self.renaming.as_ref().is_some_and(|r| {
             r.path.as_path() != buffer.path()
                 || file_state
@@ -540,6 +540,11 @@ impl CardViewState {
                 ui.add_space(8.0);
             });
 
+        // Restore cached matching indices if the filter text did not change during this frame.
+        if file_state.filter == matching_filter {
+            file_state.cached_matching = Some((buffer_rev, matching_filter, matching));
+        }
+
         // Evict stale highlight caches for collapsed cards / removed headers.
         self.caches
             .retain(|_, (last_frame, _)| current_frame.saturating_sub(*last_frame) <= 2);
@@ -622,31 +627,24 @@ fn sync_file_state(
     }
 }
 
-fn matching_block_indices(
+fn take_matching_block_indices(
     file_state: &mut FileCardState,
     doc: &Document,
     buffer_rev: u64,
-) -> Vec<usize> {
-    let needs_rebuild = file_state
-        .cached_matching
-        .as_ref()
-        .is_none_or(|(rev, filter, _)| *rev != buffer_rev || filter != &file_state.filter);
-    if needs_rebuild {
-        let computed: Vec<usize> = doc
-            .blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(index, block)| {
-                block_matches_filter(block, &file_state.filter).then_some(index)
-            })
-            .collect();
-        file_state.cached_matching = Some((buffer_rev, file_state.filter.clone(), computed));
+) -> (String, Vec<usize>) {
+    if let Some((rev, filter, list)) = file_state.cached_matching.take()
+        && rev == buffer_rev
+        && filter == file_state.filter
+    {
+        return (filter, list);
     }
-    file_state
-        .cached_matching
-        .as_ref()
-        .map(|(_, _, list)| list.clone())
-        .unwrap_or_default()
+    let computed: Vec<usize> = doc
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| block.matches_filter(&file_state.filter).then_some(index))
+        .collect();
+    (file_state.filter.clone(), computed)
 }
 
 struct RawFallbackCtx<'a> {
@@ -657,7 +655,7 @@ struct RawFallbackCtx<'a> {
     raw_editor: &'a mut crate::code_editor::state::CodeEditorState,
     known: Option<&'a BTreeSet<String>>,
     known_rev: u64,
-    variables: Option<&'a LazyVariables>,
+    variables: Option<&'a LazyVariables<'a>>,
     cached_responses: &'a BTreeSet<(PathBuf, String)>,
     responses_rev: u64,
     cursor_index: &'a mut usize,
@@ -722,7 +720,7 @@ fn show_raw_fallback(
                 ctx.buffer,
                 ctx.raw_editor,
                 ctx.raw_id,
-                editor::EditorHighlightContext {
+                crate::code_editor::EditorHighlightContext {
                     known: ctx.known,
                     known_rev: Some(ctx.known_rev),
                     cached_responses: Some(ctx.cached_responses),
@@ -734,15 +732,10 @@ fn show_raw_fallback(
             *ctx.cursor_index = ctx.raw_editor.head_char_index(ctx.buffer);
         });
     if append_clicked {
-        let new_idx = ctx
-            .buffer
-            .edit_text(|text| parser::append_request(text, "New request"));
-        file_state.filter.clear();
-        file_state.raw_fallback = false;
-        let new_id = file_state.ensure_id(new_idx);
-        file_state.set_id_expanded(new_id, true);
+        let (new_idx, new_id) = ctx.buffer.edit_text(|text| {
+            edits::append_request_and_select(text, file_state, pending_focus_block)
+        });
         activate_appended_block(file_state, ctx.buffer, ctx.cursor_index, new_idx, new_id);
-        *pending_focus_block = Some(new_id);
         ui.ctx().request_repaint();
     }
     file_state.drafts.clear();
@@ -1177,15 +1170,10 @@ fn show_cards_menu(
     });
 }
 
-fn block_matches_filter(block: &RequestBlock, filter: &str) -> bool {
-    block.matches_filter(filter)
-}
-
 #[cfg(test)]
 mod tests {
     use super::structured::BlockEditDraft;
     use super::*;
-    use structured::{validate_header_name, validate_url_draft};
 
     #[test]
     fn block_ids_stay_stable_across_insertions_removals_and_reorders() {
@@ -1242,17 +1230,17 @@ mod tests {
 
     #[test]
     fn validates_url_and_header_name_drafts() {
-        assert!(validate_url_draft("https://api.test/{{id}}").is_none());
-        assert!(validate_url_draft("   ").is_some());
-        assert!(validate_url_draft("https://api.test/has space").is_some());
+        assert!(parser::validate_request_url("https://api.test/{{id}}").is_none());
+        assert!(parser::validate_request_url("   ").is_some());
+        assert!(parser::validate_request_url("https://api.test/has space").is_some());
 
-        assert!(validate_header_name("Authorization").is_none());
-        assert!(validate_header_name("").is_some());
-        assert!(validate_header_name("Bad:Header").is_some());
-        assert!(validate_header_name("#comment").is_some());
-        assert!(validate_header_name("//comment").is_some());
-        assert!(validate_header_name("?query").is_some());
-        assert!(validate_header_name("&query").is_some());
+        assert!(parser::validate_header_name("Authorization").is_none());
+        assert!(parser::validate_header_name("").is_some());
+        assert!(parser::validate_header_name("Bad:Header").is_some());
+        assert!(parser::validate_header_name("#comment").is_some());
+        assert!(parser::validate_header_name("//comment").is_some());
+        assert!(parser::validate_header_name("?query").is_some());
+        assert!(parser::validate_header_name("&query").is_some());
     }
 
     #[test]
@@ -1261,11 +1249,11 @@ mod tests {
             "### Get Profile\n# @name fetchProfile\nPOST https://api.test/v2/users\n",
         );
         let block = &doc.blocks[0];
-        assert!(block_matches_filter(block, ""));
-        assert!(block_matches_filter(block, "profile"));
-        assert!(block_matches_filter(block, "FETCHPROFILE"));
-        assert!(block_matches_filter(block, "post"));
-        assert!(block_matches_filter(block, "/v2/USERS"));
-        assert!(!block_matches_filter(block, "delete"));
+        assert!(block.matches_filter(""));
+        assert!(block.matches_filter("profile"));
+        assert!(block.matches_filter("FETCHPROFILE"));
+        assert!(block.matches_filter("post"));
+        assert!(block.matches_filter("/v2/USERS"));
+        assert!(!block.matches_filter("delete"));
     }
 }

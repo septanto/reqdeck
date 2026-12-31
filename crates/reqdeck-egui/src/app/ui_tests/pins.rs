@@ -82,9 +82,9 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
     assert!(login_state.is_block_expanded(1));
 
     // Unpin both items using the sidebar × buttons; section disappears when empty.
-    click_leftmost(&mut h, "×");
+    click(&mut h, "Unpin Login");
     assert!(h.query_by_label("Pinned (1)").is_some());
-    click_leftmost(&mut h, "×");
+    click(&mut h, "Unpin Create user");
     assert!(h.state().state.pins().is_empty());
     assert!(h.query_by_label("Pinned (1)").is_none());
 }
@@ -445,7 +445,9 @@ fn unpin_button_stays_at_the_row_right_edge_while_hovered() {
         h.hover_at(before.center());
         h.run_steps(3);
         let after = row(&h);
-        let button = h.get_by_label("×").rect();
+        let button = h
+            .get_by_label("Unpin A long request name that never fits in the sidebar")
+            .rect();
         assert!(
             (after.max.x - before.max.x).abs() < 0.5
                 && (after.max.x - button.max.x - 3.0).abs() < 0.5

@@ -126,6 +126,10 @@ impl Workspace {
     /// response cache.
     pub fn editor_parts_mut(&mut self) -> EditorParts<'_> {
         EditorParts {
+            root: self.root.as_deref(),
+            selected_environment: self.session.selected_environment(),
+            env_names_revision: self.env_names_revision,
+            script_vars: self.session.script_vars(),
             buffer: self.buffer.as_mut(),
             script: self.script.as_ref().map(Result::as_ref),
             cached_responses: self.session.cached_responses(),

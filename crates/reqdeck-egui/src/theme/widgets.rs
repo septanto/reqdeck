@@ -106,11 +106,22 @@ fn square_icon_button(ui: &mut egui::Ui, spec: &IconButtonSpec<'_>, p: &Palette)
     paint_focus_ring(ui.painter(), rect, radius, &response, p);
 
     let icon_font = crate::icons::font(ui.ctx(), spec.icon_size);
-    let icon_galley = galley(ui, spec.icon, &icon_font, fg);
-    let pos = rect.center() - icon_galley.size() / 2.0;
-    ui.painter().galley(pos, icon_galley, fg);
+    paint_centered_glyph(ui, ui.painter(), spec.icon, &icon_font, fg, rect.center());
 
     response
+}
+
+/// Paint a single icon or text glyph centered at `center`.
+pub fn paint_centered_glyph(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    glyph: &str,
+    font: &FontId,
+    color: Color32,
+    center: egui::Pos2,
+) {
+    let icon_galley = galley(ui, glyph, font, color);
+    painter.galley(center - icon_galley.size() / 2.0, icon_galley, color);
 }
 
 /// 28×28 borderless Lucide icon button for toolbars and panel headers.
@@ -211,51 +222,6 @@ pub fn danger_icon_button(
         },
         p,
     )
-}
-
-/// Compact dismiss/remove Lucide icon button whose visual glyph stays hidden until
-/// `revealed` (for example, when its parent row is hovered) or the button itself is hovered/focused,
-/// while remaining interactive and present in the accessibility tree.
-pub fn hover_danger_icon_button(
-    ui: &mut egui::Ui,
-    icon: &str,
-    label: &str,
-    size: Vec2,
-    revealed: bool,
-    p: &Palette,
-) -> egui::Response {
-    let enabled = ui.is_enabled();
-    let sense = if enabled {
-        Sense::click()
-    } else {
-        Sense::hover()
-    };
-    let (rect, response) = ui.allocate_exact_size(size, sense);
-    let hovered = response.hovered();
-    let visible = revealed || hovered || response.has_focus();
-
-    if visible {
-        let radius = CornerRadius::same(5);
-        if enabled && hovered {
-            ui.painter()
-                .rect_filled(rect, radius, p.active_tint(p.danger));
-        }
-        paint_focus_ring(ui.painter(), rect, radius, &response, p);
-        let fg = if !enabled {
-            p.tint(p.weak, 95)
-        } else if hovered {
-            p.danger
-        } else {
-            p.weak
-        };
-        let icon_font = crate::icons::font(ui.ctx(), 12.0);
-        let icon_galley = galley(ui, icon, &icon_font, fg);
-        let pos = rect.center() - icon_galley.size() / 2.0;
-        ui.painter().galley(pos, icon_galley, fg);
-    }
-
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
-    response
 }
 
 // Badges & pills ----------------------------------------------------------
@@ -714,14 +680,10 @@ pub fn inline_filter_bar(
     p: &Palette,
 ) -> FilterBarResponse {
     let focused = ui.ctx().memory(|m| m.has_focus(config.id));
-    let stroke_color = if focused { p.accent } else { p.border };
     let mut changed = false;
     let mut dismissed = false;
 
-    egui::Frame::new()
-        .fill(p.text_edit)
-        .corner_radius(6)
-        .stroke(Stroke::new(1.0, stroke_color))
+    super::inline_input_frame(p, focused)
         .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             if let Some(width) = config.width {

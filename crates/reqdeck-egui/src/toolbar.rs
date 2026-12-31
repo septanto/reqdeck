@@ -679,6 +679,48 @@ fn var_filter_chip(
     response
 }
 
+fn show_value_preview(
+    ui: &mut egui::Ui,
+    value: Option<&str>,
+    text_color: egui::Color32,
+    hover_long: bool,
+    p: &Palette,
+) {
+    match value {
+        None => {
+            ui.label(
+                egui::RichText::new(format!("{}  masked", variable_tooltip::MASK))
+                    .monospace()
+                    .small()
+                    .color(p.weak),
+            );
+        }
+        Some("") => {
+            ui.label(
+                egui::RichText::new("⟨empty⟩")
+                    .monospace()
+                    .small()
+                    .color(p.weak),
+            );
+        }
+        Some(val) => {
+            let preview = variable_tooltip::value_preview(val);
+            let resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&preview)
+                        .monospace()
+                        .small()
+                        .color(text_color),
+                )
+                .truncate(),
+            );
+            if hover_long && (preview != val || val.len() > 40) {
+                resp.on_hover_text(&preview);
+            }
+        }
+    }
+}
+
 fn layer_badge_spec(layer: &VarLayer, p: &Palette) -> (&'static str, egui::Color32, egui::Color32) {
     match layer {
         VarLayer::Script => ("Session", p.accent, p.pill_bg(p.accent)),
@@ -737,23 +779,11 @@ fn show_variable_inspector_row(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         theme::pill(ui, "raw", p.warning, p.pill_bg(p.warning));
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            variable_tooltip::show_value_preview(
-                                ui,
-                                entry.value.as_deref(),
-                                p.weak,
-                                true,
-                                p,
-                            );
+                            show_value_preview(ui, entry.value.as_deref(), p.weak, true, p);
                         });
                     });
                 } else {
-                    variable_tooltip::show_value_preview(
-                        ui,
-                        entry.value.as_deref(),
-                        p.weak,
-                        true,
-                        p,
-                    );
+                    show_value_preview(ui, entry.value.as_deref(), p.weak, true, p);
                 }
             });
 
@@ -885,9 +915,15 @@ fn show_script_var_row(
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::danger_icon_button(ui, icons::X, "×", egui::Vec2::splat(20.0), p)
-                        .on_hover_text(format!("Remove variable {}", row.name))
-                        .clicked()
+                    if theme::danger_icon_button(
+                        ui,
+                        icons::X,
+                        &format!("Remove {}", row.name),
+                        egui::Vec2::splat(20.0),
+                        p,
+                    )
+                    .on_hover_text(format!("Remove variable {}", row.name))
+                    .clicked()
                     {
                         ui.ctx().data_mut(|d| {
                             d.remove_temp::<bool>(reveal_id);
@@ -916,9 +952,9 @@ fn show_script_var_row(
                                 .color(p.text),
                         );
                         let shown_val = if revealed {
-                            row.value.as_deref().unwrap_or("••••••")
+                            row.value.as_deref().unwrap_or(variable_tooltip::MASK)
                         } else {
-                            "••••••"
+                            variable_tooltip::MASK
                         };
                         ui.add(
                             egui::Label::new(
@@ -952,9 +988,15 @@ fn show_cached_response_row(
                 theme::pill(ui, status.to_string(), color, p.pill_bg(color));
                 let label = format!("{}#{id}", reqdeck_core::fs_safe::format_posix_path(path));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if theme::danger_icon_button(ui, icons::X, "×", egui::Vec2::splat(20.0), p)
-                        .on_hover_text(format!("Remove cached @{id}"))
-                        .clicked()
+                    if theme::danger_icon_button(
+                        ui,
+                        icons::X,
+                        &format!("Remove @{id}"),
+                        egui::Vec2::splat(20.0),
+                        p,
+                    )
+                    .on_hover_text(format!("Remove cached @{id}"))
+                    .clicked()
                     {
                         *action = Some(ToolbarAction::RemoveCached(
                             path.to_path_buf(),

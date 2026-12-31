@@ -216,19 +216,7 @@ impl FileDialog {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn key_input(key: egui::Key) -> egui::RawInput {
-        egui::RawInput {
-            events: vec![egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        }
-    }
+    use crate::test_util::key_input;
 
     #[test]
     fn create_dialog_prefills_directory_and_enter_submits() {

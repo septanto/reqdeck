@@ -27,6 +27,10 @@ use std::{
 
 /// Borrowed parts of a [`Workspace`] needed to draw the editor.
 pub struct EditorParts<'a> {
+    pub root: Option<&'a Path>,
+    pub selected_environment: Option<&'a Path>,
+    pub env_names_revision: u64,
+    pub script_vars: &'a ScriptVars,
     pub buffer: Option<&'a mut EditorBuffer>,
     pub script: Option<Result<&'a PairedScript, &'a PairedScriptError>>,
     pub cached_responses: &'a ResponseCache,

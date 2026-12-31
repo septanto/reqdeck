@@ -276,6 +276,22 @@ impl ReqDeckApp {
             updated_editors.insert(next_path, state);
         }
         self.code_editors = updated_editors;
+        self.code_editor_lru.retain_mut(|path| {
+            if mutation.matches_deleted(path) {
+                return false;
+            }
+            if let Some(next) = mutation.rewrite(path) {
+                *path = next;
+            }
+            true
+        });
+        if self
+            .last_recorded_request
+            .as_ref()
+            .is_some_and(|(path, ..)| mutation.affects(path))
+        {
+            self.last_recorded_request = None;
+        }
         if let Some(jump) = &mut self.pending_raw_jump {
             if mutation.matches_deleted(&jump.path) {
                 self.pending_raw_jump = None;
@@ -442,7 +458,7 @@ impl ReqDeckApp {
                         self.error = summary.warning;
                     }
                     Err(error) => {
-                        dialog.recompute_plan(&self.workspace);
+                        dialog.revalidate_collisions(&self.workspace);
                         dialog.error = Some(format!("{error:#}"));
                         self.modal = Some(ActiveModal::Import(dialog));
                     }
@@ -520,7 +536,7 @@ impl ReqDeckApp {
                         self.error = summary.warning;
                     }
                     Err(error) => {
-                        dialog.recompute_plan(&self.workspace);
+                        dialog.revalidate_collisions(&self.workspace);
                         dialog.error = Some(format!("{error:#}"));
                         self.modal = Some(ActiveModal::PostmanImport(dialog));
                     }

@@ -1,6 +1,6 @@
 use super::{
     BlockId, CardBlockView, CardFrameState, CardRenderEnv, PendingEdit,
-    structured::{paint_field_stroke, show_validation_hint, validate_header_name},
+    structured::{paint_field_stroke, should_escape_revert, show_validation_hint},
 };
 use crate::{
     editor::{self, EditBuffer, HighlightCache, VariableFieldConfig},
@@ -9,7 +9,10 @@ use crate::{
     variable_tooltip::{self, VariableTooltip},
 };
 use eframe::egui;
-use reqdeck_core::{highlight::TokenKind, parser::Request};
+use reqdeck_core::{
+    highlight::TokenKind,
+    parser::{Request, validate_header_name},
+};
 use std::collections::HashMap;
 
 pub(super) fn show_headers_table(
@@ -150,11 +153,7 @@ fn show_existing_header_row(
                 state.activate_block(row_env.env, block_id, block_byte_start);
             }
 
-            let escape_revert = name_error_before.is_some()
-                && (name_resp.has_focus() || name_resp.lost_focus())
-                && ui
-                    .ctx()
-                    .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+            let escape_revert = should_escape_revert(ui, name_error_before.is_some(), &name_resp);
 
             if remove_clicked {
                 state.activate_block(row_env.env, block_id, block_byte_start);

@@ -10,6 +10,7 @@ use crate::{
     explorer::{self as explorer_ui, ExplorerState},
     file_dialog::FileDialog,
     finder::QuickFinder,
+    import_ui::{NativeFilePicker, PollPicker},
     pins::PinSidebarAction,
     theme::{self, Palette},
 };
@@ -45,6 +46,8 @@ pub struct ReqDeckApp {
     state: StateStore,
     prefs: UiPreferences,
     code_editors: HashMap<PathBuf, CodeEditorState>,
+    code_editor_lru: Vec<PathBuf>,
+    last_recorded_request: Option<(PathBuf, u64, usize)>,
     completion_popup: crate::completion_popup::CompletionPopupState,
     problems: panels::EditorProblems,
     problem_jump: Option<panels::ProblemJump>,
@@ -57,7 +60,7 @@ pub struct ReqDeckApp {
     error: Option<String>,
     error_from_flush: bool,
     status: String,
-    folder_picker: Option<mpsc::Receiver<Option<PathBuf>>>,
+    folder_picker: NativeFilePicker<()>,
     modal: Option<ActiveModal>,
     discard_on_exit: bool,
     focus_editor: bool,
@@ -98,6 +101,8 @@ impl ReqDeckApp {
             state,
             prefs,
             code_editors: HashMap::new(),
+            code_editor_lru: Vec::new(),
+            last_recorded_request: None,
             completion_popup: crate::completion_popup::CompletionPopupState::default(),
             problems: panels::EditorProblems::default(),
             problem_jump: None,
@@ -110,7 +115,7 @@ impl ReqDeckApp {
             error: None,
             error_from_flush: false,
             status: "Open a workspace to get started".into(),
-            folder_picker: None,
+            folder_picker: NativeFilePicker::default(),
             modal: None,
             discard_on_exit: false,
             focus_editor: false,
@@ -403,6 +408,11 @@ impl ReqDeckApp {
     }
 
     fn reconcile_active_buffer(&mut self) {
+        if let Some(buffer) = self.workspace.buffer()
+            && let Some(editor_state) = self.code_editors.get_mut(buffer.path())
+        {
+            editor_state.snapshot_text_hash(buffer.text());
+        }
         let mut mutations = Vec::new();
         if let Some(buffer) = self.workspace.buffer_mut()
             && buffer.syntax_kind() == SyntaxKind::Http
@@ -422,7 +432,7 @@ impl ReqDeckApp {
 
     /// Central state transition whenever the active editor file changes (file open, create,
     /// jump, sidecar creation, or import). Ensures completion popups, paired-file metadata,
-    /// jump state, and card state stay consistently synchronized across all entry points.
+    /// jump state, card state, and editor render/LRU caches stay consistently synchronized.
     pub(super) fn on_active_file_changed(&mut self, path: &Path, focus_editor: bool) {
         self.completion_popup.close();
         self.caches.invalidate_paired_http_meta();
@@ -430,6 +440,24 @@ impl ReqDeckApp {
         self.pending_raw_jump = None;
         self.problem_jump = None;
         self.focus_editor = focus_editor;
+        for (editor_path, state) in &mut self.code_editors {
+            if editor_path.as_path() != path {
+                state.clear_render_caches();
+            }
+        }
+        self.code_editor_lru.retain(|p| p.as_path() != path);
+        self.code_editor_lru.push(path.to_path_buf());
+        const MAX_RETAINED_CODE_EDITORS: usize = 32;
+        while self.code_editors.len() > MAX_RETAINED_CODE_EDITORS {
+            let Some(oldest) = self.code_editor_lru.first().cloned() else {
+                break;
+            };
+            if oldest.as_path() == path {
+                break;
+            }
+            self.code_editor_lru.remove(0);
+            self.code_editors.remove(&oldest);
+        }
     }
 
     /// Synchronize session/response state and persisted last-environment after a workspace
@@ -518,15 +546,19 @@ impl ReqDeckApp {
         }
     }
 
-    /// Identity of the request block at `block_index`, or of the block under the cursor
-    /// when `block_index` is `None`. `None` when no `.http` block is selected.
-    fn request_identity(&mut self, block_index: Option<usize>) -> Option<RequestIdentity> {
-        let path = self
-            .workspace
-            .buffer()
-            .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)?
-            .path()
-            .to_path_buf();
+    /// Resolve the active `.http` block at `block_index` (or under the cursor when `None`)
+    /// without mutating session/navigation state.
+    fn resolve_request_block(
+        &mut self,
+        block_index: Option<usize>,
+    ) -> Option<(PathBuf, u64, usize, Arc<parser::Document>)> {
+        let (path, rev) = {
+            let buffer = self
+                .workspace
+                .buffer()
+                .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)?;
+            (buffer.path().to_path_buf(), buffer.revision())
+        };
         let doc = self.cached_document()?;
         let index = match block_index {
             Some(index) => index,
@@ -539,24 +571,65 @@ impl ReqDeckApp {
                     .or_else(|| (doc.blocks.len() == 1).then_some(0))?
             }
         };
-        let block = doc.blocks.get(index)?;
+        doc.blocks.get(index)?;
+        Some((path, rev, index, doc))
+    }
+
+    /// Record the active `.http` request for sidecar re-runs and workspace restore,
+    /// skipping redundant allocations when `(path, buffer_rev, index)` is unchanged.
+    fn record_active_request(
+        &mut self,
+        path: &Path,
+        buffer_rev: u64,
+        index: usize,
+        block: &parser::RequestBlock,
+    ) {
+        if self
+            .last_recorded_request
+            .as_ref()
+            .is_some_and(|(p, r, i)| p.as_path() == path && *r == buffer_rev && *i == index)
+        {
+            return;
+        }
+        self.last_recorded_request = Some((path.to_path_buf(), buffer_rev, index));
         self.session
             .last_http_block
-            .insert(path.clone(), (index, block.name.clone()));
-        let (method, url) = match &block.request {
-            Ok(req) => (Some(req.method.clone()), Some(req.url.clone())),
-            Err(_) => (None, None),
-        };
+            .insert(path.to_path_buf(), (index, block.name.clone()));
+        let (method, url) = block.method_and_url();
         self.state
             .set_last_request(Some(reqdeck_core::finder::RequestTarget {
-                path: path.clone(),
+                path: path.to_path_buf(),
                 block_index: index,
                 line: block.lines.start,
                 name: block.name.clone(),
                 request_id: block.request_id.clone(),
-                method,
-                url,
+                method: method.map(str::to_owned),
+                url: url.map(str::to_owned),
             }));
+    }
+
+    /// Pure identity of the request block at `block_index`, or of the block under the cursor
+    /// when `block_index` is `None`. `None` when no `.http` block is selected.
+    fn request_identity(&mut self, block_index: Option<usize>) -> Option<RequestIdentity> {
+        let (path, _, index, doc) = self.resolve_request_block(block_index)?;
+        let block = doc.blocks.get(index)?;
+        Some(Self::build_request_identity(
+            &mut self.cards,
+            path,
+            index,
+            block,
+        ))
+    }
+
+    /// Identity of the request block at `block_index` (or under the cursor), also recording it
+    /// as the active request for sidecar re-run and session restore.
+    fn request_identity_and_record(
+        &mut self,
+        block_index: Option<usize>,
+    ) -> Option<RequestIdentity> {
+        let (path, rev, index, doc) = self.resolve_request_block(block_index)?;
+        let block = doc.blocks.get(index)?;
+        self.record_active_request(&path, rev, index, block);
         Some(Self::build_request_identity(
             &mut self.cards,
             path,
@@ -591,22 +664,54 @@ impl ReqDeckApp {
         if self.prefs.editor_mode == EditorViewMode::Cards && !self.cards.is_raw_fallback(&path) {
             self.session.raw_panel_override = None;
             let index = self.cards.active_block(&path)?;
-            self.request_identity(Some(index))
+            self.request_identity_and_record(Some(index))
         } else {
             let cursor = self.workspace.cursor_index();
             if let Some((override_path, override_cursor, override_index)) =
                 self.session.raw_panel_override.clone()
             {
                 if override_path == path && override_cursor == cursor {
-                    if let Some(identity) = self.request_identity(Some(override_index)) {
+                    if let Some(identity) = self.request_identity_and_record(Some(override_index)) {
                         return Some(identity);
                     }
                 } else {
                     self.session.raw_panel_override = None;
                 }
             }
-            self.request_identity(None)
+            self.request_identity_and_record(None)
         }
+    }
+
+    fn active_editor_snapshot(
+        &self,
+    ) -> (
+        Option<PathBuf>,
+        u64,
+        usize,
+        Option<usize>,
+        bool,
+        EditorViewMode,
+    ) {
+        let (path, rev, active_card, raw_fallback) = match self.workspace.buffer() {
+            Some(buffer) => {
+                let p = buffer.path();
+                (
+                    Some(p.to_path_buf()),
+                    buffer.revision(),
+                    self.cards.active_block(p),
+                    self.cards.is_raw_fallback(p),
+                )
+            }
+            None => (None, 0, None, false),
+        };
+        (
+            path,
+            rev,
+            self.workspace.cursor_index(),
+            active_card,
+            raw_fallback,
+            self.prefs.editor_mode,
+        )
     }
 
     /// Keep the response panel in step with the active request: stash the state of the
@@ -626,6 +731,8 @@ impl ReqDeckApp {
         self.request_index.clear();
         self.caches.clear();
         self.code_editors.clear();
+        self.code_editor_lru.clear();
+        self.last_recorded_request = None;
         self.problems = panels::EditorProblems::default();
         self.problem_jump = None;
         self.pending_raw_jump = None;
@@ -902,48 +1009,34 @@ impl ReqDeckApp {
     }
 
     fn pick_folder(&mut self, ctx: &egui::Context) {
-        if self.folder_picker.is_some() {
-            return;
-        }
-        let (sender, receiver) = mpsc::channel();
         let directory = self.workspace.root().map(Path::to_path_buf);
-        let ctx = ctx.clone();
-        match std::thread::Builder::new()
-            .name("reqdeck-folder-picker".into())
-            .spawn(move || {
+        if let Err(err) = self
+            .folder_picker
+            .start(ctx, (), "reqdeck-folder-picker", move || {
                 let mut dialog = rfd::FileDialog::new().set_title("Open ReqDeck workspace");
                 if let Some(directory) = directory {
                     dialog = dialog.set_directory(directory);
                 }
-                let _ = sender.send(dialog.pick_folder());
-                ctx.request_repaint();
-            }) {
-            Ok(_) => self.folder_picker = Some(receiver),
-            Err(err) => {
-                self.error = Some(format!("Could not open folder picker: {err}"));
-            }
+                dialog.pick_folder()
+            })
+        {
+            self.error = Some(format!("Could not open folder picker: {err}"));
         }
     }
 
     fn poll_folder_picker(&mut self) {
-        let Some(receiver) = &self.folder_picker else {
-            return;
-        };
-        match receiver.try_recv() {
-            Ok(path) => {
-                self.folder_picker = None;
-                if let Some(path) = path {
-                    let result = self.open_workspace(&path);
-                    self.report(result, "Workspace opened");
-                } else {
-                    self.status = "Folder selection canceled or unavailable · use Open path… if no dialog appeared".into();
-                }
+        match self.folder_picker.poll() {
+            PollPicker::Picked((), Some(path)) => {
+                let result = self.open_workspace(&path);
+                self.report(result, "Workspace opened");
             }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.folder_picker = None;
+            PollPicker::Picked((), None) => {
+                self.status = "Folder selection canceled or unavailable · use Open path… if no dialog appeared".into();
+            }
+            PollPicker::Disconnected => {
                 self.error = Some("The folder picker stopped unexpectedly".into());
             }
-            Err(mpsc::TryRecvError::Empty) => {}
+            PollPicker::Idle => {}
         }
     }
 
@@ -1272,6 +1365,11 @@ impl ReqDeckApp {
         };
         match prepared {
             Ok(prepared) => {
+                if let Some((path, rev, idx, doc)) = self.resolve_request_block(block_index)
+                    && let Some(block) = doc.blocks.get(idx)
+                {
+                    self.record_active_request(&path, rev, idx, block);
+                }
                 self.submit_prepared_request(
                     ctx,
                     PendingTrustRequest {
@@ -1568,12 +1666,15 @@ impl ReqDeckApp {
         self.show_sidebar(ui, &ctx, modal_open, buffer_dirty, &p);
         let active_before = self.sync_response_panel();
         self.show_response_panel(ui, modal_open, &p);
-        let cursor_before = self.workspace.cursor_index();
+        let snapshot_before = self.active_editor_snapshot();
         let card_send_index = self.show_editor_panel(ui, &ctx, modal_open, &p);
-        let active_after = self.active_request_identity();
-        if self.workspace.cursor_index() != cursor_before || active_after != active_before {
-            self.session.sync_panel(active_after);
-            ctx.request_repaint();
+        let snapshot_after = self.active_editor_snapshot();
+        if snapshot_after != snapshot_before {
+            let active_after = self.active_request_identity();
+            if snapshot_after.2 != snapshot_before.2 || active_after != active_before {
+                self.session.sync_panel(active_after);
+                ctx.request_repaint();
+            }
         }
 
         // Consume Ctrl+Enter before the editors, but send after rendering so the cursor
@@ -1662,6 +1763,7 @@ impl eframe::App for ReqDeckApp {
 mod tests {
     use super::*;
     use crate::file_dialog::FileOperation;
+    use crate::test_util::key_input;
     use std::fs;
 
     fn workspace() -> (tempfile::TempDir, Workspace) {
@@ -1672,19 +1774,6 @@ mod tests {
         workspace.open(dir.path()).unwrap();
         workspace.select(Path::new("a.http")).unwrap();
         (dir, workspace)
-    }
-
-    fn key_input(key: egui::Key) -> egui::RawInput {
-        egui::RawInput {
-            events: vec![egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        }
     }
 
     #[test]

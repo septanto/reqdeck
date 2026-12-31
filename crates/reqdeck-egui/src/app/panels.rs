@@ -10,7 +10,6 @@ use crate::{
         HookChange, ScriptRunMode,
     },
     completion_popup::CompletionProvider,
-    editor,
     editor_snippets::{self, SnippetInsertion},
     explorer::{ExplorerContext, ExplorerUiAction},
     http_snippets,
@@ -109,7 +108,7 @@ impl ReqDeckApp {
                     variables_count,
                     variables_error: variables_error.as_deref(),
                     has_buffer: workspace.buffer().is_some(),
-                    folder_picker_busy: self.folder_picker.is_some(),
+                    folder_picker_busy: self.folder_picker.is_active(),
                     session_count,
                     cached_entries: &cached_entries,
                     script_vars: &script_vars,
@@ -255,7 +254,7 @@ impl ReqDeckApp {
                                     .on_hover_text(error);
                                 return;
                             }
-                            if self.folder_picker.is_some() {
+                            if self.folder_picker.is_active() {
                                 ui.add(egui::Spinner::new().size(12.0));
                                 ui.label(small("Choose a workspace folder…", p.weak));
                                 return;
@@ -311,7 +310,7 @@ impl ReqDeckApp {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let ws_ctx = SidebarWorkspaceContext {
                         workspace_root: self.workspace.root(),
-                        folder_picker_busy: self.folder_picker.is_some(),
+                        folder_picker_busy: self.folder_picker.is_active(),
                         workspace_trusted,
                     };
                     if let Some(action) = toolbar::show_sidebar_workspace(ui, &ws_ctx) {
@@ -454,7 +453,6 @@ impl ReqDeckApp {
     ) -> Option<usize> {
         let root = self.workspace.root().map(Path::to_path_buf);
         let (known_vars, known_rev) = self.caches.cached_known_variables(&self.workspace);
-        let mut prepared_variables = self.caches.prepare_variables(&self.workspace);
         let (has_sidecar, paired_http) = self.caches.sidecar_status(&self.workspace);
         let paired_meta = self.caches.paired_http_meta(&self.workspace);
         let cached_keys = self.workspace.cached_responses().keys_arc();
@@ -549,7 +547,6 @@ impl ReqDeckApp {
             .unwrap_or_default();
         let mut hook_edits = Vec::new();
         let mut pending_request_id: Option<(usize, String)> = None;
-        let variable_inspector = prepared_variables.as_ref().map(|(_, lazy)| lazy);
 
         egui::CentralPanel::default()
             .frame(theme::editor_frame(p))
@@ -558,32 +555,33 @@ impl ReqDeckApp {
                     ui.disable();
                 }
                 let EditorParts {
+                    root: ws_root,
+                    selected_environment,
+                    env_names_revision,
+                    script_vars,
                     buffer,
                     script,
                     cached_responses: cached_responses_ref,
                 } = self.workspace.editor_parts_mut();
                 if let Some(buffer) = buffer {
+                    let prepared_variables = self.caches.prepare_variables(
+                        ws_root,
+                        selected_environment,
+                        env_names_revision,
+                        script_vars.as_values_ref(),
+                        Some(buffer),
+                    );
+                    let variable_inspector = prepared_variables.as_ref().map(|(_, lazy)| lazy);
                     ui.spacing_mut().item_spacing.y = 0.0;
                     let is_http = buffer.syntax_kind() == SyntaxKind::Http;
                     let is_js = buffer.syntax_kind() == SyntaxKind::Js;
                     let active_path = buffer.path().to_path_buf();
-                    // Release render caches on inactive files and cap retained per-file editor states.
-                    if self.code_editors.len() > 1 {
-                        for (path, state) in &mut self.code_editors {
-                            if path != &active_path {
-                                state.clear_render_caches();
-                            }
-                        }
-                        if self.code_editors.len() > 32 {
-                            self.code_editors.retain(|path, _| path == &active_path);
-                        }
-                    }
                     let editor_state = self.code_editors.entry(active_path.clone()).or_default();
                     if is_http && self.prefs.editor_mode == EditorViewMode::Raw {
                         crate::code_editor::sync_folds(
                             buffer,
                             editor_state,
-                            editor::EditorHighlightContext {
+                            crate::code_editor::EditorHighlightContext {
                                 known: known_vars.as_deref(),
                                 known_rev: Some(known_rev),
                                 cached_responses: Some(&cached_keys),
@@ -740,7 +738,8 @@ impl ReqDeckApp {
                                 }
                             }
                             Some(CardAction::CopyCurl { index, resolve }) => {
-                                self.copy_request_as_curl(ctx, Some(index), resolve);
+                                header_action =
+                                    Some(EditorHeaderAction::CopyCurl { index, resolve });
                             }
                             Some(CardAction::CreateScript) => {
                                 header_action = Some(EditorHeaderAction::CreateSidecar(
@@ -754,7 +753,7 @@ impl ReqDeckApp {
                                 header_action = Some(EditorHeaderAction::DiscardScriptEdits);
                             }
                             Some(CardAction::OpenImportCurl) => {
-                                self.open_curl_import_dialog();
+                                header_action = Some(EditorHeaderAction::OpenImportCurl);
                             }
                             None => {}
                         }
@@ -892,7 +891,7 @@ impl ReqDeckApp {
                                     editor_state,
                                     crate::code_editor::CodeEditorOptions {
                                         id,
-                                        highlight: editor::EditorHighlightContext {
+                                        highlight: crate::code_editor::EditorHighlightContext {
                                             known: known_vars.as_deref(),
                                             known_rev: Some(known_rev),
                                             cached_responses: Some(&cached_keys),
@@ -932,14 +931,14 @@ impl ReqDeckApp {
                                 cursor_index = editor_state.head_char_index(buffer);
                             });
                     }
+                    if let Some((key, lazy)) = prepared_variables {
+                        self.caches.finish_variables(key, lazy);
+                    }
                 } else {
                     show_welcome_state(ui, p);
                 }
             });
 
-        if let Some((key, lazy)) = prepared_variables.take() {
-            self.caches.finish_variables(key, lazy);
-        }
         self.workspace.set_cursor_index(cursor_index);
         for edit in hook_edits {
             let result = match edit.change {

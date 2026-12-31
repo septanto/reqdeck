@@ -4,9 +4,9 @@
 use crate::{
     editor_snippets::{
         InsertMenuConfig, NamedSnippetItem, ReferencePopoverConfig, SnippetCategoryGroup,
-        SnippetInsertion, SnippetMenuEntry, reference_row, show_insert_menu,
+        SnippetInsertion, SnippetMenuEntry, show_insert_menu, show_reference_section,
     },
-    theme::{self, Palette},
+    theme::Palette,
 };
 use eframe::egui;
 use reqdeck_core::{
@@ -88,6 +88,14 @@ pub fn show_insert_button(
     )
 }
 
+/// Explanation shown when a hook snippet requires a parameter missing from the hook signature.
+pub fn missing_param_tooltip(name: &str, slot: HookSlot) -> String {
+    format!(
+        "Needs `{name}`. Add it to {}(…) in the script file.",
+        slot.key()
+    )
+}
+
 /// `Insert` menu of one request hook, whose `params` are the names it can use. Leaves out what
 /// belongs outside a hook. `id` is unique to the hook's editor.
 pub fn show_hook_insert_button(
@@ -124,12 +132,9 @@ pub fn show_hook_insert_button(
                         description: s.description,
                         template: s.body,
                         top_level: false,
-                        disabled: s.missing_param(params).map(|name| {
-                            format!(
-                                "Needs `{name}`. Add it to {}(…) in the script file.",
-                                slot.key()
-                            )
-                        }),
+                        disabled: s
+                            .missing_param(params)
+                            .map(|name| missing_param_tooltip(name, slot)),
                     })
                     .collect()
             };
@@ -197,25 +202,26 @@ fn show_api_reference(
                         || contains_ascii_case_insensitive(doc.summary, query))
             })
             .collect();
-        if matching.is_empty() {
-            continue;
-        }
-        if *any_shown {
-            theme::dropdown_divider(ui, p);
-        }
-        *any_shown = true;
-        theme::dropdown_section(ui, receiver.label(), p);
-        for doc in matching {
-            if reference_row(ui, doc.signature, doc.summary, doc.return_type, p).clicked() {
-                let top_level = doc.is_top_level();
-                *chosen = Some(SnippetInsertion {
-                    template: doc.insert_template.to_owned(),
-                    top_level,
-                    label: doc.signature.to_owned(),
-                });
-                ui.close();
-            }
-        }
+        show_reference_section(
+            ui,
+            receiver.label(),
+            &matching,
+            any_shown,
+            chosen,
+            p,
+            |doc| {
+                (
+                    doc.signature,
+                    doc.summary,
+                    doc.return_type,
+                    SnippetInsertion {
+                        template: doc.insert_template.to_owned(),
+                        top_level: doc.is_top_level(),
+                        label: doc.signature.to_owned(),
+                    },
+                )
+            },
+        );
     }
 
     if hook.is_some() {
@@ -234,21 +240,24 @@ fn show_api_reference(
                 || contains_ascii_case_insensitive(dir.summary, query)
         })
         .collect();
-    if !matching_dirs.is_empty() {
-        if *any_shown {
-            theme::dropdown_divider(ui, p);
-        }
-        *any_shown = true;
-        theme::dropdown_section(ui, "Directives", p);
-        for dir in matching_dirs {
-            if reference_row(ui, dir.signature, dir.summary, Some(dir.range), p).clicked() {
-                *chosen = Some(SnippetInsertion {
+    show_reference_section(
+        ui,
+        "Directives",
+        &matching_dirs,
+        any_shown,
+        chosen,
+        p,
+        |dir| {
+            (
+                dir.signature,
+                dir.summary,
+                Some(dir.range),
+                SnippetInsertion {
                     template: dir.insert_template.to_owned(),
                     top_level: true,
                     label: dir.signature.to_owned(),
-                });
-                ui.close();
-            }
-        }
-    }
+                },
+            )
+        },
+    );
 }

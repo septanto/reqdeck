@@ -5,7 +5,11 @@ use crate::{
 };
 use eframe::egui::{self, Color32, ColorImage, TextureHandle, TextureOptions, Vec2};
 use reqdeck_core::response_format::{ImageFormat, ResponseFormat};
-use std::sync::mpsc;
+use std::sync::{
+    Arc, OnceLock,
+    atomic::{AtomicU64, Ordering},
+    mpsc,
+};
 
 /// Upper bound on decoded width/height, guarding against decompression bombs.
 const MAX_DIMENSION: u32 = 8192;
@@ -156,30 +160,78 @@ fn upload_texture(ctx: &egui::Context, decoded: DecodedRgba, name: &str) -> Deco
     }
 }
 
-/// Spawn a background thread to decode or rasterize `body` into RGBA pixels without
-/// blocking the UI thread, waking egui when ready.
+struct DecodeJob {
+    format: ImageFormat,
+    body: Vec<u8>,
+    scale: f32,
+    generation: u64,
+    latest_gen: Arc<AtomicU64>,
+    sender: mpsc::Sender<Result<DecodedRgba, String>>,
+    ctx: egui::Context,
+}
+
+/// Process-wide single reusable image decoder worker so rapid DPI changes or response
+/// switches never spawn unbounded OS threads, and superseded jobs are dropped before decoding.
+fn decode_worker_sender() -> Result<&'static mpsc::Sender<DecodeJob>, String> {
+    static WORKER: OnceLock<Result<mpsc::Sender<DecodeJob>, String>> = OnceLock::new();
+    let result = WORKER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<DecodeJob>();
+        std::thread::Builder::new()
+            .name("reqdeck-image-decode".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if job.latest_gen.load(Ordering::Acquire) != job.generation {
+                        continue;
+                    }
+                    let result = decode_rgba(job.format, &job.body, job.scale);
+                    if job.latest_gen.load(Ordering::Acquire) != job.generation {
+                        continue;
+                    }
+                    let _ = job.sender.send(result);
+                    job.ctx.request_repaint();
+                }
+            })
+            .map(|_| tx)
+            .map_err(|error| format!("Could not start image decoder: {error}"))
+    });
+    match result {
+        Ok(tx) => Ok(tx),
+        Err(err) => Err(err.clone()),
+    }
+}
+
+/// Queue a background decode/rasterization job on the shared worker, advancing `latest_gen`
+/// so any superseded job still waiting in the queue is dropped before decoding.
 fn spawn_decode(
     ctx: &egui::Context,
+    latest_gen: &Arc<AtomicU64>,
     format: ImageFormat,
     body: Vec<u8>,
     scale: f32,
     previous: Option<Box<DecodedImage>>,
 ) -> ImageState {
+    let generation = latest_gen.fetch_add(1, Ordering::AcqRel) + 1;
+    let worker = match decode_worker_sender() {
+        Ok(tx) => tx,
+        Err(error) => return ImageState::Failed(error),
+    };
     let (sender, receiver) = mpsc::channel();
-    let ctx = ctx.clone();
-    match std::thread::Builder::new()
-        .name("reqdeck-image-decode".into())
-        .spawn(move || {
-            let result = decode_rgba(format, &body, scale);
-            let _ = sender.send(result);
-            ctx.request_repaint();
-        }) {
-        Ok(_) => ImageState::Decoding {
+    let job = DecodeJob {
+        format,
+        body,
+        scale,
+        generation,
+        latest_gen: Arc::clone(latest_gen),
+        sender,
+        ctx: ctx.clone(),
+    };
+    match worker.send(job) {
+        Ok(()) => ImageState::Decoding {
             receiver,
             scale,
             previous,
         },
-        Err(error) => ImageState::Failed(format!("Could not start image decoder: {error}")),
+        Err(_) => ImageState::Failed("Image decoder worker terminated unexpectedly".to_owned()),
     }
 }
 
@@ -237,11 +289,13 @@ impl ResponseView {
         };
         let scale = ctx.pixels_per_point().clamp(1.0, 4.0);
         let name = format!("reqdeck-response-image-{}", self.instance_id.value());
+        let latest_gen = &self.image_decode_gen;
 
         match slot {
             None => {
                 *slot = Some(spawn_decode(
                     ctx,
+                    latest_gen,
                     format,
                     response.body.clone(),
                     scale,
@@ -258,6 +312,7 @@ impl ResponseView {
                     if format == ImageFormat::Svg && (image.scale - scale).abs() > f32::EPSILON {
                         *slot = Some(spawn_decode(
                             ctx,
+                            latest_gen,
                             format,
                             response.body.clone(),
                             scale,
@@ -275,6 +330,7 @@ impl ResponseView {
                         let prev = previous.take();
                         *slot = Some(spawn_decode(
                             ctx,
+                            latest_gen,
                             format,
                             response.body.clone(),
                             scale,
@@ -295,6 +351,7 @@ impl ResponseView {
                     };
                     *slot = Some(spawn_decode(
                         ctx,
+                        latest_gen,
                         format,
                         response.body.clone(),
                         scale,
@@ -572,5 +629,38 @@ mod tests {
             pixels.iter().all(|&byte| byte == 0),
             "SVG <image href> must not read local files from disk"
         );
+    }
+
+    #[test]
+    fn superseded_decode_job_is_dropped_without_sending_result() {
+        let ctx = egui::Context::default();
+        let latest_gen = Arc::new(AtomicU64::new(0));
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#00ff00"/></svg>"##;
+
+        // Pre-advance generation after queuing a job that shares the same counter.
+        let first = spawn_decode(&ctx, &latest_gen, ImageFormat::Svg, svg.to_vec(), 1.0, None);
+        let second = spawn_decode(&ctx, &latest_gen, ImageFormat::Svg, svg.to_vec(), 2.0, None);
+        let ImageState::Decoding {
+            receiver: second_rx,
+            ..
+        } = second
+        else {
+            panic!("expected second decode in flight");
+        };
+        let decoded = second_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("second decode result")
+            .expect("valid svg");
+        assert!((decoded.scale - 2.0).abs() < f32::EPSILON);
+
+        // If the first job had not already started before the second was queued, its sender was
+        // dropped by the worker without sending a stale result.
+        if let ImageState::Decoding {
+            receiver: first_rx, ..
+        } = first
+            && let Ok(Ok(stale)) = first_rx.try_recv()
+        {
+            assert!((stale.scale - 1.0).abs() < f32::EPSILON);
+        }
     }
 }

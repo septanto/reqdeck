@@ -4,11 +4,10 @@
 use super::{CardAction, CardBlockView, CardFrameState, CardRenderEnv, PendingEdit};
 use crate::{
     code_editor::{
-        self, CodeEditorOptions, EditorLineMarker, EmbeddedView, MarkerSeverity,
-        state::CodeEditorState,
+        self, CodeEditorOptions, EditorHighlightContext, EditorLineMarker, EmbeddedView,
+        MarkerSeverity, state::CodeEditorState,
     },
     completion_popup::{CompletionPopupState, CompletionProvider},
-    editor::EditorHighlightContext,
     editor_snippets::{SnippetInsertion, plan_snippet_insertion},
     js_snippets,
     theme::{self, ButtonTone, Palette, Tip as _},
@@ -152,21 +151,15 @@ fn hook_result_color(result: &HookResult, p: &Palette) -> egui::Color32 {
     }
 }
 
-pub(super) fn show_result_summary(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    env: CardRenderEnv<'_>,
-    block: &RequestBlock,
-    slot: HookSlot,
-) {
-    if let Some(result) = hook_result(env, block, slot)
+pub(super) fn show_result_summary(ui: &mut egui::Ui, p: &Palette, result: Option<&HookResult>) {
+    if let Some(result) = result
         && let Some(summary) = result.summary()
     {
         ui.add(
             egui::Label::new(
                 egui::RichText::new(summary)
                     .small()
-                    .color(hook_result_color(&result, p)),
+                    .color(hook_result_color(result, p)),
             )
             .selectable(false)
             .truncate(),
@@ -174,7 +167,11 @@ pub(super) fn show_result_summary(
     }
 }
 
-fn hook_result(env: CardRenderEnv<'_>, block: &RequestBlock, slot: HookSlot) -> Option<HookResult> {
+pub(super) fn hook_result(
+    env: CardRenderEnv<'_>,
+    block: &RequestBlock,
+    slot: HookSlot,
+) -> Option<HookResult> {
     let report = env.scripts.last_reports.get(block.request_id.as_deref()?)?;
     let fingerprint = env.scripts.open().map(PairedScript::fingerprint);
     Some(HookResult::from_report(report, slot, fingerprint))
@@ -386,11 +383,26 @@ pub(super) fn evict_hidden_editors(
         completion.close();
     }
     if editors.len() > MAX_RETAINED_EDITORS {
-        editors.retain(|_, editor| is_shown(editor));
+        let mut hidden: Vec<(egui::Id, u64)> = editors
+            .iter()
+            .filter(|(_, editor)| !is_shown(editor))
+            .map(|(&id, editor)| (id, editor.last_frame))
+            .collect();
+        hidden.sort_unstable_by_key(|&(_, last_frame)| last_frame);
+        let to_drop = editors.len().saturating_sub(MAX_RETAINED_EDITORS);
+        for (id, _) in hidden.into_iter().take(to_drop) {
+            editors.remove(&id);
+        }
     }
     for editor in editors.values_mut().filter(|editor| !is_shown(editor)) {
         editor.state.clear_render_caches();
     }
+}
+
+pub(super) struct ScriptTabArgs<'a> {
+    pub slot: HookSlot,
+    pub result: Option<&'a HookResult>,
+    pub insertion: Option<SnippetInsertion>,
 }
 
 pub(super) fn show_script_tab(
@@ -399,10 +411,15 @@ pub(super) fn show_script_tab(
     env: CardRenderEnv<'_>,
     state: &mut CardFrameState<'_>,
     card: CardBlockView<'_>,
-    slot: HookSlot,
-    insertion: Option<SnippetInsertion>,
+    args: ScriptTabArgs<'_>,
 ) {
-    let result = hook_result(env, card.block, slot).unwrap_or_default();
+    let ScriptTabArgs {
+        slot,
+        result,
+        insertion,
+    } = args;
+    let default_result = HookResult::default();
+    let result = result.unwrap_or(&default_result);
     let script = match env.scripts.script {
         Some(Err(error)) => {
             show_unreadable_script(ui, p, state, env, error);
@@ -513,7 +530,7 @@ pub(super) fn show_script_tab(
         show_save_error(ui, p, state, error);
         return;
     }
-    show_failures(ui, p, &result);
+    show_failures(ui, p, result);
     ui.add_space(8.0);
     // Keep draft / read-only explanations ahead of general script-run notes.
     let run_note = run_mode_note(env.scripts.run_mode)
@@ -646,7 +663,8 @@ fn show_code(
         popup.handle_keys_before_editor(ui.ctx(), id, buffer, state, *provider);
         completion_open |= popup.is_active_in(id);
     }
-    let line_count = buffer.text().matches('\n').count() + 1;
+    state.sync_buffer(buffer);
+    let line_count = state.line_index.line_count();
     let end_line = pane.first_line + line_count;
     let markers: Vec<EditorLineMarker> = pane
         .failures
@@ -758,10 +776,7 @@ fn show_starters(
             let missing = snippet.missing_param(params);
             let enabled = missing.is_none();
             let tip = match missing {
-                Some(name) => format!(
-                    "Needs `{name}`. Add it to {}(…) in the script file.",
-                    slot.key()
-                ),
+                Some(name) => js_snippets::missing_param_tooltip(name, slot),
                 None => snippet.description.to_owned(),
             };
             let tone = ButtonTone::Secondary;

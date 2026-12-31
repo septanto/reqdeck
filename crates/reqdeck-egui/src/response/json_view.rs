@@ -1,8 +1,6 @@
 use super::{
     ResponseView,
-    selection::{
-        JsonCursor, JsonSelection, extract_selected_text, paint_galley_selection, word_range_at,
-    },
+    selection::{JsonSelection, paint_galley_selection},
     virtual_list::{
         GutterMetrics, GutterRow, HeightMeasure, VirtualizedList, WrappedHeightCache,
         build_prefix_y, mono_char_width, show_filtered_empty_state, show_response_viewport,
@@ -16,10 +14,63 @@ use eframe::egui::{
     self, CornerRadius, CursorIcon, FontId, Sense, Stroke, TextFormat, Vec2,
     text::{LayoutJob, TextWrapping},
 };
-use reqdeck_core::json_tree::{JsonNode, JsonNodeKind, JsonRow, JsonRowKind, JsonTree};
-use std::sync::Arc;
+use reqdeck_core::json_tree::{
+    JsonNode, JsonNodeKind, JsonRow, JsonRowKind, JsonTextCursor, JsonTree, word_range_at,
+};
+use std::{collections::HashMap, sync::Arc};
 
 const JSON_INDENT: f32 = 16.0;
+const MAX_CACHED_JSON_ROWS: usize = 512;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct JsonRowCacheKey {
+    dark: bool,
+    font_size_bits: u32,
+    font_revision: u64,
+    wrap_width_bits: Option<u32>,
+    view_rev: u64,
+}
+
+/// Bounded per-row galley cache so visible JSON tree rows are not reshaped on every frame.
+#[derive(Default)]
+pub(super) struct JsonRowCache {
+    key: Option<JsonRowCacheKey>,
+    rows: HashMap<usize, (PreLaidRow, f32)>,
+}
+
+impl JsonRowCache {
+    pub(super) fn clear(&mut self) {
+        self.key = None;
+        self.rows.clear();
+    }
+
+    fn sync_key(&mut self, key: JsonRowCacheKey) {
+        if self.key != Some(key) {
+            self.key = Some(key);
+            self.rows.clear();
+        }
+    }
+
+    fn get_or_layout(
+        &mut self,
+        row_idx: usize,
+        ui: &egui::Ui,
+        node: &JsonNode,
+        kind: JsonRowKind,
+        ctx: &JsonRowRenderCtx<'_>,
+        max_text_w: f32,
+    ) -> (PreLaidRow, f32) {
+        if let Some(entry) = self.rows.get(&row_idx) {
+            return entry.clone();
+        }
+        let laid = layout_json_row(ui, node, kind, ctx, max_text_w);
+        if self.rows.len() >= MAX_CACHED_JSON_ROWS {
+            self.rows.clear();
+        }
+        self.rows.insert(row_idx, laid.clone());
+        laid
+    }
+}
 
 enum JsonRowAction {
     Toggle(usize),
@@ -43,6 +94,7 @@ struct JsonRowRenderCtx<'a> {
     cached_as: Option<&'a str>,
 }
 
+#[derive(Clone)]
 enum PreLaidRow {
     Simple {
         galley: Arc<egui::Galley>,
@@ -106,12 +158,22 @@ impl ResponseView {
             let total_rows = json.visible_rows.len();
             let visible_rows = &json.visible_rows;
             let wrapped_heights = &mut json.wrapped_heights;
+            let row_cache = &mut json.row_cache;
+            let view_rev = json.view_rev;
+            let font_bits = mono_font.size.to_bits();
+            let font_revision = crate::fonts::revision(ui.ctx());
 
             if word_wrap {
-                let font_bits = mono_font.size.to_bits();
                 show_response_viewport(ui, wrapped_scroll_id, false, |ui, viewport, origin_y| {
                     let row_width = ui.available_width().max(80.0);
                     let width_px = row_width.round() as u32;
+                    row_cache.sync_key(JsonRowCacheKey {
+                        dark: p.dark,
+                        font_size_bits: font_bits,
+                        font_revision,
+                        wrap_width_bits: Some(width_px),
+                        view_rev,
+                    });
                     let render_ctx = JsonRowRenderCtx {
                         tree,
                         p,
@@ -150,10 +212,13 @@ impl ResponseView {
                             if let Some(row) = visible_rows.get(row_idx)
                                 && let Some(row_action) = show_json_row(
                                     ui,
-                                    row_idx,
-                                    visible,
-                                    row,
+                                    JsonRowDrawArgs {
+                                        row_idx,
+                                        visible,
+                                        row,
+                                    },
                                     &render_ctx,
+                                    row_cache,
                                     &mut json_selection,
                                     &mut any_row_pressed,
                                 )
@@ -166,6 +231,13 @@ impl ResponseView {
             } else {
                 show_response_viewport(ui, content_scroll_id, true, |ui, viewport, origin_y| {
                     let row_width = ui.available_width().max(content_min_w);
+                    row_cache.sync_key(JsonRowCacheKey {
+                        dark: p.dark,
+                        font_size_bits: font_bits,
+                        font_revision,
+                        wrap_width_bits: None,
+                        view_rev,
+                    });
                     let render_ctx = JsonRowRenderCtx {
                         tree,
                         p,
@@ -185,10 +257,13 @@ impl ResponseView {
                             if let Some(row) = visible_rows.get(row_idx)
                                 && let Some(row_action) = show_json_row(
                                     ui,
-                                    row_idx,
-                                    visible,
-                                    row,
+                                    JsonRowDrawArgs {
+                                        row_idx,
+                                        visible,
+                                        row,
+                                    },
                                     &render_ctx,
+                                    row_cache,
                                     &mut json_selection,
                                     &mut any_row_pressed,
                                 )
@@ -224,7 +299,7 @@ impl ResponseView {
         if (copy_shortcut || matches!(action, Some(JsonRowAction::CopySelection)))
             && let Some((start, end)) = json_selection.range()
         {
-            let text = extract_selected_text(&json.tree, &json.visible_rows, start, end);
+            let text = json.tree.extract_text_range(&json.visible_rows, start, end);
             if !text.is_empty() {
                 copy_text = Some(text);
             }
@@ -475,12 +550,12 @@ impl RowTextLayout {
             return None;
         }
         let min_c = if row_idx == start.row_idx {
-            start.ccursor.min(self.char_len)
+            start.char_offset.min(self.char_len)
         } else {
             0
         };
         let max_c = if row_idx == end.row_idx {
-            end.ccursor.min(self.char_len)
+            end.char_offset.min(self.char_len)
         } else {
             self.char_len
         };
@@ -578,13 +653,13 @@ fn update_row_selection(
 
     if response.triple_clicked() {
         *any_row_pressed = true;
-        selection.anchor = Some(JsonCursor {
+        selection.anchor = Some(JsonTextCursor {
             row_idx,
-            ccursor: 0,
+            char_offset: 0,
         });
-        selection.head = Some(JsonCursor {
+        selection.head = Some(JsonTextCursor {
             row_idx,
-            ccursor: layout.char_len,
+            char_offset: layout.char_len,
         });
         selection.is_dragging = false;
     } else if response.double_clicked() {
@@ -593,22 +668,22 @@ fn update_row_selection(
             let ccursor = layout.ccursor_at(pre_laid, pos);
             let row_text = row_copy_text(pre_laid);
             let (ws, we) = word_range_at(&row_text, ccursor);
-            selection.anchor = Some(JsonCursor {
+            selection.anchor = Some(JsonTextCursor {
                 row_idx,
-                ccursor: ws,
+                char_offset: ws,
             });
-            selection.head = Some(JsonCursor {
+            selection.head = Some(JsonTextCursor {
                 row_idx,
-                ccursor: we,
+                char_offset: we,
             });
             selection.is_dragging = false;
         }
     } else if response.contains_pointer() && primary_pressed {
         *any_row_pressed = true;
         if let Some(pos) = pointer_pos {
-            let cursor = JsonCursor {
+            let cursor = JsonTextCursor {
                 row_idx,
-                ccursor: layout.ccursor_at(pre_laid, pos),
+                char_offset: layout.ccursor_at(pre_laid, pos),
             };
             if shift_down && selection.anchor.is_some() {
                 selection.head = Some(cursor);
@@ -623,19 +698,19 @@ fn update_row_selection(
         && let Some(pos) = pointer_pos
     {
         if pos.y >= rect.top() && pos.y <= rect.bottom() {
-            selection.head = Some(JsonCursor {
+            selection.head = Some(JsonTextCursor {
                 row_idx,
-                ccursor: layout.ccursor_at(pre_laid, pos),
+                char_offset: layout.ccursor_at(pre_laid, pos),
             });
         } else if is_first_visible && pos.y < rect.top() {
-            selection.head = Some(JsonCursor {
+            selection.head = Some(JsonTextCursor {
                 row_idx,
-                ccursor: 0,
+                char_offset: 0,
             });
         } else if is_last_visible && pos.y > rect.bottom() {
-            selection.head = Some(JsonCursor {
+            selection.head = Some(JsonTextCursor {
                 row_idx,
-                ccursor: layout.char_len,
+                char_offset: layout.char_len,
             });
         }
     }
@@ -855,15 +930,25 @@ fn show_json_row_context_menu(
     action
 }
 
-fn show_json_row(
-    ui: &mut egui::Ui,
+struct JsonRowDrawArgs<'a> {
     row_idx: usize,
     visible: std::ops::Range<usize>,
-    row: &JsonRow,
+    row: &'a JsonRow,
+}
+
+fn show_json_row(
+    ui: &mut egui::Ui,
+    args: JsonRowDrawArgs<'_>,
     ctx: &JsonRowRenderCtx<'_>,
+    row_cache: &mut JsonRowCache,
     selection: &mut JsonSelection,
     any_row_pressed: &mut bool,
 ) -> Option<JsonRowAction> {
+    let JsonRowDrawArgs {
+        row_idx,
+        visible,
+        row,
+    } = args;
     let node = ctx.tree.node(row.node_id)?;
     let is_container_open = matches!(row.kind, JsonRowKind::ContainerOpen { .. });
     let gutter_w = ctx.gutter.gutter_w;
@@ -873,7 +958,7 @@ fn show_json_row(
         f32::INFINITY
     };
 
-    let (pre_laid, row_h) = layout_json_row(ui, node, row.kind, ctx, max_text_w);
+    let (pre_laid, row_h) = row_cache.get_or_layout(row_idx, ui, node, row.kind, ctx, max_text_w);
     let sense = if ui.input(|i| !i.has_touch_screen()) {
         Sense::click_and_drag()
     } else {

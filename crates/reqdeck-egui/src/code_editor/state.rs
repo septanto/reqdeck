@@ -61,9 +61,11 @@ pub struct CodeEditorState {
     last_folds_key: Option<(u64, SyntaxKind, usize)>,
     fold_map_dirty: bool,
     folds_stale: bool,
+    has_collapsible_folds: bool,
     last_buffer_rev: Option<u64>,
     last_text_hash: Option<u64>,
     cached_head_char: Option<(u64, usize, usize)>,
+    pub(crate) visible_lines: Vec<usize>,
     pub(crate) drag_mode: DragMode,
 }
 
@@ -131,6 +133,7 @@ impl CodeEditorState {
         self.last_folds_key = None;
         self.fold_map_dirty = false;
         self.folds_stale = false;
+        self.has_collapsible_folds = false;
         self.ime_preedit = None;
         self.preferred_x = None;
         self.max_unwrapped_width = 0.0;
@@ -213,6 +216,9 @@ impl CodeEditorState {
             &self.folds,
             &self.collapsed_folds,
         );
+        self.has_collapsible_folds = collapse_all_targets(&self.folds)
+            .into_iter()
+            .any(|open| !self.collapsed_folds.contains(&open));
         self.fold_map_dirty = false;
     }
 
@@ -315,9 +321,7 @@ impl CodeEditorState {
 
     /// Returns `true` when at least one "Collapse JSON" target fold is currently expanded.
     pub fn can_collapse_all(&self) -> bool {
-        collapse_all_targets(&self.folds)
-            .into_iter()
-            .any(|open| !self.collapsed_folds.contains(&open))
+        self.has_collapsible_folds
     }
 
     /// Returns `true` when at least one fold is currently collapsed.
@@ -353,9 +357,20 @@ impl CodeEditorState {
 
     /// Record that `self` just mutated `buffer` in place so `sync_buffer` won't treat
     /// our own edit as an external mutation on the next frame.
+    ///
+    /// Defers full-file hashing until [`Self::snapshot_text_hash`] is called (when leaving the
+    /// file) so typing never hashes the entire document on every keystroke.
     pub(crate) fn record_internal_rev(&mut self, buffer: &EditorBuffer) {
         self.last_buffer_rev = Some(buffer.revision());
-        self.last_text_hash = Some(hash_text(buffer.text()));
+        self.last_text_hash = None;
+    }
+
+    /// Snapshot the current buffer text hash so reopening the exact same file later with a
+    /// fresh `EditorBuffer` preserves undo history.
+    pub fn snapshot_text_hash(&mut self, text: &str) {
+        if self.last_text_hash.is_none() && self.line_index.text_len() == text.len() {
+            self.last_text_hash = Some(hash_text(text));
+        }
     }
 
     /// Jump caret (and optional selection end) to `byte_offset`, scrolling it to the center.

@@ -1,6 +1,6 @@
 //! Shared snippet insertion planning (re-exported from `reqdeck-core`),
 //! snippet/quick-reference popovers, and hover doc tooltip rendering used by
-//! both `http_snippets`/`http_tooltip` and `js_snippets`/`js_tooltip`.
+//! both `http_snippets`/`js_snippets` and `doc_tooltip`.
 
 use crate::theme::{self, ButtonTone, Palette, Tip as _};
 use eframe::egui;
@@ -202,9 +202,38 @@ fn show_reference_popover(
     chosen
 }
 
+/// Render a titled section of quick-reference entries inside a reference popover, inserting a
+/// divider when a prior section was already shown and salting row IDs by `(title, signature)`.
+pub fn show_reference_section<T>(
+    ui: &mut egui::Ui,
+    title: &str,
+    items: &[T],
+    any_shown: &mut bool,
+    chosen: &mut Option<SnippetInsertion>,
+    p: &Palette,
+    mut describe: impl FnMut(&T) -> (&str, &str, Option<&str>, SnippetInsertion),
+) {
+    if items.is_empty() {
+        return;
+    }
+    if *any_shown {
+        theme::dropdown_divider(ui, p);
+    }
+    *any_shown = true;
+    theme::dropdown_section(ui, title, p);
+    for item in items {
+        let (signature, summary, detail, insertion) = describe(item);
+        if reference_row(ui, title, signature, summary, detail, p).clicked() {
+            *chosen = Some(insertion);
+            ui.close();
+        }
+    }
+}
+
 /// Render a clickable entry row inside a searchable quick-reference popover (`API` or `Syntax`).
 pub fn reference_row(
     ui: &mut egui::Ui,
+    section: &str,
     signature: &str,
     summary: &str,
     detail: Option<&str>,
@@ -251,7 +280,7 @@ pub fn reference_row(
                 });
                 let click = ui.interact(
                     prepared.response.rect,
-                    ui.make_persistent_id(signature),
+                    ui.make_persistent_id((section, signature)),
                     egui::Sense::click(),
                 );
                 if click.hovered() {
@@ -261,9 +290,12 @@ pub fn reference_row(
                         p.tint(p.accent, if p.dark { 22 } else { 16 }),
                     );
                 }
-                let accessible = format!("Insert {signature}");
-                click.widget_info(move || {
-                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &accessible)
+                click.widget_info(|| {
+                    egui::WidgetInfo::labeled(
+                        egui::Role::Button,
+                        ui.is_enabled(),
+                        format!("Insert {signature}"),
+                    )
                 });
                 click
             },

@@ -4,7 +4,7 @@
 use crate::{
     editor_snippets::{
         InsertMenuConfig, ReferencePopoverConfig, SnippetCategoryGroup, SnippetInsertion,
-        SnippetMenuEntry, reference_row, show_insert_menu,
+        SnippetMenuEntry, reference_row, show_insert_menu, show_reference_section,
     },
     theme::{self, Palette},
 };
@@ -109,25 +109,26 @@ pub fn show_insert_button(
                                 || contains_ascii_case_insensitive(hdr.example, query)
                         })
                         .collect();
-                    if matching.is_empty() {
-                        continue;
-                    }
-                    if *any_shown {
-                        theme::dropdown_divider(ui, p);
-                    }
-                    *any_shown = true;
-                    theme::dropdown_section(ui, section.label(), p);
-                    for hdr in matching {
-                        if reference_row(ui, hdr.name, hdr.summary, Some(hdr.example), p).clicked()
-                        {
-                            *chosen = Some(SnippetInsertion {
-                                template: hdr.insert_template(),
-                                top_level: false,
-                                label: hdr.name.to_owned(),
-                            });
-                            ui.close();
-                        }
-                    }
+                    show_reference_section(
+                        ui,
+                        section.label(),
+                        &matching,
+                        any_shown,
+                        chosen,
+                        p,
+                        |hdr| {
+                            (
+                                hdr.name,
+                                hdr.summary,
+                                Some(hdr.example),
+                                SnippetInsertion {
+                                    template: hdr.insert_template(),
+                                    top_level: false,
+                                    label: hdr.name.to_owned(),
+                                },
+                            )
+                        },
+                    );
                     continue;
                 }
 
@@ -142,24 +143,26 @@ pub fn show_insert_button(
                                 || contains_ascii_case_insensitive(doc.summary, query))
                     })
                     .collect();
-                if matching.is_empty() {
-                    continue;
-                }
-                if *any_shown {
-                    theme::dropdown_divider(ui, p);
-                }
-                *any_shown = true;
-                theme::dropdown_section(ui, section.label(), p);
-                for doc in matching {
-                    if reference_row(ui, doc.signature, doc.summary, doc.note, p).clicked() {
-                        *chosen = Some(SnippetInsertion {
-                            template: doc.insert_template.to_owned(),
-                            top_level: doc.top_level,
-                            label: doc.signature.to_owned(),
-                        });
-                        ui.close();
-                    }
-                }
+                show_reference_section(
+                    ui,
+                    section.label(),
+                    &matching,
+                    any_shown,
+                    chosen,
+                    p,
+                    |doc| {
+                        (
+                            doc.signature,
+                            doc.summary,
+                            doc.note,
+                            SnippetInsertion {
+                                template: doc.insert_template.to_owned(),
+                                top_level: doc.top_level,
+                                label: doc.signature.to_owned(),
+                            },
+                        )
+                    },
+                );
             }
         },
     )
@@ -193,7 +196,7 @@ fn show_response_ref_section(
     for id in ids {
         let label = format!("{{{{{id}.response.body.…}}}}");
         let summary = format!("Response body of `# @name {id}`");
-        if reference_row(ui, &label, &summary, None, p).clicked() {
+        if reference_row(ui, title, &label, &summary, None, p).clicked() {
             *chosen = Some(SnippetInsertion {
                 template: catalog::response_ref_template(&id),
                 top_level: false,
@@ -221,22 +224,16 @@ fn show_snippet_section(
                 || contains_ascii_case_insensitive(s.description, query)
         })
         .collect();
-    if matching.is_empty() {
-        return;
-    }
-    if *any_shown {
-        theme::dropdown_divider(ui, p);
-    }
-    *any_shown = true;
-    theme::dropdown_section(ui, title, p);
-    for snippet in matching {
-        if reference_row(ui, snippet.label, snippet.description, None, p).clicked() {
-            *chosen = Some(SnippetInsertion {
+    show_reference_section(ui, title, &matching, any_shown, chosen, p, |snippet| {
+        (
+            snippet.label,
+            snippet.description,
+            None,
+            SnippetInsertion {
                 template: snippet.body.to_owned(),
                 top_level: snippet.top_level,
                 label: snippet.label.to_owned(),
-            });
-            ui.close();
-        }
-    }
+            },
+        )
+    });
 }

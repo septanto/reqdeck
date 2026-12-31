@@ -456,14 +456,14 @@ fn show_mono_list_row(
 
     if selected {
         let icon_font = icons::font(ui.ctx(), 11.5);
-        let check_galley =
-            ui.painter()
-                .layout_no_wrap(icons::CHECK.to_owned(), icon_font, p.accent);
-        let check_pos = egui::pos2(
-            rect.right() - 8.0 - check_galley.size().x,
-            rect.center().y - check_galley.size().y * 0.5,
+        theme::paint_centered_glyph(
+            ui,
+            ui.painter(),
+            icons::CHECK,
+            &icon_font,
+            p.accent,
+            egui::pos2(rect.right() - 14.0, rect.center().y),
         );
-        ui.painter().galley(check_pos, check_galley, p.accent);
     }
 
     response.widget_info(|| {

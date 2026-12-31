@@ -87,6 +87,9 @@ pub(crate) fn handle_input(
         return InputResult { changed };
     }
 
+    if ui.input(|i| i.events.is_empty()) {
+        return InputResult { changed };
+    }
     let events = ui.input(|i| i.events.clone());
     for event in events {
         if ctx.read_only && !is_read_only_event(&event) {
@@ -305,12 +308,25 @@ fn handle_ime_event(
                 finish_edit(state, buffer, time.now, changed);
             }
         }
-        #[allow(deprecated)]
-        ImeEvent::Enabled => {}
-        #[allow(deprecated)]
-        ImeEvent::Disabled => {
-            state.ime_preedit = None;
+        _ => {}
+    }
+}
+
+fn perform_redo(
+    buffer: &mut EditorBuffer,
+    state: &mut CodeEditorState,
+    now: f64,
+    changed: &mut bool,
+) {
+    let pending_delta = state.history.peek_redo().map(|entry| {
+        LineEditDelta::from_edit(&state.line_index, entry.range.clone(), &entry.inserted)
+    });
+    if let Some(sel) = state.history.redo(buffer, &mut state.line_index) {
+        if let Some(delta) = pending_delta {
+            state.record_fold_edit(delta);
         }
+        state.selection = sel;
+        finish_edit(state, buffer, now, changed);
     }
 }
 
@@ -341,48 +357,28 @@ fn handle_key_event(
 
     match key {
         Key::Z if cmd && !alt => {
-            let pending_delta = if shift {
-                state.history.peek_redo().map(|entry| {
-                    LineEditDelta::from_edit(
-                        &state.line_index,
-                        entry.range.clone(),
-                        &entry.inserted,
-                    )
-                })
+            if shift {
+                perform_redo(buffer, state, now, changed);
             } else {
-                state.history.peek_undo().and_then(|entry| {
+                let pending_delta = state.history.peek_undo().and_then(|entry| {
                     let post_end = entry.range.start.checked_add(entry.inserted.len())?;
                     Some(LineEditDelta::from_edit(
                         &state.line_index,
                         entry.range.start..post_end,
                         &entry.removed,
                     ))
-                })
-            };
-            let restored = if shift {
-                state.history.redo(buffer, &mut state.line_index)
-            } else {
-                state.history.undo(buffer, &mut state.line_index)
-            };
-            if let Some(sel) = restored {
-                if let Some(delta) = pending_delta {
-                    state.record_fold_edit(delta);
+                });
+                if let Some(sel) = state.history.undo(buffer, &mut state.line_index) {
+                    if let Some(delta) = pending_delta {
+                        state.record_fold_edit(delta);
+                    }
+                    state.selection = sel;
+                    finish_edit(state, buffer, now, changed);
                 }
-                state.selection = sel;
-                finish_edit(state, buffer, now, changed);
             }
         }
         Key::Y if cmd && !shift && !alt => {
-            let pending_delta = state.history.peek_redo().map(|entry| {
-                LineEditDelta::from_edit(&state.line_index, entry.range.clone(), &entry.inserted)
-            });
-            if let Some(sel) = state.history.redo(buffer, &mut state.line_index) {
-                if let Some(delta) = pending_delta {
-                    state.record_fold_edit(delta);
-                }
-                state.selection = sel;
-                finish_edit(state, buffer, now, changed);
-            }
+            perform_redo(buffer, state, now, changed);
         }
         // Shift turns `[` / `]` into `{` / `}` as the logical key on US layouts.
         Key::OpenBracket | Key::OpenCurlyBracket
