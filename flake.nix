@@ -42,6 +42,7 @@
               "rustfmt"
               "clippy"
               "rust-analyzer"
+              "llvm-tools-preview"
             ];
           };
 
@@ -66,6 +67,8 @@
               toolchain
               pkgs.pkg-config
               pkgs.jq
+              pkgs.cargo-nextest
+              pkgs.cargo-llvm-cov
             ]
             ++ lib.optionals pkgs.stdenv.hostPlatform.isLinux (
               linuxRuntimeLibs
