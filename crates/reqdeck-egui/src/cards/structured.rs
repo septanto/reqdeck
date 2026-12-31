@@ -16,12 +16,18 @@ use reqdeck_core::{
 };
 use std::collections::HashMap;
 
-pub(super) fn validate_url_draft(raw: &str) -> Option<&'static str> {
-    reqdeck_core::parser::validate_request_url(raw)
-}
-
-pub(super) fn validate_header_name(raw: &str) -> Option<&'static str> {
-    reqdeck_core::parser::validate_header_name(raw)
+/// Returns `true` when `Escape` is pressed on a focused/blurring invalid draft field so
+/// the caller should discard the invalid draft and revert to the saved value.
+pub(super) fn should_escape_revert(
+    ui: &egui::Ui,
+    has_error: bool,
+    response: &egui::Response,
+) -> bool {
+    has_error
+        && (response.has_focus() || response.lost_focus())
+        && ui
+            .ctx()
+            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
 }
 
 #[derive(Default)]
@@ -196,7 +202,7 @@ fn show_method_and_url(
         .drafts
         .get(&block_id)
         .and_then(|d| d.url.as_deref())
-        .and_then(validate_url_draft);
+        .and_then(parser::validate_request_url);
     let url_id = egui::Id::unique(("card_url", env.root, env.buffer_path, block_id));
     let url_focused = ui.ctx().memory(|mem| mem.has_focus(url_id));
     let bar_stroke = if url_error_before.is_some() {
@@ -392,17 +398,12 @@ fn show_method_and_url(
         *state.focus_editor = false;
     }
 
-    let escape_revert = url_error_before.is_some()
-        && (url_resp.has_focus() || url_resp.lost_focus())
-        && ui
-            .ctx()
-            .input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-    if escape_revert {
+    if should_escape_revert(ui, url_error_before.is_some(), &url_resp) {
         if let Some(draft) = state.file_state.drafts.get_mut(&block_id) {
             draft.url = None;
         }
     } else if let Some(url_text) = url_changed {
-        if validate_url_draft(&url_text).is_some() {
+        if parser::validate_request_url(&url_text).is_some() {
             state.file_state.drafts.entry(block_id).or_default().url = Some(url_text);
         } else {
             let trimmed = url_text.trim();
@@ -422,7 +423,7 @@ fn show_method_and_url(
         && draft
             .url
             .as_deref()
-            .is_some_and(|u| validate_url_draft(u).is_none())
+            .is_some_and(|u| parser::validate_request_url(u).is_none())
     {
         draft.url = None;
     }
@@ -431,7 +432,7 @@ fn show_method_and_url(
         .drafts
         .get(&block_id)
         .and_then(|d| d.url.as_deref())
-        .and_then(validate_url_draft)
+        .and_then(parser::validate_request_url)
     {
         show_validation_hint(ui, &format!("{err} · Esc to revert"), p.danger);
     }
@@ -454,6 +455,10 @@ fn show_body_and_scripts(
     let mut opened = None;
     let mut add_body = false;
     let mut insertion = None;
+    let script_result = match active {
+        CardTab::Script(slot) => scripts::hook_result(env, card.block, slot),
+        CardTab::Body => None,
+    };
     ui.horizontal(|ui| {
         ui.set_min_height(theme::CONTROL_HEIGHT);
         ui.spacing_mut().item_spacing.x = 16.0;
@@ -463,7 +468,8 @@ fn show_body_and_scripts(
                 CardTab::Script(slot) => env.scripts.has_hook(card.block, slot),
             };
             let label = tab.accessible_label();
-            if theme::card_tab(ui, tab.label(), label, tab == active, has_script, p).clicked() {
+            let dot_desc = has_script.then_some("Has a script");
+            if theme::card_tab(ui, tab.label(), label, tab == active, dot_desc, p).clicked() {
                 opened = Some(tab);
             }
         }
@@ -477,7 +483,7 @@ fn show_body_and_scripts(
             }
             CardTab::Body => {}
             CardTab::Script(slot) => {
-                scripts::show_result_summary(ui, p, env, card.block, slot);
+                scripts::show_result_summary(ui, p, script_result.as_ref());
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let filter = &mut *state.api_ref_filter;
                     insertion = scripts::show_insert_button(ui, p, env, card, slot, filter);
@@ -508,7 +514,18 @@ fn show_body_and_scripts(
         CardTab::Body => {}
         CardTab::Script(slot) => {
             ui.add_space(8.0);
-            scripts::show_script_tab(ui, p, env, state, card, slot, insertion);
+            scripts::show_script_tab(
+                ui,
+                p,
+                env,
+                state,
+                card,
+                scripts::ScriptTabArgs {
+                    slot,
+                    result: script_result.as_ref(),
+                    insertion,
+                },
+            );
         }
     }
 }

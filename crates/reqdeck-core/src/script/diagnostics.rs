@@ -4,8 +4,12 @@
 //! unconditionally; compile-only QuickJS syntax validation is gated behind
 //! `#[cfg(feature = "scripting")]`.
 
+pub use crate::code_editor::diagnostics::DiagnosticSeverity;
 use crate::{
-    code_editor::LineIndex,
+    code_editor::{
+        LineIndex,
+        diagnostics::{Diagnostic, sort_and_dedup_diagnostics},
+    },
     highlight::{Span, TokenKind, js_spans},
     script::{
         MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
@@ -16,22 +20,8 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-/// Severity of a diagnostic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DiagnosticSeverity {
-    Error,
-    Warning,
-}
-
 /// A single diagnostic reported for a `.http.js` sidecar.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScriptDiagnostic {
-    /// 1-based line number.
-    pub line: usize,
-    pub severity: DiagnosticSeverity,
-    pub code: &'static str,
-    pub message: String,
-}
+pub type ScriptDiagnostic = Diagnostic;
 
 /// Workspace context passed into [`analyze`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,17 +49,6 @@ pub fn analyze(source: &str, ctx: DiagnosticsContext<'_>) -> Vec<ScriptDiagnosti
 
     sort_and_dedup_diagnostics(&mut diags);
     diags
-}
-
-pub(crate) fn sort_and_dedup_diagnostics(diags: &mut Vec<ScriptDiagnostic>) {
-    diags.sort_by(|a, b| {
-        a.line
-            .cmp(&b.line)
-            .then_with(|| a.severity.cmp(&b.severity))
-            .then_with(|| a.code.cmp(b.code))
-            .then_with(|| a.message.cmp(&b.message))
-    });
-    diags.dedup_by(|a, b| a.line == b.line && a.code == b.code && a.message == b.message);
 }
 
 fn check_directives(source: &str, diags: &mut Vec<ScriptDiagnostic>) {
@@ -151,11 +130,10 @@ fn check_static_hooks(
             _ => {}
         }
 
-        let preceded_by_dot = i > 0 && tokens[i - 1].text == ".";
+        let preceded_by_dot = i > 0 && tokens[i - 1].is(".");
 
         // Top-level hook registrations only (`brace_depth == 0`, not a property access).
-        if brace_depth == 0 && !preceded_by_dot && tokens.get(i + 1).is_some_and(|t| t.text == "(")
-        {
+        if brace_depth == 0 && !preceded_by_dot && tok_is(&tokens, i + 1, "(") {
             match tok.text {
                 "beforeEach" | "afterEach" | "onError" => {
                     let hook_name: &'static str = match tok.text {
@@ -174,7 +152,7 @@ fn check_static_hooks(
                             ),
                         });
                     }
-                    if tokens.get(i + 2).is_some_and(|t| t.text == "async") {
+                    if tok_is(&tokens, i + 2, "async") {
                         let async_line = line_index.byte_to_line(tokens[i + 2].start) + 1;
                         diags.push(ScriptDiagnostic {
                             line: async_line,
@@ -212,9 +190,7 @@ fn check_static_hooks(
                         }
 
                         // Inspect second argument object literal `{ ... }` if present.
-                        if tokens.get(i + 3).is_some_and(|t| t.text == ",")
-                            && tokens.get(i + 4).is_some_and(|t| t.text == "{")
-                        {
+                        if tok_is(&tokens, i + 3, ",") && tok_is(&tokens, i + 4, "{") {
                             inspect_request_hook_object(&tokens, i + 4, line_index, diags);
                         }
                     }
@@ -286,6 +262,7 @@ pub(super) fn check_syntax_compile_only(
     if (source.len() as u64) > discover::MAX_SCRIPT_BYTES {
         return;
     }
+    let source = crate::strip_utf8_bom(source);
     let Ok(src_c) = CString::new(source) else {
         return;
     };

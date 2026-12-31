@@ -1,5 +1,8 @@
 use super::{PinnedRequest, UiPreferences};
-use crate::{finder::RequestTarget, fs_safe, parser::UNNAMED_REQUEST};
+use crate::{
+    fs_safe,
+    parser::{RequestTarget, UNNAMED_REQUEST},
+};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{

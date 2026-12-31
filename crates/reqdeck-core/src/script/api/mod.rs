@@ -646,7 +646,6 @@ request("typo_name", {
                 elapsed: Duration::ZERO,
                 headers: vec![],
                 body: br#"{"access_token":"jwt-from-cache"}"#.to_vec(),
-                pretty_json: None,
                 json_tree: None,
                 format: crate::response_format::ResponseFormat::Plain,
                 prepared: None,

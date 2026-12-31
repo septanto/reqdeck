@@ -380,12 +380,10 @@ pub fn http_spans_with_responses(
     known: Option<&BTreeSet<String>>,
     responses: Option<ResponseHighlightContext<'_>>,
 ) -> Vec<Span> {
-    use crate::parser::{HttpLineKind, scan_http_lines};
+    use crate::parser::{HttpBlockScanner, HttpLineKind};
 
     let mut spans = Vec::new();
     let _ = split_leading_bom(&mut spans, text);
-    let mut json_content_type: Option<bool> = None;
-    let mut multipart_boundary: Option<String> = None;
     let mut active_body: Option<(usize, Option<bool>, Option<String>)> = None;
 
     let flush_body = |spans: &mut Vec<Span>,
@@ -400,7 +398,8 @@ pub fn http_spans_with_responses(
         push_body_slice(spans, start, slice, is_json, boundary, known, responses);
     };
 
-    for scanned in scan_http_lines(text) {
+    let mut scanner = HttpBlockScanner::new(text);
+    while let Some((scanned, _)) = scanner.next_line() {
         let offset = scanned.offset;
         let line = scanned.text;
         match scanned.kind {
@@ -408,8 +407,6 @@ pub fn http_spans_with_responses(
                 if let Some((start, is_json, boundary)) = active_body.take() {
                     flush_body(&mut spans, start, offset, is_json, boundary.as_deref());
                 }
-                json_content_type = None;
-                multipart_boundary = None;
                 push_span(
                     &mut spans,
                     offset,
@@ -471,8 +468,6 @@ pub fn http_spans_with_responses(
                         responses,
                     );
                 }
-                json_content_type = None;
-                multipart_boundary = None;
             }
             HttpLineKind::HeaderComment => {
                 push_span(&mut spans, offset, offset + line.len(), TokenKind::Comment);
@@ -482,13 +477,6 @@ pub fn http_spans_with_responses(
             }
             HttpLineKind::Header => {
                 if let Some(colon) = line.find(':') {
-                    if line[..colon].trim().eq_ignore_ascii_case("content-type") {
-                        let header_val = &line[colon + 1..];
-                        json_content_type =
-                            crate::response_format::is_json_content_type(header_val);
-                        multipart_boundary =
-                            crate::body::extract_multipart_boundary_from_value(header_val.trim());
-                    }
                     push_variables(
                         &mut spans,
                         offset,
@@ -513,16 +501,15 @@ pub fn http_spans_with_responses(
                 push_span(&mut spans, offset, offset + line.len(), TokenKind::Plain);
                 active_body = Some((
                     offset + line.len(),
-                    json_content_type,
-                    multipart_boundary.clone(),
+                    scanner.json_content_type(),
+                    scanner.multipart_boundary().map(str::to_owned),
                 ));
             }
             HttpLineKind::Body => {
                 if let Some((_, is_json, boundary)) = &mut active_body
                     && boundary.is_none()
-                    && is_json.is_none()
                 {
-                    *is_json = crate::http_lang::sniff_json_body_line(line);
+                    *is_json = scanner.body_is_json();
                 }
             }
         }

@@ -59,6 +59,19 @@ pub struct HttpHeaderDoc {
     pub values: &'static [(&'static str, &'static str)],
 }
 
+impl HttpHeaderDoc {
+    /// Snippet template inserting this header with its default example value selected.
+    pub fn insert_template(&self) -> String {
+        let default_val = self
+            .values
+            .first()
+            .map(|(v, _)| *v)
+            .or_else(|| self.example.split_once(':').map(|(_, v)| v.trim()))
+            .unwrap_or("value");
+        format!("{}: ${{0:{default_val}}}", self.name)
+    }
+}
+
 /// Category used to group recipes in the `.http` editor Snippets menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum HttpSnippetCategory {

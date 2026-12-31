@@ -2,7 +2,9 @@
 
 use super::{CurlExportResult, shell::posix_quote};
 use crate::{
-    body::{self, MultipartPartContent, PreparedBody, PreparedMultipartPart, PreparedPartContent},
+    body::{
+        self, MultipartPartContent, PreparedMultipartPart, PreparedPartContent, PreparedRequestBody,
+    },
     parser::Request,
 };
 
@@ -13,7 +15,7 @@ use crate::{
 /// `request.body` is inspected for `< path`, `<@ path`, or `multipart/form-data` syntax.
 pub fn export_request_as_curl(
     request: &Request,
-    prepared_body: Option<&PreparedBody>,
+    prepared_body: Option<&PreparedRequestBody>,
     used_secrets: bool,
 ) -> CurlExportResult {
     let mut warnings = Vec::new();
@@ -22,13 +24,13 @@ pub fn export_request_as_curl(
     let mut omit_content_type = false;
 
     match prepared_body {
-        Some(PreparedBody::BinaryFile { path }) => {
+        Some(PreparedRequestBody::BinaryFile { path }) => {
             body_flag = Some(format!(
                 "--data-binary {}",
                 posix_quote(&format!("@{path}"))
             ));
         }
-        Some(PreparedBody::Multipart { boundary: _, parts }) => {
+        Some(PreparedRequestBody::Multipart { boundary: _, parts }) => {
             if let Some(flags) =
                 try_export_prepared_multipart(&request.headers, parts, &mut warnings)
             {
@@ -41,7 +43,7 @@ pub fn export_request_as_curl(
                 );
             }
         }
-        Some(PreparedBody::Inline) => {
+        Some(PreparedRequestBody::Inline) => {
             body_flag = format_inline_body(request.body.as_deref());
         }
         None => {
@@ -255,11 +257,7 @@ fn extract_simple_part_meta(
         };
         let key = k.trim();
         let raw_val = v.trim();
-        let unquoted = if raw_val.len() >= 2 && raw_val.starts_with('"') && raw_val.ends_with('"') {
-            raw_val[1..raw_val.len() - 1].replace("\\\"", "\"")
-        } else {
-            raw_val.to_owned()
-        };
+        let unquoted = super::parse::unquote_simple(raw_val);
         if key.eq_ignore_ascii_case("name") {
             name = Some(unquoted);
         } else if key.eq_ignore_ascii_case("filename") {

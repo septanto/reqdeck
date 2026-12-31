@@ -467,6 +467,88 @@ pub struct ScriptOutcome {
     pub effective_url: String,
 }
 
+/// A single failed test or runtime error extracted from a [`HookReport`] for a request hook slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HookFailure {
+    pub message: String,
+    /// 1-based script line, unless the result is stale.
+    pub line: Option<usize>,
+}
+
+/// Summary of the last run of a request's `before` or `after` hook.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HookResult {
+    pub passed: usize,
+    pub failures: Vec<HookFailure>,
+    pub aborted: bool,
+    /// The script changed after this run, so its line numbers no longer apply.
+    pub stale: bool,
+}
+
+impl HookResult {
+    pub fn from_report(
+        report: &HookReport,
+        slot: hooks::HookSlot,
+        script_fingerprint: Option<u64>,
+    ) -> Self {
+        let phase = match slot {
+            hooks::HookSlot::Before => HookPhase::RequestBefore,
+            hooks::HookSlot::After => HookPhase::RequestAfter,
+        };
+        let stale = report.source_fingerprint != script_fingerprint;
+        let line = |location: &Option<ScriptLocation>| {
+            location.as_ref().filter(|_| !stale).map(|loc| loc.line)
+        };
+        let tests = report.tests.iter().filter(|test| test.phase == phase);
+        let mut failures: Vec<HookFailure> = tests
+            .clone()
+            .filter(|test| !test.passed)
+            .map(|test| HookFailure {
+                message: match &test.error {
+                    Some(error) => format!("{}: {error}", test.name),
+                    None => test.name.clone(),
+                },
+                line: line(&test.location),
+            })
+            .collect();
+        let errors = || {
+            report
+                .hooks
+                .iter()
+                .filter(|hook| hook.phase == phase)
+                .filter_map(|hook| hook.error.as_ref())
+        };
+        failures.extend(errors().map(|error| HookFailure {
+            message: error.message.clone(),
+            line: line(&error.location),
+        }));
+        Self {
+            passed: tests.filter(|test| test.passed).count(),
+            failures,
+            aborted: errors().any(|error| error.kind == ScriptErrorKind::Aborted),
+            stale,
+        }
+    }
+
+    /// Short text next to the tabs, such as `1 failed`. `None` when the hook reported nothing.
+    pub fn summary(&self) -> Option<String> {
+        let text = if self.aborted {
+            "Request stopped".to_owned()
+        } else if !self.failures.is_empty() {
+            format!("{} failed", self.failures.len())
+        } else if self.passed > 0 {
+            format!("{} passed", self.passed)
+        } else {
+            return None;
+        };
+        Some(if self.stale {
+            format!("Last run: {}", text.to_lowercase())
+        } else {
+            text
+        })
+    }
+}
+
 /// Spawn the request worker thread and invoke `on_done` once the [`ScriptOutcome`] has
 /// been sent over the channel.
 ///

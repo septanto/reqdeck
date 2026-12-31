@@ -25,10 +25,19 @@ use reqdeck_core::{
 };
 use state::{CodeEditorState, ScrollRequest};
 use std::collections::BTreeSet;
-#[cfg(test)]
-use std::collections::HashMap;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::time::Duration;
+
+/// Variable and cached-response snapshots used for syntax highlighting in [`crate::code_editor`].
+#[derive(Default)]
+pub struct EditorHighlightContext<'a> {
+    pub known: Option<&'a BTreeSet<String>>,
+    pub known_rev: Option<u64>,
+    pub cached_responses: Option<&'a BTreeSet<(PathBuf, String)>>,
+    pub responses_rev: Option<u64>,
+    pub word_wrap: bool,
+}
 
 /// Excerpt of a file shown inside other content. It is as tall as its text instead of filling
 /// the available height.
@@ -87,11 +96,9 @@ impl GutterGeometry {
 pub struct CodeEditorConfig<'a> {
     pub id: egui::Id,
     pub syntax: SyntaxKind,
-    #[cfg(test)]
-    pub buffer_rev: u64,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: Option<u64>,
-    pub responses: Option<ResponseHighlightContext<'a>>,
+    pub cached_responses: Option<&'a BTreeSet<(PathBuf, String)>>,
     pub responses_rev: Option<u64>,
     pub first_line_number: usize,
     pub min_gutter_digits: usize,
@@ -174,13 +181,19 @@ fn sync_lex_and_folds(
     state: &mut CodeEditorState,
     config: &CodeEditorConfig<'_>,
 ) {
+    let responses = config
+        .cached_responses
+        .map(|cached_responses| ResponseHighlightContext {
+            current_file: buffer.path(),
+            cached_responses,
+        });
     state.cache.sync_lex(LexRequest {
         text: buffer.text(),
         buffer_rev: buffer.revision(),
         syntax: config.syntax,
         known: config.known,
         known_rev: config.known_rev,
-        responses: config.responses,
+        responses,
         responses_rev: config.responses_rev,
     });
     state.sync_folds(buffer.text(), buffer.revision(), config.syntax);
@@ -191,15 +204,14 @@ fn sync_lex_and_folds(
 pub fn sync_folds(
     buffer: &EditorBuffer,
     state: &mut CodeEditorState,
-    highlight: crate::editor::EditorHighlightContext<'_>,
+    highlight: EditorHighlightContext<'_>,
 ) {
     state.sync_buffer(buffer);
     let syntax = buffer.syntax_kind();
-    let current_file = buffer.path().to_path_buf();
     let responses = highlight
         .cached_responses
         .map(|cached_responses| ResponseHighlightContext {
-            current_file: &current_file,
+            current_file: buffer.path(),
             cached_responses,
         });
     state.cache.sync_lex(LexRequest {
@@ -212,6 +224,247 @@ pub fn sync_folds(
         responses_rev: highlight.responses_rev,
     });
     state.sync_folds(buffer.text(), buffer.revision(), syntax);
+}
+
+fn sync_frame_layout(
+    ui: &egui::Ui,
+    buffer: &EditorBuffer,
+    state: &mut CodeEditorState,
+    config: &CodeEditorConfig<'_>,
+    font: &FontId,
+    available_width: f32,
+) -> EditorMetrics {
+    sync_lex_and_folds(buffer, state, config);
+    let has_gutter_items = !config.gutter_actions.is_empty() || !state.folds.is_empty();
+    sync_and_compute_metrics(
+        ui,
+        &SyncMetricsArgs {
+            text: buffer.text(),
+            buffer_rev: buffer.revision(),
+            line_index: &state.line_index,
+            fold_map: &state.fold_map,
+            has_gutter_items,
+            font,
+            dark: ui.visuals().dark_mode,
+            available_width,
+            max_unwrapped_width: state.max_unwrapped_width,
+            config,
+        },
+        &mut state.cache,
+        config.word_wrap.then_some(&mut state.height_table),
+    )
+}
+
+struct GutterControlsCtx<'a> {
+    rect: egui::Rect,
+    viewport_rect: egui::Rect,
+    metrics: &'a EditorMetrics,
+    visible_lines: &'a [usize],
+}
+
+#[derive(Default)]
+struct GutterControlsOutput {
+    clicked_gutter_action: Option<usize>,
+    toggled_fold_line: Option<usize>,
+}
+
+fn show_gutter_controls(
+    ui: &mut egui::Ui,
+    state: &mut CodeEditorState,
+    config: &CodeEditorConfig<'_>,
+    ctx: &GutterControlsCtx<'_>,
+) -> GutterControlsOutput {
+    let mut out = GutterControlsOutput::default();
+    if !config.show_line_numbers
+        || ctx.metrics.gutter_action_width <= 0.0
+        || (config.gutter_actions.is_empty() && state.folds.is_empty())
+    {
+        return out;
+    }
+
+    let palette = crate::theme::Palette::of(ui.ctx());
+    let painter = ui.painter_at(ctx.viewport_rect);
+    let gutter_right = ctx.rect.min.x + ctx.metrics.gutter_width;
+    let btn_x_max = gutter_right - 4.0;
+    let btn_x_min = btn_x_max - ctx.metrics.gutter_action_width;
+    let icon_font = crate::icons::font(ui.ctx(), 12.0);
+    let gutter_hovered = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|pos| ctx.viewport_rect.contains(pos) && pos.x < gutter_right);
+
+    for action in config.gutter_actions {
+        if !ctx.visible_lines.contains(&action.line) {
+            continue;
+        }
+        let line_top = ctx.metrics.line_top(
+            action.line,
+            config.word_wrap.then_some(&mut state.height_table),
+            &state.fold_map,
+        );
+        let line_y = ctx.rect.min.y + line_top;
+        let btn_rect = egui::Rect::from_min_max(
+            egui::pos2(btn_x_min, line_y),
+            egui::pos2(btn_x_max, line_y + ctx.metrics.row_height),
+        );
+        if !ctx.viewport_rect.intersects(btn_rect) {
+            continue;
+        }
+        let interact_rect = btn_rect.intersect(ctx.viewport_rect);
+        let sense = if action.enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let btn_resp = ui.interact(
+            interact_rect,
+            config.id.with(("gutter_action", action.index)),
+            sense,
+        );
+        btn_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, action.enabled, &action.tooltip)
+        });
+        if btn_resp.hovered() && action.enabled {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if btn_resp.clicked() && action.enabled {
+            out.clicked_gutter_action = Some(action.index);
+        }
+        let pill_rect = egui::Rect::from_center_size(btn_rect.center(), egui::vec2(16.0, 16.0));
+        let icon_color = if action.active {
+            painter.rect_filled(pill_rect, 3.0, palette.tint(palette.accent, 45));
+            palette.accent
+        } else if btn_resp.hovered() && action.enabled {
+            painter.rect_filled(pill_rect, 3.0, palette.tint(palette.accent, 35));
+            palette.accent
+        } else if action.enabled {
+            if action.current {
+                palette.accent
+            } else {
+                palette.weak
+            }
+        } else {
+            palette.weak.gamma_multiply(0.5)
+        };
+        painter.text(
+            btn_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            crate::icons::PLAY,
+            icon_font.clone(),
+            icon_color,
+        );
+        btn_resp.on_hover_text(&action.tooltip);
+    }
+
+    // Fold chevrons share the 18px gutter slot with request PLAY buttons (never on the same line).
+    if !state.folds_by_open.is_empty() {
+        for &line in ctx.visible_lines {
+            let Some(fold) = state.folds_by_open.get(&line) else {
+                continue;
+            };
+            if config.gutter_actions.iter().any(|a| a.line == line) {
+                continue;
+            }
+            let line_top = ctx.metrics.line_top(
+                line,
+                config.word_wrap.then_some(&mut state.height_table),
+                &state.fold_map,
+            );
+            let line_y = ctx.rect.min.y + line_top;
+            let btn_rect = egui::Rect::from_min_max(
+                egui::pos2(btn_x_min, line_y),
+                egui::pos2(btn_x_max, line_y + ctx.metrics.row_height),
+            );
+            if !ctx.viewport_rect.intersects(btn_rect) {
+                continue;
+            }
+            let collapsed = state.collapsed_folds.contains(&line);
+            let hidden = fold.hidden_line_count();
+            let btn_resp = ui.interact(
+                btn_rect.intersect(ctx.viewport_rect),
+                config.id.with(("fold_chevron", line)),
+                egui::Sense::click(),
+            );
+            btn_resp.widget_info(|| {
+                let verb = if collapsed { "Unfold" } else { "Fold" };
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    format!("{verb} line {}", line + 1),
+                )
+            });
+            if btn_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if btn_resp.clicked() {
+                out.toggled_fold_line = Some(line);
+            }
+            let pill_rect = egui::Rect::from_center_size(btn_rect.center(), egui::vec2(16.0, 16.0));
+            if btn_resp.hovered() {
+                painter.rect_filled(pill_rect, 3.0, palette.surface_hover());
+            }
+            // Open folds stay out of the way until the pointer reaches the gutter.
+            let shown = collapsed || btn_resp.has_focus() || gutter_hovered;
+            let (glyph, color) = if collapsed {
+                (crate::icons::CHEVRON_RIGHT, palette.accent)
+            } else if btn_resp.hovered() {
+                (crate::icons::CHEVRON_DOWN, palette.text)
+            } else {
+                (crate::icons::CHEVRON_DOWN, palette.weak)
+            };
+            if shown {
+                painter.text(
+                    btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    glyph,
+                    icon_font.clone(),
+                    color,
+                );
+            }
+            btn_resp.on_hover_ui(|ui| {
+                let verb = if collapsed { "Unfold" } else { "Fold" };
+                let noun = if hidden == 1 { "line" } else { "lines" };
+                ui.label(format!("{verb} JSON ({hidden} {noun})"));
+            });
+        }
+    }
+
+    out
+}
+
+fn show_fold_badges(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    viewport_rect: egui::Rect,
+    badges: &[paint::FoldBadgeHit],
+) -> Option<usize> {
+    let mut expand_badge_line = None;
+    for badge in badges {
+        if !viewport_rect.intersects(badge.rect) {
+            continue;
+        }
+        let hidden = badge.hidden_count;
+        let badge_resp = ui.interact(
+            badge.rect.intersect(viewport_rect),
+            id.with(("fold_badge", badge.open_line)),
+            egui::Sense::click(),
+        );
+        badge_resp.widget_info(|| {
+            let noun = if hidden == 1 { "line" } else { "lines" };
+            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Unfold {hidden} {noun}"))
+        });
+        if badge_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if badge_resp.clicked() {
+            expand_badge_line = Some(badge.open_line);
+        }
+        badge_resp.on_hover_ui(|ui| {
+            let noun = if hidden == 1 { "line" } else { "lines" };
+            ui.label(format!("Click to unfold ({hidden} {noun})"));
+        });
+    }
+    expand_badge_line
 }
 
 /// Render the interactive retained code editor over `buffer` and `state`.
@@ -228,25 +481,7 @@ pub fn show(
     let available = ui.available_size();
 
     state.cache.begin_frame();
-    sync_lex_and_folds(buffer, state, config);
-    let has_gutter_items = !config.gutter_actions.is_empty() || !state.folds.is_empty();
-    let mut metrics = sync_and_compute_metrics(
-        ui,
-        &SyncMetricsArgs {
-            text: buffer.text(),
-            buffer_rev: buffer.revision(),
-            line_index: &state.line_index,
-            fold_map: &state.fold_map,
-            has_gutter_items,
-            font: &font,
-            dark,
-            available_width: available.x,
-            max_unwrapped_width: state.max_unwrapped_width,
-            config,
-        },
-        &mut state.cache,
-        config.word_wrap.then_some(&mut state.height_table),
-    );
+    let mut metrics = sync_frame_layout(ui, buffer, state, config, &font, available.x);
 
     let read_only = config.embedded.is_some_and(|view| view.read_only);
     let min_height = if config.embedded.is_some() {
@@ -303,30 +538,12 @@ pub fn show(
         if config.embedded.is_some() {
             ui.ctx().request_repaint();
         }
-        sync_lex_and_folds(buffer, state, config);
-        let has_gutter_items = !config.gutter_actions.is_empty() || !state.folds.is_empty();
-        metrics = sync_and_compute_metrics(
-            ui,
-            &SyncMetricsArgs {
-                text: buffer.text(),
-                buffer_rev: buffer.revision(),
-                line_index: &state.line_index,
-                fold_map: &state.fold_map,
-                has_gutter_items,
-                font: &font,
-                dark,
-                available_width: available.x,
-                max_unwrapped_width: state.max_unwrapped_width,
-                config,
-            },
-            &mut state.cache,
-            config.word_wrap.then_some(&mut state.height_table),
-        );
+        metrics = sync_frame_layout(ui, buffer, state, config, &font, available.x);
     }
 
     let local_y_min = (viewport_rect.top() - rect.top()).max(0.0);
     let local_y_max = (viewport_rect.bottom() - rect.top()).max(0.0);
-    let mut visible_lines = Vec::new();
+    let mut visible_lines = std::mem::take(&mut state.visible_lines);
     metrics.visible_lines(
         local_y_min,
         local_y_max,
@@ -441,193 +658,23 @@ pub fn show(
         None
     };
 
-    let mut clicked_gutter_action = None;
-    let mut toggled_fold_line = None;
-    let mut expand_badge_line = None;
-    if config.show_line_numbers
-        && metrics.gutter_action_width > 0.0
-        && (!config.gutter_actions.is_empty() || !state.folds.is_empty())
-    {
-        let palette = crate::theme::Palette::of(ui.ctx());
-        let painter = ui.painter_at(viewport_rect);
-        let gutter_right = rect.min.x + metrics.gutter_width;
-        let btn_x_max = gutter_right - 4.0;
-        let btn_x_min = btn_x_max - metrics.gutter_action_width;
-        let icon_font = crate::icons::font(ui.ctx(), 12.0);
-        let gutter_hovered = ui
-            .ctx()
-            .pointer_hover_pos()
-            .is_some_and(|pos| viewport_rect.contains(pos) && pos.x < gutter_right);
-        for action in config.gutter_actions {
-            if !visible_lines.contains(&action.line) {
-                continue;
-            }
-            let line_top = metrics.line_top(
-                action.line,
-                config.word_wrap.then_some(&mut state.height_table),
-                &state.fold_map,
-            );
-            let line_y = rect.min.y + line_top;
-            let btn_rect = egui::Rect::from_min_max(
-                egui::pos2(btn_x_min, line_y),
-                egui::pos2(btn_x_max, line_y + metrics.row_height),
-            );
-            if !viewport_rect.intersects(btn_rect) {
-                continue;
-            }
-            let interact_rect = btn_rect.intersect(viewport_rect);
-            let sense = if action.enabled {
-                egui::Sense::click()
-            } else {
-                egui::Sense::hover()
-            };
-            let btn_resp = ui.interact(
-                interact_rect,
-                config.id.with(("gutter_action", action.index)),
-                sense,
-            );
-            btn_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, action.enabled, &action.tooltip)
-            });
-            if btn_resp.hovered() && action.enabled {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if btn_resp.clicked() && action.enabled {
-                clicked_gutter_action = Some(action.index);
-            }
-            let pill_rect = egui::Rect::from_center_size(btn_rect.center(), egui::vec2(16.0, 16.0));
-            let icon_color = if action.active {
-                painter.rect_filled(pill_rect, 3.0, palette.tint(palette.accent, 45));
-                palette.accent
-            } else if btn_resp.hovered() && action.enabled {
-                painter.rect_filled(pill_rect, 3.0, palette.tint(palette.accent, 35));
-                palette.accent
-            } else if action.enabled {
-                if action.current {
-                    palette.accent
-                } else {
-                    palette.weak
-                }
-            } else {
-                palette.weak.gamma_multiply(0.5)
-            };
-            painter.text(
-                btn_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                crate::icons::PLAY,
-                icon_font.clone(),
-                icon_color,
-            );
-            btn_resp.on_hover_text(&action.tooltip);
-        }
+    let gutter_controls = show_gutter_controls(
+        ui,
+        state,
+        config,
+        &GutterControlsCtx {
+            rect,
+            viewport_rect,
+            metrics: &metrics,
+            visible_lines: &visible_lines,
+        },
+    );
+    let expand_badge_line =
+        show_fold_badges(ui, config.id, viewport_rect, &paint_result.fold_badges);
 
-        // Fold chevrons share the 18px gutter slot with request PLAY buttons (never on the same line).
-        if !state.folds_by_open.is_empty() {
-            for &line in &visible_lines {
-                let Some(fold) = state.folds_by_open.get(&line) else {
-                    continue;
-                };
-                if config.gutter_actions.iter().any(|a| a.line == line) {
-                    continue;
-                }
-                let line_top = metrics.line_top(
-                    line,
-                    config.word_wrap.then_some(&mut state.height_table),
-                    &state.fold_map,
-                );
-                let line_y = rect.min.y + line_top;
-                let btn_rect = egui::Rect::from_min_max(
-                    egui::pos2(btn_x_min, line_y),
-                    egui::pos2(btn_x_max, line_y + metrics.row_height),
-                );
-                if !viewport_rect.intersects(btn_rect) {
-                    continue;
-                }
-                let collapsed = state.collapsed_folds.contains(&line);
-                let hidden = fold.hidden_line_count();
-                let noun = if hidden == 1 { "line" } else { "lines" };
-                let label = if collapsed {
-                    format!("Unfold line {}", line + 1)
-                } else {
-                    format!("Fold line {}", line + 1)
-                };
-                let tooltip = if collapsed {
-                    format!("Unfold JSON ({hidden} {noun})")
-                } else {
-                    format!("Fold JSON ({hidden} {noun})")
-                };
-                let btn_resp = ui.interact(
-                    btn_rect.intersect(viewport_rect),
-                    config.id.with(("fold_chevron", line)),
-                    egui::Sense::click(),
-                );
-                btn_resp
-                    .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
-                if btn_resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if btn_resp.clicked() {
-                    toggled_fold_line = Some(line);
-                }
-                let pill_rect =
-                    egui::Rect::from_center_size(btn_rect.center(), egui::vec2(16.0, 16.0));
-                if btn_resp.hovered() {
-                    painter.rect_filled(pill_rect, 3.0, palette.surface_hover());
-                }
-                // Open folds stay out of the way until the pointer reaches the gutter.
-                let shown = collapsed || btn_resp.has_focus() || gutter_hovered;
-                let (glyph, color) = if collapsed {
-                    (crate::icons::CHEVRON_RIGHT, palette.accent)
-                } else if btn_resp.hovered() {
-                    (crate::icons::CHEVRON_DOWN, palette.text)
-                } else {
-                    (crate::icons::CHEVRON_DOWN, palette.weak)
-                };
-                if shown {
-                    painter.text(
-                        btn_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        glyph,
-                        icon_font.clone(),
-                        color,
-                    );
-                }
-                btn_resp.on_hover_text(tooltip);
-            }
-        }
-    }
+    state.visible_lines = visible_lines;
 
-    for badge in &paint_result.fold_badges {
-        if !viewport_rect.intersects(badge.rect) {
-            continue;
-        }
-        let noun = if badge.hidden_count == 1 {
-            "line"
-        } else {
-            "lines"
-        };
-        let badge_resp = ui.interact(
-            badge.rect.intersect(viewport_rect),
-            config.id.with(("fold_badge", badge.open_line)),
-            egui::Sense::click(),
-        );
-        badge_resp.widget_info(|| {
-            egui::WidgetInfo::labeled(
-                egui::Role::Button,
-                true,
-                format!("Unfold {} {noun}", badge.hidden_count),
-            )
-        });
-        if badge_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if badge_resp.clicked() {
-            expand_badge_line = Some(badge.open_line);
-        }
-        badge_resp.on_hover_text(format!("Click to unfold ({} {noun})", badge.hidden_count));
-    }
-
-    if let Some(open_line) = toggled_fold_line {
+    if let Some(open_line) = gutter_controls.toggled_fold_line {
         if state.toggle_fold(open_line) {
             state.clamp_caret_out_of_fold(buffer.text());
         }
@@ -652,7 +699,7 @@ pub fn show(
         changed: input_result.changed,
         caret_rect: paint_result.caret_rect,
         hovered_byte,
-        clicked_gutter_action,
+        clicked_gutter_action: gutter_controls.clicked_gutter_action,
         gutter: GutterGeometry {
             number_right: rect.left() + metrics.gutter_width
                 - layout::GUTTER_RIGHT_PAD
@@ -666,8 +713,8 @@ pub fn show(
 /// Options for rendering the retained code editor with tooltips, markers, and gutter actions.
 pub struct CodeEditorOptions<'a> {
     pub id: egui::Id,
-    pub highlight: crate::editor::EditorHighlightContext<'a>,
-    pub variables: Option<&'a crate::variable_tooltip::LazyVariables>,
+    pub highlight: EditorHighlightContext<'a>,
+    pub variables: Option<&'a crate::variable_tooltip::LazyVariables<'a>>,
     pub line_markers: &'a [EditorLineMarker],
     pub gutter_actions: &'a [EditorGutterAction],
     pub active_lines: Option<Range<usize>>,
@@ -682,8 +729,8 @@ pub fn show_with_tooltip(
     buffer: &mut EditorBuffer,
     state: &mut CodeEditorState,
     id: egui::Id,
-    highlight: crate::editor::EditorHighlightContext<'_>,
-    variables: Option<&crate::variable_tooltip::LazyVariables>,
+    highlight: EditorHighlightContext<'_>,
+    variables: Option<&crate::variable_tooltip::LazyVariables<'_>>,
 ) -> CodeEditorOutput {
     show_with_options(
         ui,
@@ -700,6 +747,15 @@ pub fn show_with_tooltip(
             embedded: None,
         },
     )
+}
+
+/// Map a diagnostic/marker line onto the line where it is displayed: markers hidden
+/// inside a collapsed fold surface on that fold's opener line.
+pub(super) fn marker_display_line(
+    fold_map: &reqdeck_core::code_editor::FoldMap,
+    line: usize,
+) -> usize {
+    fold_map.enclosing_collapsed_opener(line).unwrap_or(line)
 }
 
 /// Render the retained code editor with hover tooltips, optional diagnostic/runtime line
@@ -722,21 +778,12 @@ pub fn show_with_options(
         embedded,
     } = options;
     let syntax = buffer.syntax_kind();
-    let current_file = buffer.path().to_path_buf();
-    let responses = highlight
-        .cached_responses
-        .map(|cached_responses| ResponseHighlightContext {
-            current_file: &current_file,
-            cached_responses,
-        });
     let config = CodeEditorConfig {
         id,
         syntax,
-        #[cfg(test)]
-        buffer_rev: buffer.revision(),
         known: highlight.known,
         known_rev: highlight.known_rev,
-        responses,
+        cached_responses: highlight.cached_responses,
         responses_rev: highlight.responses_rev,
         first_line_number: embedded.map_or(1, |view| view.first_line_number),
         min_gutter_digits: embedded.map_or(1, |view| view.last_line_number.to_string().len()),
@@ -751,7 +798,7 @@ pub fn show_with_options(
     let output = show(ui, buffer, state, &config);
     let mut tooltip_shown = false;
     if syntax == SyntaxKind::Js {
-        tooltip_shown = crate::js_tooltip::show_for_byte(
+        tooltip_shown = crate::doc_tooltip::show_js_for_byte(
             &output.response,
             buffer.text(),
             state.cache.spans(),
@@ -775,7 +822,7 @@ pub fn show_with_options(
             );
         }
         if !tooltip_shown && syntax == SyntaxKind::Http {
-            tooltip_shown = crate::http_tooltip::show_for_byte(
+            tooltip_shown = crate::doc_tooltip::show_http_for_byte(
                 &output.response,
                 buffer.text(),
                 state.cache.spans(),
@@ -789,7 +836,7 @@ pub fn show_with_options(
     {
         let matching: Vec<&EditorLineMarker> = line_markers
             .iter()
-            .filter(|m| m.line == hovered_line)
+            .filter(|m| marker_display_line(&state.fold_map, m.line) == hovered_line)
             .collect();
         if !matching.is_empty() {
             let palette = crate::theme::Palette::of(ui.ctx());
@@ -820,113 +867,6 @@ pub fn show_with_options(
     output
 }
 
-/// Output from rendering a frame of the read-only retained code editor.
-#[cfg(test)]
-pub struct CodeEditorViewOutput {
-    pub visible_lines: Range<usize>,
-}
-
-/// Render a read-only virtualized viewport of `text` using `egui::Painter` + per-line `Galley` cache.
-#[cfg(test)]
-fn show_readonly(
-    ui: &mut egui::Ui,
-    text: &str,
-    line_index: &LineIndex,
-    selection: Selection,
-    cache: &mut LineGalleyCache,
-    mut height_table: Option<&mut LineHeightTable>,
-    config: &CodeEditorConfig<'_>,
-) -> CodeEditorViewOutput {
-    let font: FontId = egui::TextStyle::Monospace.resolve(ui.style());
-    let dark = ui.visuals().dark_mode;
-    let available = ui.available_size();
-
-    let empty_fold_map = FoldMap::empty(line_index.line_count());
-    let empty_folds = HashMap::new();
-    let empty_collapsed = BTreeSet::new();
-    cache.begin_frame();
-    cache.sync_lex(LexRequest {
-        text,
-        buffer_rev: config.buffer_rev,
-        syntax: config.syntax,
-        known: config.known,
-        known_rev: config.known_rev,
-        responses: config.responses,
-        responses_rev: config.responses_rev,
-    });
-    let metrics = sync_and_compute_metrics(
-        ui,
-        &SyncMetricsArgs {
-            text,
-            buffer_rev: config.buffer_rev,
-            line_index,
-            fold_map: &empty_fold_map,
-            has_gutter_items: !config.gutter_actions.is_empty(),
-            font: &font,
-            dark,
-            available_width: available.x,
-            max_unwrapped_width: 0.0,
-            config,
-        },
-        cache,
-        height_table.as_deref_mut(),
-    );
-
-    let desired_size = egui::vec2(
-        metrics.content_width.max(available.x),
-        metrics.total_height.max(available.y),
-    );
-    let (rect, response) = ui.allocate_exact_size(desired_size, egui::Sense::click_and_drag());
-    let viewport_rect = rect.intersect(ui.clip_rect());
-
-    let local_y_min = (viewport_rect.top() - rect.top()).max(0.0);
-    let local_y_max = (viewport_rect.bottom() - rect.top()).max(0.0);
-    let mut visible_lines = Vec::new();
-    metrics.visible_lines(
-        local_y_min,
-        local_y_max,
-        height_table.as_deref_mut(),
-        &empty_fold_map,
-        &mut visible_lines,
-    );
-
-    let _ = paint_editor(
-        ui,
-        &PaintArgs {
-            text,
-            line_index,
-            fold_map: &empty_fold_map,
-            folds_by_open: &empty_folds,
-            collapsed_folds: &empty_collapsed,
-            font: &font,
-            syntax: config.syntax,
-            metrics: &metrics,
-            viewport_rect,
-            content_origin: rect.min,
-            visible_lines: &visible_lines,
-            selection: selection.clamp(text),
-            show_line_numbers: config.show_line_numbers,
-            show_active_line: true,
-            focused: response.has_focus(),
-            show_caret: response.has_focus(),
-            ime_preedit: None::<ImePreedit<'_>>,
-            line_markers: config.line_markers,
-            active_lines: None,
-        },
-        cache,
-        height_table,
-    );
-
-    let visible_range = visible_lines
-        .first()
-        .copied()
-        .zip(visible_lines.last().copied())
-        .map_or(0..0, |(s, e)| s..(e + 1));
-    CodeEditorViewOutput {
-        visible_lines: visible_range,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -948,17 +888,16 @@ mod tests {
         for i in 0..10_000 {
             text.push_str(&format!("GET https://example.com/items/{i}\n"));
         }
-        let line_index = LineIndex::from_text(&text);
-        let mut cache = LineGalleyCache::default();
+        let mut buffer = EditorBuffer::in_memory("large.http", text);
+        let mut state = CodeEditorState::new();
         let ctx = egui::Context::default();
 
         let config = CodeEditorConfig {
             id: egui::Id::unique("virt_10k"),
             syntax: SyntaxKind::Http,
-            buffer_rev: 1,
             known: None,
             known_rev: Some(1),
-            responses: None,
+            cached_responses: None,
             responses_rev: Some(1),
             first_line_number: 1,
             min_gutter_digits: 4,
@@ -968,39 +907,45 @@ mod tests {
             gutter_actions: &[],
             active_lines: None,
             suppress_completion_keys: false,
-            embedded: None,
+            embedded: Some(EmbeddedView {
+                first_line_number: 1,
+                last_line_number: 10_000,
+                show_line_numbers: true,
+                label: "Read-only 10k test",
+                read_only: true,
+            }),
+        };
+
+        let visible_range = |state: &CodeEditorState| {
+            state
+                .visible_lines
+                .first()
+                .copied()
+                .zip(state.visible_lines.last().copied())
+                .map_or(0..0, |(s, e)| s..(e + 1))
         };
 
         // Frame 1: top of 10,000-line file in a 400x300 viewport.
-        let mut visible_frame1 = 0..0;
         ctx.run_ui(make_input(400.0, 300.0), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let out = show_readonly(
-                            ui,
-                            &text,
-                            &line_index,
-                            Selection::collapsed(0),
-                            &mut cache,
-                            None,
-                            &config,
-                        );
-                        visible_frame1 = out.visible_lines;
+                        show(ui, &mut buffer, &mut state, &config);
                     });
             });
         })
         .textures_delta
         .clear();
+        let visible_frame1 = visible_range(&state);
 
-        assert_eq!(cache.lex_count, 1);
+        assert_eq!(state.cache.lex_count, 1);
         assert!(
-            cache.shape_count > 0 && cache.shape_count < 60,
+            state.cache.shape_count > 0 && state.cache.shape_count < 60,
             "expected only visible lines shaped, got shape_count={} (visible={visible_frame1:?})",
-            cache.shape_count
+            state.cache.shape_count
         );
-        let shapes_after_frame1 = cache.shape_count;
+        let shapes_after_frame1 = state.cache.shape_count;
 
         // Frame 2: identical state -> zero re-lex and zero re-shape.
         ctx.run_ui(make_input(400.0, 300.0), |ui| {
@@ -1008,59 +953,42 @@ mod tests {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        show_readonly(
-                            ui,
-                            &text,
-                            &line_index,
-                            Selection::collapsed(0),
-                            &mut cache,
-                            None,
-                            &config,
-                        );
+                        show(ui, &mut buffer, &mut state, &config);
                     });
             });
         })
         .textures_delta
         .clear();
 
-        assert_eq!(cache.lex_count, 1);
-        assert_eq!(cache.shape_count, shapes_after_frame1);
+        assert_eq!(state.cache.lex_count, 1);
+        assert_eq!(state.cache.shape_count, shapes_after_frame1);
 
         // Frame 3: scrolled deep into the file -> still 1 lex, bounded cache, only newly visible shaped.
-        let mut visible_scrolled = 0..0;
         ctx.run_ui(make_input(400.0, 300.0), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 egui::ScrollArea::vertical()
                     .vertical_scroll_offset(80_000.0)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        let out = show_readonly(
-                            ui,
-                            &text,
-                            &line_index,
-                            Selection::collapsed(0),
-                            &mut cache,
-                            None,
-                            &config,
-                        );
-                        visible_scrolled = out.visible_lines;
+                        show(ui, &mut buffer, &mut state, &config);
                     });
             });
         })
         .textures_delta
         .clear();
+        let visible_scrolled = visible_range(&state);
 
-        assert_eq!(cache.lex_count, 1);
+        assert_eq!(state.cache.lex_count, 1);
         assert!(
             visible_scrolled.start > 1_000,
             "expected scrolled visible lines > 1000, got {visible_scrolled:?}"
         );
         assert!(
-            cache.shape_count < shapes_after_frame1 + 60,
+            state.cache.shape_count < shapes_after_frame1 + 60,
             "expected only newly visible lines shaped after scroll, got {}",
-            cache.shape_count
+            state.cache.shape_count
         );
-        assert!(cache.cached_line_count() <= 1024);
+        assert!(state.cache.cached_line_count() <= 1024);
     }
 
     #[test]
@@ -1069,18 +997,16 @@ mod tests {
             "### Title\nGET https://example.com/{}\nX-End: 1\n",
             "a".repeat(260)
         );
-        let line_index = LineIndex::from_text(&text);
-        let mut cache = LineGalleyCache::default();
-        let mut height_table = LineHeightTable::default();
+        let mut buffer = EditorBuffer::in_memory("wrap.http", text);
+        let mut state = CodeEditorState::new();
         let ctx = egui::Context::default();
 
         let config = CodeEditorConfig {
             id: egui::Id::unique("wrap_resize"),
             syntax: SyntaxKind::Http,
-            buffer_rev: 1,
             known: None,
             known_rev: Some(1),
-            responses: None,
+            cached_responses: None,
             responses_rev: Some(1),
             first_line_number: 1,
             min_gutter_digits: 1,
@@ -1090,28 +1016,26 @@ mod tests {
             gutter_actions: &[],
             active_lines: None,
             suppress_completion_keys: false,
-            embedded: None,
+            embedded: Some(EmbeddedView {
+                first_line_number: 1,
+                last_line_number: 4,
+                show_line_numbers: true,
+                label: "Read-only wrap test",
+                read_only: true,
+            }),
         };
 
         ctx.run_ui(make_input(400.0, 300.0), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                show_readonly(
-                    ui,
-                    &text,
-                    &line_index,
-                    Selection::collapsed(0),
-                    &mut cache,
-                    Some(&mut height_table),
-                    &config,
-                );
+                show(ui, &mut buffer, &mut state, &config);
             });
         })
         .textures_delta
         .clear();
 
-        assert_eq!(cache.lex_count, 1);
-        let h_at_400 = height_table.line_height(1);
-        let h_line0 = height_table.line_height(0);
+        assert_eq!(state.cache.lex_count, 1);
+        let h_at_400 = state.height_table.line_height(1);
+        let h_line0 = state.height_table.line_height(0);
         assert!(
             h_at_400 > h_line0 * 1.5,
             "long line should wrap to multiple rows at width 400: line1={h_at_400}, line0={h_line0}"
@@ -1120,22 +1044,14 @@ mod tests {
         // Resize narrower: re-shapes lines, does NOT re-lex.
         ctx.run_ui(make_input(220.0, 300.0), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
-                show_readonly(
-                    ui,
-                    &text,
-                    &line_index,
-                    Selection::collapsed(0),
-                    &mut cache,
-                    Some(&mut height_table),
-                    &config,
-                );
+                show(ui, &mut buffer, &mut state, &config);
             });
         })
         .textures_delta
         .clear();
 
-        assert_eq!(cache.lex_count, 1);
-        let h_at_220 = height_table.line_height(1);
+        assert_eq!(state.cache.lex_count, 1);
+        let h_at_220 = state.height_table.line_height(1);
         assert!(
             h_at_220 > h_at_400,
             "narrower viewport should produce taller wrapped line: {h_at_220} vs {h_at_400}"
@@ -1276,10 +1192,9 @@ mod tests {
                 let config = CodeEditorConfig {
                     id,
                     syntax: buffer.syntax_kind(),
-                    buffer_rev: buffer.revision(),
                     known: None,
                     known_rev: Some(1),
-                    responses: None,
+                    cached_responses: None,
                     responses_rev: Some(1),
                     first_line_number: 1,
                     min_gutter_digits: 2,

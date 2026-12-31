@@ -1,5 +1,5 @@
 use crate::{
-    body::PreparedBody,
+    body::PreparedRequestBody,
     editor::SyntaxKind,
     env, parser,
     response_ref::ResponseCache,
@@ -14,7 +14,7 @@ use std::{
 #[derive(Clone, Debug)]
 pub struct PreparedRequest {
     pub request: parser::Request,
-    pub prepared_body: PreparedBody,
+    pub prepared_body: PreparedRequestBody,
     pub name: String,
     pub request_id: Option<String>,
     pub file_path: PathBuf,
@@ -68,8 +68,13 @@ where
         source,
         script_vars.as_values_ref(),
     )?;
-    let (resolved, prepared_body, accessed_process_vars) =
-        variables.resolve_request_with_body_tracking(request, root, file_path, cached_responses)?;
+    let resolved =
+        variables.resolve_request_with_tracking(request, root, file_path, cached_responses)?;
+    let (resolved, prepared_body, accessed_process_vars) = (
+        resolved.request,
+        resolved.prepared_body,
+        resolved.accessed_process_vars,
+    );
     let script = if cfg!(feature = "scripting") && load_scripts {
         script::discover::load(root, file_path)?
     } else {

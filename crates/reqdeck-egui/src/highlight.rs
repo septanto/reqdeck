@@ -4,7 +4,87 @@ use reqdeck_core::highlight::{
     ResponseHighlightContext, Span, TokenKind, body_spans_with_multipart,
     http_spans_with_responses, variable_spans_with_responses,
 };
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, path::PathBuf};
+
+/// Cached variable-name and response-cache dependency metadata shared by [`crate::editor::HighlightCache`]
+/// and [`crate::code_editor::galley_cache::LineGalleyCache`].
+#[derive(Default)]
+pub(crate) struct HighlightDepsCache {
+    trust_known: bool,
+    known_rev: Option<u64>,
+    known: BTreeSet<String>,
+    responses_rev: Option<u64>,
+    current_file: Option<PathBuf>,
+    cached_responses: BTreeSet<(PathBuf, String)>,
+}
+
+impl HighlightDepsCache {
+    pub(crate) fn matches(
+        &self,
+        known: Option<&BTreeSet<String>>,
+        known_rev: Option<u64>,
+        responses: Option<ResponseHighlightContext<'_>>,
+        responses_rev: Option<u64>,
+    ) -> bool {
+        let trust_known = known.is_some();
+        let known_changed = match (known_rev, self.known_rev) {
+            (Some(rev), Some(cached)) => rev != cached || self.trust_known != trust_known,
+            (None, None) => match known {
+                Some(k) => !self.trust_known || &self.known != k,
+                None => self.trust_known,
+            },
+            _ => true,
+        };
+        if known_changed {
+            return false;
+        }
+        let responses_changed = match (responses_rev, self.responses_rev) {
+            (Some(rev), Some(cached)) => {
+                rev != cached
+                    || self.current_file.as_deref() != responses.map(|ctx| ctx.current_file)
+            }
+            (None, None) => match responses {
+                Some(ctx) => {
+                    self.current_file.as_deref() != Some(ctx.current_file)
+                        || &self.cached_responses != ctx.cached_responses
+                }
+                None => self.current_file.is_some() || !self.cached_responses.is_empty(),
+            },
+            _ => true,
+        };
+        !responses_changed
+    }
+
+    pub(crate) fn update(
+        &mut self,
+        known: Option<&BTreeSet<String>>,
+        known_rev: Option<u64>,
+        responses: Option<ResponseHighlightContext<'_>>,
+        responses_rev: Option<u64>,
+    ) {
+        self.trust_known = known.is_some();
+        self.known_rev = known_rev;
+        if known_rev.is_some() {
+            self.known.clear();
+        } else if let Some(known) = known {
+            self.known.clone_from(known);
+        } else {
+            self.known.clear();
+        }
+        self.responses_rev = responses_rev;
+        if let Some(ctx) = responses {
+            self.current_file = Some(ctx.current_file.to_path_buf());
+            if responses_rev.is_some() {
+                self.cached_responses.clear();
+            } else {
+                self.cached_responses.clone_from(ctx.cached_responses);
+            }
+        } else {
+            self.current_file = None;
+            self.cached_responses.clear();
+        }
+    }
+}
 
 fn plain_format(palette: &SyntaxPalette, font: &FontId) -> TextFormat {
     TextFormat {

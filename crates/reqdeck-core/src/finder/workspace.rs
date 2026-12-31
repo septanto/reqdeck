@@ -89,25 +89,7 @@ impl RequestEntry {
     }
 }
 
-/// Identifying snapshot of a request picked from [`WorkspaceFinder`], used to resolve the exact
-/// block even if the `.http` file shifted after indexing—and to fail cleanly if it was deleted.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RequestTarget {
-    pub path: PathBuf,
-    pub block_index: usize,
-    pub line: usize,
-    pub name: String,
-    pub request_id: Option<String>,
-    pub method: Option<String>,
-    pub url: Option<String>,
-}
-
-fn block_method_url(block: &parser::RequestBlock) -> (Option<&str>, Option<&str>) {
-    match &block.request {
-        Ok(req) => (Some(req.method.as_str()), Some(req.url.as_str())),
-        Err(_) => (None, None),
-    }
-}
+pub use crate::parser::RequestTarget;
 
 /// Resolve `target` against a freshly parsed `blocks` slice.
 ///
@@ -129,7 +111,7 @@ pub fn resolve_request_block(
     if let Some(block) = blocks.get(target.block_index)
         && block.name == target.name
         && block.request_id == target.request_id
-        && block_method_url(block) == target_mu
+        && block.method_and_url() == target_mu
     {
         return Some(target.block_index);
     }
@@ -152,7 +134,7 @@ pub fn resolve_request_block(
             .filter(|(_, b)| b.request_id.as_deref() == Some(id));
         if let Some((idx, _)) = by_id.min_by_key(|(idx, b)| {
             let content_mismatch =
-                usize::from(b.name != target.name || block_method_url(b) != target_mu);
+                usize::from(b.name != target.name || b.method_and_url() != target_mu);
             (
                 content_mismatch,
                 b.lines.start.abs_diff(target.line),
@@ -166,7 +148,7 @@ pub fn resolve_request_block(
     let mut by_content = blocks
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.name == target.name && block_method_url(b) == target_mu);
+        .filter(|(_, b)| b.name == target.name && b.method_and_url() == target_mu);
     if let Some(idx) = closest(&mut by_content) {
         return Some(idx);
     }

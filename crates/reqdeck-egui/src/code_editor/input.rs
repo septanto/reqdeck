@@ -87,6 +87,9 @@ pub(crate) fn handle_input(
         return InputResult { changed };
     }
 
+    if ui.input(|i| i.events.is_empty()) {
+        return InputResult { changed };
+    }
     let events = ui.input(|i| i.events.clone());
     for event in events {
         if ctx.read_only && !is_read_only_event(&event) {
@@ -305,12 +308,25 @@ fn handle_ime_event(
                 finish_edit(state, buffer, time.now, changed);
             }
         }
-        #[allow(deprecated)]
-        ImeEvent::Enabled => {}
-        #[allow(deprecated)]
-        ImeEvent::Disabled => {
-            state.ime_preedit = None;
+        _ => {}
+    }
+}
+
+fn perform_redo(
+    buffer: &mut EditorBuffer,
+    state: &mut CodeEditorState,
+    now: f64,
+    changed: &mut bool,
+) {
+    let pending_delta = state.history.peek_redo().map(|entry| {
+        LineEditDelta::from_edit(&state.line_index, entry.range.clone(), &entry.inserted)
+    });
+    if let Some(sel) = state.history.redo(buffer, &mut state.line_index) {
+        if let Some(delta) = pending_delta {
+            state.record_fold_edit(delta);
         }
+        state.selection = sel;
+        finish_edit(state, buffer, now, changed);
     }
 }
 
@@ -341,66 +357,40 @@ fn handle_key_event(
 
     match key {
         Key::Z if cmd && !alt => {
-            let pending_delta = if shift {
-                state.history.peek_redo().map(|entry| {
-                    LineEditDelta::from_edit(
-                        &state.line_index,
-                        entry.range.clone(),
-                        &entry.inserted,
-                    )
-                })
+            if shift {
+                perform_redo(buffer, state, now, changed);
             } else {
-                state.history.peek_undo().and_then(|entry| {
+                let pending_delta = state.history.peek_undo().and_then(|entry| {
                     let post_end = entry.range.start.checked_add(entry.inserted.len())?;
                     Some(LineEditDelta::from_edit(
                         &state.line_index,
                         entry.range.start..post_end,
                         &entry.removed,
                     ))
-                })
-            };
-            let restored = if shift {
-                state.history.redo(buffer, &mut state.line_index)
-            } else {
-                state.history.undo(buffer, &mut state.line_index)
-            };
-            if let Some(sel) = restored {
-                if let Some(delta) = pending_delta {
-                    state.record_fold_edit(delta);
+                });
+                if let Some(sel) = state.history.undo(buffer, &mut state.line_index) {
+                    if let Some(delta) = pending_delta {
+                        state.record_fold_edit(delta);
+                    }
+                    state.selection = sel;
+                    finish_edit(state, buffer, now, changed);
                 }
-                state.selection = sel;
-                finish_edit(state, buffer, now, changed);
             }
         }
         Key::Y if cmd && !shift && !alt => {
-            let pending_delta = state.history.peek_redo().map(|entry| {
-                LineEditDelta::from_edit(&state.line_index, entry.range.clone(), &entry.inserted)
-            });
-            if let Some(sel) = state.history.redo(buffer, &mut state.line_index) {
-                if let Some(delta) = pending_delta {
-                    state.record_fold_edit(delta);
-                }
-                state.selection = sel;
-                finish_edit(state, buffer, now, changed);
-            }
+            perform_redo(buffer, state, now, changed);
         }
         // Shift turns `[` / `]` into `{` / `}` as the logical key on US layouts.
         Key::OpenBracket | Key::OpenCurlyBracket
             if cmd && shift && !alt && !ctx.suppress_completion_keys =>
         {
             let caret_line = state.line_index.byte_to_line(state.selection.head);
-            if let Some(fold) = state
-                .folds
-                .iter()
-                .copied()
-                .filter(|fold| {
-                    fold.open_line <= caret_line
-                        && caret_line <= fold.close_line
-                        && !state.collapsed_folds.contains(&fold.open_line)
-                })
-                .min_by_key(|fold| fold.close_line - fold.open_line)
-            {
-                state.collapse_fold(fold.open_line);
+            if let Some(open_line) = reqdeck_core::code_editor::caret_collapse_target(
+                &state.folds,
+                &state.collapsed_folds,
+                caret_line,
+            ) {
+                state.collapse_fold(open_line);
                 state.clamp_caret_out_of_fold(buffer.text());
                 state.last_activity_time = now;
                 ui.ctx().request_repaint();
@@ -410,24 +400,12 @@ fn handle_key_event(
             if cmd && shift && !alt && !ctx.suppress_completion_keys =>
         {
             let caret_line = state.line_index.byte_to_line(state.selection.head);
-            let target = if state.collapsed_folds.contains(&caret_line) {
-                Some(caret_line)
-            } else {
-                state
-                    .fold_map
-                    .enclosing_collapsed_opener(caret_line)
-                    .or_else(|| {
-                        // Collapsing from the closing line leaves the caret there.
-                        state
-                            .folds
-                            .iter()
-                            .find(|fold| {
-                                fold.close_line == caret_line
-                                    && state.collapsed_folds.contains(&fold.open_line)
-                            })
-                            .map(|fold| fold.open_line)
-                    })
-            };
+            let target = reqdeck_core::code_editor::caret_expand_target(
+                &state.folds,
+                &state.fold_map,
+                &state.collapsed_folds,
+                caret_line,
+            );
             if let Some(open_line) = target {
                 state.expand_fold(open_line);
                 state.last_activity_time = now;

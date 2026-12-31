@@ -83,14 +83,9 @@ pub fn value_preview(value: &str, max_chars: usize) -> String {
 /// Returns `true` when `name` matches common secret variable naming patterns
 /// (`*SECRET*`, `*TOKEN*`, `*KEY*`, `*PASS*`, `*AUTH*`, `*CREDENTIAL*`).
 pub fn is_secret_name(name: &str) -> bool {
-    let bytes = name.as_bytes();
     ["SECRET", "TOKEN", "KEY", "PASS", "AUTH", "CREDENTIAL"]
         .iter()
-        .any(|needle| {
-            bytes
-                .windows(needle.len())
-                .any(|window| window.eq_ignore_ascii_case(needle.as_bytes()))
-        })
+        .any(|needle| crate::contains_ascii_case_insensitive(name, needle))
 }
 
 /// Returns `true` when a variable from `layer` with `name` must be masked in UI previews:
@@ -915,7 +910,7 @@ mod tests {
             ),
         };
         let err = vars
-            .resolve_request_with_body_tracking(req_crlf, root, Path::new("api.http"), &responses)
+            .resolve_request_with_tracking(req_crlf, root, Path::new("api.http"), &responses)
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("Invalid multipart part header value"),
@@ -939,7 +934,7 @@ mod tests {
             body: Some("--B\nContent-Disposition: form-data; name=\"a\"\n\nhi\n--B--".into()),
         };
         let err = vars
-            .resolve_request_with_body_tracking(req_dup_ct, root, Path::new("api.http"), &responses)
+            .resolve_request_with_tracking(req_dup_ct, root, Path::new("api.http"), &responses)
             .unwrap_err();
         assert!(
             format!("{err:#}").contains("multiple Content-Type headers"),

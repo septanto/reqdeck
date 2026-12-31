@@ -156,7 +156,7 @@ fn lex_js(text: &str, merge_strings: bool) -> JsLexResult {
 }
 
 /// Whether an expression (and so a regex literal) can start right after keyword `word`.
-fn expression_follows_word(word: &str) -> bool {
+pub(crate) fn expression_follows_word(word: &str) -> bool {
     matches!(
         word,
         "return"
@@ -246,10 +246,9 @@ struct TemplateScan {
     ambiguous_slash: Option<usize>,
 }
 
-/// Whether a regex candidate inside a template `${...}` expression cannot change template or
-/// brace nesting if read as code instead (no quotes, backticks, escapes, comments, or
-/// unbalanced brackets).
-fn is_neutral_template_slash(text: &str) -> bool {
+/// Whether a regex candidate cannot change quote, comment, template, or bracket nesting
+/// if read as code instead (no quotes, backticks, escapes, comments, or unbalanced brackets).
+pub(crate) fn is_neutral_template_slash(text: &str) -> bool {
     let mut open = Vec::new();
     for b in text.bytes() {
         match b {

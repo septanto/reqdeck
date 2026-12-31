@@ -155,16 +155,9 @@ fn filter_entries(entries: &[Entry], needle: &str) -> Vec<Entry> {
 }
 
 fn entry_matches(entry: &Entry, needle: &str) -> bool {
-    let path = entry
-        .path
-        .to_string_lossy()
-        .replace('\\', "/")
-        .to_lowercase();
+    let path = crate::fs_safe::format_posix_path(&entry.path).to_lowercase();
     let has_http_ext = !entry.is_directory
-        && entry
-            .path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("http"));
+        && crate::editor::SyntaxKind::for_path(&entry.path) == crate::editor::SyntaxKind::Http;
     let keep_http_ext = needle.contains('.');
     let candidate = if has_http_ext && !keep_http_ext {
         path.strip_suffix(".http").unwrap_or(&path)
@@ -175,12 +168,12 @@ fn entry_matches(entry: &Entry, needle: &str) -> bool {
 }
 
 pub fn scan(root: &Path) -> Result<Vec<Entry>> {
-    crate::fs_safe::canonical_safe_root(root)?;
+    let canonical_root = crate::fs_safe::canonical_safe_root(root)?;
     // Verify the workspace root itself is readable before walking subdirectories.
-    std::fs::read_dir(root).context("Could not read the workspace folder")?;
+    std::fs::read_dir(&canonical_root).context("Could not read the workspace folder")?;
     let mut raw_entries = Vec::new();
     let mut known_dirs = HashSet::new();
-    let walker = WalkBuilder::new(root)
+    let walker = WalkBuilder::new(&canonical_root)
         .hidden(false)
         .parents(false)
         .require_git(false)
@@ -213,7 +206,7 @@ pub fn scan(root: &Path) -> Result<Vec<Entry>> {
         };
         // Do not follow symlinks into other workspaces or special files.
         if kind.is_file() || kind.is_dir() {
-            let rel = entry.path().strip_prefix(root)?.to_path_buf();
+            let rel = entry.path().strip_prefix(&canonical_root)?.to_path_buf();
             let is_dir = kind.is_dir();
             if is_dir {
                 known_dirs.insert(rel.clone());

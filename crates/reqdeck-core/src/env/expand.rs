@@ -5,8 +5,8 @@ use super::{
 };
 use crate::{
     body::{
-        self, FileDirectiveKind, MultipartPartContent, PreparedBody, PreparedMultipartPart,
-        PreparedPartContent,
+        self, FileDirectiveKind, MultipartPartContent, PreparedMultipartPart, PreparedPartContent,
+        PreparedRequestBody,
     },
     parser::Request,
     response_ref::{ResponseCache, ResponseRef},
@@ -35,7 +35,7 @@ struct ExpandState<'a> {
 #[derive(Clone, Debug)]
 pub struct ResolvedRequest {
     pub request: Request,
-    pub prepared_body: PreparedBody,
+    pub prepared_body: PreparedRequestBody,
     pub accessed_process_vars: BTreeSet<String>,
     /// `true` if any secret-named variable from `env/*.env`, `Session`, or `$env.*`
     /// was expanded (directly or transitively) while resolving this request.
@@ -370,25 +370,8 @@ impl Variables {
 
     /// Resolve a request, parsing any `< path` / `<@ path` file references and multipart
     /// structure *before* variable interpolation so variable values cannot inject file
-    /// directives or spoof multipart boundaries.
-    pub fn resolve_request_with_body_tracking(
-        &self,
-        request: Request,
-        workspace_root: &Path,
-        current_file: &Path,
-        responses: &ResponseCache,
-    ) -> Result<(Request, PreparedBody, BTreeSet<String>)> {
-        let resolved =
-            self.resolve_request_with_tracking(request, workspace_root, current_file, responses)?;
-        Ok((
-            resolved.request,
-            resolved.prepared_body,
-            resolved.accessed_process_vars,
-        ))
-    }
-
-    /// Resolve a request while tracking both accessed OS process variables and whether any
-    /// secret-named variable (`env/*.env`, `Session`, or `$env.*`) was expanded.
+    /// directives or spoof multipart boundaries, while tracking accessed OS process variables
+    /// and whether any secret-named variable was expanded.
     pub fn resolve_request_with_tracking(
         &self,
         request: Request,
@@ -437,7 +420,7 @@ impl Variables {
             match directive.kind {
                 FileDirectiveKind::Binary => (
                     None,
-                    PreparedBody::BinaryFile {
+                    PreparedRequestBody::BinaryFile {
                         path: resolved_path,
                     },
                 ),
@@ -446,7 +429,7 @@ impl Variables {
                         body::read_template_file(workspace_root, current_file, &resolved_path)?;
                     let expanded =
                         interpolate(&template).context("Could not resolve template file body")?;
-                    (Some(expanded), PreparedBody::Inline)
+                    (Some(expanded), PreparedRequestBody::Inline)
                 }
             }
         } else {
@@ -462,7 +445,7 @@ impl Variables {
                     }
                 })
                 .transpose()?;
-            (body, PreparedBody::Inline)
+            (body, PreparedRequestBody::Inline)
         };
 
         Ok(ResolvedRequest {
@@ -487,16 +470,8 @@ fn resolve_multipart_body(
     raw_body: &str,
     boundary: String,
     interpolate: &mut impl FnMut(&str) -> Result<String>,
-) -> Result<(Option<String>, PreparedBody)> {
-    let content_type_count = headers
-        .iter()
-        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"))
-        .count();
-    if content_type_count > 1 {
-        bail!(
-            "Multipart request has multiple Content-Type headers; keep a single Content-Type with boundary '{boundary}'"
-        );
-    }
+) -> Result<(Option<String>, PreparedRequestBody)> {
+    body::validate_multipart_content_type(headers, &boundary)?;
     let parsed_parts = body::parse_multipart_body(raw_body, &boundary)?;
     let mut prepared_parts = Vec::with_capacity(parsed_parts.len());
     for part in parsed_parts {
@@ -533,7 +508,7 @@ fn resolve_multipart_body(
     }
     Ok((
         None,
-        PreparedBody::Multipart {
+        PreparedRequestBody::Multipart {
             boundary,
             parts: prepared_parts,
         },

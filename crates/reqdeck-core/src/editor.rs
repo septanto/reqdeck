@@ -82,6 +82,7 @@ pub struct EditorBuffer {
     mixed_endings: Option<MixedEndings>,
     preferred_ending: &'static str,
     bom: bool,
+    in_memory: bool,
     revision: u64,
     dirty_cached: bool,
 }
@@ -199,35 +200,49 @@ impl EditorBuffer {
         }
         let (bom_len, source) = crate::split_utf8_bom(source);
         let bom = bom_len > 0;
-        let endings: Vec<_> = source
-            .match_indices('\n')
-            .map(|(i, _)| {
-                if i > 0 && source.as_bytes()[i - 1] == b'\r' {
-                    "\r\n"
-                } else {
-                    "\n"
-                }
-            })
-            .collect();
-        let crlf_count = endings.iter().filter(|&&ending| ending == "\r\n").count();
-        let preferred_ending = if crlf_count > endings.len() / 2 {
+        let mut total_newlines = 0usize;
+        let mut crlf_count = 0usize;
+        for (i, _) in source.match_indices('\n') {
+            total_newlines += 1;
+            if i > 0 && source.as_bytes()[i - 1] == b'\r' {
+                crlf_count += 1;
+            }
+        }
+        let preferred_ending = if crlf_count > total_newlines / 2 {
             "\r\n"
         } else {
             "\n"
         };
-        let mixed = crlf_count > 0 && crlf_count < endings.len();
-        let text = source.replace("\r\n", "\n");
+        let mixed_endings = (crlf_count > 0 && crlf_count < total_newlines).then(|| {
+            let endings: Vec<&'static str> = source
+                .match_indices('\n')
+                .map(|(i, _)| {
+                    if i > 0 && source.as_bytes()[i - 1] == b'\r' {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    }
+                })
+                .collect();
+            MixedEndings {
+                current: endings.clone(),
+                saved: endings,
+            }
+        });
+        let text = if crlf_count > 0 {
+            source.replace("\r\n", "\n")
+        } else {
+            source.to_owned()
+        };
         Ok(Self {
             path: relative.to_path_buf(),
             saved_text: text.clone(),
             text,
             original_bytes,
-            mixed_endings: mixed.then(|| MixedEndings {
-                current: endings.clone(),
-                saved: endings,
-            }),
+            mixed_endings,
             preferred_ending,
             bom,
+            in_memory: false,
             revision: next_buffer_revision(),
             dirty_cached: false,
         })
@@ -308,6 +323,7 @@ impl EditorBuffer {
             mixed_endings: None,
             preferred_ending: "\n",
             bom: false,
+            in_memory: true,
             revision: next_buffer_revision(),
             dirty_cached: false,
         }
@@ -346,6 +362,9 @@ impl EditorBuffer {
     }
 
     pub fn ensure_unchanged(&self, root: &Path) -> Result<()> {
+        if self.in_memory {
+            bail!("In-memory buffers cannot be verified against disk");
+        }
         let disk_bytes = fs_safe::read_workspace_bytes_bounded(
             root,
             &self.path,
@@ -377,6 +396,9 @@ impl EditorBuffer {
     /// Run every check a save needs without writing anything, so several buffers can be
     /// checked before the first one is written. Returns `None` when nothing changed.
     pub(crate) fn prepare_save(&self, root: &Path) -> Result<Option<PendingSave>> {
+        if self.in_memory {
+            bail!("In-memory buffers cannot be saved");
+        }
         if !self.is_dirty() {
             return Ok(None);
         }
@@ -421,7 +443,8 @@ impl EditorBuffer {
     }
 
     fn encoded_text(&self) -> Vec<u8> {
-        let mut output = String::new();
+        let extra = usize::from(self.bom) * crate::UTF8_BOM.len_utf8();
+        let mut output = String::with_capacity(self.text.len() + extra);
         if self.bom {
             output.push(crate::UTF8_BOM);
         }
@@ -678,6 +701,23 @@ mod tests {
     mod props {
         use super::*;
         use proptest::prelude::*;
+
+        #[test]
+        fn in_memory_buffer_refuses_save_and_disk_check() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("api.http");
+            std::fs::write(&file, "GET https://example.test\n").unwrap();
+
+            let mut buf = EditorBuffer::in_memory("api.http", "GET https://example.test\n");
+            buf.edit_text(|text| text.push_str("# edited\n"));
+            assert!(buf.save(dir.path()).is_err());
+            assert!(buf.ensure_unchanged(dir.path()).is_err());
+            // Disk file remains untouched.
+            assert_eq!(
+                std::fs::read_to_string(&file).unwrap(),
+                "GET https://example.test\n"
+            );
+        }
 
         proptest! {
             #![proptest_config(ProptestConfig::with_cases(64))]

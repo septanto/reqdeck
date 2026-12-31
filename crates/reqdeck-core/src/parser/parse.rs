@@ -125,6 +125,130 @@ pub(crate) fn scan_http_lines(source: &str) -> HttpLineIter<'_> {
     }
 }
 
+/// Role of a line inside a `multipart/*` request body.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MultipartLineRole {
+    /// `--<boundary>` opening a new part (following lines until blank line are part headers).
+    Delimiter,
+    /// `--<boundary>--` closing the multipart body.
+    Closing,
+    /// Inside a part's header section.
+    PartHeader,
+    /// Inside a part's body (or outside any delimiter).
+    PartBody,
+}
+
+/// Enriched `.http` line scanner wrapping [`scan_http_lines`] that tracks per-block
+/// `Content-Type` JSON/multipart classification, leading JSON body sniffing, and
+/// `--boundary` part header vs body states. Shared by `highlight`, `folding`, and `http_lang`.
+pub(crate) struct HttpBlockScanner<'a> {
+    inner: HttpLineIter<'a>,
+    json_content_type: Option<bool>,
+    multipart_boundary: Option<String>,
+    in_body: bool,
+    body_is_json: Option<bool>,
+    mp_in_headers: bool,
+}
+
+impl<'a> HttpBlockScanner<'a> {
+    pub(crate) fn new(source: &'a str) -> Self {
+        Self {
+            inner: scan_http_lines(source),
+            json_content_type: None,
+            multipart_boundary: None,
+            in_body: false,
+            body_is_json: None,
+            mp_in_headers: false,
+        }
+    }
+
+    pub(crate) fn json_content_type(&self) -> Option<bool> {
+        self.json_content_type
+    }
+
+    pub(crate) fn multipart_boundary(&self) -> Option<&str> {
+        self.multipart_boundary.as_deref()
+    }
+
+    pub(crate) fn in_body(&self) -> bool {
+        self.in_body
+    }
+
+    pub(crate) fn body_is_json(&self) -> Option<bool> {
+        self.body_is_json
+    }
+
+    /// Advance to the next line, updating block-level `Content-Type`, JSON-sniff, and
+    /// multipart state. Returns `(line, multipart_role)` where `multipart_role` is `Some`
+    /// only for [`HttpLineKind::Body`] lines of a multipart request.
+    pub(crate) fn next_line(&mut self) -> Option<(HttpLine<'a>, Option<MultipartLineRole>)> {
+        let line = self.inner.next()?;
+        let mut mp_role = None;
+        match line.kind {
+            HttpLineKind::Separator | HttpLineKind::RequestLine => {
+                self.json_content_type = None;
+                self.multipart_boundary = None;
+                self.in_body = false;
+                self.body_is_json = None;
+                self.mp_in_headers = false;
+            }
+            HttpLineKind::Header => {
+                if let Some(colon) = line.text.find(':')
+                    && line.text[..colon]
+                        .trim()
+                        .eq_ignore_ascii_case("content-type")
+                {
+                    let val = &line.text[colon + 1..];
+                    self.json_content_type = crate::response_format::is_json_content_type(val);
+                    self.multipart_boundary =
+                        crate::body::extract_multipart_boundary_from_value(val.trim());
+                }
+            }
+            HttpLineKind::BodySeparator => {
+                self.in_body = true;
+                self.body_is_json = if self.multipart_boundary.is_some() {
+                    Some(false)
+                } else {
+                    self.json_content_type
+                };
+                self.mp_in_headers = false;
+            }
+            HttpLineKind::Body => {
+                if let Some(boundary) = self.multipart_boundary.as_deref() {
+                    let stripped = line.text.trim_end_matches(['\r', '\n']);
+                    if let Some(rest) = stripped.strip_prefix("--") {
+                        if rest == boundary {
+                            self.mp_in_headers = true;
+                            mp_role = Some(MultipartLineRole::Delimiter);
+                        } else if rest.strip_suffix("--") == Some(boundary) {
+                            self.mp_in_headers = false;
+                            mp_role = Some(MultipartLineRole::Closing);
+                        }
+                    }
+                    if mp_role.is_none() {
+                        if self.mp_in_headers && stripped.trim().is_empty() {
+                            self.mp_in_headers = false;
+                            mp_role = Some(MultipartLineRole::PartBody);
+                        } else if self.mp_in_headers {
+                            mp_role = Some(MultipartLineRole::PartHeader);
+                        } else {
+                            mp_role = Some(MultipartLineRole::PartBody);
+                        }
+                    }
+                } else if self.body_is_json.is_none() {
+                    self.body_is_json = crate::http_lang::sniff_json_body_line(line.text);
+                }
+            }
+            HttpLineKind::PreambleComment
+            | HttpLineKind::PreambleVariable
+            | HttpLineKind::PreambleBlank
+            | HttpLineKind::HeaderComment
+            | HttpLineKind::QueryContinuation => {}
+        }
+        Some((line, mp_role))
+    }
+}
+
 /// Parse a `.http` document into an optional leading preamble and independent request blocks,
 /// recording exact byte and line ranges for lossless slice editing.
 pub fn parse_document(source: &str) -> Document {

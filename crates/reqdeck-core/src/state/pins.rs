@@ -1,8 +1,5 @@
 use super::StateStore;
-use crate::{
-    fs_safe::PathMutation,
-    parser::{Document, RequestBlock, UNNAMED_REQUEST},
-};
+use crate::parser::{Document, RequestBlock, UNNAMED_REQUEST};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -89,7 +86,7 @@ impl StateStore {
             .position(|pin| pin.path == path && pin.block_index == block_index)
         {
             self.pins.remove(pos);
-            self.pins_dirty = true;
+            self.dirty.pins = true;
             false
         } else {
             self.pins.push(PinnedRequest::from_block(
@@ -97,7 +94,7 @@ impl StateStore {
                 block_index,
                 block,
             ));
-            self.pins_dirty = true;
+            self.dirty.pins = true;
             true
         }
     }
@@ -105,7 +102,7 @@ impl StateStore {
     pub fn unpin_at(&mut self, pin_index: usize) -> bool {
         if pin_index < self.pins.len() {
             self.pins.remove(pin_index);
-            self.pins_dirty = true;
+            self.dirty.pins = true;
             true
         } else {
             false
@@ -115,7 +112,7 @@ impl StateStore {
     pub fn move_up(&mut self, pin_index: usize) -> bool {
         if pin_index > 0 && pin_index < self.pins.len() {
             self.pins.swap(pin_index - 1, pin_index);
-            self.pins_dirty = true;
+            self.dirty.pins = true;
             true
         } else {
             false
@@ -127,7 +124,7 @@ impl StateStore {
             && next < self.pins.len()
         {
             self.pins.swap(pin_index, next);
-            self.pins_dirty = true;
+            self.dirty.pins = true;
             true
         } else {
             false
@@ -235,7 +232,7 @@ impl StateStore {
         }
 
         if changed {
-            self.pins_dirty = true;
+            self.dirty.pins = true;
         }
         changed
     }
@@ -271,7 +268,7 @@ impl StateStore {
             }
         }
         if changed {
-            self.pins_dirty = true;
+            self.dirty.pins = true;
         }
         changed
     }
@@ -292,7 +289,7 @@ impl StateStore {
             }
         }
         if changed {
-            self.pins_dirty = true;
+            self.dirty.pins = true;
         }
     }
 
@@ -312,46 +309,7 @@ impl StateStore {
             }
         }
         if changed {
-            self.pins_dirty = true;
-        }
-    }
-
-    pub fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
-        if mutation.is_noop() {
-            return;
-        }
-        let mut changed = false;
-        match mutation {
-            PathMutation::FileDeleted(_) | PathMutation::DirDeleted(_) => {
-                let before = self.pins.len();
-                self.pins.retain(|pin| !mutation.matches_deleted(&pin.path));
-                changed = self.pins.len() != before;
-                if self
-                    .last_request
-                    .as_ref()
-                    .is_some_and(|req| mutation.matches_deleted(&req.path))
-                {
-                    self.last_request = None;
-                    self.last_request_dirty = true;
-                }
-            }
-            PathMutation::FileRenamed { .. } | PathMutation::DirRenamed { .. } => {
-                for pin in &mut self.pins {
-                    if let Some(next) = mutation.rewrite(&pin.path) {
-                        pin.path = next;
-                        changed = true;
-                    }
-                }
-                if let Some(req) = &mut self.last_request
-                    && let Some(next) = mutation.rewrite(&req.path)
-                {
-                    req.path = next;
-                    self.last_request_dirty = true;
-                }
-            }
-        }
-        if changed {
-            self.pins_dirty = true;
+            self.dirty.pins = true;
         }
     }
 }

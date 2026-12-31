@@ -9,7 +9,7 @@ use super::{
 use anyhow::{Context as _, Result, bail};
 use base64::Engine as _;
 use hmac::{Hmac, Mac};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
+use percent_encoding::{percent_decode_str, utf8_percent_encode};
 use reqwest::Url;
 use rquickjs::{CatchResultExt, Ctx, Exception, Function, Object, context::EvalOptions};
 use serde::Deserialize;
@@ -21,13 +21,6 @@ use std::{
 };
 
 const PRELUDE_JS: &str = include_str!("../prelude.js");
-
-/// RFC 3986 unreserved characters left unencoded by `url.encode()`.
-const URL_ENCODE_SET: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'_')
-    .remove(b'.')
-    .remove(b'~');
 
 fn check_host_interrupt<'js>(
     ctx: &Ctx<'js>,
@@ -299,7 +292,10 @@ pub(super) fn install_host_and_prelude<'js>(
         "urlEncode",
         move |ctx: Ctx<'js>, text: String| -> rquickjs::Result<String> {
             check_host_interrupt(&ctx, &int)?;
-            Ok(utf8_percent_encode(&text, URL_ENCODE_SET).to_string())
+            Ok(
+                utf8_percent_encode(&text, crate::importer::RFC3986_UNRESERVED_ENCODE_SET)
+                    .to_string(),
+            )
         },
         interrupt,
     )?;

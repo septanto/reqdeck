@@ -6,7 +6,7 @@ use crate::theme::{self, Palette};
 use eframe::egui::{self, CornerRadius, Sense, Vec2};
 use reqdeck_core::{
     contains_ascii_case_insensitive,
-    csv_table::{CsvTable, format_record, single_line_cell},
+    csv_table::{format_record, single_line_cell},
 };
 
 const CELL_HEIGHT: f32 = 22.0;
@@ -14,14 +14,10 @@ const CELL_HEIGHT: f32 = 22.0;
 const ROW_STEP: f32 = 1.0 + 6.0 + CELL_HEIGHT;
 const CELL_PADDING: f32 = 12.0;
 const MIN_COLUMN_WIDTH: f32 = 64.0;
-const MAX_COLUMN_CHARS: usize = 48;
+pub(super) const MAX_COLUMN_CHARS: usize = 48;
 const ROW_NUMBER_CHARS: usize = 6;
 /// Combined left + right inner margin of `table_header_frame` / `table_row_frame` (`Margin::symmetric(8, _)`).
 const TABLE_ROW_MARGIN_X: f32 = 16.0;
-
-pub(super) fn column_max_chars(table: &CsvTable) -> Vec<usize> {
-    table.column_max_chars(MAX_COLUMN_CHARS)
-}
 
 /// Pixel widths derived in O(columns) from precomputed per-column character counts.
 fn column_widths_from_chars(max_chars: &[usize], char_w: f32) -> Vec<f32> {
@@ -29,10 +25,6 @@ fn column_widths_from_chars(max_chars: &[usize], char_w: f32) -> Vec<f32> {
         .iter()
         .map(|&widest| (widest as f32 * char_w + CELL_PADDING).max(MIN_COLUMN_WIDTH))
         .collect()
-}
-
-pub(super) fn column_labels(table: &CsvTable) -> Vec<String> {
-    table.column_labels()
 }
 
 impl ResponseView {
@@ -307,14 +299,14 @@ impl ResponseView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqdeck_core::csv_table::{CsvDelimiter, parse_table};
+    use reqdeck_core::csv_table::{CsvDelimiter, CsvTable, parse_table};
 
     fn parse(text: &str) -> CsvTable {
         parse_table(text, Some(CsvDelimiter::Comma)).expect("table")
     }
 
     fn column_widths(table: &CsvTable, char_w: f32) -> Vec<f32> {
-        column_widths_from_chars(&column_max_chars(table), char_w)
+        column_widths_from_chars(&table.column_max_chars(MAX_COLUMN_CHARS), char_w)
     }
 
     #[test]

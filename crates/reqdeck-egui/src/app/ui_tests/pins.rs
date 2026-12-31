@@ -82,9 +82,9 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
     assert!(login_state.is_block_expanded(1));
 
     // Unpin both items using the sidebar × buttons; section disappears when empty.
-    click_leftmost(&mut h, "×");
+    click(&mut h, "Unpin Login");
     assert!(h.query_by_label("Pinned (1)").is_some());
-    click_leftmost(&mut h, "×");
+    click(&mut h, "Unpin Create user");
     assert!(h.state().state.pins().is_empty());
     assert!(h.query_by_label("Pinned (1)").is_none());
 }
@@ -402,6 +402,57 @@ fn pinned_and_file_rows_share_the_same_compact_spacing() {
         assert!(
             (upper.height() - 26.0).abs() < 0.5 && (lower.min.y - upper.max.y - 2.0).abs() < 0.5,
             "rows should be 26px tall and 2px apart: {upper:?}, {lower:?}"
+        );
+    }
+}
+
+#[test]
+fn unpin_button_stays_at_the_row_right_edge_while_hovered() {
+    let dir = workspace(&[(
+        "a.http",
+        "### A long request name that never fits in the sidebar\nGET https://api.test/1\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "a.http");
+    click(&mut h, "Pin");
+
+    for sidebar_width in [248.0, 170.0] {
+        if sidebar_width < 248.0 {
+            // Drag the sidebar edge, as a user would.
+            let (from, to) = (egui::pos2(248.0, 400.0), egui::pos2(sidebar_width, 400.0));
+            for (pos, pressed) in [(from, true), (to, false)] {
+                h.hover_at(pos);
+                h.run_steps(2);
+                h.event(egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                });
+                h.run_steps(2);
+            }
+        }
+        h.run_steps(3);
+        let row = |h: &Harness<'_, ReqDeckApp>| {
+            h.get_all_by_label("A long request name that never fits in the sidebar")
+                .map(|node| node.rect())
+                .filter(|rect| rect.max.x < 300.0)
+                .max_by(|a, b| a.width().total_cmp(&b.width()))
+                .unwrap()
+        };
+        let before = row(&h);
+        assert!(before.max.x <= sidebar_width, "{before:?}");
+        h.hover_at(before.center());
+        h.run_steps(3);
+        let after = row(&h);
+        let button = h
+            .get_by_label("Unpin A long request name that never fits in the sidebar")
+            .rect();
+        assert!(
+            (after.max.x - before.max.x).abs() < 0.5
+                && (after.max.x - button.max.x - 3.0).abs() < 0.5
+                && (after.center().y - button.center().y).abs() < 0.5,
+            "sidebar {sidebar_width}: before={before:?}, after={after:?}, button={button:?}"
         );
     }
 }

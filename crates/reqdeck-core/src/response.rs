@@ -20,7 +20,7 @@ pub enum ResponseTab {
 
 /// Non-JSON response artifacts prepared once on the HTTP worker thread.
 #[derive(Clone, Debug)]
-pub enum PreparedBody {
+pub enum PreparedResponseBody {
     /// Pretty-printed XML/HTML with fold regions.
     Markup(Arc<MarkupDocument>),
     /// YAML pretty text plus a foldable tree.
@@ -34,35 +34,35 @@ pub enum PreparedBody {
     Events(Arc<SseStream>),
 }
 
-impl PreparedBody {
+impl PreparedResponseBody {
     /// Formatted text for copying, when the format has a text representation.
     pub fn formatted_text(&self) -> Option<&str> {
         match self {
-            PreparedBody::Markup(document) => Some(document.text.as_str()),
-            PreparedBody::Yaml { pretty, .. } => pretty.as_deref(),
-            PreparedBody::Table(_) | PreparedBody::Events(_) => None,
+            PreparedResponseBody::Markup(document) => Some(document.text.as_str()),
+            PreparedResponseBody::Yaml { pretty, .. } => pretty.as_deref(),
+            PreparedResponseBody::Table(_) | PreparedResponseBody::Events(_) => None,
         }
     }
 
     /// Approximate retained heap size, used by the bounded response cache.
     pub fn approx_bytes(&self) -> usize {
         match self {
-            PreparedBody::Markup(document) => {
+            PreparedResponseBody::Markup(document) => {
                 document.text.len()
                     + document.folds.len() * std::mem::size_of::<markup::MarkupFold>()
             }
-            PreparedBody::Yaml { pretty, tree } => {
+            PreparedResponseBody::Yaml { pretty, tree } => {
                 pretty.as_ref().map_or(0, String::len)
                     + tree.as_ref().map_or(0, |tree| tree.approx_bytes())
             }
-            PreparedBody::Table(table) => table
+            PreparedResponseBody::Table(table) => table
                 .rows
                 .iter()
                 .chain(std::iter::once(&table.headers))
                 .flatten()
                 .map(|cell| cell.len() + std::mem::size_of::<String>())
                 .sum(),
-            PreparedBody::Events(stream) => stream
+            PreparedResponseBody::Events(stream) => stream
                 .events
                 .iter()
                 .map(|event| {
@@ -85,7 +85,7 @@ pub fn prepare_body(
     format: ResponseFormat,
     body: &[u8],
     content_type: Option<&str>,
-) -> Option<PreparedBody> {
+) -> Option<PreparedResponseBody> {
     match format {
         ResponseFormat::Xml | ResponseFormat::Html => {
             let text = std::str::from_utf8(body).ok()?;
@@ -95,21 +95,22 @@ pub fn prepare_body(
                 MarkupFlavor::Xml
             };
             markup::pretty_print(text, flavor)
-                .map(|document| PreparedBody::Markup(Arc::new(document)))
+                .map(|document| PreparedResponseBody::Markup(Arc::new(document)))
         }
         ResponseFormat::Yaml => {
             let (pretty, tree) = yaml::prepare_yaml(body);
-            (pretty.is_some() || tree.is_some()).then_some(PreparedBody::Yaml { pretty, tree })
+            (pretty.is_some() || tree.is_some())
+                .then_some(PreparedResponseBody::Yaml { pretty, tree })
         }
         ResponseFormat::Csv => {
             let text = std::str::from_utf8(body).ok()?;
             let delimiter = content_type.and_then(csv_table::delimiter_for_content_type);
             csv_table::parse_table(text, delimiter)
-                .map(|table| PreparedBody::Table(Arc::new(table)))
+                .map(|table| PreparedResponseBody::Table(Arc::new(table)))
         }
         ResponseFormat::Sse => {
             let text = std::str::from_utf8(body).ok()?;
-            sse::parse_sse(text).map(|stream| PreparedBody::Events(Arc::new(stream)))
+            sse::parse_sse(text).map(|stream| PreparedResponseBody::Events(Arc::new(stream)))
         }
         ResponseFormat::Json | ResponseFormat::Image(_) | ResponseFormat::Plain => None,
     }
@@ -215,13 +216,16 @@ impl ResponseState {
         self.pending = false;
         match result {
             Ok(response) => {
-                self.binary =
-                    std::str::from_utf8(&response.body).is_err() || response.body.contains(&0);
-                self.body_text = if self.binary {
-                    hex_preview(&response.body)
-                } else {
-                    String::from_utf8_lossy(&response.body).into_owned()
-                };
+                match std::str::from_utf8(&response.body) {
+                    Ok(text) if !text.contains('\0') => {
+                        self.binary = false;
+                        self.body_text = text.to_owned();
+                    }
+                    _ => {
+                        self.binary = true;
+                        self.body_text = hex_preview(&response.body);
+                    }
+                }
                 self.format = response.format;
                 self.response = Some(response);
                 // After-hook errors and failed tests stay in `script_report` without hiding the response.
@@ -268,16 +272,15 @@ impl ResponseState {
             ResponseTab::Body => {
                 if self.raw {
                     self.body_text.clone()
+                } else if response.json_tree.is_some()
+                    && let Some(pretty) = format_pretty_json(&response.body)
+                {
+                    pretty
                 } else {
                     response
-                        .pretty_json
-                        .as_deref()
-                        .or_else(|| {
-                            response
-                                .prepared
-                                .as_ref()
-                                .and_then(PreparedBody::formatted_text)
-                        })
+                        .prepared
+                        .as_ref()
+                        .and_then(PreparedResponseBody::formatted_text)
                         .unwrap_or(&self.body_text)
                         .to_owned()
                 }
@@ -292,31 +295,26 @@ impl ResponseState {
     }
 }
 
-/// Parse JSON once on the HTTP worker to produce both pretty-printed text (for copy)
-/// and the foldable [`JsonTree`] (moving the owned `serde_json::Value` directly).
-pub fn prepare_json(body: &[u8]) -> (Option<String>, Option<Arc<JsonTree>>) {
-    prepare_json_limited(body, 32 * 1024 * 1024)
+/// Parse JSON once on the HTTP worker to produce the foldable [`JsonTree`]
+/// (moving the owned `serde_json::Value` directly). Pretty-printed text is formatted
+/// on demand in [`ResponseState::copy_text`] to avoid retaining up to 32 MiB per response.
+pub fn prepare_json(body: &[u8]) -> Option<Arc<JsonTree>> {
+    let value =
+        serde_json::from_slice::<serde_json::Value>(crate::strip_utf8_bom_bytes(body)).ok()?;
+    Some(Arc::new(JsonTree::from_value(value)))
 }
 
-fn prepare_json_limited(body: &[u8], max_bytes: usize) -> (Option<String>, Option<Arc<JsonTree>>) {
-    let Ok(value) = serde_json::from_slice::<serde_json::Value>(crate::strip_utf8_bom_bytes(body))
-    else {
-        return (None, None);
-    };
+/// Format a JSON response body as pretty-printed text on demand (bounded to 32 MiB).
+pub fn format_pretty_json(body: &[u8]) -> Option<String> {
+    format_pretty_json_limited(body, 32 * 1024 * 1024)
+}
+
+fn format_pretty_json_limited(body: &[u8], max_bytes: usize) -> Option<String> {
+    let value =
+        serde_json::from_slice::<serde_json::Value>(crate::strip_utf8_bom_bytes(body)).ok()?;
     let mut buffer = crate::LimitedBuffer::new(max_bytes, "Pretty JSON size limit exceeded");
-    if serde_json::to_writer_pretty(&mut buffer, &value).is_err() {
-        return (None, None);
-    }
-    let Ok(pretty) = String::from_utf8(buffer.into_bytes()) else {
-        return (None, None);
-    };
-    let tree = Arc::new(JsonTree::from_value(value));
-    (Some(pretty), Some(tree))
-}
-
-#[cfg(test)]
-fn pretty_json_limited(body: &[u8], max_bytes: usize) -> Option<String> {
-    prepare_json_limited(body, max_bytes).0
+    serde_json::to_writer_pretty(&mut buffer, &value).ok()?;
+    String::from_utf8(buffer.into_bytes()).ok()
 }
 
 /// Maximum number of bytes rendered in [`hex_preview`].
@@ -366,7 +364,6 @@ mod tests {
             elapsed: std::time::Duration::ZERO,
             headers,
             body: body.to_vec(),
-            pretty_json: None,
             json_tree: None,
             format,
             prepared: prepare_body(format, body, None),
@@ -380,8 +377,11 @@ mod tests {
             b"<root><a>1</a></root>",
         );
         assert_eq!(xml.format, ResponseFormat::Xml);
-        assert!(matches!(xml.prepared, Some(PreparedBody::Markup(_))));
-        let Some(PreparedBody::Markup(document)) = &xml.prepared else {
+        assert!(matches!(
+            xml.prepared,
+            Some(PreparedResponseBody::Markup(_))
+        ));
+        let Some(PreparedResponseBody::Markup(document)) = &xml.prepared else {
             unreachable!()
         };
         assert_eq!(document.text, "<root>\n  <a>1</a>\n</root>");
@@ -392,14 +392,17 @@ mod tests {
             b"<html><body>hi<br></body></html>",
         );
         assert_eq!(html.format, ResponseFormat::Html);
-        assert!(matches!(html.prepared, Some(PreparedBody::Markup(_))));
+        assert!(matches!(
+            html.prepared,
+            Some(PreparedResponseBody::Markup(_))
+        ));
 
         let yaml = response(
             vec![("Content-Type".into(), "application/yaml".into())],
             b"a: 1\nb:\n  - x\n",
         );
         assert_eq!(yaml.format, ResponseFormat::Yaml);
-        let Some(PreparedBody::Yaml { pretty, tree }) = &yaml.prepared else {
+        let Some(PreparedResponseBody::Yaml { pretty, tree }) = &yaml.prepared else {
             unreachable!()
         };
         assert!(pretty.as_deref().is_some_and(|text| text.contains("a: 1")));
@@ -410,7 +413,7 @@ mod tests {
             b"id,name\n1,Ada\n",
         );
         assert_eq!(csv.format, ResponseFormat::Csv);
-        let Some(PreparedBody::Table(table)) = &csv.prepared else {
+        let Some(PreparedResponseBody::Table(table)) = &csv.prepared else {
             unreachable!()
         };
         assert_eq!(table.headers, ["id", "name"]);
@@ -421,7 +424,7 @@ mod tests {
             b"event: ping\ndata: {}\n\n",
         );
         assert_eq!(sse.format, ResponseFormat::Sse);
-        let Some(PreparedBody::Events(stream)) = &sse.prepared else {
+        let Some(PreparedResponseBody::Events(stream)) = &sse.prepared else {
             unreachable!()
         };
         assert_eq!(stream.events.len(), 1);
@@ -500,7 +503,6 @@ mod tests {
                     elapsed: std::time::Duration::ZERO,
                     headers: Vec::new(),
                     body: body.clone(),
-                    pretty_json: None,
                     json_tree: None,
                     format: crate::response_format::ResponseFormat::Plain,
                     prepared: None,
@@ -532,28 +534,27 @@ mod tests {
     #[test]
     fn pretty_json_strips_leading_utf8_bom() {
         let body = "\u{feff}{\"ok\":true}".as_bytes();
-        let (pretty, tree) = prepare_json(body);
-        assert!(pretty.is_some());
-        assert!(tree.is_some());
+        assert!(format_pretty_json(body).is_some());
+        assert!(prepare_json(body).is_some());
     }
 
     #[test]
     fn pretty_json_preserves_member_order_and_large_numbers() {
         let body = br#"{"z":9007199254740993123456789,"a":{"flag":true},"list":[1,2]}"#;
-        let pretty = prepare_json(body).0.unwrap();
+        let pretty = format_pretty_json(body).unwrap();
         assert!(pretty.starts_with("{\n  \"z\": 9007199254740993123456789,\n  \"a\": {"));
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&pretty).unwrap(),
             serde_json::from_slice::<serde_json::Value>(body).unwrap()
         );
-        assert_eq!(prepare_json(b"42").0.as_deref(), Some("42"));
+        assert_eq!(format_pretty_json(b"42").as_deref(), Some("42"));
         for invalid in [b"not json".as_slice(), b"{broken", b"", &[255, 0]] {
-            assert!(prepare_json(invalid).0.is_none());
+            assert!(format_pretty_json(invalid).is_none());
         }
     }
 
     #[test]
-    fn raw_body_and_wire_size_are_retained_with_pretty_json() {
+    fn raw_body_and_wire_size_are_retained_with_lazy_pretty_json_copy() {
         let body = br#"{"a":1,"b":2}"#.to_vec();
         let mut state = ResponseState::default();
         state.begin("test".into());
@@ -564,9 +565,8 @@ mod tests {
                 url: "http://localhost".into(),
                 elapsed: std::time::Duration::ZERO,
                 headers: Vec::new(),
-                pretty_json: prepare_json(&body).0,
-                json_tree: None,
-                format: crate::response_format::ResponseFormat::Plain,
+                json_tree: prepare_json(&body),
+                format: crate::response_format::ResponseFormat::Json,
                 prepared: None,
                 body: body.clone(),
             }),
@@ -574,24 +574,18 @@ mod tests {
         );
         assert_eq!(state.body_text.as_bytes(), body);
         assert_eq!(state.response.as_ref().unwrap().body.len(), body.len());
-        assert!(
-            state
-                .response
-                .as_ref()
-                .unwrap()
-                .pretty_json
-                .as_ref()
-                .unwrap()
-                .contains('\n')
-        );
+        assert!(state.copy_text().unwrap().contains('\n'));
         assert!(!state.raw);
+        state.raw = true;
+        assert_eq!(state.copy_text().as_deref(), Some(r#"{"a":1,"b":2}"#));
     }
 
     #[test]
     fn large_pretty_output_and_excessive_json_depth_fall_back_to_raw() {
-        assert!(pretty_json_limited(br#"{"a":[1,2,3]}"#, 10).is_none());
+        assert!(format_pretty_json_limited(br#"{"a":[1,2,3]}"#, 10).is_none());
         let deep = format!("{}0{}", "[".repeat(130), "]".repeat(130));
-        assert!(prepare_json(deep.as_bytes()).0.is_none());
+        assert!(prepare_json(deep.as_bytes()).is_none());
+        assert!(format_pretty_json(deep.as_bytes()).is_none());
     }
 
     #[test]
@@ -606,8 +600,7 @@ mod tests {
                 elapsed: std::time::Duration::ZERO,
                 headers: vec![("x-ok".into(), "1".into())],
                 body: br#"{"ok":true}"#.to_vec(),
-                pretty_json: prepare_json(br#"{"ok":true}"#).0,
-                json_tree: None,
+                json_tree: prepare_json(br#"{"ok":true}"#),
                 format: crate::response_format::ResponseFormat::Plain,
                 prepared: None,
             }),
@@ -721,8 +714,8 @@ mod tests {
         let body = format!("payload: \"{long_val}\"\n");
         let prepared = prepare_body(ResponseFormat::Yaml, body.as_bytes(), None)
             .expect("YAML body should prepare");
-        let PreparedBody::Yaml { pretty, tree } = &prepared else {
-            panic!("expected PreparedBody::Yaml");
+        let PreparedResponseBody::Yaml { pretty, tree } = &prepared else {
+            panic!("expected PreparedResponseBody::Yaml");
         };
         let tree = tree.as_ref().expect("YAML tree");
         let expected = pretty.as_ref().map_or(0, String::len) + tree.approx_bytes();
