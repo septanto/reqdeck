@@ -8,11 +8,13 @@ on:
       - 'crates/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - '.config/nextest.toml'
       - '.github/workflows/build.yml'
   workflow_dispatch:
 
 permissions:
   contents: read
+  checks: write
 
 jobs:
   native:
@@ -31,10 +33,28 @@ jobs:
       - name: Install Linux build dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev libx11-dev
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
       - run: cargo fmt --check
       - run: cargo check -p reqdeck-core --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --locked
+      - run: cargo nextest run --workspace --locked --profile ci
+      - name: Upload JUnit test report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-${{ runner.os }}-x64
+          path: target/nextest/ci/junit.xml
+          if-no-files-found: warn
+      - name: Publish JUnit test results
+        if: always()
+        uses: dorny/test-reporter@v1
+        with:
+          name: Tests (${{ matrix.os }})
+          path: target/nextest/ci/junit.xml
+          reporter: java-junit
+          fail-on-error: false
       - run: cargo build --locked --release
       - uses: actions/upload-artifact@v4
         with:
