@@ -226,6 +226,247 @@ pub fn sync_folds(
     state.sync_folds(buffer.text(), buffer.revision(), syntax);
 }
 
+fn sync_frame_layout(
+    ui: &egui::Ui,
+    buffer: &EditorBuffer,
+    state: &mut CodeEditorState,
+    config: &CodeEditorConfig<'_>,
+    font: &FontId,
+    available_width: f32,
+) -> EditorMetrics {
+    sync_lex_and_folds(buffer, state, config);
+    let has_gutter_items = !config.gutter_actions.is_empty() || !state.folds.is_empty();
+    sync_and_compute_metrics(
+        ui,
+        &SyncMetricsArgs {
+            text: buffer.text(),
+            buffer_rev: buffer.revision(),
+            line_index: &state.line_index,
+            fold_map: &state.fold_map,
+            has_gutter_items,
+            font,
+            dark: ui.visuals().dark_mode,
+            available_width,
+            max_unwrapped_width: state.max_unwrapped_width,
+            config,
+        },
+        &mut state.cache,
+        config.word_wrap.then_some(&mut state.height_table),
+    )
+}
+
+struct GutterControlsCtx<'a> {
+    rect: egui::Rect,
+    viewport_rect: egui::Rect,
+    metrics: &'a EditorMetrics,
+    visible_lines: &'a [usize],
+}
+
+#[derive(Default)]
+struct GutterControlsOutput {
+    clicked_gutter_action: Option<usize>,
+    toggled_fold_line: Option<usize>,
+}
+
+fn show_gutter_controls(
+    ui: &mut egui::Ui,
+    state: &mut CodeEditorState,
+    config: &CodeEditorConfig<'_>,
+    ctx: &GutterControlsCtx<'_>,
+) -> GutterControlsOutput {
+    let mut out = GutterControlsOutput::default();
+    if !config.show_line_numbers
+        || ctx.metrics.gutter_action_width <= 0.0
+        || (config.gutter_actions.is_empty() && state.folds.is_empty())
+    {
+        return out;
+    }
+
+    let palette = crate::theme::Palette::of(ui.ctx());
+    let painter = ui.painter_at(ctx.viewport_rect);
+    let gutter_right = ctx.rect.min.x + ctx.metrics.gutter_width;
+    let btn_x_max = gutter_right - 4.0;
+    let btn_x_min = btn_x_max - ctx.metrics.gutter_action_width;
+    let icon_font = crate::icons::font(ui.ctx(), 12.0);
+    let gutter_hovered = ui
+        .ctx()
+        .pointer_hover_pos()
+        .is_some_and(|pos| ctx.viewport_rect.contains(pos) && pos.x < gutter_right);
+
+    for action in config.gutter_actions {
+        if !ctx.visible_lines.contains(&action.line) {
+            continue;
+        }
+        let line_top = ctx.metrics.line_top(
+            action.line,
+            config.word_wrap.then_some(&mut state.height_table),
+            &state.fold_map,
+        );
+        let line_y = ctx.rect.min.y + line_top;
+        let btn_rect = egui::Rect::from_min_max(
+            egui::pos2(btn_x_min, line_y),
+            egui::pos2(btn_x_max, line_y + ctx.metrics.row_height),
+        );
+        if !ctx.viewport_rect.intersects(btn_rect) {
+            continue;
+        }
+        let interact_rect = btn_rect.intersect(ctx.viewport_rect);
+        let sense = if action.enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        };
+        let btn_resp = ui.interact(
+            interact_rect,
+            config.id.with(("gutter_action", action.index)),
+            sense,
+        );
+        btn_resp.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, action.enabled, &action.tooltip)
+        });
+        if btn_resp.hovered() && action.enabled {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if btn_resp.clicked() && action.enabled {
+            out.clicked_gutter_action = Some(action.index);
+        }
+        let pill_rect = egui::Rect::from_center_size(btn_rect.center(), egui::vec2(16.0, 16.0));
+        let icon_color = if action.active {
+            painter.rect_filled(pill_rect, 3.0, palette.tint(palette.accent, 45));
+            palette.accent
+        } else if btn_resp.hovered() && action.enabled {
+            painter.rect_filled(pill_rect, 3.0, palette.tint(palette.accent, 35));
+            palette.accent
+        } else if action.enabled {
+            if action.current {
+                palette.accent
+            } else {
+                palette.weak
+            }
+        } else {
+            palette.weak.gamma_multiply(0.5)
+        };
+        painter.text(
+            btn_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            crate::icons::PLAY,
+            icon_font.clone(),
+            icon_color,
+        );
+        btn_resp.on_hover_text(&action.tooltip);
+    }
+
+    // Fold chevrons share the 18px gutter slot with request PLAY buttons (never on the same line).
+    if !state.folds_by_open.is_empty() {
+        for &line in ctx.visible_lines {
+            let Some(fold) = state.folds_by_open.get(&line) else {
+                continue;
+            };
+            if config.gutter_actions.iter().any(|a| a.line == line) {
+                continue;
+            }
+            let line_top = ctx.metrics.line_top(
+                line,
+                config.word_wrap.then_some(&mut state.height_table),
+                &state.fold_map,
+            );
+            let line_y = ctx.rect.min.y + line_top;
+            let btn_rect = egui::Rect::from_min_max(
+                egui::pos2(btn_x_min, line_y),
+                egui::pos2(btn_x_max, line_y + ctx.metrics.row_height),
+            );
+            if !ctx.viewport_rect.intersects(btn_rect) {
+                continue;
+            }
+            let collapsed = state.collapsed_folds.contains(&line);
+            let hidden = fold.hidden_line_count();
+            let btn_resp = ui.interact(
+                btn_rect.intersect(ctx.viewport_rect),
+                config.id.with(("fold_chevron", line)),
+                egui::Sense::click(),
+            );
+            btn_resp.widget_info(|| {
+                let verb = if collapsed { "Unfold" } else { "Fold" };
+                egui::WidgetInfo::labeled(
+                    egui::Role::Button,
+                    true,
+                    format!("{verb} line {}", line + 1),
+                )
+            });
+            if btn_resp.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            if btn_resp.clicked() {
+                out.toggled_fold_line = Some(line);
+            }
+            let pill_rect = egui::Rect::from_center_size(btn_rect.center(), egui::vec2(16.0, 16.0));
+            if btn_resp.hovered() {
+                painter.rect_filled(pill_rect, 3.0, palette.surface_hover());
+            }
+            // Open folds stay out of the way until the pointer reaches the gutter.
+            let shown = collapsed || btn_resp.has_focus() || gutter_hovered;
+            let (glyph, color) = if collapsed {
+                (crate::icons::CHEVRON_RIGHT, palette.accent)
+            } else if btn_resp.hovered() {
+                (crate::icons::CHEVRON_DOWN, palette.text)
+            } else {
+                (crate::icons::CHEVRON_DOWN, palette.weak)
+            };
+            if shown {
+                painter.text(
+                    btn_rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    glyph,
+                    icon_font.clone(),
+                    color,
+                );
+            }
+            btn_resp.on_hover_ui(|ui| {
+                let verb = if collapsed { "Unfold" } else { "Fold" };
+                let noun = if hidden == 1 { "line" } else { "lines" };
+                ui.label(format!("{verb} JSON ({hidden} {noun})"));
+            });
+        }
+    }
+
+    out
+}
+
+fn show_fold_badges(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    viewport_rect: egui::Rect,
+    badges: &[paint::FoldBadgeHit],
+) -> Option<usize> {
+    let mut expand_badge_line = None;
+    for badge in badges {
+        if !viewport_rect.intersects(badge.rect) {
+            continue;
+        }
+        let hidden = badge.hidden_count;
+        let badge_resp = ui.interact(
+            badge.rect.intersect(viewport_rect),
+            id.with(("fold_badge", badge.open_line)),
+            egui::Sense::click(),
+        );
+        badge_resp.widget_info(|| {
+            let noun = if hidden == 1 { "line" } else { "lines" };
+            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Unfold {hidden} {noun}"))
+        });
+        if badge_resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        if badge_resp.clicked() {
+            expand_badge_line = Some(badge.open_line);
+        }
+        badge_resp.on_hover_ui(|ui| {
+            let noun = if hidden == 1 { "line" } else { "lines" };
+            ui.label(format!("Click to unfold ({hidden} {noun})"));
+        });
+    }
+    expand_badge_line
+}
+
 /// Render the interactive retained code editor over `buffer` and `state`.
 pub fn show(
     ui: &mut egui::Ui,
@@ -240,25 +481,7 @@ pub fn show(
     let available = ui.available_size();
 
     state.cache.begin_frame();
-    sync_lex_and_folds(buffer, state, config);
-    let has_gutter_items = !config.gutter_actions.is_empty() || !state.folds.is_empty();
-    let mut metrics = sync_and_compute_metrics(
-        ui,
-        &SyncMetricsArgs {
-            text: buffer.text(),
-            buffer_rev: buffer.revision(),
-            line_index: &state.line_index,
-            fold_map: &state.fold_map,
-            has_gutter_items,
-            font: &font,
-            dark,
-            available_width: available.x,
-            max_unwrapped_width: state.max_unwrapped_width,
-            config,
-        },
-        &mut state.cache,
-        config.word_wrap.then_some(&mut state.height_table),
-    );
+    let mut metrics = sync_frame_layout(ui, buffer, state, config, &font, available.x);
 
     let read_only = config.embedded.is_some_and(|view| view.read_only);
     let min_height = if config.embedded.is_some() {
@@ -315,25 +538,7 @@ pub fn show(
         if config.embedded.is_some() {
             ui.ctx().request_repaint();
         }
-        sync_lex_and_folds(buffer, state, config);
-        let has_gutter_items = !config.gutter_actions.is_empty() || !state.folds.is_empty();
-        metrics = sync_and_compute_metrics(
-            ui,
-            &SyncMetricsArgs {
-                text: buffer.text(),
-                buffer_rev: buffer.revision(),
-                line_index: &state.line_index,
-                fold_map: &state.fold_map,
-                has_gutter_items,
-                font: &font,
-                dark,
-                available_width: available.x,
-                max_unwrapped_width: state.max_unwrapped_width,
-                config,
-            },
-            &mut state.cache,
-            config.word_wrap.then_some(&mut state.height_table),
-        );
+        metrics = sync_frame_layout(ui, buffer, state, config, &font, available.x);
     }
 
     let local_y_min = (viewport_rect.top() - rect.top()).max(0.0);
@@ -453,190 +658,23 @@ pub fn show(
         None
     };
 
-    let mut clicked_gutter_action = None;
-    let mut toggled_fold_line = None;
-    let mut expand_badge_line = None;
-    if config.show_line_numbers
-        && metrics.gutter_action_width > 0.0
-        && (!config.gutter_actions.is_empty() || !state.folds.is_empty())
-    {
-        let palette = crate::theme::Palette::of(ui.ctx());
-        let painter = ui.painter_at(viewport_rect);
-        let gutter_right = rect.min.x + metrics.gutter_width;
-        let btn_x_max = gutter_right - 4.0;
-        let btn_x_min = btn_x_max - metrics.gutter_action_width;
-        let icon_font = crate::icons::font(ui.ctx(), 12.0);
-        let gutter_hovered = ui
-            .ctx()
-            .pointer_hover_pos()
-            .is_some_and(|pos| viewport_rect.contains(pos) && pos.x < gutter_right);
-        for action in config.gutter_actions {
-            if !visible_lines.contains(&action.line) {
-                continue;
-            }
-            let line_top = metrics.line_top(
-                action.line,
-                config.word_wrap.then_some(&mut state.height_table),
-                &state.fold_map,
-            );
-            let line_y = rect.min.y + line_top;
-            let btn_rect = egui::Rect::from_min_max(
-                egui::pos2(btn_x_min, line_y),
-                egui::pos2(btn_x_max, line_y + metrics.row_height),
-            );
-            if !viewport_rect.intersects(btn_rect) {
-                continue;
-            }
-            let interact_rect = btn_rect.intersect(viewport_rect);
-            let sense = if action.enabled {
-                egui::Sense::click()
-            } else {
-                egui::Sense::hover()
-            };
-            let btn_resp = ui.interact(
-                interact_rect,
-                config.id.with(("gutter_action", action.index)),
-                sense,
-            );
-            btn_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, action.enabled, &action.tooltip)
-            });
-            if btn_resp.hovered() && action.enabled {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-            }
-            if btn_resp.clicked() && action.enabled {
-                clicked_gutter_action = Some(action.index);
-            }
-            let pill_rect = egui::Rect::from_center_size(btn_rect.center(), egui::vec2(16.0, 16.0));
-            let icon_color = if action.active {
-                painter.rect_filled(pill_rect, 3.0, palette.tint(palette.accent, 45));
-                palette.accent
-            } else if btn_resp.hovered() && action.enabled {
-                painter.rect_filled(pill_rect, 3.0, palette.tint(palette.accent, 35));
-                palette.accent
-            } else if action.enabled {
-                if action.current {
-                    palette.accent
-                } else {
-                    palette.weak
-                }
-            } else {
-                palette.weak.gamma_multiply(0.5)
-            };
-            painter.text(
-                btn_rect.center(),
-                egui::Align2::CENTER_CENTER,
-                crate::icons::PLAY,
-                icon_font.clone(),
-                icon_color,
-            );
-            btn_resp.on_hover_text(&action.tooltip);
-        }
-
-        // Fold chevrons share the 18px gutter slot with request PLAY buttons (never on the same line).
-        if !state.folds_by_open.is_empty() {
-            for &line in &visible_lines {
-                let Some(fold) = state.folds_by_open.get(&line) else {
-                    continue;
-                };
-                if config.gutter_actions.iter().any(|a| a.line == line) {
-                    continue;
-                }
-                let line_top = metrics.line_top(
-                    line,
-                    config.word_wrap.then_some(&mut state.height_table),
-                    &state.fold_map,
-                );
-                let line_y = rect.min.y + line_top;
-                let btn_rect = egui::Rect::from_min_max(
-                    egui::pos2(btn_x_min, line_y),
-                    egui::pos2(btn_x_max, line_y + metrics.row_height),
-                );
-                if !viewport_rect.intersects(btn_rect) {
-                    continue;
-                }
-                let collapsed = state.collapsed_folds.contains(&line);
-                let hidden = fold.hidden_line_count();
-                let btn_resp = ui.interact(
-                    btn_rect.intersect(viewport_rect),
-                    config.id.with(("fold_chevron", line)),
-                    egui::Sense::click(),
-                );
-                btn_resp.widget_info(|| {
-                    let verb = if collapsed { "Unfold" } else { "Fold" };
-                    egui::WidgetInfo::labeled(
-                        egui::Role::Button,
-                        true,
-                        format!("{verb} line {}", line + 1),
-                    )
-                });
-                if btn_resp.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if btn_resp.clicked() {
-                    toggled_fold_line = Some(line);
-                }
-                let pill_rect =
-                    egui::Rect::from_center_size(btn_rect.center(), egui::vec2(16.0, 16.0));
-                if btn_resp.hovered() {
-                    painter.rect_filled(pill_rect, 3.0, palette.surface_hover());
-                }
-                // Open folds stay out of the way until the pointer reaches the gutter.
-                let shown = collapsed || btn_resp.has_focus() || gutter_hovered;
-                let (glyph, color) = if collapsed {
-                    (crate::icons::CHEVRON_RIGHT, palette.accent)
-                } else if btn_resp.hovered() {
-                    (crate::icons::CHEVRON_DOWN, palette.text)
-                } else {
-                    (crate::icons::CHEVRON_DOWN, palette.weak)
-                };
-                if shown {
-                    painter.text(
-                        btn_rect.center(),
-                        egui::Align2::CENTER_CENTER,
-                        glyph,
-                        icon_font.clone(),
-                        color,
-                    );
-                }
-                btn_resp.on_hover_ui(|ui| {
-                    let verb = if collapsed { "Unfold" } else { "Fold" };
-                    let noun = if hidden == 1 { "line" } else { "lines" };
-                    ui.label(format!("{verb} JSON ({hidden} {noun})"));
-                });
-            }
-        }
-    }
-
-    for badge in &paint_result.fold_badges {
-        if !viewport_rect.intersects(badge.rect) {
-            continue;
-        }
-        let hidden = badge.hidden_count;
-        let badge_resp = ui.interact(
-            badge.rect.intersect(viewport_rect),
-            config.id.with(("fold_badge", badge.open_line)),
-            egui::Sense::click(),
-        );
-        badge_resp.widget_info(|| {
-            let noun = if hidden == 1 { "line" } else { "lines" };
-            egui::WidgetInfo::labeled(egui::Role::Button, true, format!("Unfold {hidden} {noun}"))
-        });
-        if badge_resp.hovered() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-        }
-        if badge_resp.clicked() {
-            expand_badge_line = Some(badge.open_line);
-        }
-        badge_resp.on_hover_ui(|ui| {
-            let noun = if hidden == 1 { "line" } else { "lines" };
-            ui.label(format!("Click to unfold ({hidden} {noun})"));
-        });
-    }
+    let gutter_controls = show_gutter_controls(
+        ui,
+        state,
+        config,
+        &GutterControlsCtx {
+            rect,
+            viewport_rect,
+            metrics: &metrics,
+            visible_lines: &visible_lines,
+        },
+    );
+    let expand_badge_line =
+        show_fold_badges(ui, config.id, viewport_rect, &paint_result.fold_badges);
 
     state.visible_lines = visible_lines;
 
-    if let Some(open_line) = toggled_fold_line {
+    if let Some(open_line) = gutter_controls.toggled_fold_line {
         if state.toggle_fold(open_line) {
             state.clamp_caret_out_of_fold(buffer.text());
         }
@@ -661,7 +699,7 @@ pub fn show(
         changed: input_result.changed,
         caret_rect: paint_result.caret_rect,
         hovered_byte,
-        clicked_gutter_action,
+        clicked_gutter_action: gutter_controls.clicked_gutter_action,
         gutter: GutterGeometry {
             number_right: rect.left() + metrics.gutter_width
                 - layout::GUTTER_RIGHT_PAD
