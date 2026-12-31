@@ -1047,6 +1047,57 @@ impl ReqDeckApp {
         )));
     }
 
+    pub(super) fn jump_to_raw_block(&mut self, ctx: &egui::Context, block_index: usize) {
+        let Some((path, char_index)) =
+            self.caches
+                .cached_document(&self.workspace)
+                .and_then(|doc| {
+                    let block = doc.blocks.get(block_index)?;
+                    let buffer = self.workspace.buffer()?;
+                    let char_index = reqdeck_core::code_editor::byte_to_char_index(
+                        buffer.text(),
+                        block.navigation_byte(),
+                    );
+                    Some((buffer.path().to_path_buf(), char_index))
+                })
+        else {
+            return;
+        };
+        self.completion_popup.close();
+        self.workspace.set_cursor_index(char_index);
+        self.pending_raw_jump = Some(RawJump { path, char_index });
+        self.focus_editor = true;
+        ctx.request_repaint();
+    }
+
+    fn step_raw_request(&mut self, ctx: &egui::Context, forward: bool) {
+        let target = self
+            .caches
+            .cached_document(&self.workspace)
+            .and_then(|doc| {
+                let buffer = self.workspace.buffer()?;
+                let line = parser::cursor_line(buffer.text(), self.workspace.cursor_index());
+                let (prev, next) = parser::raw_navigation_targets(&doc, line);
+                if forward { next } else { prev }
+            });
+        if let Some(index) = target {
+            self.jump_to_raw_block(ctx, index);
+        }
+    }
+
+    fn is_multi_request_raw_http(&mut self) -> bool {
+        let is_raw_http = self.prefs.editor_mode == EditorViewMode::Raw
+            && self
+                .workspace
+                .buffer()
+                .is_some_and(|b| b.syntax_kind() == SyntaxKind::Http);
+        is_raw_http
+            && self
+                .caches
+                .cached_document(&self.workspace)
+                .is_some_and(|doc| doc.blocks.len() >= 2)
+    }
+
     fn handle_shortcuts_and_close(&mut self, ctx: &egui::Context) -> bool {
         let non_finder_modal =
             self.modal.is_some() && !matches!(self.modal, Some(ActiveModal::Finder(_)));
@@ -1082,6 +1133,17 @@ impl ReqDeckApp {
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::B))
         {
             self.mutate_prefs(|prefs| prefs.sidebar_open = !prefs.sidebar_open);
+        }
+        if !modal_open && self.is_multi_request_raw_http() {
+            let prev =
+                ctx.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
+            let next = !prev
+                && ctx.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)
+                });
+            if prev || next {
+                self.step_raw_request(ctx, next);
+            }
         }
         send_requested
     }

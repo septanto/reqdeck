@@ -23,6 +23,7 @@ pub(super) enum EditorHeaderAction {
     /// Re-run the paired request of the open `.http.js` file.
     SendCurrent,
     SendBlock(usize),
+    JumpToBlock(usize),
     SendAll,
     CancelSend,
     SendPairedBlock(PathBuf, usize),
@@ -42,6 +43,8 @@ pub(super) struct EditorHeaderCtx<'a> {
     pub buffer_dirty: bool,
     pub cached_doc: Option<&'a parser::Document>,
     pub raw_target: Option<parser::RawTarget>,
+    /// `(previous, next)` request block indices for Raw mode navigation.
+    pub raw_nav: (Option<usize>, Option<usize>),
     pub scripts_enabled: bool,
     pub workspace_trusted: bool,
     pub has_sidecar: bool,
@@ -277,13 +280,20 @@ fn show_file_identity(
     }
 }
 
-/// `Send` for the request under the cursor and its name, or `Cancel` while sending all.
+/// `Send` for the request under the cursor and its name (plus stepper/picker when there are
+/// several requests), or `Cancel` while sending all.
 fn show_raw_send(
     ui: &mut egui::Ui,
     ctx: &EditorHeaderCtx<'_>,
     out: &mut EditorHeaderOutput,
     p: &Palette,
 ) {
+    let blocks = ctx.cached_doc.map_or(&[][..], |doc| doc.blocks.as_slice());
+    let multi = blocks.len() >= 2;
+    if multi {
+        ui.spacing_mut().item_spacing.x = 8.0;
+    }
+
     if let Some((current, total)) = ctx.send_all_progress {
         let label = format!("Cancel ({current}/{total})");
         if theme::text_button(ui, &label, ButtonTone::Primary, false, true, p)
@@ -307,15 +317,102 @@ fn show_raw_send(
             out.action = Some(EditorHeaderAction::SendBlock(target.index));
         }
     }
-    let block = ctx
-        .raw_target
-        .and_then(|target| ctx.cached_doc?.blocks.get(target.index));
+    let block = ctx.raw_target.and_then(|target| blocks.get(target.index));
     let name = block.map_or("No requests in this file", |block| block.name.as_str());
+
+    if !multi {
+        ui.add(
+            egui::Label::new(egui::RichText::new(name).color(p.weak))
+                .selectable(false)
+                .truncate(),
+        );
+        return;
+    }
+
+    ui.spacing_mut().item_spacing.x = 6.0;
+    let (prev, next) = ctx.raw_nav;
+    let prev_tip = theme::alt_shortcut_label("↑");
+    let next_tip = theme::alt_shortcut_label("↓");
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        if theme::toolbar_icon_button(
+            ui,
+            crate::icons::ARROW_UP,
+            "Previous request",
+            false,
+            prev.is_some(),
+            p,
+        )
+        .tip("Previous request", Some(&prev_tip))
+        .clicked()
+            && let Some(index) = prev
+        {
+            out.action = Some(EditorHeaderAction::JumpToBlock(index));
+        }
+        if theme::toolbar_icon_button(
+            ui,
+            crate::icons::ARROW_DOWN,
+            "Next request",
+            false,
+            next.is_some(),
+            p,
+        )
+        .tip("Next request", Some(&next_tip))
+        .clicked()
+            && let Some(index) = next
+        {
+            out.action = Some(EditorHeaderAction::JumpToBlock(index));
+        }
+    });
+
+    let position = ctx.raw_target.map_or(1, |target| target.index + 1);
+    let count_label = format!("{position}/{}", blocks.len());
     ui.add(
-        egui::Label::new(egui::RichText::new(name).color(p.weak))
-            .selectable(false)
-            .truncate(),
+        egui::Label::new(
+            egui::RichText::new(count_label)
+                .small()
+                .color(p.tint(p.weak, 175)),
+        )
+        .selectable(false),
     );
+
+    let picker_id = egui::Id::unique("reqdeck_raw_request_picker");
+    let picker_open = egui::Popup::is_id_open(ui.ctx(), picker_id);
+    let picker = theme::picker_button(ui, name, "Jump to request", picker_open, true, p)
+        .tip("Jump to a request in this file", None);
+    egui::Popup::menu(&picker)
+        .id(picker_id)
+        .align(egui::RectAlign::BOTTOM_START)
+        .gap(6.0)
+        .width(320.0)
+        .frame(theme::dropdown_frame(p))
+        .show(|ui| {
+            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (index, block) in blocks.iter().enumerate() {
+                        let (method, _) = block.method_and_url();
+                        let selected = ctx
+                            .raw_target
+                            .is_some_and(|target| target.at_cursor && target.index == index);
+                        if theme::dropdown_request_item(
+                            ui,
+                            method,
+                            &block.name,
+                            block.request_id.as_deref(),
+                            selected,
+                            p,
+                        )
+                        .clicked()
+                        {
+                            out.action = Some(EditorHeaderAction::JumpToBlock(index));
+                            ui.close();
+                        }
+                    }
+                });
+        });
 }
 
 /// `Re-run` for the request paired with the open script, with a picker when there are several.

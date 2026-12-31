@@ -10,6 +10,8 @@ pub(crate) const FONT_NAME: &str = "lucide";
 pub(crate) const LUCIDE_TTF: &[u8] = include_bytes!("../assets/lucide.ttf");
 
 pub const ALERT_CIRCLE: &str = "\u{e077}";
+pub const ARROW_DOWN: &str = "\u{e042}";
+pub const ARROW_UP: &str = "\u{e04a}";
 pub const CHECK: &str = "\u{e06c}";
 pub const CHEVRON_DOWN: &str = "\u{e06d}";
 pub const CHEVRON_RIGHT: &str = "\u{e06f}";
@@ -105,6 +107,8 @@ mod tests {
         ctx.fonts_mut(|fonts| {
             for icon in [
                 ALERT_CIRCLE,
+                ARROW_DOWN,
+                ARROW_UP,
                 CHECK,
                 CHEVRON_DOWN,
                 CHEVRON_RIGHT,
