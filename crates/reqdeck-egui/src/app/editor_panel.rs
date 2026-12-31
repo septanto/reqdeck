@@ -316,12 +316,10 @@ fn show_raw_editor(
                     .iter()
                     .enumerate()
                     .filter_map(|(index, block)| {
-                        let layout = block.layout.as_ref()?;
-                        let req_byte = layout
-                            .method_range
-                            .as_ref()
-                            .map_or(layout.url_range.start, |r| r.start);
-                        let line = editor_state.line_index.byte_to_line(req_byte);
+                        block.layout.as_ref()?;
+                        let line = editor_state
+                            .line_index
+                            .byte_to_line(block.navigation_byte(buffer.text()));
                         let active = input
                             .sending_block_ref
                             .is_some_and(|(p, idx)| p.as_path() == buffer.path() && *idx == index);
@@ -548,8 +546,12 @@ impl ReqDeckApp {
                         editor_state.can_collapse_all(),
                         editor_state.can_expand_all(),
                     );
-                    let raw_target = cached_doc.as_deref().and_then(|doc| {
-                        parser::raw_target(doc, parser::cursor_line(buffer.text(), cursor_index))
+                    let cursor_line = parser::cursor_line(buffer.text(), cursor_index);
+                    let raw_target = cached_doc
+                        .as_deref()
+                        .and_then(|doc| parser::raw_target(doc, cursor_line));
+                    let raw_nav = cached_doc.as_deref().map_or((None, None), |doc| {
+                        parser::raw_navigation_targets(doc, cursor_line)
                     });
                     let paired_blocks = paired_meta
                         .as_deref()
@@ -565,6 +567,7 @@ impl ReqDeckApp {
                         buffer_dirty,
                         cached_doc: cached_doc.as_deref(),
                         raw_target,
+                        raw_nav,
                         scripts_enabled: self.scripts_enabled,
                         workspace_trusted,
                         has_sidecar,
@@ -798,6 +801,9 @@ impl ReqDeckApp {
             }
             EditorHeaderAction::SendBlock(index) => {
                 *card_send_index = Some(index);
+            }
+            EditorHeaderAction::JumpToBlock(index) => {
+                self.jump_to_raw_block(ctx, index);
             }
             EditorHeaderAction::SendAll => {
                 self.start_send_all(ctx);

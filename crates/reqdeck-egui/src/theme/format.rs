@@ -17,6 +17,16 @@ pub fn shortcut_label(key: &str) -> String {
     format!("{}+{key}", command_key_name())
 }
 
+/// Format an Alt/Option shortcut hint such as `Alt+↓` (or `Option+↓` on macOS).
+pub fn alt_shortcut_label(key: &str) -> String {
+    let modifier = if cfg!(target_os = "macos") {
+        "Option"
+    } else {
+        "Alt"
+    };
+    format!("{modifier}+{key}")
+}
+
 pub(crate) fn galley(
     ui: &egui::Ui,
     text: &str,

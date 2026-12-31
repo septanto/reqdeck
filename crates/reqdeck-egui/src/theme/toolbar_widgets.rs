@@ -1,6 +1,6 @@
 use super::{
-    CONTROL_HEIGHT, Palette, Tip, format_workspace_path, galley, galley_truncated, more_button,
-    paint_focus_ring, shortcut_label, toolbar_icon_button,
+    CONTROL_HEIGHT, Palette, Tip, format_workspace_path, galley, galley_truncated, method_color,
+    more_button, paint_focus_ring, shortcut_label, toolbar_icon_button,
 };
 use eframe::egui::{self, Color32, CornerRadius, FontId, Sense, Stroke, Vec2};
 use std::path::Path;
@@ -490,6 +490,91 @@ pub fn dropdown_check_item(
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, label)
+    });
+    response
+}
+
+/// Full-width selectable request row for an in-file request picker, with a fixed-width
+/// color-coded HTTP method column, truncated request name, and trailing checkmark when selected.
+pub fn dropdown_request_item(
+    ui: &mut egui::Ui,
+    method: Option<&str>,
+    name: &str,
+    request_id: Option<&str>,
+    selected: bool,
+    p: &Palette,
+) -> egui::Response {
+    const METHOD_COL_WIDTH: f32 = 58.0;
+    const METHOD_GAP: f32 = 8.0;
+
+    let (rect, response) = allocate_dropdown_row(ui, 220.0, true, selected, p);
+    let cy = rect.center().y;
+    let left = rect.left() + DROPDOWN_PAD_X;
+    let right = rect.right() - DROPDOWN_PAD_X - 20.0;
+
+    if let Some(method) = method {
+        let color = method_color(method, p);
+        let method_galley = galley_truncated(
+            ui,
+            method,
+            METHOD_COL_WIDTH,
+            &FontId::proportional(11.0),
+            color,
+        );
+        ui.painter().galley(
+            egui::pos2(left, cy - method_galley.size().y / 2.0),
+            method_galley,
+            color,
+        );
+    }
+
+    let display_name = match request_id {
+        Some(id) => format!("{name} (#{id})"),
+        None => name.to_owned(),
+    };
+    let name_left = left + METHOD_COL_WIDTH + METHOD_GAP;
+    let name_color = if selected { p.accent } else { p.text };
+    let name_galley = galley_truncated(
+        ui,
+        &display_name,
+        (right - name_left).max(16.0),
+        &FontId::proportional(13.0),
+        name_color,
+    );
+    ui.painter().galley(
+        egui::pos2(name_left, cy - name_galley.size().y / 2.0),
+        name_galley,
+        name_color,
+    );
+
+    if selected {
+        let check = galley(
+            ui,
+            crate::icons::CHECK,
+            &crate::icons::font(ui.ctx(), 14.0),
+            p.accent,
+        );
+        ui.painter().galley(
+            egui::pos2(
+                rect.right() - DROPDOWN_PAD_X - check.size().x,
+                cy - check.size().y / 2.0,
+            ),
+            check,
+            p.accent,
+        );
+    }
+
+    let accessible_label = match method {
+        Some(method) => format!("{method} {display_name}"),
+        None => display_name,
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(
+            egui::Role::Button,
+            ui.is_enabled(),
+            selected,
+            accessible_label.clone(),
+        )
     });
     response
 }

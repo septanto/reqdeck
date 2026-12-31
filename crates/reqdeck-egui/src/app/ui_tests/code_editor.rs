@@ -1234,3 +1234,129 @@ fn insert_button_closes_the_open_reference() {
     click(&mut h, "Insert");
     assert!(h.query_by_label("Syntax reference…").is_some());
 }
+
+#[test]
+fn raw_request_navigation_buttons_picker_and_shortcuts() {
+    let server = TestServer::start(200, "text/plain", "ok").unwrap();
+    let source = format!(
+        "@host = {}\n\n\
+         ### First\n\
+         POST {{{{host}}}}/one\n\n\
+         ### Second\n\
+         # @name second_req\n\
+         GET {{{{host}}}}/two\n\n\
+         ### Third\n\
+         DELETE {{{{host}}}}/three\n",
+        server.url
+    );
+    let dir = workspace(&[("nav.http", &source)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "nav.http");
+    click(&mut h, "Raw");
+
+    let caret_line = |h: &Harness<'_, ReqDeckApp>| {
+        let editor = h.state().code_editors.get(Path::new("nav.http")).unwrap();
+        editor.line_index.byte_to_line(editor.selection.head) + 1
+    };
+    let is_enabled = |h: &Harness<'_, ReqDeckApp>, label: &str| {
+        !h.get_by_label(label).accesskit_node().is_disabled()
+    };
+
+    // Toolbar order: Send -> Previous -> Next -> Jump picker -> Insert -> More.
+    let toolbar_labels = [
+        "Send",
+        "Previous request",
+        "Next request",
+        "Jump to request",
+        "Insert",
+        EDITOR_MENU,
+    ];
+    for pair in toolbar_labels.windows(2) {
+        let left = h.get_by_label(pair[0]).rect();
+        let right = h.get_by_label(pair[1]).rect();
+        assert!(
+            left.max.x <= right.min.x + 1.0,
+            "{} ({left:?}) should appear left of {} ({right:?})",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // Cursor starts in preamble (line 1): Previous is disabled, Next enters request #1.
+    assert_eq!(caret_line(&h), 1);
+    assert!(!is_enabled(&h, "Previous request"));
+    assert!(is_enabled(&h, "Next request"));
+    assert!(h.query_by_label("1/3").is_some());
+
+    // Clicking Next from preamble lands on request #1's method line (line 4), not #2.
+    click(&mut h, "Next request");
+    assert_eq!(caret_line(&h), 4);
+    assert!(!is_enabled(&h, "Previous request"));
+    assert!(is_enabled(&h, "Next request"));
+    assert!(h.query_by_label("1/3").is_some());
+
+    // Clicking Next again moves to request #2 (line 8) and enables Previous.
+    click(&mut h, "Next request");
+    assert_eq!(caret_line(&h), 8);
+    assert!(is_enabled(&h, "Previous request"));
+    assert!(is_enabled(&h, "Next request"));
+    assert!(h.query_by_label("2/3").is_some());
+
+    // Editor stays focused after clicking Next, so Ctrl+Enter immediately sends request #2.
+    key_press(&mut h, egui::Key::Enter, cmd_mod());
+    wait_for_response(&mut h);
+    assert_eq!(server.received().path, "/two");
+
+    // Alt+Down jumps to request #3 (line 11) and disables Next at the last request.
+    let alt = egui::Modifiers::ALT;
+    key_press(&mut h, egui::Key::ArrowDown, alt);
+    assert_eq!(caret_line(&h), 11);
+    assert!(is_enabled(&h, "Previous request"));
+    assert!(!is_enabled(&h, "Next request"));
+    assert!(h.query_by_label("3/3").is_some());
+
+    // Alt+Down at the last request does not wrap around or move the caret.
+    key_press(&mut h, egui::Key::ArrowDown, alt);
+    assert_eq!(caret_line(&h), 11);
+
+    // Alt+Up steps back to request #2 (line 8).
+    key_press(&mut h, egui::Key::ArrowUp, alt);
+    assert_eq!(caret_line(&h), 8);
+    assert!(h.query_by_label("2/3").is_some());
+
+    // Opening the Jump picker lists all requests with method + name (+ #id) and jumps directly.
+    click(&mut h, "Jump to request");
+    assert!(h.query_by_label("GET Second (#second_req)").is_some());
+    assert!(h.query_by_label("DELETE Third").is_some());
+    popup_item(&mut h, "POST First");
+    assert_eq!(caret_line(&h), 4);
+    assert!(!is_enabled(&h, "Previous request"));
+    assert!(is_enabled(&h, "Next request"));
+    assert!(h.query_by_label("1/3").is_some());
+
+    // Alt+Up at the first request does not wrap around or move into the separator line.
+    key_press(&mut h, egui::Key::ArrowUp, alt);
+    assert_eq!(caret_line(&h), 4);
+}
+
+#[test]
+fn raw_request_navigation_hidden_for_single_request_and_empty_files() {
+    let dir = workspace(&[
+        ("single.http", "### Only\nGET https://api.test/only\n"),
+        ("empty.http", "@host = https://api.test\n# preamble only\n"),
+    ]);
+    let mut h = harness(dir.path());
+    click(&mut h, "single.http");
+    click(&mut h, "Raw");
+
+    assert!(h.query_by_label("Previous request").is_none());
+    assert!(h.query_by_label("Next request").is_none());
+    assert!(h.query_by_label("Jump to request").is_none());
+    assert!(h.query_by_label("Only").is_some());
+
+    click(&mut h, "empty.http");
+    assert!(h.query_by_label("Previous request").is_none());
+    assert!(h.query_by_label("Next request").is_none());
+    assert!(h.query_by_label("Jump to request").is_none());
+    assert!(h.query_by_label("No requests in this file").is_some());
+}
