@@ -9,10 +9,11 @@ pub use edit::{
     set_request_url, validate_header_name, validate_request_url,
 };
 pub use format::HttpBlockFormat;
-pub(crate) use parse::{HttpLineKind, scan_http_lines};
+pub(crate) use parse::{HttpBlockScanner, HttpLineKind, MultipartLineRole, scan_http_lines};
 pub use parse::{parse, parse_document, parse_name_directive, trim_trailing_body_whitespace};
 
-use std::ops::Range;
+use crate::code_editor::LineIndex;
+use std::{ops::Range, path::PathBuf};
 
 pub const UNNAMED_REQUEST: &str = "Unnamed request";
 
@@ -107,6 +108,14 @@ pub struct RequestBlock {
 }
 
 impl RequestBlock {
+    /// Return `(Some(method), Some(url))` when the request parsed cleanly, or `(None, None)`.
+    pub fn method_and_url(&self) -> (Option<&str>, Option<&str>) {
+        match &self.request {
+            Ok(req) => (Some(req.method.as_str()), Some(req.url.as_str())),
+            Err(_) => (None, None),
+        }
+    }
+
     /// Whether this request block matches a case-insensitive substring filter across its
     /// title, `@name` identifier, HTTP method, or URL.
     pub fn matches_filter(&self, filter: &str) -> bool {
@@ -132,6 +141,61 @@ impl RequestBlock {
         }
         false
     }
+}
+
+/// Identifying snapshot of a request block inside a workspace `.http` file, used by
+/// Quick Finder jumps and persisted last-request restoration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RequestTarget {
+    pub path: PathBuf,
+    pub block_index: usize,
+    pub line: usize,
+    pub name: String,
+    pub request_id: Option<String>,
+    pub method: Option<String>,
+    pub url: Option<String>,
+}
+
+/// Request block targeted by Raw mode's `Send` action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawTarget {
+    pub index: usize,
+    /// Whether the cursor is inside this request, as opposed to it merely being the nearest.
+    pub at_cursor: bool,
+}
+
+/// Return the request block under `line`, or the nearest block when `line` sits outside all blocks.
+pub fn raw_target(doc: &Document, line: usize) -> Option<RawTarget> {
+    if let Some(index) = doc.blocks.iter().position(|b| b.lines.contains(&line)) {
+        return Some(RawTarget {
+            index,
+            at_cursor: true,
+        });
+    }
+    let next = doc.blocks.iter().position(|b| b.lines.start > line);
+    next.or_else(|| doc.blocks.len().checked_sub(1))
+        .map(|index| RawTarget {
+            index,
+            at_cursor: false,
+        })
+}
+
+/// Logical lines of `block`, trimming trailing blank separator lines after the block.
+pub fn block_content_lines(
+    text: &str,
+    line_index: &LineIndex,
+    block: &RequestBlock,
+) -> Range<usize> {
+    let start = block.lines.start;
+    let mut end = block.lines.end.min(line_index.line_count());
+    while end > start + 1
+        && text[line_index.line_content_range(text, end - 1)]
+            .trim()
+            .is_empty()
+    {
+        end -= 1;
+    }
+    start..end
 }
 
 #[derive(Debug)]

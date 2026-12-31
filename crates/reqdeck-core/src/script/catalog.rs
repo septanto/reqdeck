@@ -83,6 +83,34 @@ pub struct ApiDoc {
     pub insert_template: &'static str,
 }
 
+impl ApiDoc {
+    /// Whether this entry is a top-level hook registration (`beforeEach`, `afterEach`, `onError`, `request`).
+    pub fn is_top_level(&self) -> bool {
+        self.receiver == ApiReceiver::Global
+            && matches!(
+                self.name,
+                "beforeEach" | "afterEach" | "onError" | "request"
+            )
+    }
+
+    /// Whether this `req.*` entry mutates the outgoing request and is only valid in `before` hooks.
+    pub fn is_before_only(&self) -> bool {
+        self.receiver == ApiReceiver::Req
+            && matches!(
+                self.name,
+                "setHeader"
+                    | "addHeader"
+                    | "removeHeader"
+                    | "setQuery"
+                    | "removeQuery"
+                    | "setUrl"
+                    | "setBody"
+                    | "setJson"
+                    | "abort"
+            )
+    }
+}
+
 /// Documentation entry for a leading `// @directive` comment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectiveDoc {

@@ -167,24 +167,6 @@ fn show_api_reference(
     hook: Option<(HookSlot, &[String])>,
     p: &Palette,
 ) {
-    let is_top_level = |doc: &catalog::ApiDoc| {
-        doc.receiver == ApiReceiver::Global
-            && matches!(doc.name, "beforeEach" | "afterEach" | "onError" | "request")
-    };
-    let is_before_only_req = |doc: &catalog::ApiDoc| {
-        doc.receiver == ApiReceiver::Req
-            && matches!(
-                doc.name,
-                "setHeader"
-                    | "addHeader"
-                    | "removeHeader"
-                    | "setQuery"
-                    | "removeQuery"
-                    | "setBody"
-                    | "setJson"
-                    | "abort"
-            )
-    };
     let has_param =
         |name: &str| hook.is_none_or(|(_, params)| params.iter().any(|param| param == name));
     for receiver in ApiReceiver::ALL {
@@ -205,9 +187,9 @@ fn show_api_reference(
             .iter()
             .filter(|doc| {
                 doc.receiver == receiver
-                    && !(hook.is_some() && is_top_level(doc))
+                    && !(hook.is_some() && doc.is_top_level())
                     && !(hook.is_some_and(|(slot, _)| slot == HookSlot::After)
-                        && is_before_only_req(doc))
+                        && doc.is_before_only())
                     && (query.is_empty()
                         || receiver_matches
                         || contains_ascii_case_insensitive(doc.name, query)
@@ -225,7 +207,7 @@ fn show_api_reference(
         theme::dropdown_section(ui, receiver.label(), p);
         for doc in matching {
             if reference_row(ui, doc.signature, doc.summary, doc.return_type, p).clicked() {
-                let top_level = is_top_level(doc);
+                let top_level = doc.is_top_level();
                 *chosen = Some(SnippetInsertion {
                     template: doc.insert_template.to_owned(),
                     top_level,

@@ -4,8 +4,12 @@
 //! unconditionally; compile-only QuickJS syntax validation is gated behind
 //! `#[cfg(feature = "scripting")]`.
 
+pub use crate::code_editor::diagnostics::DiagnosticSeverity;
 use crate::{
-    code_editor::LineIndex,
+    code_editor::{
+        LineIndex,
+        diagnostics::{Diagnostic, sort_and_dedup_diagnostics},
+    },
     highlight::{Span, TokenKind, js_spans},
     script::{
         MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
@@ -16,22 +20,8 @@ use crate::{
 };
 use std::collections::BTreeSet;
 
-/// Severity of a diagnostic.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum DiagnosticSeverity {
-    Error,
-    Warning,
-}
-
 /// A single diagnostic reported for a `.http.js` sidecar.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ScriptDiagnostic {
-    /// 1-based line number.
-    pub line: usize,
-    pub severity: DiagnosticSeverity,
-    pub code: &'static str,
-    pub message: String,
-}
+pub type ScriptDiagnostic = Diagnostic;
 
 /// Workspace context passed into [`analyze`].
 #[derive(Clone, Copy, Debug, Default)]
@@ -59,17 +49,6 @@ pub fn analyze(source: &str, ctx: DiagnosticsContext<'_>) -> Vec<ScriptDiagnosti
 
     sort_and_dedup_diagnostics(&mut diags);
     diags
-}
-
-pub(crate) fn sort_and_dedup_diagnostics(diags: &mut Vec<ScriptDiagnostic>) {
-    diags.sort_by(|a, b| {
-        a.line
-            .cmp(&b.line)
-            .then_with(|| a.severity.cmp(&b.severity))
-            .then_with(|| a.code.cmp(b.code))
-            .then_with(|| a.message.cmp(&b.message))
-    });
-    diags.dedup_by(|a, b| a.line == b.line && a.code == b.code && a.message == b.message);
 }
 
 fn check_directives(source: &str, diags: &mut Vec<ScriptDiagnostic>) {

@@ -7,7 +7,10 @@
 
 use crate::{
     highlight::{Span, TokenKind, is_js_ident_continue, is_js_ident_start, span_at_byte},
-    script::catalog::{self, ApiDoc, ApiReceiver, DirectiveDoc},
+    script::{
+        catalog::{self, ApiDoc, DirectiveDoc},
+        complete::{resolve_member_receiver_bounded, skip_trivia_backward_bounded},
+    },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -15,6 +18,10 @@ pub enum JsHoverDoc {
     Api(&'static ApiDoc),
     Directive(&'static DirectiveDoc),
 }
+
+/// Upper bound on backward byte scans during hover resolution so huge minified lines
+/// never stall pointer hover frames.
+const MAX_BACKSCAN_BYTES: usize = 2048;
 
 /// Resolve the ReqDeck JS API or directive doc covering `byte_offset` in `text`.
 pub fn resolve_hover_doc(text: &str, spans: &[Span], byte_offset: usize) -> Option<JsHoverDoc> {
@@ -43,10 +50,16 @@ pub fn resolve_hover_doc(text: &str, spans: &[Span], byte_offset: usize) -> Opti
     let (ident_start, ident_end) = ident_range_at(text, byte_offset)?;
     let ident = text.get(ident_start..ident_end)?;
 
-    if let Some(dot_pos) = prev_code_byte(text, spans, ident_start)
-        && text.as_bytes()[dot_pos] == b'.'
-    {
-        let receiver = resolve_member_receiver(text, spans, dot_pos)?;
+    let before_ident =
+        skip_trivia_backward_bounded(text, ident_start, spans, Some(MAX_BACKSCAN_BYTES));
+    if before_ident > 0 && text.as_bytes()[before_ident - 1] == b'.' {
+        let (receiver, _) = resolve_member_receiver_bounded(
+            text,
+            ident_start,
+            spans,
+            None,
+            Some(MAX_BACKSCAN_BYTES),
+        )?;
         return catalog::lookup_member(receiver, ident).map(JsHoverDoc::Api);
     }
 
@@ -81,108 +94,10 @@ fn ident_range_at(text: &str, byte_offset: usize) -> Option<(usize, usize)> {
     Some((start, end))
 }
 
-/// Upper bound on backward byte scans during hover resolution so huge minified lines
-/// never stall pointer hover frames.
-const MAX_BACKSCAN_BYTES: usize = 2048;
-
-/// Step backward from `before_pos` skipping ASCII whitespace and `TokenKind::Comment` spans.
-fn prev_code_byte(text: &str, spans: &[Span], mut pos: usize) -> Option<usize> {
-    let bytes = text.as_bytes();
-    let floor = pos.saturating_sub(MAX_BACKSCAN_BYTES);
-    while pos > floor {
-        pos -= 1;
-        if bytes[pos].is_ascii_whitespace() {
-            continue;
-        }
-        if let Some((_, span)) = span_at_byte(spans, pos)
-            && span.kind == TokenKind::Comment
-        {
-            pos = span.range.start;
-            continue;
-        }
-        return Some(pos);
-    }
-    None
-}
-
-fn resolve_member_receiver(text: &str, spans: &[Span], dot_pos: usize) -> Option<ApiReceiver> {
-    let prev_pos = prev_code_byte(text, spans, dot_pos)?;
-    let prev_byte = text.as_bytes()[prev_pos];
-
-    if is_js_ident_continue(prev_byte) {
-        let (start, end) = ident_range_at(text, prev_pos)?;
-        let prev_ident = text.get(start..end)?;
-        if let Some(receiver) = ApiReceiver::from_ident(prev_ident) {
-            // Ensure it's not itself a property of some unrelated object (`foo.req.method`).
-            if let Some(before) = prev_code_byte(text, spans, start)
-                && text.as_bytes()[before] == b'.'
-            {
-                return None;
-            }
-            return Some(receiver);
-        }
-        // `expect(...).not.<matcher>`
-        if prev_ident == "not"
-            && let Some(prev_dot) = prev_code_byte(text, spans, start)
-            && text.as_bytes()[prev_dot] == b'.'
-            && is_expect_call_before(text, spans, prev_dot)
-        {
-            return Some(ApiReceiver::Expect);
-        }
-        return None;
-    }
-
-    // `expect(...).<matcher>`
-    if prev_byte == b')' && is_expect_call_before(text, spans, dot_pos) {
-        return Some(ApiReceiver::Expect);
-    }
-
-    None
-}
-
-fn is_expect_call_before(text: &str, spans: &[Span], dot_pos: usize) -> bool {
-    let Some(close_pos) = prev_code_byte(text, spans, dot_pos) else {
-        return false;
-    };
-    let bytes = text.as_bytes();
-    if bytes[close_pos] != b')' {
-        return false;
-    }
-    let mut depth = 1usize;
-    let mut pos = close_pos;
-    let floor = close_pos.saturating_sub(MAX_BACKSCAN_BYTES);
-    while pos > floor {
-        pos -= 1;
-        if let Some((_, span)) = span_at_byte(spans, pos)
-            && matches!(span.kind, TokenKind::Comment | TokenKind::String)
-        {
-            pos = span.range.start;
-            continue;
-        }
-        match bytes[pos] {
-            b')' => depth += 1,
-            b'(' => {
-                depth -= 1;
-                if depth == 0 {
-                    let Some(callee_end) = prev_code_byte(text, spans, pos) else {
-                        return false;
-                    };
-                    let Some((start, end)) = ident_range_at(text, callee_end) else {
-                        return false;
-                    };
-                    return text.get(start..end) == Some("expect");
-                }
-            }
-            _ => {}
-        }
-    }
-    false
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::highlight::js_spans;
+    use crate::{highlight::js_spans, script::catalog::ApiReceiver};
 
     #[test]
     fn resolves_globals_members_expect_chains_and_directives() {
@@ -270,6 +185,18 @@ expect(fn(a, "()")).toEqual(1);
             )
             .is_none()
         );
+
+        // Renamed hook parameters resolve via enclosing callback scope.
+        let aliased = "beforeEach((r, c) => {\n  r.setHeader('X', '1');\n  c.requestName;\n});";
+        let aliased_spans = js_spans(aliased);
+        assert!(matches!(
+            resolve_hover_doc(aliased, &aliased_spans, aliased.find("setHeader").unwrap()),
+            Some(JsHoverDoc::Api(a)) if a.receiver == ApiReceiver::Req && a.name == "setHeader"
+        ));
+        assert!(matches!(
+            resolve_hover_doc(aliased, &aliased_spans, aliased.find("requestName").unwrap()),
+            Some(JsHoverDoc::Api(a)) if a.receiver == ApiReceiver::Ctx && a.name == "requestName"
+        ));
 
         // Exceeding MAX_BACKSCAN_BYTES inside `expect(...)` cleanly bails out instead of scanning forever.
         let huge = format!("expect({}).toBe(1);", "a".repeat(MAX_BACKSCAN_BYTES + 128));

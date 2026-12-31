@@ -9,7 +9,8 @@
 //! back to the raw view. HTML is handled leniently: void elements never nest,
 //! unmatched end tags are kept as-is, and unclosed elements simply end.
 
-use std::collections::{HashMap, HashSet};
+pub use crate::code_editor::folding::{CodeRow, partition_folds, visible_code_rows};
+use std::collections::HashMap;
 
 /// Upper bound on input size; larger bodies are left raw.
 pub const MAX_MARKUP_BYTES: usize = 8 * 1024 * 1024;
@@ -30,69 +31,6 @@ pub enum MarkupFlavor {
 pub struct MarkupFold {
     pub open_line: usize,
     pub close_line: usize,
-}
-
-/// One visible line of a foldable code document.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct CodeRow {
-    /// 0-based line index in the document text.
-    pub line: usize,
-    /// Fold opening on this line: `(close line, hidden line count)`.
-    pub fold: Option<(usize, usize)>,
-    /// Whether that fold is currently collapsed.
-    pub collapsed: bool,
-}
-
-/// Flatten `line_count` lines into visible rows, hiding the interior of every
-/// collapsed fold (including folds nested inside it).
-pub fn visible_code_rows(
-    folds: &HashMap<usize, usize>,
-    line_count: usize,
-    collapsed: &HashSet<usize>,
-) -> Vec<CodeRow> {
-    let mut rows = Vec::with_capacity(line_count);
-    let mut line = 0usize;
-    while line < line_count {
-        let fold = folds
-            .get(&line)
-            .copied()
-            .filter(|close| *close > line)
-            .map(|close| (close, close - line));
-        let is_collapsed = fold.is_some_and(|_| collapsed.contains(&line));
-        rows.push(CodeRow {
-            line,
-            fold,
-            collapsed: is_collapsed,
-        });
-        line = match (fold, is_collapsed) {
-            (Some((close, _)), true) => close + 1,
-            _ => line + 1,
-        };
-    }
-    rows
-}
-
-/// Partition valid folds into `(top_level, nested)` in a single O(F log F) sweep.
-pub fn partition_folds(folds: &HashMap<usize, usize>) -> (Vec<usize>, Vec<usize>) {
-    let mut ranges: Vec<(usize, usize)> = folds
-        .iter()
-        .filter(|(open, close)| close > open)
-        .map(|(open, close)| (*open, *close))
-        .collect();
-    ranges.sort_unstable();
-    let mut top = Vec::new();
-    let mut nested = Vec::new();
-    let mut current_end: Option<usize> = None;
-    for (open, close) in ranges {
-        match current_end {
-            Some(end) if open <= end => nested.push(open),
-            _ => {
-                top.push(open);
-                current_end = Some(close);
-            }
-        }
-    }
-    (top, nested)
 }
 
 /// Precompute the fold map and "Collapse all" target lines for a markup document.

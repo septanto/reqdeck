@@ -19,20 +19,10 @@ use std::{
 };
 
 /// Severity of a diagnostic or runtime line marker in the code editor.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum MarkerSeverity {
-    Error,
-    Warning,
-}
+pub type MarkerSeverity = reqdeck_core::code_editor::DiagnosticSeverity;
 
 /// Line-level diagnostic or runtime-error marker painted in the gutter and line background.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct EditorLineMarker {
-    /// 0-based logical line index.
-    pub line: usize,
-    pub severity: MarkerSeverity,
-    pub message: String,
-}
+pub type EditorLineMarker = reqdeck_core::code_editor::LineMarker;
 
 /// Clickable action button painted in the code editor gutter for a specific logical line.
 #[derive(Clone, Debug, PartialEq, Eq)]

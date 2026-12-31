@@ -120,14 +120,8 @@ pub fn show_insert_button(
                     for hdr in matching {
                         if reference_row(ui, hdr.name, hdr.summary, Some(hdr.example), p).clicked()
                         {
-                            let default_val = hdr
-                                .values
-                                .first()
-                                .map(|(v, _)| *v)
-                                .or_else(|| hdr.example.split_once(':').map(|(_, v)| v.trim()))
-                                .unwrap_or("value");
                             *chosen = Some(SnippetInsertion {
-                                template: format!("{}: ${{0:{default_val}}}", hdr.name),
+                                template: hdr.insert_template(),
                                 top_level: false,
                                 label: hdr.name.to_owned(),
                             });

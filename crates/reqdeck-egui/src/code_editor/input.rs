@@ -389,18 +389,12 @@ fn handle_key_event(
             if cmd && shift && !alt && !ctx.suppress_completion_keys =>
         {
             let caret_line = state.line_index.byte_to_line(state.selection.head);
-            if let Some(fold) = state
-                .folds
-                .iter()
-                .copied()
-                .filter(|fold| {
-                    fold.open_line <= caret_line
-                        && caret_line <= fold.close_line
-                        && !state.collapsed_folds.contains(&fold.open_line)
-                })
-                .min_by_key(|fold| fold.close_line - fold.open_line)
-            {
-                state.collapse_fold(fold.open_line);
+            if let Some(open_line) = reqdeck_core::code_editor::caret_collapse_target(
+                &state.folds,
+                &state.collapsed_folds,
+                caret_line,
+            ) {
+                state.collapse_fold(open_line);
                 state.clamp_caret_out_of_fold(buffer.text());
                 state.last_activity_time = now;
                 ui.ctx().request_repaint();
@@ -410,24 +404,12 @@ fn handle_key_event(
             if cmd && shift && !alt && !ctx.suppress_completion_keys =>
         {
             let caret_line = state.line_index.byte_to_line(state.selection.head);
-            let target = if state.collapsed_folds.contains(&caret_line) {
-                Some(caret_line)
-            } else {
-                state
-                    .fold_map
-                    .enclosing_collapsed_opener(caret_line)
-                    .or_else(|| {
-                        // Collapsing from the closing line leaves the caret there.
-                        state
-                            .folds
-                            .iter()
-                            .find(|fold| {
-                                fold.close_line == caret_line
-                                    && state.collapsed_folds.contains(&fold.open_line)
-                            })
-                            .map(|fold| fold.open_line)
-                    })
-            };
+            let target = reqdeck_core::code_editor::caret_expand_target(
+                &state.folds,
+                &state.fold_map,
+                &state.collapsed_folds,
+                caret_line,
+            );
             if let Some(open_line) = target {
                 state.expand_fold(open_line);
                 state.last_activity_time = now;

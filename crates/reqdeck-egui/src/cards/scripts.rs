@@ -20,7 +20,7 @@ use reqdeck_core::{
     parser::{RequestBlock, UNNAMED_REQUEST},
     response_ref::suggest_request_id,
     script::{
-        HookPhase, HookReport, ScriptErrorKind, ScriptLocation, catalog,
+        HookFailure, HookReport, HookResult, ScriptLocation, catalog,
         complete::{CompletionContext, HookScope},
         discover::sidecar_path,
         hooks::{HookLookup, HookPosition, HookSlot, HookText, NotEditableReason},
@@ -142,93 +142,13 @@ impl CardScripts<'_> {
 }
 
 /// Outcome of one hook in its last run.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct HookResult {
-    passed: usize,
-    failures: Vec<HookFailure>,
-    aborted: bool,
-    /// The script changed after this run, so its line numbers no longer apply.
-    stale: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HookFailure {
-    message: String,
-    /// 1-based script line, unless the result is stale.
-    line: Option<usize>,
-}
-
-impl HookResult {
-    pub(super) fn from_report(
-        report: &HookReport,
-        slot: HookSlot,
-        script_fingerprint: Option<u64>,
-    ) -> Self {
-        let phase = match slot {
-            HookSlot::Before => HookPhase::RequestBefore,
-            HookSlot::After => HookPhase::RequestAfter,
-        };
-        let stale = report.source_fingerprint != script_fingerprint;
-        let line = |location: &Option<ScriptLocation>| {
-            location.as_ref().filter(|_| !stale).map(|loc| loc.line)
-        };
-        let tests = report.tests.iter().filter(|test| test.phase == phase);
-        let mut failures: Vec<HookFailure> = tests
-            .clone()
-            .filter(|test| !test.passed)
-            .map(|test| HookFailure {
-                message: match &test.error {
-                    Some(error) => format!("{}: {error}", test.name),
-                    None => test.name.clone(),
-                },
-                line: line(&test.location),
-            })
-            .collect();
-        let errors = || {
-            report
-                .hooks
-                .iter()
-                .filter(|hook| hook.phase == phase)
-                .filter_map(|hook| hook.error.as_ref())
-        };
-        failures.extend(errors().map(|error| HookFailure {
-            message: error.message.clone(),
-            line: line(&error.location),
-        }));
-        Self {
-            passed: tests.filter(|test| test.passed).count(),
-            failures,
-            aborted: errors().any(|error| error.kind == ScriptErrorKind::Aborted),
-            stale,
-        }
-    }
-
-    /// Short text next to the tabs, such as `1 failed`. `None` when the hook reported nothing.
-    fn summary(&self) -> Option<String> {
-        let text = if self.aborted {
-            "Request stopped".to_owned()
-        } else if !self.failures.is_empty() {
-            format!("{} failed", self.failures.len())
-        } else if self.passed > 0 {
-            format!("{} passed", self.passed)
-        } else {
-            return None;
-        };
-        Some(if self.stale {
-            format!("Last run: {}", text.to_lowercase())
-        } else {
-            text
-        })
-    }
-
-    fn color(&self, p: &Palette) -> egui::Color32 {
-        if self.stale {
-            p.weak
-        } else if self.failures.is_empty() {
-            p.success
-        } else {
-            p.danger
-        }
+fn hook_result_color(result: &HookResult, p: &Palette) -> egui::Color32 {
+    if result.stale {
+        p.weak
+    } else if result.failures.is_empty() {
+        p.success
+    } else {
+        p.danger
     }
 }
 
@@ -243,9 +163,13 @@ pub(super) fn show_result_summary(
         && let Some(summary) = result.summary()
     {
         ui.add(
-            egui::Label::new(egui::RichText::new(summary).small().color(result.color(p)))
-                .selectable(false)
-                .truncate(),
+            egui::Label::new(
+                egui::RichText::new(summary)
+                    .small()
+                    .color(hook_result_color(&result, p)),
+            )
+            .selectable(false)
+            .truncate(),
         );
     }
 }
@@ -910,7 +834,9 @@ fn show_footer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqdeck_core::script::{HookExecution, ScriptError, TestResult};
+    use reqdeck_core::script::{
+        HookExecution, HookPhase, ScriptError, ScriptErrorKind, TestResult,
+    };
     use std::time::Duration;
 
     fn test(phase: HookPhase, passed: bool, line: usize) -> TestResult {

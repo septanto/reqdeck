@@ -9,7 +9,7 @@ pub use prefs::{
     MIN_EDITOR_FONT_SIZE, SplitPreference, UiFontPreset, UiPreferences, clamp_editor_font_size,
 };
 
-use crate::finder::RequestTarget;
+use crate::parser::RequestTarget;
 use anyhow::Result;
 use disk::{
     DiskState, LoadOutcome, canonicalize_workspace_root, load_disk_state, save_disk_state,

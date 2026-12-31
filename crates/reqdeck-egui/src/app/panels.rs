@@ -24,10 +24,7 @@ use crate::{
 use eframe::egui;
 use reqdeck_core::{
     editor::{EditorBuffer, SyntaxKind},
-    env,
-    highlight::TokenKind,
-    parser,
-    response_ref::ResponseRef,
+    env, parser,
     script::{HookReport, ScriptLocation, discover},
     state::UiPreferences,
     workspace::EditorParts,
@@ -526,7 +523,7 @@ impl ReqDeckApp {
                 .workspace
                 .buffer()
                 .map(|b| {
-                    collect_js_line_markers(
+                    reqdeck_core::code_editor::collect_script_line_markers(
                         b.path(),
                         buffer_dirty,
                         &script_diagnostics,
@@ -535,11 +532,11 @@ impl ReqDeckApp {
                 })
                 .unwrap_or_default(),
             Some(SyntaxKind::Http) if http_in_raw_mode => {
-                collect_http_line_markers(&http_diagnostics)
+                reqdeck_core::code_editor::collect_line_markers(&http_diagnostics)
             }
             _ => Vec::new(),
         };
-        let (errors, warnings) = count_marker_severities(&line_markers);
+        let (errors, warnings) = reqdeck_core::code_editor::count_marker_severities(&line_markers);
         let mut problems = EditorProblems {
             errors,
             warnings,
@@ -595,7 +592,11 @@ impl ReqDeckApp {
                             },
                         );
                         let count;
-                        (undefined_lines, count) = undefined_variables(buffer.text(), editor_state);
+                        (undefined_lines, count) = reqdeck_core::http_lang::undefined_variables(
+                            buffer.text(),
+                            editor_state.cache.spans(),
+                            &editor_state.line_index,
+                        );
                         problems.undefined_variables = count;
                     }
                     let folds = (
@@ -603,7 +604,7 @@ impl ReqDeckApp {
                         editor_state.can_expand_all(),
                     );
                     let raw_target = cached_doc.as_deref().and_then(|doc| {
-                        raw_target(doc, parser::cursor_line(buffer.text(), cursor_index))
+                        parser::raw_target(doc, parser::cursor_line(buffer.text(), cursor_index))
                     });
                     let paired_blocks = paired_meta
                         .as_deref()
@@ -877,7 +878,7 @@ impl ReqDeckApp {
                                         .and_then(|doc| doc.blocks.get(target.index))
                                 {
                                     editor_state.sync_buffer(buffer);
-                                    Some(block_content_lines(
+                                    Some(parser::block_content_lines(
                                         buffer.text(),
                                         &editor_state.line_index,
                                         block,
@@ -1120,110 +1121,6 @@ impl ReqDeckApp {
     }
 }
 
-fn collect_http_line_markers(
-    diags: &[reqdeck_core::http_lang::diagnostics::HttpDiagnostic],
-) -> Vec<crate::code_editor::EditorLineMarker> {
-    use crate::code_editor::{EditorLineMarker, MarkerSeverity};
-    use reqdeck_core::http_lang::diagnostics::DiagnosticSeverity;
-
-    let mut markers: Vec<EditorLineMarker> = diags
-        .iter()
-        .map(|d| EditorLineMarker {
-            line: d.line.saturating_sub(1),
-            severity: match d.severity {
-                DiagnosticSeverity::Error => MarkerSeverity::Error,
-                DiagnosticSeverity::Warning => MarkerSeverity::Warning,
-            },
-            message: d.message.clone(),
-        })
-        .collect();
-    markers.sort_by(|a, b| {
-        a.line
-            .cmp(&b.line)
-            .then_with(|| a.severity.cmp(&b.severity))
-            .then_with(|| a.message.cmp(&b.message))
-    });
-    markers.dedup();
-    markers
-}
-
-fn collect_js_line_markers(
-    buffer_path: &Path,
-    buffer_dirty: bool,
-    diags: &[reqdeck_core::script::diagnostics::ScriptDiagnostic],
-    report: Option<&reqdeck_core::script::HookReport>,
-) -> Vec<crate::code_editor::EditorLineMarker> {
-    use crate::code_editor::{EditorLineMarker, MarkerSeverity};
-    use reqdeck_core::script::diagnostics::DiagnosticSeverity;
-
-    let mut markers: Vec<EditorLineMarker> = diags
-        .iter()
-        .map(|d| EditorLineMarker {
-            line: d.line.saturating_sub(1),
-            severity: match d.severity {
-                DiagnosticSeverity::Error => MarkerSeverity::Error,
-                DiagnosticSeverity::Warning => MarkerSeverity::Warning,
-            },
-            message: d.message.clone(),
-        })
-        .collect();
-
-    if let Some(report) = report
-        && report.script_path.as_deref() == Some(buffer_path)
-    {
-        let prefix = if buffer_dirty { "Last run: " } else { "" };
-        for hook in &report.hooks {
-            if let Some(err) = &hook.error
-                && let Some(loc) = &err.location
-            {
-                markers.push(EditorLineMarker {
-                    line: loc.line.saturating_sub(1),
-                    severity: MarkerSeverity::Error,
-                    message: format!("{prefix}{}", err.message),
-                });
-            }
-        }
-        for test in &report.tests {
-            if !test.passed
-                && let Some(loc) = &test.location
-            {
-                let msg = test
-                    .error
-                    .as_deref()
-                    .map(|e| format!("{prefix}Test `{}` failed: {e}", test.name))
-                    .unwrap_or_else(|| format!("{prefix}Test `{}` failed", test.name));
-                markers.push(EditorLineMarker {
-                    line: loc.line.saturating_sub(1),
-                    severity: MarkerSeverity::Error,
-                    message: msg,
-                });
-            }
-        }
-    }
-
-    markers.sort_by(|a, b| {
-        a.line
-            .cmp(&b.line)
-            .then_with(|| a.severity.cmp(&b.severity))
-            .then_with(|| a.message.cmp(&b.message))
-    });
-    markers.dedup();
-    markers
-}
-
-fn count_marker_severities(markers: &[crate::code_editor::EditorLineMarker]) -> (usize, usize) {
-    use crate::code_editor::MarkerSeverity;
-    let mut errors = 0usize;
-    let mut warnings = 0usize;
-    for marker in markers {
-        match marker.severity {
-            MarkerSeverity::Error => errors += 1,
-            MarkerSeverity::Warning => warnings += 1,
-        }
-    }
-    (errors, warnings)
-}
-
 /// Status bar entries for problems in the open file. Returns the one that was clicked.
 fn show_problems(ui: &mut egui::Ui, problems: EditorProblems, p: &Palette) -> Option<ProblemJump> {
     let EditorProblems {
@@ -1268,51 +1165,6 @@ fn show_problems(ui: &mut egui::Ui, problems: EditorProblems, p: &Palette) -> Op
     clicked
 }
 
-/// Lines holding undefined `{{variables}}` in the lexed editor buffer, and how many
-/// distinct ones there are. Other error spans (malformed syntax, which diagnostics already
-/// report, and references to responses that are not cached yet) are left out.
-fn undefined_variables(
-    text: &str,
-    editor_state: &crate::code_editor::state::CodeEditorState,
-) -> (Vec<usize>, usize) {
-    let mut names = std::collections::BTreeSet::new();
-    let mut lines = Vec::new();
-    for span in editor_state.cache.spans() {
-        if span.kind == TokenKind::MissingVariable
-            && let Some(name) = text
-                .get(span.range.clone())
-                .and_then(|span| span.strip_prefix("{{")?.strip_suffix("}}"))
-                .map(str::trim)
-            && !name.is_empty()
-            && reqdeck_core::env::parse_process_env_ref(name).is_ok()
-            && matches!(ResponseRef::parse(name), Ok(None))
-        {
-            names.insert(name);
-            lines.push(editor_state.line_index.byte_to_line(span.range.start));
-        }
-    }
-    lines.dedup();
-    (lines, names.len())
-}
-
-/// Logical lines of `block`, without the blank lines that separate it from the next one.
-fn block_content_lines(
-    text: &str,
-    line_index: &reqdeck_core::code_editor::LineIndex,
-    block: &parser::RequestBlock,
-) -> std::ops::Range<usize> {
-    let start = block.lines.start;
-    let mut end = block.lines.end.min(line_index.line_count());
-    while end > start + 1
-        && text[line_index.line_content_range(text, end - 1)]
-            .trim()
-            .is_empty()
-    {
-        end -= 1;
-    }
-    start..end
-}
-
 enum EditorHeaderAction {
     OpenFile(PathBuf),
     OpenScript(ScriptLocation),
@@ -1350,36 +1202,12 @@ pub(super) enum ProblemJump {
     UndefinedVariable,
 }
 
-/// Request that Raw mode's `Send` targets.
-#[derive(Clone, Copy)]
-struct RawTarget {
-    index: usize,
-    /// Whether the cursor is inside this request, as opposed to it merely being the nearest.
-    at_cursor: bool,
-}
-
-/// The request under the cursor, or the nearest one when the cursor sits outside every block.
-fn raw_target(doc: &parser::Document, line: usize) -> Option<RawTarget> {
-    if let Some(index) = doc.blocks.iter().position(|b| b.lines.contains(&line)) {
-        return Some(RawTarget {
-            index,
-            at_cursor: true,
-        });
-    }
-    let next = doc.blocks.iter().position(|b| b.lines.start > line);
-    next.or_else(|| doc.blocks.len().checked_sub(1))
-        .map(|index| RawTarget {
-            index,
-            at_cursor: false,
-        })
-}
-
 struct EditorHeaderCtx<'a> {
     is_http: bool,
     is_js: bool,
     buffer_dirty: bool,
     cached_doc: Option<&'a parser::Document>,
-    raw_target: Option<RawTarget>,
+    raw_target: Option<parser::RawTarget>,
     scripts_enabled: bool,
     workspace_trusted: bool,
     has_sidecar: bool,

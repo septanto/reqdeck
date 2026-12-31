@@ -4,17 +4,16 @@
 //! This is a strict allowlist, not a JavaScript parser: any shape that is not fully
 //! recognized is reported as [`HookLookup::NotEditable`], and the caller must not write to it.
 
-use super::{
-    catalog::decode_simple_js_string,
-    discover::MAX_SCRIPT_BYTES,
-    tokens::{ObjectEntry, Tok, object_entries, tok_is, tokenize_non_trivia},
-};
-use crate::{
-    editor::EditorBuffer,
-    highlight::{
-        TokenKind, is_js_ident_start, js_lex_strict, js_spans, possible_js_regex_end, span_at_byte,
-    },
-};
+mod scan;
+mod text;
+
+pub use text::{HookPosition, HookText};
+
+#[cfg(feature = "scripting")]
+use self::scan::syntax_error_at;
+use self::{scan::scan, text::opening_line};
+use super::discover::MAX_SCRIPT_BYTES;
+use crate::editor::EditorBuffer;
 use anyhow::{Result, bail};
 use std::ops::Range;
 
@@ -116,13 +115,13 @@ pub enum HookLookup {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Blocked {
-    reason: NotEditableReason,
-    at: usize,
+pub(super) struct Blocked {
+    pub(super) reason: NotEditableReason,
+    pub(super) at: usize,
 }
 
 impl Blocked {
-    fn new(reason: NotEditableReason, at: usize) -> Self {
+    pub(super) fn new(reason: NotEditableReason, at: usize) -> Self {
         Self { reason, at }
     }
 }
@@ -137,7 +136,7 @@ impl From<Blocked> for HookLookup {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum SlotState {
+pub(super) enum SlotState {
     #[default]
     Missing,
     Found {
@@ -148,20 +147,20 @@ enum SlotState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct RequestHooks {
-    id: String,
+pub(super) struct RequestHooks {
+    pub(super) id: String,
     /// The id between its quotes.
-    id_range: Range<usize>,
-    before: SlotState,
-    after: SlotState,
-    insert_at: usize,
-    needs_comma: bool,
+    pub(super) id_range: Range<usize>,
+    pub(super) before: SlotState,
+    pub(super) after: SlotState,
+    pub(super) insert_at: usize,
+    pub(super) needs_comma: bool,
     /// Start of the `request` call.
-    call_at: usize,
+    pub(super) call_at: usize,
     /// Start of the last entry in the object.
-    last_entry: Option<usize>,
+    pub(super) last_entry: Option<usize>,
     /// Applies to the whole registration, whatever the state of each slot.
-    blocked: Option<Blocked>,
+    pub(super) blocked: Option<Blocked>,
 }
 
 impl RequestHooks {
@@ -181,16 +180,16 @@ impl RequestHooks {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Scan {
-    requests: Vec<RequestHooks>,
+pub(super) struct Scan {
+    pub(super) requests: Vec<RequestHooks>,
     /// First use of `request` that can't be read statically.
-    dynamic: Option<usize>,
+    pub(super) dynamic: Option<usize>,
     /// The script calls `beforeEach` at its top level.
-    before_each: bool,
+    pub(super) before_each: bool,
     /// The script calls `afterEach` at its top level.
-    after_each: bool,
+    pub(super) after_each: bool,
     /// Length of the scanned text.
-    len: usize,
+    pub(super) len: usize,
 }
 
 /// Position of every request hook in one script.
@@ -475,7 +474,7 @@ fn indent_unit(source: &str) -> &'static str {
     }
 }
 
-fn leading_whitespace(line: &str) -> &str {
+pub(super) fn leading_whitespace(line: &str) -> &str {
     &line[..line.len() - line.trim_start().len()]
 }
 
@@ -531,709 +530,6 @@ fn shift_body(body: Range<usize>, edited: &Range<usize>, new_len: usize) -> Rang
     } else {
         shift_offset(body.start, edited, new_len)..shift_offset(body.end, edited, new_len)
     }
-}
-
-/// A hook body arranged for editing outside its script. Built from the hook as it was found, so
-/// text the user doesn't touch is written back exactly as it was.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HookText {
-    /// The code lines, without the indent they share.
-    content: String,
-    /// The same lines as written in the script.
-    raw: String,
-    /// Indent removed from `content`.
-    indent: String,
-    /// Text between the opening brace and the code.
-    opening: String,
-    /// Text between the code and the closing brace.
-    closing: String,
-    /// Both braces are on lines of their own.
-    own_lines: bool,
-    /// Indent of the line that opens the hook.
-    line_indent: String,
-    /// The hook was on one line, and the last edit moved its braces to their own lines.
-    expanded: bool,
-}
-
-/// Where the content of a [`HookText`] is in its script.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct HookPosition {
-    /// 1-based script line of the first line of the content.
-    pub first_line: usize,
-    /// The line that opens the hook, such as `after(res) {`. `None` when code follows the
-    /// brace on the same line, or the closing brace doesn't have its own line.
-    pub header: Option<String>,
-}
-
-impl HookText {
-    /// Arrange the hook body at byte range `body` of `source`.
-    pub fn new(source: &str, body: &Range<usize>) -> Self {
-        let text = &source[body.clone()];
-        let line_indent = leading_whitespace(opening_line(source, body.start)).to_owned();
-        let is_blank = |text: &str| text.trim().is_empty();
-        let first_break = text.find('\n').filter(|&at| is_blank(&text[..at]));
-        let last_break = text.rfind('\n').filter(|&at| is_blank(&text[at..]));
-        let (own_lines, range) = match first_break.zip(last_break) {
-            Some((first, last)) => (true, first + 1..last.max(first + 1)),
-            None => {
-                let start = text.len() - text.trim_start().len();
-                (false, start..start + text.trim().len())
-            }
-        };
-        let raw = &text[range.clone()];
-        let indent = if own_lines { shared_indent(raw) } else { "" };
-        let content: Vec<&str> = raw
-            .split('\n')
-            .map(|line| line.strip_prefix(indent).unwrap_or(""))
-            .collect();
-        Self {
-            content: content.join("\n"),
-            raw: raw.to_owned(),
-            indent: indent.to_owned(),
-            opening: text[..range.start].to_owned(),
-            closing: text[range.end..].to_owned(),
-            own_lines,
-            line_indent,
-            expanded: false,
-        }
-    }
-
-    /// The hook at `body` if it is what editing an empty hook to `content` gives. This connects
-    /// text typed before the hook existed to the hook created from it.
-    pub fn created_from(source: &str, body: &Range<usize>, content: &str) -> Option<Self> {
-        let mut text = Self::new(source, &(body.start..body.start));
-        (text.edit(content) == source[body.clone()]).then_some(text)
-    }
-
-    pub fn content(&self) -> &str {
-        &self.content
-    }
-
-    /// The hook body to write once its content was edited to `content`.
-    pub fn edit(&mut self, content: &str) -> String {
-        self.expanded = false;
-        if content == self.content {
-            return format!("{}{}{}", self.opening, self.raw, self.closing);
-        }
-        // A trailing comment would hide a closing brace on the same line. This also matches
-        // `//` inside a string, where the line break does no harm.
-        let hides_brace = content.rsplit('\n').next().unwrap_or("").contains("//");
-        let break_line = format!("\n{}", self.line_indent);
-        if self.own_lines {
-            // The closing brace of an empty hook may directly follow the opening line break.
-            let closing = match self.closing.starts_with('\n') {
-                true => self.closing.clone(),
-                false => format!("\n{}", self.closing),
-            };
-            return format!(
-                "{}{}{closing}",
-                self.opening,
-                self.indented(content, &self.indent())
-            );
-        }
-        let was_one_line = !self.content.contains('\n');
-        self.expanded =
-            was_one_line && (self.content.is_empty() || hides_brace || content.contains('\n'));
-        if self.expanded {
-            let indent = format!("{}{}", self.line_indent, self.indent_unit());
-            return format!("\n{}{break_line}", self.indented(content, &indent));
-        }
-        let closing = if hides_brace {
-            &break_line
-        } else {
-            &self.closing
-        };
-        format!("{}{content}{closing}", self.opening)
-    }
-
-    /// Where the content is, once the last edited body is in `source` from byte `body_start`.
-    pub fn position(&self, source: &str, body_start: usize) -> HookPosition {
-        let opening_breaks = match self.expanded {
-            true => 1,
-            false => self.opening.matches('\n').count(),
-        };
-        HookPosition {
-            first_line: source[..body_start].matches('\n').count() + 1 + opening_breaks,
-            header: (self.own_lines || self.expanded)
-                .then(|| opening_line(source, body_start).trim().to_owned()),
-        }
-    }
-
-    fn indent_unit(&self) -> &str {
-        // Hooks are usually one level deep, so their own indent shows the style in use.
-        if self.line_indent.is_empty() {
-            "  "
-        } else {
-            &self.line_indent
-        }
-    }
-
-    /// Indent for lines added to a hook whose braces are on their own lines.
-    fn indent(&self) -> String {
-        if self.raw.trim().is_empty() {
-            format!("{}{}", self.line_indent, self.indent_unit())
-        } else {
-            self.indent.clone()
-        }
-    }
-
-    /// Indent the lines of `content`. Untouched lines are kept as they were, and lines that
-    /// start inside a string are left alone, because an indent would change the string.
-    fn indented(&self, content: &str, indent: &str) -> String {
-        let old: Vec<(&str, &str)> = self.content.split('\n').zip(self.raw.split('\n')).collect();
-        let lines: Vec<&str> = content.split('\n').collect();
-        // Moving a one-line hook to its own line changes the indent of its code too.
-        let limit = if self.expanded {
-            0
-        } else {
-            old.len().min(lines.len())
-        };
-        let head = (0..limit).take_while(|&i| old[i].0 == lines[i]).count();
-        let tail = (1..=limit - head)
-            .take_while(|&i| old[old.len() - i].0 == lines[lines.len() - i])
-            .count();
-        let spans = js_spans(content);
-        let mut output = String::with_capacity(content.len() + lines.len() * indent.len());
-        let mut start = 0;
-        for (i, line) in lines.iter().enumerate() {
-            if i > 0 {
-                output.push('\n');
-            }
-            let in_string = span_at_byte(&spans, start).is_some_and(|(_, span)| {
-                span.kind == TokenKind::String && span.range.start < start
-            });
-            if in_string {
-                output.push_str(line);
-            } else if i < head {
-                output.push_str(old[i].1);
-            } else if i >= lines.len() - tail {
-                output.push_str(old[i + old.len() - lines.len()].1);
-            } else if !line.is_empty() {
-                output.push_str(indent);
-                output.push_str(line);
-            }
-            start += line.len() + 1;
-        }
-        output
-    }
-}
-
-/// The part of the line holding byte `at` that comes before it.
-fn opening_line(source: &str, at: usize) -> &str {
-    &source[source[..at].rfind('\n').map_or(0, |line| line + 1)..at]
-}
-
-/// The leading whitespace shared by every non-blank line. Empty for code with a string that
-/// spans lines, because the indent can be part of the string.
-fn shared_indent(code: &str) -> &str {
-    let spans_lines = js_spans(code)
-        .iter()
-        .any(|span| span.kind == TokenKind::String && code[span.range.clone()].contains('\n'));
-    if spans_lines {
-        return "";
-    }
-    code.lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(|line| &line[..line.len() - line.trim_start().len()])
-        .reduce(|shared, indent| {
-            let len = shared
-                .bytes()
-                .zip(indent.bytes())
-                .take_while(|(a, b)| a == b)
-                .count();
-            // Indents can hold non-ASCII spaces that share only their first bytes.
-            &shared[..crate::code_editor::clamp_to_char_boundary(shared, len)]
-        })
-        .unwrap_or("")
-}
-
-/// Byte offset of the first syntax error QuickJS reports.
-#[cfg(feature = "scripting")]
-fn syntax_error_at(source: &str) -> Option<usize> {
-    let mut diags = Vec::new();
-    super::diagnostics::check_syntax_compile_only(source, "", &mut diags);
-    let line = diags.first()?.line;
-    let index = crate::code_editor::LineIndex::from_text(source);
-    Some(index.line_start(line - 1).unwrap_or(0))
-}
-
-fn scan(source: &str) -> std::result::Result<Scan, Blocked> {
-    if let Some(at) = source.find('\0') {
-        return Err(Blocked::new(NotEditableReason::InvalidScript, at));
-    }
-    // Buffers use `\n` only. These end a line in JavaScript but not in our lexer, so a comment
-    // could hide code from it.
-    if let Some(at) = source.find(['\r', '\u{2028}', '\u{2029}']) {
-        return Err(Blocked::new(NotEditableReason::AmbiguousScript, at));
-    }
-    let lex = js_lex_strict(source);
-    let tokens = tokenize_non_trivia(source, &lex.spans);
-    // Checked first, because a misread regex can also look like an unclosed string.
-    if let Some(at) = ambiguous_slash(source, &tokens).or(lex.ambiguous_template_slash) {
-        return Err(Blocked::new(NotEditableReason::AmbiguousScript, at));
-    }
-    if let Some(at) = lex.unterminated {
-        return Err(Blocked::new(NotEditableReason::InvalidScript, at));
-    }
-    let (pairs, open_for_close) =
-        match_brackets(&tokens).map_err(|at| Blocked::new(NotEditableReason::InvalidScript, at))?;
-
-    let mut requests: Vec<RequestHooks> = Vec::new();
-    // Token ranges that can't register a request while the script loads: `request` calls
-    // already read, and the bodies of hooks.
-    let mut inert: Vec<Range<usize>> = Vec::new();
-    let (mut before_each, mut after_each) = (false, false);
-    let mut i = 0;
-    while i < tokens.len() {
-        let is_call = tok_is(&tokens, i + 1, "(")
-            && !(i > 0 && tokens[i - 1].is("."))
-            && !touches_non_ascii(&tokens, i)
-            && is_statement_start(source, &tokens, &open_for_close, i);
-        if is_call && tokens[i].is("request") {
-            if let Some(request) = parse_registration(&tokens, &pairs, i, &mut inert) {
-                match requests.iter_mut().find(|other| other.id == request.id) {
-                    Some(other) => {
-                        other.blocked = Some(Blocked::new(
-                            NotEditableReason::DuplicateRequest,
-                            tokens[i].start,
-                        ));
-                    }
-                    None => requests.push(request),
-                }
-                inert.push(i..i + 3);
-            }
-        } else if is_call
-            && ["beforeEach", "afterEach", "onError"]
-                .iter()
-                .any(|name| tokens[i].is(name))
-        {
-            before_each |= tokens[i].is("beforeEach");
-            after_each |= tokens[i].is("afterEach");
-            if let Some(call_close) = pairs[i + 1]
-                && let Some(function) = parse_function(&tokens, &pairs, i + 2)
-                && (function.tokens.end == call_close
-                    || (tok_is(&tokens, function.tokens.end, ",")
-                        && function.tokens.end + 1 == call_close))
-            {
-                inert.push(function.tokens);
-            }
-        }
-        // Only top-level calls register hooks, so step over every other bracketed group. The
-        // arguments of a recognized `request` call are covered by `inert`.
-        i = pairs[i].map_or(i, |close| close.max(i)) + 1;
-    }
-
-    let dynamic = (0..tokens.len())
-        .filter(|&i| is_dynamic_registration(&tokens, i))
-        .find(|i| !inert.iter().any(|range| range.contains(i)))
-        .map(|i| tokens[i].start);
-    Ok(Scan {
-        requests,
-        dynamic,
-        before_each,
-        after_each,
-        len: source.len(),
-    })
-}
-
-/// Whether top-level token `i` is at the start of a standalone statement (not inside braceless
-/// control flow such as `if (x) request(...)`, `for (...) request(...)`, `else request(...)`,
-/// an arrow body `() => request(...)`, or a logical/conditional expression).
-fn is_statement_start(
-    source: &str,
-    tokens: &[Tok<'_>],
-    open_for_close: &[Option<usize>],
-    i: usize,
-) -> bool {
-    if i == 0 {
-        return true;
-    }
-    let prev = &tokens[i - 1];
-    if prev.is(";") || prev.is("}") {
-        return true;
-    }
-    if !source[prev.end()..tokens[i].start].contains('\n') {
-        return false;
-    }
-    if prev.is(")") {
-        let Some(open) = open_for_close[i - 1] else {
-            return false;
-        };
-        let is_control = open > 0
-            && ["if", "for", "while", "with"]
-                .iter()
-                .any(|kw| tokens[open - 1].is(kw));
-        return !is_control;
-    }
-    matches!(prev.kind, TokenKind::Number | TokenKind::String)
-        || prev.is("]")
-        || (prev.is_ident()
-            && !matches!(
-                prev.text,
-                "else"
-                    | "do"
-                    | "return"
-                    | "throw"
-                    | "case"
-                    | "in"
-                    | "of"
-                    | "typeof"
-                    | "void"
-                    | "delete"
-                    | "new"
-                    | "await"
-                    | "yield"
-                    | "instanceof"
-                    | "export"
-                    | "default"
-            ))
-}
-
-/// Whether the token at `i` could register a request without a literal top-level call.
-fn is_dynamic_registration(tokens: &[Tok<'_>], i: usize) -> bool {
-    let tok = &tokens[i];
-    if tok.kind == TokenKind::String {
-        // A top-level template literal `${...}` executes its expressions at load time.
-        return tok.text.starts_with('`')
-            && tok.text.contains("${")
-            && ["request", "eval", "Function", "globalThis", "this", "\\"]
-                .iter()
-                .any(|needle| tok.text.contains(needle));
-    }
-    let after_dot = i > 0 && tokens[i - 1].is(".");
-    if tok.is("request") {
-        return !after_dot || (i > 1 && tokens[i - 2].is("this"));
-    }
-    // `\` outside a literal starts an escaped identifier, which could spell `request`.
-    tok.is("\\")
-        || (!after_dot
-            && ["eval", "Function", "globalThis", "this"]
-                .iter()
-                .any(|n| tok.is(n)))
-}
-
-/// Whether the identifier at `i` is only the ASCII tail of a longer name such as `érequest`.
-fn touches_non_ascii(tokens: &[Tok<'_>], i: usize) -> bool {
-    i > 0 && tokens[i - 1].end() == tokens[i].start && !tokens[i - 1].text.is_ascii()
-}
-
-/// Read the `request("<id>", ...)` call whose name is at token `i`. Returns `None` when the id
-/// isn't a plain string.
-fn parse_registration(
-    tokens: &[Tok<'_>],
-    pairs: &[Option<usize>],
-    i: usize,
-    inert: &mut Vec<Range<usize>>,
-) -> Option<RequestHooks> {
-    let call_close = pairs[i + 1]?;
-    let id_tok = tokens
-        .get(i + 2)
-        .filter(|tok| tok.kind == TokenKind::String && !tok.text.contains('\\'))?;
-    let id = decode_simple_js_string(id_tok.text).filter(|id| !id.trim().is_empty())?;
-    if !tok_is(tokens, i + 3, ",") && i + 3 != call_close {
-        return None;
-    }
-    let mut request = RequestHooks {
-        id,
-        id_range: id_tok.start + 1..id_tok.end() - 1,
-        before: SlotState::Missing,
-        after: SlotState::Missing,
-        insert_at: tokens[i].start,
-        needs_comma: false,
-        call_at: tokens[i].start,
-        last_entry: None,
-        blocked: None,
-    };
-
-    let open = i + 4;
-    let object_close = tok_is(tokens, open, "{").then(|| pairs[open]).flatten();
-    let Some(object_close) = object_close.filter(|&close| {
-        close + 1 == call_close || (tok_is(tokens, close + 1, ",") && close + 2 == call_close)
-    }) else {
-        request.blocked = Some(Blocked::new(
-            NotEditableReason::UnrecognizedRegistration,
-            tokens[i].start,
-        ));
-        return Some(request);
-    };
-
-    let last = &tokens[object_close - 1];
-    request.insert_at = last.end();
-    request.needs_comma = object_close - 1 > open && !last.is(",");
-    for entry in object_entries(tokens, open) {
-        request.last_entry = Some(tokens[entry.start].start);
-        let Some(key) = entry.key(tokens) else {
-            // A spread, computed key, or accessor could define or override any hook.
-            request.blocked = Some(Blocked::new(
-                NotEditableReason::UnrecognizedRegistration,
-                tokens[entry.start].start,
-            ));
-            continue;
-        };
-        let next = key.index + 1;
-        let function = if tok_is(tokens, next, ":") {
-            parse_function(tokens, pairs, next + 1)
-        } else if tok_is(tokens, next, "(") {
-            parse_parameters_and_body(tokens, pairs, next, false)
-        } else if next == entry.end {
-            None
-        } else {
-            request.blocked = Some(Blocked::new(
-                NotEditableReason::UnrecognizedRegistration,
-                tokens[entry.start].start,
-            ));
-            continue;
-        }
-        // Reject anything after the function, such as `.bind(x)`.
-        .filter(|function| function.tokens.end == entry.end);
-
-        if let Some(function) = &function {
-            inert.push(function.tokens.clone());
-        }
-        let Some(slot) = HookSlot::ALL
-            .into_iter()
-            .find(|slot| slot.key() == key.name)
-        else {
-            if key.name != "onError" {
-                // Unknown keys (notably `__proto__`, which inherits hooks at runtime) make the
-                // registration unsafe to edit from a card.
-                request.blocked = Some(Blocked::new(
-                    NotEditableReason::UnrecognizedRegistration,
-                    tokens[entry.start].start,
-                ));
-            }
-            continue;
-        };
-        let at = tokens[entry.start].start;
-        let state = if *request.slot(slot) != SlotState::Missing {
-            SlotState::Blocked(Blocked::new(NotEditableReason::DuplicateHook, at))
-        } else if key.async_method || is_async_value(tokens, &entry, next) {
-            SlotState::Blocked(Blocked::new(NotEditableReason::Async, at))
-        } else if let Some(function) = function {
-            SlotState::Found {
-                body: function.body,
-                params: function.params,
-            }
-        } else {
-            SlotState::Blocked(Blocked::new(NotEditableReason::NotInline, at))
-        };
-        *request.slot_mut(slot) = state;
-    }
-    Some(request)
-}
-
-/// Whether an entry's value, after the `:` at `colon`, starts with `async`.
-fn is_async_value(tokens: &[Tok<'_>], entry: &ObjectEntry, colon: usize) -> bool {
-    tok_is(tokens, colon, ":")
-        && tok_is(tokens, colon + 1, "async")
-        // `after: async` alone refers to a variable of that name.
-        && colon + 2 < entry.end
-}
-
-struct Function {
-    params: Vec<String>,
-    /// Byte range between the body's braces.
-    body: Range<usize>,
-    /// Token range from the parameters to the closing brace.
-    tokens: Range<usize>,
-}
-
-/// Read a function or arrow function with a braced body, starting at token `i`.
-fn parse_function(tokens: &[Tok<'_>], pairs: &[Option<usize>], i: usize) -> Option<Function> {
-    if tok_is(tokens, i, "function") {
-        let named = tokens.get(i + 1).is_some_and(Tok::is_ident);
-        return parse_parameters_and_body(tokens, pairs, i + 1 + usize::from(named), false);
-    }
-    parse_parameters_and_body(tokens, pairs, i, true)
-}
-
-fn parse_parameters_and_body(
-    tokens: &[Tok<'_>],
-    pairs: &[Option<usize>],
-    i: usize,
-    arrow: bool,
-) -> Option<Function> {
-    let first = tokens.get(i)?;
-    let (params, mut open) = if first.is("(") {
-        let close = pairs[i]?;
-        (parameter_names(&tokens[i + 1..close]), close + 1)
-    } else if arrow && first.is_ident() {
-        (vec![first.text.to_owned()], i + 1)
-    } else {
-        return None;
-    };
-    if arrow {
-        if !tok_is(tokens, open, "=") || !tok_is(tokens, open + 1, ">") {
-            return None;
-        }
-        open += 2;
-    }
-    if !tok_is(tokens, open, "{") {
-        return None;
-    }
-    let close = pairs[open]?;
-    Some(Function {
-        params,
-        body: tokens[open].end()..tokens[close].start,
-        tokens: i..close + 1,
-    })
-}
-
-/// Positional parameter names: plain `name` or `name = default` keeps its identifier, while
-/// destructured or rest parameters become `""` so later parameters keep their argument index.
-fn parameter_names(tokens: &[Tok<'_>]) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut depth = 0usize;
-    let mut start = 0usize;
-    let mut push_param = |slice: &[Tok<'_>]| {
-        if slice.is_empty() {
-            return;
-        }
-        let name = slice
-            .first()
-            .filter(|tok| tok.is_ident() && slice.get(1).is_none_or(|next| next.is("=")))
-            .map_or("", |tok| tok.text);
-        names.push(name.to_owned());
-    };
-    for (i, tok) in tokens.iter().enumerate() {
-        if tok.is("{") || tok.is("(") || tok.is("[") {
-            depth += 1;
-        } else if tok.is("}") || tok.is(")") || tok.is("]") {
-            depth = depth.saturating_sub(1);
-        } else if depth == 0 && tok.is(",") {
-            push_param(&tokens[start..i]);
-            start = i + 1;
-        }
-    }
-    push_param(&tokens[start..]);
-    names
-}
-
-type BracketPairs = (Vec<Option<usize>>, Vec<Option<usize>>);
-
-/// Pair every opening bracket with its closing one, by token index, and return the inverse
-/// map (`open_for_close`). Fails with the byte offset of the first unmatched bracket.
-fn match_brackets(tokens: &[Tok<'_>]) -> std::result::Result<BracketPairs, usize> {
-    let mut pairs = vec![None; tokens.len()];
-    let mut open_for_close = vec![None; tokens.len()];
-    let mut open: Vec<usize> = Vec::new();
-    for (i, tok) in tokens.iter().enumerate() {
-        if tok.kind == TokenKind::String {
-            continue;
-        }
-        let expected = match tok.text {
-            "{" | "(" | "[" => {
-                open.push(i);
-                continue;
-            }
-            "}" => "{",
-            ")" => "(",
-            "]" => "[",
-            _ => continue,
-        };
-        match open.pop() {
-            Some(start) if tokens[start].text == expected => {
-                pairs[start] = Some(i);
-                open_for_close[i] = Some(start);
-            }
-            _ => return Err(tok.start),
-        }
-    }
-    match open.first() {
-        Some(&unclosed) => Err(tokens[unclosed].start),
-        None => Ok((pairs, open_for_close)),
-    }
-}
-
-/// Whether `tok` unambiguously forces a following `/` to be division rather than a regex literal.
-fn forces_division(tok: &Tok<'_>) -> bool {
-    matches!(tok.kind, TokenKind::Number | TokenKind::String)
-        || tok.is("]")
-        || (tok.is_ident()
-            && !matches!(
-                tok.text,
-                "return"
-                    | "throw"
-                    | "case"
-                    | "in"
-                    | "of"
-                    | "typeof"
-                    | "void"
-                    | "delete"
-                    | "new"
-                    | "await"
-                    | "yield"
-                    | "else"
-                    | "do"
-                    | "break"
-                    | "continue"
-                    | "debugger"
-                    | "instanceof"
-                    | "export"
-                    | "default"
-            ))
-}
-
-/// Find a `/` that our lexer may have read wrongly as a regex or as division, where the other
-/// reading would change which quotes, brackets, or calls count as code.
-fn ambiguous_slash(source: &str, tokens: &[Tok<'_>]) -> Option<usize> {
-    (0..tokens.len())
-        .find(|&i| {
-            let tok = &tokens[i];
-            let previous = i.checked_sub(1).map(|p| &tokens[p]);
-            if tok.is("/") {
-                if previous.is_some_and(forces_division) {
-                    return false;
-                }
-                let literal =
-                    possible_js_regex_end(source, tok.start).map(|end| &source[tok.start..end]);
-                literal.is_some_and(|text| !is_neutral(text))
-            } else if tok.kind == TokenKind::String && tok.text.starts_with('/') {
-                let Some(previous) = previous else {
-                    return false;
-                };
-                let after_postfix = i > 1
-                    && ((previous.is("+") && tokens[i - 2].is("+"))
-                        || (previous.is("-") && tokens[i - 2].is("-")));
-                let after_name = previous.is_ident()
-                    && (["of", "await", "yield"].iter().any(|w| previous.is(w))
-                        || (i > 1 && tokens[i - 2].is(".")));
-                if !(after_postfix || after_name) {
-                    return false;
-                }
-                // If this regex was actually division, identifiers or `(` inside it would be code
-                // (e.g. `i++ / request(id, {}) / 2`), hiding dynamic registrations.
-                let body = tok
-                    .text
-                    .rfind('/')
-                    .filter(|&end| end > 0)
-                    .map_or("", |end| &tok.text[1..end]);
-                !is_neutral(tok.text)
-                    || body
-                        .bytes()
-                        .any(|b| is_js_ident_start(b) || b == b'(' || !b.is_ascii())
-            } else {
-                false
-            }
-        })
-        .map(|i| tokens[i].start)
-}
-
-/// Whether `text` reads the same as a regex or as code: no quotes or comments, and every
-/// bracket closed in order.
-fn is_neutral(text: &str) -> bool {
-    let mut open = Vec::new();
-    for b in text.bytes() {
-        match b {
-            b'"' | b'\'' | b'`' | b'\\' => return false,
-            b'(' => open.push(b')'),
-            b'[' => open.push(b']'),
-            b'{' => open.push(b'}'),
-            b')' | b']' | b'}' if open.pop() != Some(b) => return false,
-            _ => {}
-        }
-    }
-    open.is_empty() && !text[1..].contains("/*") && !text[1..].contains("//")
 }
 
 #[cfg(test)]
@@ -1324,7 +620,7 @@ request('a', {
     #[test]
     fn reads_the_scaffold_and_example_scripts() {
         // Git may check this file out with CRLF. The editor always works on LF text.
-        let source = include_str!("../../../../examples/workspace/users.http.js");
+        let source = include_str!("../../../../../examples/workspace/users.http.js");
         let source = &source.replace("\r\n", "\n");
         assert!(
             found(source, "create_user", HookSlot::Before)
@@ -1580,7 +876,11 @@ request("a", {
             };
             let text = HookText::new(source, &body);
             let position = text.position(source, body.start);
-            (position.header, position.first_line, text.content)
+            (
+                position.header,
+                position.first_line,
+                text.content().to_owned(),
+            )
         };
         let header = Some("after(res) {".to_owned());
         assert_eq!(

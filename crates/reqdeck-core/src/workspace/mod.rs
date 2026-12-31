@@ -1,26 +1,25 @@
+mod files;
+mod requests;
+mod scripts;
 mod session;
 
 pub use crate::request::{PreparedRequest, SourceRequestContext, prepare_request_from_source};
 pub use session::WorkspaceSession;
 
 use crate::{
-    editor::{EditorBuffer, SyntaxKind},
+    editor::EditorBuffer,
     env,
     explorer::{self, Entry},
-    file_ops::{self, DirTicket, FileTicket},
-    fs_safe::{self, PathMutation},
+    fs_safe,
     http::HttpResponse,
-    openapi::{ImportPlan, ImportSummary},
     parser,
-    postman::{PlannedFileKind, PostmanImportPlan, PostmanImportSummary},
     response_ref::ResponseCache,
     script::{
-        self, OverlayOp, ScriptVars,
-        hooks::HookSlot,
+        OverlayOp, ScriptVars,
         paired::{PairedScript, PairedScriptError},
     },
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
@@ -82,22 +81,22 @@ pub fn check_request_id(
 
 #[derive(Default)]
 pub struct Workspace {
-    root: Option<PathBuf>,
-    tree: Vec<Entry>,
-    tree_revision: u64,
-    buffer: Option<EditorBuffer>,
+    pub(super) root: Option<PathBuf>,
+    pub(super) tree: Vec<Entry>,
+    pub(super) tree_revision: u64,
+    pub(super) buffer: Option<EditorBuffer>,
     /// The sidecar of the `.http` file in `buffer`, when it has one. Never open here and in
     /// `buffer` at the same time.
-    script: Option<Result<PairedScript, PairedScriptError>>,
-    cursor_index: usize,
-    environments: Vec<PathBuf>,
+    pub(super) script: Option<Result<PairedScript, PairedScriptError>>,
+    pub(super) cursor_index: usize,
+    pub(super) environments: Vec<PathBuf>,
     /// Env-file and script-overlay names. Refreshed on open, environment
     /// change, overlay updates, and Refresh. File-level names are added by the editor.
-    env_names: BTreeSet<String>,
-    env_names_ok: bool,
-    env_names_error: Option<String>,
-    env_names_revision: u64,
-    session: WorkspaceSession,
+    pub(super) env_names: BTreeSet<String>,
+    pub(super) env_names_ok: bool,
+    pub(super) env_names_error: Option<String>,
+    pub(super) env_names_revision: u64,
+    pub(super) session: WorkspaceSession,
 }
 
 impl Workspace {
@@ -133,162 +132,6 @@ impl Workspace {
     }
 
     /// Edit a hook in the open file's sidecar, without saving it. Returns whether it changed.
-    pub fn set_hook_body(&mut self, id: &str, slot: HookSlot, body: &str) -> Result<bool> {
-        match &mut self.script {
-            Some(Ok(script)) => script.set_hook_body(id, slot, body),
-            _ => bail!("The script file is no longer open"),
-        }
-    }
-
-    /// Add a hook to the open file's sidecar, without saving it. Creates the sidecar as an empty
-    /// file first if there is none. Returns a warning if the file list could not be refreshed.
-    pub fn create_hook(
-        &mut self,
-        id: &str,
-        slot: HookSlot,
-        content: &str,
-    ) -> Result<Option<String>> {
-        let mut warning = None;
-        if self.script.is_none() {
-            let root = self.root.clone().context("Open a workspace first")?;
-            let http = (self.buffer.as_ref())
-                .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
-                .context("Open a .http file first")?;
-            let sidecar = script::discover::sidecar_path(http.path());
-            file_ops::write_new_batch(&root, &[(&sidecar, "")])?;
-            warning = self.refresh_warning("Script file created");
-            self.sync_script();
-        }
-        match &mut self.script {
-            Some(Ok(script)) => script.create_hook(id, slot, content).map(|()| warning),
-            Some(Err(error)) => bail!("{}", error.message),
-            None => bail!("The script file could not be opened"),
-        }
-    }
-
-    /// Set the `# @name` of a request in the open file, without saving it. A renamed request keeps
-    /// its hooks, its cached response, and the `{{<name>.response...}}` references in this file.
-    pub fn set_request_id(&mut self, index: usize, new: &str) -> Result<RequestIdRename> {
-        let buffer = (self.buffer.as_mut())
-            .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)
-            .context("Open a .http file first")?;
-        let doc = parser::parse_document(buffer.text());
-        let block = doc
-            .blocks
-            .get(index)
-            .context("The request no longer exists")?;
-        let script = self.script.as_ref().map(Result::as_ref);
-        check_request_id(&doc, index, script, new).map_err(anyhow::Error::msg)?;
-        let old = block.request_id.clone();
-        if old.as_deref() == Some(new) {
-            return Ok(RequestIdRename { old, moved: false });
-        }
-        // Two requests can share a name by mistake. The other one then keeps everything.
-        let moved = old.as_deref().filter(|&old| {
-            let has_id = |other: &&parser::RequestBlock| other.request_id.as_deref() == Some(old);
-            doc.blocks.iter().filter(has_id).count() == 1
-        });
-        // Validate and stage the `.http` mutation before touching the sidecar so an
-        // error can never leave the `.http` buffer and `.http.js` sidecar out of sync.
-        let mut next_text = buffer.text().to_owned();
-        if !parser::set_request_id(&mut next_text, block, new) {
-            bail!("Could not update request name");
-        }
-        if let Some(old) = moved {
-            crate::response_ref::rename_references(&mut next_text, old, new);
-        }
-        if let (Some(old), Some(Ok(script))) = (moved, &mut self.script) {
-            script.rename_request(old, new)?;
-        }
-        buffer.edit_text_if_changed(|_, text| {
-            let changed = *text != next_text;
-            if changed {
-                *text = next_text;
-            }
-            (changed, changed)
-        });
-        if let Some(old) = moved {
-            self.session.rename_cached_response(buffer.path(), old, new);
-        }
-        let did_move = moved.is_some();
-        Ok(RequestIdRename {
-            old,
-            moved: did_move,
-        })
-    }
-
-    /// Drop unsaved edits to the sidecar and read it from disk again.
-    pub fn discard_script_edits(&mut self) {
-        self.script = None;
-        self.sync_script();
-    }
-
-    /// Text of the open file and its sidecar, leaving out what is already saved.
-    pub fn unsaved_text(&self) -> String {
-        let script = match &self.script {
-            Some(Ok(script)) => Some(script.buffer()),
-            _ => None,
-        };
-        let unsaved: Vec<&str> = (self.buffer.iter().chain(script))
-            .filter(|buffer| buffer.is_dirty())
-            .map(EditorBuffer::text)
-            .collect();
-        unsaved.join("\n\n")
-    }
-
-    fn script_is_dirty(&self) -> bool {
-        matches!(&self.script, Some(Ok(script)) if script.buffer().is_dirty())
-    }
-
-    fn script_path(&self) -> Option<&Path> {
-        self.script.as_ref().map(|script| match script {
-            Ok(script) => script.buffer().path(),
-            Err(error) => error.path.as_path(),
-        })
-    }
-
-    /// Split-borrow the active mutable buffer alongside its sidecar and the read-only in-memory
-    /// response cache.
-    pub fn editor_parts_mut(&mut self) -> EditorParts<'_> {
-        EditorParts {
-            buffer: self.buffer.as_mut(),
-            script: self.script.as_ref().map(Result::as_ref),
-            cached_responses: self.session.cached_responses(),
-        }
-    }
-
-    /// Replace the open file, and open its sidecar with it. Save both buffers first.
-    fn set_buffer(&mut self, buffer: Option<EditorBuffer>) {
-        self.buffer = buffer;
-        self.cursor_index = 0;
-        self.sync_script();
-    }
-
-    /// Bring the paired sidecar in line with the open file and with the disk. Unsaved edits to
-    /// the sidecar are always kept; saving reports the conflict instead.
-    fn sync_script(&mut self) {
-        let wanted = match (&self.root, &self.buffer) {
-            (Some(root), Some(buffer)) if buffer.syntax_kind() == SyntaxKind::Http => {
-                Some((root, script::discover::sidecar_path(buffer.path())))
-            }
-            _ => None,
-        };
-        let Some((root, path)) = wanted else {
-            self.script = None;
-            return;
-        };
-        let same_file = self.script_path() == Some(path.as_path());
-        if same_file && self.script_is_dirty() {
-            return;
-        }
-        match (PairedScript::load_optional(root, &path), &self.script) {
-            // Keep the open buffer, so its hook positions stay valid.
-            (Some(Ok(loaded)), Some(Ok(open)))
-                if same_file && open.buffer().same_file_contents(loaded.buffer()) => {}
-            (loaded, _) => self.script = loaded,
-        }
-    }
-
     pub fn cursor_index(&self) -> usize {
         self.cursor_index
     }
@@ -494,7 +337,7 @@ impl Workspace {
             .as_ref()
             .is_some_and(|path| !self.environments.contains(path))
         {
-            bail!("Environment is not available; refresh the explorer");
+            anyhow::bail!("Environment is not available; refresh the explorer");
         }
         self.save()?;
         self.session.set_environment(selected);
@@ -506,7 +349,7 @@ impl Workspace {
 
     /// Environment-file and script-overlay names. A failed load keeps the previous snapshot
     /// marked unusable so the editor does not paint every placeholder red.
-    fn reload_env_names(&mut self) {
+    pub(super) fn reload_env_names(&mut self) {
         self.env_names_revision = self.env_names_revision.wrapping_add(1);
         let Some(root) = &self.root else {
             self.env_names.clear();
@@ -535,587 +378,12 @@ impl Workspace {
     pub fn environment_label(&self) -> String {
         self.session.environment_label()
     }
-
-    pub fn prepare_request_with_scripts(&mut self, load_scripts: bool) -> Result<PreparedRequest> {
-        let cursor = self.cursor_index;
-        self.prepare_request_with(load_scripts, |text, blocks| {
-            let line = parser::cursor_line(text, cursor);
-            parser::block_at_cursor(blocks, line).context("No request under the cursor")
-        })
-    }
-
-    pub fn prepare_request_by_index_with_scripts(
-        &mut self,
-        block_index: usize,
-        load_scripts: bool,
-    ) -> Result<PreparedRequest> {
-        self.prepare_request_with(load_scripts, |_text, blocks| {
-            blocks
-                .get(block_index)
-                .with_context(|| format!("Request #{} does not exist", block_index + 1))
-        })
-    }
-
-    fn prepare_request_with<F>(&mut self, load_scripts: bool, select: F) -> Result<PreparedRequest>
-    where
-        F: for<'a> FnOnce(&'a str, &'a [parser::RequestBlock]) -> Result<&'a parser::RequestBlock>,
-    {
-        let buffer = self.buffer.as_ref().context("Select a .http file first")?;
-        if buffer.syntax_kind() != SyntaxKind::Http {
-            bail!("Requests can only be sent from .http files");
-        }
-        self.save()?;
-        // Sending reads the sidecar from disk, so show the same version.
-        self.sync_script();
-        let buffer = self.buffer.as_ref().context("Select a .http file first")?;
-        let root = self.root.as_ref().context("Open a workspace first")?;
-        prepare_request_from_source(
-            SourceRequestContext {
-                root,
-                selected_environment: self.session.selected_environment(),
-                file_path: buffer.path(),
-                source: buffer.text(),
-                cached_responses: self.session.cached_responses(),
-                script_vars: self.session.script_vars(),
-                load_scripts,
-            },
-            select,
-        )
-    }
-
-    /// Autosave the open buffer and prepare a request from another `.http` file in the
-    /// workspace (used when re-running a paired `.http` request from an open `.http.js`
-    /// sidecar). Selects `target_index` when present, falling back to block `0`, and
-    /// invokes `on_selected` with the chosen `(index, block)` before resolving variables.
-    pub fn prepare_request_in_file(
-        &mut self,
-        http_path: &Path,
-        target_index: usize,
-        load_scripts: bool,
-        on_selected: impl FnOnce(usize, &parser::RequestBlock),
-    ) -> Result<(PreparedRequest, usize)> {
-        let root = self.root.clone().context("Open a workspace first")?;
-        self.save()?;
-        let source = fs_safe::read_workspace_utf8_optional(
-            &root,
-            http_path,
-            fs_safe::MAX_TEXT_FILE_BYTES,
-            &http_path.display().to_string(),
-            "8 MiB editable text file limit",
-        )?
-        .with_context(|| format!("Paired file {} does not exist", http_path.display()))?;
-        let mut chosen_index = 0usize;
-        let prepared = prepare_request_from_source(
-            SourceRequestContext {
-                root: &root,
-                selected_environment: self.session.selected_environment(),
-                file_path: http_path,
-                source: &source,
-                cached_responses: self.session.cached_responses(),
-                script_vars: self.session.script_vars(),
-                load_scripts,
-            },
-            |_text, blocks| {
-                let (idx, block) = blocks
-                    .get(target_index)
-                    .map(|b| (target_index, b))
-                    .or_else(|| blocks.first().map(|b| (0, b)))
-                    .context("No request found in paired .http file")?;
-                chosen_index = idx;
-                on_selected(idx, block);
-                Ok(block)
-            },
-        )?;
-        Ok((prepared, chosen_index))
-    }
-
-    /// Scaffold and create a `<http_path>.js` sidecar pre-populated with any `# @name`
-    /// request IDs found in the open buffer for `http_path`, then open the new sidecar.
-    pub fn create_sidecar_for_http(
-        &mut self,
-        http_path: &Path,
-    ) -> Result<(PathBuf, Option<String>)> {
-        if SyntaxKind::for_path(http_path) != SyntaxKind::Http {
-            bail!("Script sidecars can only be created for .http files");
-        }
-        let sidecar = script::discover::sidecar_path(http_path);
-        let request_ids: Vec<String> =
-            if let Some(buf) = self.buffer.as_ref().filter(|buf| buf.path() == http_path) {
-                parser::parse(buf.text())
-                    .into_iter()
-                    .filter_map(|block| block.request_id)
-                    .collect()
-            } else if let Some(root) = &self.root
-                && let Ok(Some(source)) = fs_safe::read_workspace_utf8_optional(
-                    root,
-                    http_path,
-                    fs_safe::MAX_TEXT_FILE_BYTES,
-                    &http_path.display().to_string(),
-                    "8 MiB editable text file limit",
-                )
-            {
-                parser::parse(&source)
-                    .into_iter()
-                    .filter_map(|block| block.request_id)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-        let scaffold = script::discover::scaffold_sidecar(http_path, &request_ids);
-        let warning = self.create_file_with_contents(&sidecar, &scaffold)?;
-        Ok((sidecar, warning))
-    }
-
-    /// Save before taking a confirmation snapshot; a failed save never opens a
-    /// destructive dialog, and clean but externally changed buffers are protected.
-    pub fn prepare_file_action(&mut self, path: &Path) -> Result<FileTicket> {
-        let root = self.root.clone().context("Open a workspace first")?;
-        file_ops::ticket(&root, path)?;
-        self.save()?;
-        if let Some(buffer) = &self.buffer
-            && buffer.path() == path
-        {
-            buffer.ensure_unchanged(&root)?;
-        }
-        if let Some(Ok(script)) = &self.script
-            && script.buffer().path() == path
-        {
-            script.buffer().ensure_unchanged(&root)?;
-        }
-        file_ops::ticket(&root, path)
-    }
-
-    fn refresh_warning(&mut self, success: &str) -> Option<String> {
-        self.refresh()
-            .err()
-            .map(|error| format!("{success}, but explorer refresh failed: {error:#}"))
-    }
-
-    pub fn create_file(&mut self, path: &Path) -> Result<Option<String>> {
-        self.create_file_with_contents(path, "")
-    }
-
-    pub fn create_file_with_contents(
-        &mut self,
-        path: &Path,
-        contents: &str,
-    ) -> Result<Option<String>> {
-        let root = self.root.clone().context("Open a workspace first")?;
-        file_ops::check_destination(&root, path)?;
-        self.save()?;
-        if contents.is_empty() {
-            file_ops::create(&root, path)?;
-        } else {
-            file_ops::write_new_batch(&root, &[(path, contents)])?;
-        }
-        let load_warning = match EditorBuffer::load(&root, path) {
-            Ok(buffer) => {
-                self.set_buffer(Some(buffer));
-                None
-            }
-            Err(error) => Some(format!("File created, but could not open it: {error:#}")),
-        };
-        Ok(load_warning.or(self.refresh_warning("File created")))
-    }
-
-    fn refresh_file_ticket_after_save(
-        &mut self,
-        root: &Path,
-        ticket: &FileTicket,
-    ) -> Result<(bool, FileTicket)> {
-        let script_matches = self.script_path() == Some(ticket.path.as_path());
-        let script_edited = script_matches && self.script_is_dirty();
-        self.save()?;
-        let active_buffer = self
-            .buffer
-            .as_ref()
-            .filter(|buffer| buffer.path() == ticket.path);
-        let active = active_buffer.is_some();
-        let current_ticket = if let Some(buffer) = active_buffer {
-            buffer.ensure_unchanged(root)?;
-            file_ops::ticket(root, &ticket.path)?
-        } else if script_matches {
-            if let Some(Ok(script)) = &self.script {
-                script.buffer().ensure_unchanged(root)?;
-            }
-            if script_edited {
-                // Saving just wrote this file, so the old ticket no longer matches it.
-                file_ops::ticket(root, &ticket.path)?
-            } else {
-                ticket.clone()
-            }
-        } else {
-            ticket.clone()
-        };
-        Ok((active, current_ticket))
-    }
-
-    fn refresh_dir_ticket_after_save(
-        &mut self,
-        root: &Path,
-        ticket: &DirTicket,
-    ) -> Result<(bool, DirTicket)> {
-        let saved = self.save()?;
-        let buffer_in_dir = match self
-            .buffer
-            .as_ref()
-            .filter(|buffer| buffer.path().starts_with(&ticket.path))
-        {
-            Some(buffer) => {
-                buffer.ensure_unchanged(root)?;
-                true
-            }
-            None => false,
-        };
-        let script_in_dir = match &self.script {
-            Some(Ok(script)) if script.buffer().path().starts_with(&ticket.path) => {
-                script.buffer().ensure_unchanged(root)?;
-                true
-            }
-            _ => false,
-        };
-        let current = if saved && (buffer_in_dir || script_in_dir) {
-            file_ops::dir_ticket(root, &ticket.path)?
-        } else {
-            ticket.clone()
-        };
-        Ok((buffer_in_dir, current))
-    }
-
-    fn finish_path_mutation(
-        &mut self,
-        mutation: PathMutation<'_>,
-        success: &str,
-    ) -> Option<String> {
-        // The open file or its sidecar may have moved, appeared, or gone.
-        self.sync_script();
-        let env_reset = self.session.apply_path_mutation(mutation);
-        let warning = self.refresh_warning(success);
-        if warning.is_some() && env_reset {
-            self.reload_env_names();
-        }
-        warning
-    }
-
-    pub fn rename_file(
-        &mut self,
-        ticket: &FileTicket,
-        destination: &Path,
-    ) -> Result<Option<String>> {
-        let root = self.root.clone().context("Open a workspace first")?;
-        file_ops::check_rename_destination(&root, &ticket.path, destination)?;
-        file_ops::check_ticket(&root, ticket)?;
-        let (active, current_ticket) = self.refresh_file_ticket_after_save(&root, ticket)?;
-        file_ops::rename(&root, &current_ticket, destination)?;
-        if active && let Some(buffer) = &mut self.buffer {
-            buffer.set_path(destination.to_path_buf());
-        }
-        Ok(self.finish_path_mutation(
-            PathMutation::FileRenamed {
-                old: &ticket.path,
-                new: destination,
-            },
-            "File renamed",
-        ))
-    }
-
-    pub fn delete_file(&mut self, ticket: &FileTicket) -> Result<Option<String>> {
-        let root = self.root.clone().context("Open a workspace first")?;
-        file_ops::check_ticket(&root, ticket)?;
-        let (active, current_ticket) = self.refresh_file_ticket_after_save(&root, ticket)?;
-        file_ops::delete(&root, &current_ticket)?;
-        if active {
-            self.set_buffer(None);
-        }
-        Ok(self.finish_path_mutation(PathMutation::FileDeleted(&ticket.path), "File deleted"))
-    }
-
-    pub fn prepare_dir_action(&mut self, path: &Path) -> Result<DirTicket> {
-        let root = self.root.clone().context("Open a workspace first")?;
-        file_ops::dir_ticket(&root, path)?;
-        self.save()?;
-        if let Some(buffer) = &self.buffer
-            && buffer.path().starts_with(path)
-        {
-            buffer.ensure_unchanged(&root)?;
-        }
-        if let Some(Ok(script)) = &self.script
-            && script.buffer().path().starts_with(path)
-        {
-            script.buffer().ensure_unchanged(&root)?;
-        }
-        file_ops::dir_ticket(&root, path)
-    }
-
-    pub fn create_dir(&mut self, path: &Path) -> Result<Option<String>> {
-        let root = self.root.clone().context("Open a workspace first")?;
-        file_ops::check_destination(&root, path)?;
-        self.save()?;
-        file_ops::create_dir(&root, path)?;
-        Ok(self.refresh_warning("Folder created"))
-    }
-
-    pub fn rename_dir(&mut self, ticket: &DirTicket, destination: &Path) -> Result<Option<String>> {
-        let root = self.root.clone().context("Open a workspace first")?;
-        file_ops::check_rename_destination(&root, &ticket.path, destination)?;
-        file_ops::check_dir_ticket(&root, ticket)?;
-        let (_, current) = self.refresh_dir_ticket_after_save(&root, ticket)?;
-        file_ops::rename_dir(&root, &current, destination)?;
-        if let Some(buffer) = &mut self.buffer
-            && let Ok(rest) = buffer.path().strip_prefix(&ticket.path)
-        {
-            let next_path = destination.join(rest);
-            buffer.set_path(next_path);
-        }
-        Ok(self.finish_path_mutation(
-            PathMutation::DirRenamed {
-                old: &ticket.path,
-                new: destination,
-            },
-            "Folder renamed",
-        ))
-    }
-
-    pub fn delete_dir(&mut self, ticket: &DirTicket) -> Result<Option<String>> {
-        let root = self.root.clone().context("Open a workspace first")?;
-        file_ops::check_dir_ticket(&root, ticket)?;
-        let (buffer_in_dir, current) = self.refresh_dir_ticket_after_save(&root, ticket)?;
-        file_ops::delete_dir(&root, &current)?;
-        if buffer_in_dir {
-            self.set_buffer(None);
-        }
-        Ok(self.finish_path_mutation(PathMutation::DirDeleted(&ticket.path), "Folder deleted"))
-    }
-
-    /// Export a request from the active `.http` buffer as a POSIX shell `curl` command
-    /// without autosaving to disk.
-    pub fn export_request_as_curl(
-        &self,
-        block_index: Option<usize>,
-        resolve_variables: bool,
-    ) -> Result<crate::curl::CurlExportResult> {
-        let buffer = self.buffer.as_ref().context("Select a .http file first")?;
-        if buffer.syntax_kind() != SyntaxKind::Http {
-            bail!("Requests can only be exported from .http files");
-        }
-        let source = buffer.text();
-        let blocks = parser::parse(source);
-        let block = match block_index {
-            Some(index) => blocks
-                .get(index)
-                .with_context(|| format!("Request #{} does not exist", index + 1))?,
-            None => {
-                let line = parser::cursor_line(source, self.cursor_index);
-                parser::block_at_cursor(&blocks, line)
-                    .or_else(|| (blocks.len() == 1).then(|| &blocks[0]))
-                    .context("No request under the cursor")?
-            }
-        };
-        let request = block
-            .request
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("{error}"))?
-            .clone();
-        if !resolve_variables {
-            return Ok(crate::curl::export_request_as_curl(&request, None, false));
-        }
-        let root = self.root.as_ref().context("Open a workspace first")?;
-        let variables = env::Variables::load_with_overlay(
-            root,
-            self.session.selected_environment(),
-            source,
-            self.session.script_vars().as_values_ref(),
-        )?;
-        let resolved = variables.resolve_request_with_tracking(
-            request,
-            root,
-            buffer.path(),
-            self.session.cached_responses(),
-        )?;
-        Ok(crate::curl::export_request_as_curl(
-            &resolved.request,
-            Some(&resolved.prepared_body),
-            resolved.used_secrets,
-        ))
-    }
-
-    /// Validate a destination path for creating a new `.http` file inside the workspace
-    /// (allowing missing safe parent directories and rejecting collisions, symlinks,
-    /// traversal, `.git`/`.reqdeck`, and non-`.http` extensions).
-    pub fn validate_new_http_file_path(&self, path: &Path) -> Result<()> {
-        let root = self.root.as_ref().context("Open a workspace first")?;
-        if path.as_os_str().is_empty() {
-            bail!("Enter a file path ending with .http");
-        }
-        if SyntaxKind::for_path(path) != SyntaxKind::Http {
-            bail!("File path must end with .http");
-        }
-        file_ops::check_new_file_with_parents(root, path)
-    }
-
-    /// Validate, save the current buffer, atomically create a new `.http` file (creating
-    /// missing safe parent folders if needed), open it, and refresh the explorer.
-    pub fn create_http_file_with_contents(
-        &mut self,
-        path: &Path,
-        contents: &str,
-    ) -> Result<Option<String>> {
-        self.validate_new_http_file_path(path)?;
-        let root = self.root.clone().context("Open a workspace first")?;
-        self.save()?;
-        file_ops::write_new_batch(&root, &[(path, contents)])?;
-        let load_warning = match EditorBuffer::load(&root, path) {
-            Ok(buffer) => {
-                self.set_buffer(Some(buffer));
-                None
-            }
-            Err(error) => Some(format!("File created, but could not open it: {error:#}")),
-        };
-        Ok(load_warning.or(self.refresh_warning("File created")))
-    }
-
-    /// Pre-flight check all planned import destinations against the current workspace.
-    pub fn validate_import_plan(&self, plan: &ImportPlan) -> Vec<(PathBuf, String)> {
-        let paths: Vec<&Path> = plan.files.iter().map(|f| f.path.as_path()).collect();
-        self.validate_planned_paths(&paths)
-    }
-
-    /// Pre-flight check all planned Postman import destinations against the current workspace.
-    pub fn validate_postman_import_plan(&self, plan: &PostmanImportPlan) -> Vec<(PathBuf, String)> {
-        let paths: Vec<&Path> = plan.files.iter().map(|f| f.path.as_path()).collect();
-        self.validate_planned_paths(&paths)
-    }
-
-    fn validate_planned_paths(&self, paths: &[&Path]) -> Vec<(PathBuf, String)> {
-        let Some(root) = &self.root else {
-            return vec![(PathBuf::new(), "Open a workspace first".into())];
-        };
-        if paths.is_empty() {
-            return vec![(PathBuf::new(), "No files to import".into())];
-        }
-        file_ops::validate_new_batch(root, paths)
-    }
-
-    /// Autosave the current buffer, validate and write all files in `plan`, refresh
-    /// the workspace tree/environments, open the first `.http` file, and auto-select
-    /// the generated `env/*.env` file only if no environment is currently selected.
-    pub fn import_openapi(&mut self, plan: &ImportPlan) -> Result<ImportSummary> {
-        let batch: Vec<(&Path, &str)> = plan
-            .files
-            .iter()
-            .map(|f| (f.path.as_path(), f.contents.as_str()))
-            .collect();
-        let first_http_file = plan
-            .files
-            .iter()
-            .find(|f| !f.is_env)
-            .map(|f| f.path.clone());
-        let env_file = plan.files.iter().find(|f| f.is_env).map(|f| f.path.clone());
-        let http_file_count = plan.files.iter().filter(|f| !f.is_env).count();
-
-        let warning =
-            self.execute_import_batch(&batch, first_http_file.as_deref(), env_file.as_deref())?;
-
-        Ok(ImportSummary {
-            endpoint_count: plan.endpoint_count,
-            http_file_count,
-            env_file,
-            first_http_file,
-            warning,
-        })
-    }
-
-    /// Autosave the current buffer, validate and write all files in a Postman import `plan`,
-    /// refresh the workspace tree/environments, open the first `.http` file, and auto-select
-    /// the generated `env/*.env` file only if no environment is currently selected.
-    pub fn import_postman(&mut self, plan: &PostmanImportPlan) -> Result<PostmanImportSummary> {
-        let batch: Vec<(&Path, &str)> = plan
-            .files
-            .iter()
-            .map(|f| (f.path.as_path(), f.contents.as_str()))
-            .collect();
-        let first_http_file = plan
-            .files
-            .iter()
-            .find(|f| f.kind == PlannedFileKind::Http)
-            .map(|f| f.path.clone());
-        let env_file = plan
-            .files
-            .iter()
-            .find(|f| f.kind == PlannedFileKind::Env)
-            .map(|f| f.path.clone());
-        let http_file_count = plan
-            .files
-            .iter()
-            .filter(|f| f.kind == PlannedFileKind::Http)
-            .count();
-        let script_file_count = plan
-            .files
-            .iter()
-            .filter(|f| f.kind == PlannedFileKind::Script)
-            .count();
-
-        let warning =
-            self.execute_import_batch(&batch, first_http_file.as_deref(), env_file.as_deref())?;
-
-        Ok(PostmanImportSummary {
-            request_count: plan.request_count,
-            http_file_count,
-            script_file_count,
-            env_file,
-            first_http_file,
-            warning,
-        })
-    }
-
-    fn execute_import_batch(
-        &mut self,
-        batch: &[(&Path, &str)],
-        first_http_file: Option<&Path>,
-        env_file: Option<&Path>,
-    ) -> Result<Option<String>> {
-        let paths: Vec<&Path> = batch.iter().map(|(p, _)| *p).collect();
-        let errors = self.validate_planned_paths(&paths);
-        if let Some((_, first)) = errors.first() {
-            bail!("{first}");
-        }
-        let root = self.root.clone().context("Open a workspace first")?;
-        self.save()?;
-
-        file_ops::write_new_batch(&root, batch)?;
-
-        let refresh_warning = self.refresh_warning("Import completed");
-
-        let load_warning = if let Some(first_path) = first_http_file {
-            match EditorBuffer::load(&root, first_path) {
-                Ok(buffer) => {
-                    self.set_buffer(Some(buffer));
-                    None
-                }
-                Err(error) => Some(format!(
-                    "Imported files, but could not open {}: {error:#}",
-                    first_path.display()
-                )),
-            }
-        } else {
-            None
-        };
-
-        if self.session.selected_environment().is_none()
-            && let Some(env_path) = env_file
-            && self.environments.iter().any(|p| p == env_path)
-        {
-            self.session.reset(Some(env_path.to_path_buf()));
-            self.reload_env_names();
-        }
-
-        Ok(load_warning.or(refresh_warning))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::script::{self, hooks::HookSlot};
     use std::fs;
 
     fn workspace() -> (tempfile::TempDir, Workspace) {
