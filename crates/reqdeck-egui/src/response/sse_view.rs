@@ -295,9 +295,6 @@ impl ResponseView {
                             prefix
                         },
                     );
-                    if prefix_y.len() != total + 1 {
-                        return;
-                    }
                     let row_width = if word_wrap {
                         panel_width
                     } else {

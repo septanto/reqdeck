@@ -256,7 +256,7 @@ pub fn normalize_relative_file_in_workspace(base_file: &Path, reference: &str) -
         if has_windows_drive_prefix(segment) {
             bail!("File reference '{trimmed}' cannot contain a drive prefix");
         }
-        if segment.eq_ignore_ascii_case(".git") || segment.eq_ignore_ascii_case(".reqdeck") {
+        if is_reserved_name(OsStr::new(segment)) {
             bail!("Git internals and .reqdeck cache cannot be read");
         }
         stack.push(segment.to_owned());
@@ -497,13 +497,6 @@ pub fn read_utf8_bounded(
     display_name: &str,
     limit_desc: &str,
 ) -> Result<String> {
-    let metadata = fs::metadata(path).with_context(|| format!("Could not read {display_name}"))?;
-    if !metadata.is_file() {
-        bail!("{display_name} is not a regular file");
-    }
-    if metadata.len() > max_bytes {
-        bail!("{display_name} exceeds the {limit_desc}");
-    }
     let file = fs::File::open(path).with_context(|| format!("Could not open {display_name}"))?;
     read_file_utf8_bounded(file, max_bytes, display_name, limit_desc)
 }
@@ -516,17 +509,6 @@ pub fn read_bytes_bounded_optional(
     display_name: &str,
     limit_desc: &str,
 ) -> Result<Option<Vec<u8>>> {
-    let metadata = match fs::metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).with_context(|| format!("Could not read {display_name}")),
-    };
-    if !metadata.is_file() {
-        bail!("{display_name} is not a regular file");
-    }
-    if metadata.len() > max_bytes {
-        bail!("{display_name} exceeds the {limit_desc}");
-    }
     let file = match fs::File::open(path) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -911,12 +893,17 @@ pub fn decode_posix_relative(raw: &str) -> Option<PathBuf> {
     if raw.is_empty() || raw.contains('\0') {
         return None;
     }
-    if raw.starts_with('/') || raw.starts_with('\\') || raw.contains(':') {
+    if raw.starts_with('/') || raw.starts_with('\\') {
         return None;
     }
     let mut path = PathBuf::new();
     for segment in raw.split(['/', '\\']) {
-        if segment.is_empty() || segment == "." || segment == ".." {
+        if segment.is_empty()
+            || segment == "."
+            || segment == ".."
+            || has_windows_drive_prefix(segment)
+            || is_reserved_name(OsStr::new(segment))
+        {
             return None;
         }
         path.push(segment);
@@ -971,6 +958,10 @@ mod tests {
             decode_posix_relative("auth/login.http"),
             Some(PathBuf::from("auth/login.http"))
         );
+        assert_eq!(
+            decode_posix_relative("v1:users.http"),
+            Some(PathBuf::from("v1:users.http"))
+        );
         for bad in [
             "",
             "/",
@@ -980,6 +971,9 @@ mod tests {
             "a/../b",
             "a//b",
             "a\0b",
+            ".git/config",
+            "sub/.GIT/config",
+            ".reqdeck/state.json",
         ] {
             assert_eq!(decode_posix_relative(bad), None, "should reject {bad:?}");
         }

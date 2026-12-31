@@ -300,16 +300,22 @@ fn complete_directives(prefix: &str, replace_range: Range<usize>) -> Option<Comp
     finish_list(replace_range, scored)
 }
 
-/// Skip whitespace and comments backward from `pos` and return the index immediately after the
-/// last non-trivia byte.
-fn skip_trivia_backward(source: &str, mut pos: usize, spans: &[Span]) -> usize {
+/// Skip whitespace and comments backward from `pos` (optionally bounded by `max_backscan` bytes)
+/// and return the index immediately after the last non-trivia byte.
+pub(super) fn skip_trivia_backward_bounded(
+    source: &str,
+    mut pos: usize,
+    spans: &[Span],
+    max_backscan: Option<usize>,
+) -> usize {
     let bytes = source.as_bytes();
+    let floor = max_backscan.map_or(0, |limit| pos.saturating_sub(limit));
     loop {
-        while pos > 0 && bytes[pos - 1].is_ascii_whitespace() {
+        while pos > floor && bytes[pos - 1].is_ascii_whitespace() {
             pos -= 1;
         }
-        if pos == 0 {
-            return 0;
+        if pos <= floor {
+            return floor;
         }
         let idx = spans.partition_point(|s| s.range.end < pos);
         if let Some(span) = spans.get(idx)
@@ -317,24 +323,34 @@ fn skip_trivia_backward(source: &str, mut pos: usize, spans: &[Span]) -> usize {
             && span.range.start < pos
             && pos <= span.range.end
         {
-            pos = span.range.start;
+            pos = span.range.start.max(floor);
             continue;
         }
         return pos;
     }
 }
 
-/// If `pos` sits right after `)`, walk backward to the matching `(` (skipping strings/comments)
-/// and return the byte offset of `(`.
-fn match_paren_backward(source: &str, close_paren_end: usize, spans: &[Span]) -> Option<usize> {
+fn skip_trivia_backward(source: &str, pos: usize, spans: &[Span]) -> usize {
+    skip_trivia_backward_bounded(source, pos, spans, None)
+}
+
+/// If `pos` sits right after `)`, walk backward to the matching `(` (skipping strings/comments,
+/// optionally bounded by `max_backscan` bytes) and return the byte offset of `(`.
+fn match_paren_backward_bounded(
+    source: &str,
+    close_paren_end: usize,
+    spans: &[Span],
+    max_backscan: Option<usize>,
+) -> Option<usize> {
     let bytes = source.as_bytes();
     if close_paren_end == 0 || bytes[close_paren_end - 1] != b')' {
         return None;
     }
+    let floor = max_backscan.map_or(0, |limit| close_paren_end.saturating_sub(limit));
     let mut depth = 1usize;
     let mut i = close_paren_end - 1;
     let mut span_idx = spans.partition_point(|s| s.range.start < i);
-    while i > 0 {
+    while i > floor {
         i -= 1;
         while span_idx > 0 && spans[span_idx - 1].range.start > i {
             span_idx -= 1;
@@ -345,6 +361,9 @@ fn match_paren_backward(source: &str, close_paren_end: usize, spans: &[Span]) ->
                 && i < span.range.end
                 && matches!(span.kind, TokenKind::String | TokenKind::Comment)
             {
+                if span.range.start < floor {
+                    return None;
+                }
                 i = span.range.start;
                 span_idx -= 1;
                 continue;
@@ -516,24 +535,25 @@ fn complete_string_context(
 
 /// Resolve the [`ApiReceiver`] before a `.` preceding `ident_start`.
 /// Returns `(receiver, is_negated_expect)`.
-fn resolve_member_receiver(
+pub(super) fn resolve_member_receiver_bounded(
     source: &str,
     ident_start: usize,
     spans: &[Span],
     hook: Option<HookScope<'_>>,
+    max_backscan: Option<usize>,
 ) -> Option<(ApiReceiver, bool)> {
-    let before_ident = skip_trivia_backward(source, ident_start, spans);
+    let before_ident = skip_trivia_backward_bounded(source, ident_start, spans, max_backscan);
     if before_ident == 0 || source.as_bytes()[before_ident - 1] != b'.' {
         return None;
     }
-    let recv_end = skip_trivia_backward(source, before_ident - 1, spans);
+    let recv_end = skip_trivia_backward_bounded(source, before_ident - 1, spans, max_backscan);
     if recv_end == 0 {
         return None;
     }
 
     // Chained `expect(...).`
     if source.as_bytes()[recv_end - 1] == b')' {
-        if is_expect_call_ending_at(source, recv_end, spans) {
+        if is_expect_call_ending_at_bounded(source, recv_end, spans, max_backscan) {
             return Some((ApiReceiver::Expect, false));
         }
         return None;
@@ -547,17 +567,18 @@ fn resolve_member_receiver(
 
     // Chained `expect(...).not.`
     if recv_ident == "not" {
-        let before_not = skip_trivia_backward(source, recv_start, spans);
+        let before_not = skip_trivia_backward_bounded(source, recv_start, spans, max_backscan);
         if before_not > 0 && source.as_bytes()[before_not - 1] == b'.' {
-            let before_dot = skip_trivia_backward(source, before_not - 1, spans);
-            if is_expect_call_ending_at(source, before_dot, spans) {
+            let before_dot =
+                skip_trivia_backward_bounded(source, before_not - 1, spans, max_backscan);
+            if is_expect_call_ending_at_bounded(source, before_dot, spans, max_backscan) {
                 return Some((ApiReceiver::Expect, true));
             }
         }
     }
 
     // Ensure the receiver isn't itself a property of another object (e.g. `foo.req.`).
-    let before_recv = skip_trivia_backward(source, recv_start, spans);
+    let before_recv = skip_trivia_backward_bounded(source, recv_start, spans, max_backscan);
     if before_recv > 0 && source.as_bytes()[before_recv - 1] == b'.' {
         return None;
     }
@@ -589,11 +610,27 @@ fn resolve_member_receiver(
         .map(|receiver| (receiver, false))
 }
 
-fn is_expect_call_ending_at(source: &str, close_paren_end: usize, spans: &[Span]) -> bool {
-    let Some(open_paren) = match_paren_backward(source, close_paren_end, spans) else {
+fn resolve_member_receiver(
+    source: &str,
+    ident_start: usize,
+    spans: &[Span],
+    hook: Option<HookScope<'_>>,
+) -> Option<(ApiReceiver, bool)> {
+    resolve_member_receiver_bounded(source, ident_start, spans, hook, None)
+}
+
+fn is_expect_call_ending_at_bounded(
+    source: &str,
+    close_paren_end: usize,
+    spans: &[Span],
+    max_backscan: Option<usize>,
+) -> bool {
+    let Some(open_paren) =
+        match_paren_backward_bounded(source, close_paren_end, spans, max_backscan)
+    else {
         return false;
     };
-    let callee_end = skip_trivia_backward(source, open_paren, spans);
+    let callee_end = skip_trivia_backward_bounded(source, open_paren, spans, max_backscan);
     let callee_start = ident_start_before(source, callee_end);
     &source[callee_start..callee_end] == "expect"
 }
@@ -894,8 +931,7 @@ fn complete_globals_and_snippets(
     let mut scored = Vec::new();
 
     for doc in catalog::all_api_docs() {
-        let registers_hooks = ["beforeEach", "afterEach", "onError", "request"].contains(&doc.name);
-        if doc.receiver != ApiReceiver::Global || (hook.is_some() && registers_hooks) {
+        if doc.receiver != ApiReceiver::Global || (hook.is_some() && doc.is_top_level()) {
             continue;
         }
         let Some(score) = match_score(&matcher, doc.name, prefix) else {

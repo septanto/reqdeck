@@ -1,7 +1,10 @@
 //! Modal dialog for pasting a `curl` command, previewing the formatted `.http` block,
 //! and importing it into either the active `.http` file or a new `.http` file.
 
-use crate::theme;
+use crate::{
+    import_ui::{show_import_footer, show_warnings_section},
+    theme,
+};
 use eframe::egui;
 use reqdeck_core::{
     curl::{self, CurlImportResult, CurlParseOptions},
@@ -38,6 +41,8 @@ pub struct CurlImportDialog {
     pub new_file_path: String,
     new_file_path_edited: bool,
     parsed: Option<CurlImportResult>,
+    parsed_rev: u64,
+    cached_preview: Option<(u64, String, String)>,
     parse_error: Option<String>,
     path_error: Option<String>,
     pub error: Option<String>,
@@ -57,6 +62,8 @@ impl CurlImportDialog {
             new_file_path: String::new(),
             new_file_path_edited: false,
             parsed: None,
+            parsed_rev: 0,
+            cached_preview: None,
             parse_error: None,
             path_error: None,
             error: None,
@@ -79,6 +86,7 @@ impl CurlImportDialog {
         self.error = None;
         if self.input.trim().is_empty() {
             self.parsed = None;
+            self.cached_preview = None;
             self.parse_error = None;
             self.revalidate_path(workspace);
             return;
@@ -95,10 +103,13 @@ impl CurlImportDialog {
                     self.new_file_path = result.suggested_filename.clone();
                 }
                 self.parsed = Some(result);
+                self.parsed_rev = self.parsed_rev.wrapping_add(1);
+                self.cached_preview = None;
                 self.parse_error = None;
             }
             Err(err) => {
                 self.parsed = None;
+                self.cached_preview = None;
                 self.parse_error = Some(format!("{err:#}"));
             }
         }
@@ -140,8 +151,8 @@ impl CurlImportDialog {
     }
 
     pub fn show(&mut self, ctx: &egui::Context, workspace: &Workspace) -> Option<CurlImportAction> {
-        let ctrl_enter =
-            ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        let ctrl_enter = self.can_import()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
         let mut action = None;
 
         let (_, should_close) = theme::show_modal(
@@ -277,6 +288,19 @@ impl CurlImportDialog {
 
                 // Live preview
                 if let Some(parsed) = &self.parsed {
+                    let preview_stale =
+                        self.cached_preview.as_ref().is_none_or(|(rev, title, _)| {
+                            *rev != self.parsed_rev || title != &self.title
+                        });
+                    if preview_stale {
+                        let rendered =
+                            curl::format_imported_http_block(&parsed.request, &self.title, "\n");
+                        self.cached_preview = Some((self.parsed_rev, self.title.clone(), rendered));
+                    }
+                    let preview = self
+                        .cached_preview
+                        .as_ref()
+                        .map_or("", |(_, _, rendered)| rendered.as_str());
                     ui.add_space(6.0);
                     ui.separator();
                     ui.label(
@@ -285,8 +309,6 @@ impl CurlImportDialog {
                             .strong()
                             .color(p.weak),
                     );
-                    let preview =
-                        curl::format_imported_http_block(&parsed.request, &self.title, "\n");
                     egui::Frame::new()
                         .fill(p.panel)
                         .stroke(egui::Stroke::new(1.0, p.border))
@@ -300,7 +322,7 @@ impl CurlImportDialog {
                                 .show(ui, |ui| {
                                     ui.add(
                                         egui::Label::new(
-                                            egui::RichText::new(&preview)
+                                            egui::RichText::new(preview)
                                                 .monospace()
                                                 .small()
                                                 .color(p.text),
@@ -321,28 +343,7 @@ impl CurlImportDialog {
                         );
                     }
 
-                    if !parsed.warnings.is_empty() {
-                        ui.add_space(4.0);
-                        egui::CollapsingHeader::new(format!(
-                            "Warnings ({})",
-                            parsed.warnings.len()
-                        ))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            egui::ScrollArea::vertical()
-                                .id_salt("curl_import_warnings")
-                                .max_height(90.0)
-                                .show(ui, |ui| {
-                                    for warning in &parsed.warnings {
-                                        ui.label(
-                                            egui::RichText::new(format!("\u{2022} {warning}"))
-                                                .small()
-                                                .color(p.warning),
-                                        );
-                                    }
-                                });
-                        });
-                    }
+                    show_warnings_section(ui, "curl_import_warnings", &parsed.warnings, 90.0, p);
                 }
 
                 if let Some(error) = &self.error {
@@ -350,21 +351,13 @@ impl CurlImportDialog {
                     ui.colored_label(p.danger, error);
                 }
 
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        action = Some(CurlImportAction::Cancel);
-                    }
-                    let can_import = self.can_import();
-                    if (ui
-                        .add_enabled(can_import, theme::primary(p, "Import"))
-                        .clicked()
-                        || (ctrl_enter && can_import))
-                        && let Some(import_action) = self.build_import_action()
-                    {
-                        action = Some(import_action);
-                    }
-                });
+                let (cancel_clicked, import_clicked) =
+                    show_import_footer(ui, self.can_import(), ctrl_enter, p);
+                if cancel_clicked {
+                    action = Some(CurlImportAction::Cancel);
+                } else if import_clicked && let Some(import_action) = self.build_import_action() {
+                    action = Some(import_action);
+                }
             },
         );
 

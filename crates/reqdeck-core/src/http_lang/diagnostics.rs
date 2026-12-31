@@ -5,21 +5,23 @@
 //! multipart bodies, and invalid literal JSON bodies). Intentionally does not flag undefined
 //! `{{variable}}` names or uncached response references.
 
-pub use crate::script::diagnostics::DiagnosticSeverity;
+pub use crate::code_editor::diagnostics::DiagnosticSeverity;
 use crate::{
     body::{extract_multipart_boundary, parse_multipart_body, parse_whole_body_file_directive},
-    code_editor::LineIndex,
+    code_editor::{
+        LineIndex,
+        diagnostics::{Diagnostic, sort_and_dedup_diagnostics},
+    },
     env,
     http_lang::catalog,
     parser::{Document, HttpLineKind, parse_name_directive, scan_http_lines},
     response_format::{ResponseFormat, header_format, headers_json_content_type},
     response_ref::ResponseRef,
-    script::diagnostics::{ScriptDiagnostic, sort_and_dedup_diagnostics},
 };
 use std::collections::BTreeSet;
 
 /// A single syntax or structural diagnostic for a `.http` file.
-pub type HttpDiagnostic = ScriptDiagnostic;
+pub type HttpDiagnostic = Diagnostic;
 
 /// Analyze `source` (and its already-parsed [`Document`]) for syntax and structural diagnostics.
 pub fn analyze(source: &str, doc: &Document) -> Vec<HttpDiagnostic> {

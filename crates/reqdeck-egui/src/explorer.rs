@@ -527,7 +527,7 @@ fn show_folder_row(
         icons::CHEVRON_RIGHT
     };
     let chevron_font = icons::font(ui.ctx(), CHEVRON_SLOT);
-    paint_centered_glyph(
+    theme::paint_centered_glyph(
         ui,
         painter,
         chevron,
@@ -564,7 +564,7 @@ fn show_folder_row(
         } else {
             p.weak
         };
-        paint_centered_glyph(
+        theme::paint_centered_glyph(
             ui,
             painter,
             icons::PLUS,
@@ -641,7 +641,7 @@ fn show_file_row(
     let cy = rect.center().y;
 
     let (icon, icon_size, icon_color) = file_icon(&row.path, is_active_env, p);
-    paint_centered_glyph(
+    theme::paint_centered_glyph(
         ui,
         painter,
         icon,
@@ -739,21 +739,6 @@ fn file_icon(path: &Path, is_active_env: bool, p: &Palette) -> (&'static str, f3
         SyntaxKind::Env => (icons::FILE_KEY, FILE_ICON_SLOT, p.weak),
         SyntaxKind::Plain => (icons::FILE, FILE_ICON_SLOT, p.weak),
     }
-}
-
-fn paint_centered_glyph(
-    ui: &egui::Ui,
-    painter: &egui::Painter,
-    glyph: &str,
-    font: &FontId,
-    color: Color32,
-    center: egui::Pos2,
-) {
-    let galley = ui
-        .ctx()
-        .fonts_mut(|f| f.layout_no_wrap(glyph.to_owned(), font.clone(), color));
-    let pos = center - galley.size() / 2.0;
-    painter.galley(pos, galley, color);
 }
 
 #[cfg(test)]

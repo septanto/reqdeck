@@ -77,38 +77,6 @@ impl ResponseView {
         }
     }
 
-    fn collapse_all_body_folds(&mut self) {
-        match &mut self.body_view {
-            super::BodyViewState::Code(code) => {
-                for &open in &code.collapse_targets {
-                    code.collapsed.insert(open);
-                }
-                code.rows_dirty = true;
-            }
-            super::BodyViewState::Json(json) => {
-                for id in json.tree.collapse_all_targets() {
-                    json.collapsed.insert(id);
-                }
-                json.rows_dirty = true;
-            }
-            _ => {}
-        }
-    }
-
-    fn expand_all_body_folds(&mut self) {
-        match &mut self.body_view {
-            super::BodyViewState::Code(code) => {
-                code.collapsed.clear();
-                code.rows_dirty = true;
-            }
-            super::BodyViewState::Json(json) => {
-                json.collapsed.clear();
-                json.rows_dirty = true;
-            }
-            _ => {}
-        }
-    }
-
     /// Panel title and `⋯` menu, shown while there is no response to describe.
     pub(super) fn show_title_row(
         &self,
@@ -386,27 +354,21 @@ impl ResponseView {
 
     fn show_response_menu(&mut self, ui: &mut egui::Ui, split: &mut SplitDirection, p: &Palette) {
         let on_body = self.state.tab == ResponseTab::Body && self.state.response.is_some();
-        let (can_collapse, can_expand) = match (self.active_body_renderer(), &self.body_view) {
-            _ if !on_body => (false, false),
-            (BodyRenderer::JsonTree, super::BodyViewState::Json(json)) => (
-                json.tree.can_collapse_all(&json.collapsed),
-                !json.collapsed.is_empty(),
-            ),
-            (BodyRenderer::HighlightedCode, _) => {
-                (self.can_collapse_code(), self.can_expand_code())
-            }
-            _ => (false, false),
+        let (can_collapse, can_expand) = if on_body && !self.state.raw {
+            (self.body_view.can_collapse(), self.body_view.can_expand())
+        } else {
+            (false, false)
         };
         let popup_id = self.scoped_id("response_menu");
         let changed_view = on_body && self.state.raw;
         theme::more_menu(ui, popup_id, "Response options", changed_view, p, |ui| {
             if on_body {
                 if theme::dropdown_item(ui, "Expand all", None, can_expand, p).clicked() {
-                    self.expand_all_body_folds();
+                    self.body_view.expand_all();
                     ui.close();
                 }
                 if theme::dropdown_item(ui, "Collapse all", None, can_collapse, p).clicked() {
-                    self.collapse_all_body_folds();
+                    self.body_view.collapse_all();
                     ui.close();
                 }
                 if self.has_formatted_view()

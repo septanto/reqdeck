@@ -226,7 +226,9 @@ impl QuickFinder {
                         self.focus_query = false;
                     }
                     changed = response.changed();
-                    self.inner.set_query(query);
+                    if changed {
+                        self.inner.set_query(query);
+                    }
 
                     if !self.inner.query().is_empty()
                         && theme::quiet_icon_button(
@@ -639,20 +641,8 @@ fn paint_file_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_util::key_input_with_modifiers as key_event;
     use reqdeck_core::finder::{IndexedRequest, RequestIndexSnapshot};
-
-    fn key_event(key: egui::Key, modifiers: egui::Modifiers) -> egui::RawInput {
-        egui::RawInput {
-            events: vec![egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers,
-            }],
-            ..Default::default()
-        }
-    }
 
     #[test]
     fn modal_keyboard_enter_and_escape_are_tested_without_native_window() {

@@ -439,6 +439,15 @@ fn click_pos(response: &egui::Response) -> Option<egui::Pos2> {
         .or(Some(response.rect.center()))
 }
 
+const CURL_COPY_ITEMS: [(&str, &str, bool); 2] = [
+    ("Copy as cURL", "Keep {{variables}} as written", false),
+    (
+        "Copy as cURL with values",
+        "Fill in variables. The result may contain secrets.",
+        true,
+    ),
+];
+
 /// Copy button whose menu exports the request as cURL.
 fn show_copy_menu(
     ui: &mut egui::Ui,
@@ -478,14 +487,7 @@ fn show_copy_menu(
         .frame(theme::dropdown_frame(p))
         .show(|ui| {
             ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-            for (label, tip, resolve) in [
-                ("Copy as cURL", "Keep {{variables}} as written", false),
-                (
-                    "Copy as cURL with values",
-                    "Fill in variables. The result may contain secrets.",
-                    true,
-                ),
-            ] {
+            for &(label, tip, resolve) in &CURL_COPY_ITEMS {
                 if theme::dropdown_item(ui, label, None, true, p)
                     .tip(tip, None)
                     .clicked()
@@ -538,9 +540,7 @@ impl CardMenuState {
             }
             if self.can_copy_curl {
                 ui.separator();
-                for (label, resolve) in
-                    [("Copy as cURL", false), ("Copy as cURL with values", true)]
-                {
+                for &(label, _, resolve) in &CURL_COPY_ITEMS {
                     if ui.button(label).clicked() {
                         out.action = Some(CardAction::CopyCurl {
                             index: self.index,

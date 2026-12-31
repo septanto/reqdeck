@@ -8,11 +8,39 @@ pub mod diagnostics;
 pub mod hover;
 
 use crate::{
-    body::extract_multipart_boundary_from_value,
-    code_editor::clamp_to_char_boundary,
-    parser::{HttpLineKind, scan_http_lines},
-    response_format::is_json_content_type,
+    code_editor::{LineIndex, clamp_to_char_boundary},
+    highlight::{Span, TokenKind},
+    parser::{HttpBlockScanner, HttpLineKind},
+    response_ref::ResponseRef,
 };
+use std::collections::BTreeSet;
+
+/// Scan lexed `.http` spans for undefined `{{var}}` placeholders (excluding valid `$env.*`
+/// and response-ref placeholders), returning `(deduped_0_based_lines, unique_name_count)`.
+pub fn undefined_variables(
+    text: &str,
+    spans: &[Span],
+    line_index: &LineIndex,
+) -> (Vec<usize>, usize) {
+    let mut names = BTreeSet::new();
+    let mut lines = Vec::new();
+    for span in spans {
+        if span.kind == TokenKind::MissingVariable
+            && let Some(name) = text
+                .get(span.range.clone())
+                .and_then(|raw| raw.strip_prefix("{{")?.strip_suffix("}}"))
+                .map(str::trim)
+            && !name.is_empty()
+            && crate::env::parse_process_env_ref(name).is_ok()
+            && matches!(ResponseRef::parse(name), Ok(None))
+        {
+            names.insert(name);
+            lines.push(line_index.byte_to_line(span.range.start));
+        }
+    }
+    lines.dedup();
+    (lines, names.len())
+}
 
 /// Sniff whether a non-empty `.http` body line starts a literal JSON object or array
 /// (returning `None` for blank lines so callers keep inspecting subsequent lines).
@@ -32,86 +60,28 @@ pub(crate) fn sniff_json_body_line(line: &str) -> Option<bool> {
 /// interfering with URLs, headers, comments, or plain-text/multipart bodies.
 pub fn is_cursor_in_json_body(source: &str, byte_offset: usize) -> bool {
     let cursor = clamp_to_char_boundary(source, byte_offset);
-    let mut json_ct: Option<bool> = None;
-    let mut multipart_boundary: Option<String> = None;
-    let mut in_body = false;
-    let mut body_is_json: Option<bool> = None;
+    let mut scanner = HttpBlockScanner::new(source);
 
-    for line in scan_http_lines(source) {
+    while let Some((line, _)) = scanner.next_line() {
         let line_start = line.offset;
         let line_end = line.offset + line.text.len();
 
-        match line.kind {
-            HttpLineKind::Separator => {
-                if cursor < line_end {
-                    return false;
-                }
-                json_ct = None;
-                multipart_boundary = None;
-                in_body = false;
-                body_is_json = None;
+        if line.kind == HttpLineKind::Body {
+            let in_line = if line.text.ends_with('\n') {
+                cursor >= line_start && cursor < line_end
+            } else {
+                cursor >= line_start && cursor <= line_end
+            };
+            if in_line {
+                return scanner.body_is_json() == Some(true);
             }
-            HttpLineKind::RequestLine => {
-                json_ct = None;
-                multipart_boundary = None;
-                in_body = false;
-                body_is_json = None;
-                if cursor < line_end {
-                    return false;
-                }
-            }
-            HttpLineKind::Header => {
-                if let Some(colon) = line.text.find(':')
-                    && line.text[..colon]
-                        .trim()
-                        .eq_ignore_ascii_case("content-type")
-                {
-                    let val = line.text[colon + 1..].trim();
-                    json_ct = is_json_content_type(val);
-                    multipart_boundary = extract_multipart_boundary_from_value(val);
-                }
-                if cursor < line_end {
-                    return false;
-                }
-            }
-            HttpLineKind::BodySeparator => {
-                in_body = true;
-                body_is_json = if multipart_boundary.is_some() {
-                    Some(false)
-                } else {
-                    json_ct
-                };
-                if cursor < line_end {
-                    return false;
-                }
-            }
-            HttpLineKind::Body => {
-                if body_is_json.is_none() {
-                    body_is_json = sniff_json_body_line(line.text);
-                }
-                let in_line = if line.text.ends_with('\n') {
-                    cursor >= line_start && cursor < line_end
-                } else {
-                    cursor >= line_start && cursor <= line_end
-                };
-                if in_line {
-                    return body_is_json == Some(true);
-                }
-            }
-            HttpLineKind::PreambleComment
-            | HttpLineKind::PreambleVariable
-            | HttpLineKind::PreambleBlank
-            | HttpLineKind::HeaderComment
-            | HttpLineKind::QueryContinuation => {
-                if cursor < line_end {
-                    return false;
-                }
-            }
+        } else if cursor < line_end {
+            return false;
         }
     }
 
     // Caret at EOF right after a blank body separator with JSON Content-Type.
-    in_body && body_is_json == Some(true)
+    scanner.in_body() && scanner.body_is_json() == Some(true)
 }
 
 #[cfg(test)]

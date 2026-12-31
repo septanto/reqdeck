@@ -81,19 +81,6 @@ fn line_job(
 }
 
 impl ResponseView {
-    pub(super) fn can_collapse_code(&self) -> bool {
-        let super::BodyViewState::Code(code) = &self.body_view else {
-            return false;
-        };
-        code.collapse_targets
-            .iter()
-            .any(|open| !code.collapsed.contains(open))
-    }
-
-    pub(super) fn can_expand_code(&self) -> bool {
-        matches!(&self.body_view, super::BodyViewState::Code(code) if !code.collapsed.is_empty())
-    }
-
     pub(super) fn ensure_code_rows(&mut self) {
         let super::BodyViewState::Code(code) = &mut self.body_view else {
             return;

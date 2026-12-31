@@ -1,4 +1,4 @@
-use crate::{fs_safe, openapi::slugify};
+use crate::{fs_safe, importer::slugify};
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 use std::path::Path;

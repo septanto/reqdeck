@@ -1,7 +1,7 @@
 pub mod parse;
 pub mod render;
 
-use crate::openapi::validate_target_paths;
+use crate::importer::validate_target_paths;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
 
@@ -695,5 +695,59 @@ mod tests {
         assert_eq!(parsed.get("withNul").map(String::as_str), Some("ab"));
         assert!(!parsed.contains_key("bothQuotes"));
         assert!(env_file.contents.contains("# bothQuotes=\"a'b"));
+    }
+
+    #[test]
+    fn skips_invalid_headers_and_guards_at_name_descriptions() {
+        let col_json = r####"{
+            "info": { "name": "Edge Cases", "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json" },
+            "item": [{
+                "name": "### Tricky Request",
+                "request": {
+                    "method": "GET",
+                    "description": "@name hijacked_id",
+                    "header": [
+                        { "key": "Bad Header:Name", "value": "oops" },
+                        { "key": "X-Valid", "value": "" }
+                    ],
+                    "url": {
+                        "protocol": "https",
+                        "host": ["api", "example", "test"],
+                        "path": ["v1", "items"],
+                        "hash": "section-2"
+                    }
+                }
+            }]
+        }"####;
+        let col = load_collection_str(col_json, None).unwrap();
+        let opts = default_options(&col, None);
+        let plan = plan_import(&col, None, &opts).unwrap();
+        let http = plan
+            .files
+            .iter()
+            .find(|f| f.kind == PlannedFileKind::Http)
+            .unwrap();
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("Skipped invalid header name")),
+            "{:?}",
+            plan.warnings
+        );
+        assert!(
+            http.contents.contains("# - @name hijacked_id"),
+            "{}",
+            http.contents
+        );
+        assert!(
+            http.contents
+                .contains("https://api.example.test/v1/items#section-2"),
+            "{}",
+            http.contents
+        );
+        let doc = crate::parser::parse_document(&http.contents);
+        assert_eq!(doc.blocks.len(), 1);
+        assert!(doc.blocks[0].request.is_ok(), "{:?}", doc.blocks[0].request);
+        assert_eq!(doc.blocks[0].request_id, None);
     }
 }

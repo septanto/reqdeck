@@ -91,6 +91,23 @@ fn reparse_and_track_split(
     parsed
 }
 
+/// Append a new placeholder request block to `text`, expand/activate it in `file_state`,
+/// and queue focus on its URL field. Shared by normal Cards mode and `raw_fallback`.
+pub(super) fn append_request_and_select(
+    text: &mut String,
+    file_state: &mut FileCardState,
+    pending_focus_block: &mut Option<BlockId>,
+) -> (usize, BlockId) {
+    let new_idx = parser::append_request(text, "New request");
+    file_state.filter.clear();
+    file_state.raw_fallback = false;
+    let new_id = file_state.ensure_id(new_idx);
+    file_state.set_id_expanded(new_id, true);
+    file_state.set_active_id(Some(new_id));
+    *pending_focus_block = Some(new_id);
+    (new_idx, new_id)
+}
+
 pub(super) fn apply_pending_edits(
     text: &mut String,
     doc: &Document,
@@ -238,14 +255,11 @@ pub(super) fn apply_pending_edits(
                 {
                     mutations.push(BlockMutation::Renamed { index });
                 }
-                let new_idx = parser::append_request(text, "New request");
-                file_state.filter.clear();
-                file_state.raw_fallback = false;
-                let new_id = file_state.ensure_id(new_idx);
-                file_state.set_id_expanded(new_id, true);
-                file_state.set_active_id(Some(new_id));
-                appended_block = Some((new_idx, new_id));
-                *pending_focus_block = Some(new_id);
+                appended_block = Some(append_request_and_select(
+                    text,
+                    file_state,
+                    pending_focus_block,
+                ));
                 mutated = true;
             }
         }

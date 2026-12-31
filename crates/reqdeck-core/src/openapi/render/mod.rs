@@ -165,19 +165,7 @@ pub fn plan_import(spec: &OpenApiSpec, options: &ImportOptions) -> Result<Import
     })
 }
 
-fn deduplicate_slug(base: &str, used: &mut HashSet<String>) -> String {
-    if used.insert(base.to_ascii_lowercase()) {
-        return base.to_owned();
-    }
-    let mut n = 2usize;
-    loop {
-        let candidate = format!("{base}-{n}");
-        if used.insert(candidate.to_ascii_lowercase()) {
-            return candidate;
-        }
-        n += 1;
-    }
-}
+pub(super) use crate::importer::{collapse_whitespace, deduplicate_slug, truncate_chars};
 
 pub(super) fn replace_brace_templates(
     input: &str,
@@ -198,19 +186,6 @@ pub(super) fn replace_brace_templates(
         }
     }
     out.push_str(rest);
-    out
-}
-
-pub(super) fn collapse_whitespace(input: &str) -> String {
-    input.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-pub(super) fn truncate_chars(input: &str, max_chars: usize) -> String {
-    if input.chars().count() <= max_chars {
-        return input.to_owned();
-    }
-    let mut out: String = input.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
     out
 }
 

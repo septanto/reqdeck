@@ -25,17 +25,6 @@ pub struct FileDirective<'a> {
     pub path: &'a str,
 }
 
-/// High-level request body classification used for Cards UI pills and inspection.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BodyKind {
-    Empty,
-    Json,
-    Multipart,
-    BinaryFile,
-    TemplateFile,
-    Text,
-}
-
 /// Parsed multipart part content before variable interpolation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MultipartPartContent {
@@ -46,19 +35,19 @@ pub enum MultipartPartContent {
 
 /// A single part parsed from a `.http` `multipart/*` body.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MultipartPart {
+pub(crate) struct MultipartPart {
     pub headers: Vec<(String, String)>,
     pub content: MultipartPartContent,
 }
 
 /// Wire-ready body plan attached to [`crate::workspace::PreparedRequest`].
 ///
-/// Inline text bodies remain in `Request.body` (`PreparedBody::Inline`). Raw `< path`
+/// Inline text bodies remain in `Request.body` (`PreparedRequestBody::Inline`). Raw `< path`
 /// file references and multipart payloads are materialized right before HTTP send so
 /// `before` hooks can abort or modify headers without touching disk, and `req.setBody`
 /// never interprets `< path` directives.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub enum PreparedBody {
+pub enum PreparedRequestBody {
     #[default]
     Inline,
     BinaryFile {
@@ -251,36 +240,38 @@ pub fn parse_whole_body_file_directive(body: &str) -> Option<FileDirective<'_>> 
     parse_file_directive(first)
 }
 
-/// Classify a request's body for UI badges and highlighting.
-pub fn classify_body(headers: &[(String, String)], body: Option<&str>) -> BodyKind {
-    if extract_multipart_boundary(headers).is_some() {
-        return BodyKind::Multipart;
+/// Validate that `headers` contain exactly one `Content-Type` header whose multipart boundary
+/// matches `boundary`. Shared by request resolution and HTTP send.
+pub(crate) fn validate_multipart_content_type(
+    headers: &[(String, String)],
+    boundary: &str,
+) -> Result<()> {
+    let mut content_types = headers
+        .iter()
+        .filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"));
+    if content_types.next().is_none() {
+        bail!(
+            "Multipart request is missing its Content-Type header (expected boundary '{boundary}')"
+        );
     }
-    let Some(body) = body else {
-        return BodyKind::Empty;
-    };
-    if let Some(dir) = parse_whole_body_file_directive(body) {
-        return match dir.kind {
-            FileDirectiveKind::Binary => BodyKind::BinaryFile,
-            FileDirectiveKind::Template => BodyKind::TemplateFile,
-        };
+    if content_types.next().is_some() {
+        bail!(
+            "Multipart request has multiple Content-Type headers; keep a single Content-Type with boundary '{boundary}'"
+        );
     }
-    let json_ct = crate::response_format::headers_json_content_type(headers);
-    let trimmed = body.trim_start();
-    if json_ct == Some(true)
-        || (json_ct.is_none() && !trimmed.starts_with("{{") && trimmed.starts_with(['{', '[']))
-    {
-        return BodyKind::Json;
-    }
-    if body.is_empty() {
-        BodyKind::Empty
-    } else {
-        BodyKind::Text
+    match extract_multipart_boundary(headers) {
+        Some(actual) if actual == boundary => Ok(()),
+        Some(actual) => bail!(
+            "Multipart Content-Type boundary '{actual}' does not match prepared body boundary '{boundary}'"
+        ),
+        None => bail!(
+            "Multipart Content-Type header was changed without replacing the request body (expected boundary '{boundary}')"
+        ),
     }
 }
 
 /// Parse a `.http` multipart body delimited by `--<boundary>` and terminated by `--<boundary>--`.
-pub fn parse_multipart_body(body: &str, boundary: &str) -> Result<Vec<MultipartPart>> {
+pub(crate) fn parse_multipart_body(body: &str, boundary: &str) -> Result<Vec<MultipartPart>> {
     if boundary.is_empty() {
         bail!("Multipart boundary cannot be empty");
     }
@@ -417,14 +408,14 @@ pub fn read_template_file(
 ///
 /// Multipart boundaries and part headers are always framed with CRLF (`\r\n`) per RFC 7578,
 /// while inline text parts and `<@` template contents preserve their source line endings.
-pub fn materialize_wire_body(
+pub(crate) fn materialize_wire_body(
     inline_body: Option<&str>,
-    prepared_body: &PreparedBody,
+    prepared_body: &PreparedRequestBody,
     workspace_root: &Path,
     file_path: &Path,
 ) -> Result<Option<Vec<u8>>> {
     match prepared_body {
-        PreparedBody::Inline => match inline_body {
+        PreparedRequestBody::Inline => match inline_body {
             Some(text) => {
                 if text.len() as u64 > MAX_REQUEST_BYTES {
                     bail!("Request body exceeds the {REQUEST_LIMIT_DESC}");
@@ -433,7 +424,7 @@ pub fn materialize_wire_body(
             }
             None => Ok(None),
         },
-        PreparedBody::BinaryFile { path } => {
+        PreparedRequestBody::BinaryFile { path } => {
             let bytes = fs_safe::read_relative_bytes_bounded(
                 workspace_root,
                 file_path,
@@ -443,7 +434,7 @@ pub fn materialize_wire_body(
             )?;
             Ok(Some(bytes))
         }
-        PreparedBody::Multipart { boundary, parts } => {
+        PreparedRequestBody::Multipart { boundary, parts } => {
             if boundary.is_empty() || boundary.contains(['\r', '\n', '\0']) {
                 bail!("Invalid multipart boundary");
             }
@@ -583,7 +574,7 @@ mod tests {
     fn rejects_crlf_and_invalid_multipart_part_headers_on_materialize() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let bad_val = PreparedBody::Multipart {
+        let bad_val = PreparedRequestBody::Multipart {
             boundary: "B".into(),
             parts: vec![PreparedMultipartPart {
                 headers: vec![(
@@ -598,7 +589,7 @@ mod tests {
             "CRLF in part header value must be rejected"
         );
 
-        let bad_name = PreparedBody::Multipart {
+        let bad_name = PreparedRequestBody::Multipart {
             boundary: "B".into(),
             parts: vec![PreparedMultipartPart {
                 headers: vec![("Bad Header".into(), "value".into())],
@@ -679,7 +670,7 @@ Content-Type: image/png
             MultipartPartContent::BinaryFile("./avatar.png".into())
         );
 
-        let prepared = PreparedBody::Multipart {
+        let prepared = PreparedRequestBody::Multipart {
             boundary: "WebAppBoundary".into(),
             parts: vec![
                 PreparedMultipartPart {
@@ -801,7 +792,7 @@ Content-Type: image/png
         let (url3, server3) = capture_raw_body_server();
         let mut prepared3 = ws.prepare_request_by_index_with_scripts(2, true).unwrap();
         prepared3.request.url = url3;
-        assert_eq!(prepared3.prepared_body, PreparedBody::Inline);
+        assert_eq!(prepared3.prepared_body, PreparedRequestBody::Inline);
         let outcome3 = crate::script::spawn(prepared3, Arc::new(AtomicBool::new(false)), || {})
             .unwrap()
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -965,7 +956,7 @@ Content-Type: image/png
 
         // 1. Multipart text parts whose combined size + framing exceeds MAX_REQUEST_BYTES.
         let big_text = "x".repeat(MAX_REQUEST_BYTES as usize);
-        let over_text = PreparedBody::Multipart {
+        let over_text = PreparedRequestBody::Multipart {
             boundary: "B".into(),
             parts: vec![PreparedMultipartPart {
                 headers: vec![("Content-Disposition".into(), "form-data; name=\"a\"".into())],
@@ -978,7 +969,7 @@ Content-Type: image/png
 
         // 2. Binary file part that pushes the assembled multipart body past MAX_REQUEST_BYTES.
         let near_cap = "x".repeat((MAX_REQUEST_BYTES - 128) as usize);
-        let over_bin = PreparedBody::Multipart {
+        let over_bin = PreparedRequestBody::Multipart {
             boundary: "B".into(),
             parts: vec![
                 PreparedMultipartPart {

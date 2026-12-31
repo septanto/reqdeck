@@ -261,6 +261,8 @@ pub(super) enum ActiveModal {
 
 impl ReqDeckApp {
     fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
+        self.completion_popup.close();
+        self.caches.invalidate_paired_http_meta();
         self.cards.apply_path_mutation(mutation);
         self.state.apply_path_mutation(mutation);
         self.explorer_ui.apply_path_mutation(mutation);
@@ -274,6 +276,22 @@ impl ReqDeckApp {
             updated_editors.insert(next_path, state);
         }
         self.code_editors = updated_editors;
+        self.code_editor_lru.retain_mut(|path| {
+            if mutation.matches_deleted(path) {
+                return false;
+            }
+            if let Some(next) = mutation.rewrite(path) {
+                *path = next;
+            }
+            true
+        });
+        if self
+            .last_recorded_request
+            .as_ref()
+            .is_some_and(|(path, ..)| mutation.affects(path))
+        {
+            self.last_recorded_request = None;
+        }
         if let Some(jump) = &mut self.pending_raw_jump {
             if mutation.matches_deleted(&jump.path) {
                 self.pending_raw_jump = None;
@@ -285,7 +303,7 @@ impl ReqDeckApp {
 
     pub(super) fn sync_file_operation_state(&mut self, op: &FileOperation, dest: &Path) {
         match op {
-            FileOperation::Create => self.cards.on_file_opened(dest),
+            FileOperation::Create => self.on_active_file_changed(dest, true),
             FileOperation::CreateDir => {}
             FileOperation::Rename(ticket) => self.apply_path_mutation(PathMutation::FileRenamed {
                 old: &ticket.path,
@@ -333,7 +351,7 @@ impl ReqDeckApp {
                 }
             },
             Some(FinderAction::OpenRequest(target)) => match self.jump_to_request(&target) {
-                Ok(()) => {}
+                Ok(()) => self.flush_state(),
                 Err(error) => {
                     finder.error = Some(format!("{error:#}"));
                     self.modal = Some(ActiveModal::Finder(finder));
@@ -370,12 +388,10 @@ impl ReqDeckApp {
                 match result {
                     Ok(warning) => {
                         self.sync_file_operation_state(&dialog.operation, &path);
-                        if self.workspace.session_generation() != session_gen_before {
-                            self.session.reset_for_session_change(false);
-                        }
-                        if self.workspace.selected_environment() != env_before.as_deref() {
-                            self.sync_last_env();
-                        }
+                        self.sync_session_after_workspace_change(
+                            session_gen_before,
+                            env_before.as_deref(),
+                        );
                         self.flush_state();
                         self.status = message.into();
                         self.error = warning;
@@ -397,14 +413,14 @@ impl ReqDeckApp {
             Some(ImportAction::Import(plan)) => {
                 let target_folder = dialog.target_folder.trim().to_owned();
                 let session_gen_before = self.workspace.session_generation();
+                let env_before = self.workspace.selected_environment().map(Path::to_path_buf);
                 match self.workspace.import_openapi(&plan) {
                     Ok(summary) => {
-                        if self.workspace.session_generation() != session_gen_before {
-                            self.session.reset_for_session_change(false);
-                        }
-                        if self.sync_last_env() {
-                            self.flush_state();
-                        }
+                        self.sync_session_after_workspace_change(
+                            session_gen_before,
+                            env_before.as_deref(),
+                        );
+                        self.flush_state();
                         let ep_noun = if summary.endpoint_count == 1 {
                             "endpoint"
                         } else {
@@ -433,14 +449,16 @@ impl ReqDeckApp {
                             ),
                         };
                         if let Some(first) = &summary.first_http_file {
-                            self.cards.on_file_opened(first);
-                            self.pending_raw_jump = None;
+                            self.on_active_file_changed(first, true);
+                        } else {
+                            self.completion_popup.close();
+                            self.caches.invalidate_paired_http_meta();
+                            self.focus_editor = true;
                         }
                         self.error = summary.warning;
-                        self.focus_editor = true;
                     }
                     Err(error) => {
-                        dialog.recompute_plan(&self.workspace);
+                        dialog.revalidate_collisions(&self.workspace);
                         dialog.error = Some(format!("{error:#}"));
                         self.modal = Some(ActiveModal::Import(dialog));
                     }
@@ -460,15 +478,14 @@ impl ReqDeckApp {
             Some(PostmanImportAction::Import(plan)) => {
                 let target_folder = dialog.target_folder.trim().to_owned();
                 let session_gen_before = self.workspace.session_generation();
+                let env_before = self.workspace.selected_environment().map(Path::to_path_buf);
                 match self.workspace.import_postman(&plan) {
                     Ok(summary) => {
-                        if self.workspace.session_generation() != session_gen_before {
-                            self.session.reset_for_session_change(false);
-                        }
-                        if self.sync_last_env() {
-                            self.flush_state();
-                        }
-                        self.caches.invalidate_paired_http_meta();
+                        self.sync_session_after_workspace_change(
+                            session_gen_before,
+                            env_before.as_deref(),
+                        );
+                        self.flush_state();
                         let req_noun = if summary.request_count == 1 {
                             "request"
                         } else {
@@ -510,14 +527,16 @@ impl ReqDeckApp {
                             )
                         };
                         if let Some(first) = &summary.first_http_file {
-                            self.cards.on_file_opened(first);
-                            self.pending_raw_jump = None;
+                            self.on_active_file_changed(first, true);
+                        } else {
+                            self.completion_popup.close();
+                            self.caches.invalidate_paired_http_meta();
+                            self.focus_editor = true;
                         }
                         self.error = summary.warning;
-                        self.focus_editor = true;
                     }
                     Err(error) => {
-                        dialog.recompute_plan(&self.workspace);
+                        dialog.revalidate_collisions(&self.workspace);
                         dialog.error = Some(format!("{error:#}"));
                         self.modal = Some(ActiveModal::PostmanImport(dialog));
                     }
@@ -578,15 +597,12 @@ impl ReqDeckApp {
                         .create_http_file_with_contents(&path, &contents)
                     {
                         Ok(warning) => {
-                            self.caches.invalidate_paired_http_meta();
-                            self.cards.on_file_opened(&path);
-                            self.pending_raw_jump = None;
+                            self.on_active_file_changed(&path, true);
                             self.error = warning;
                             self.status = format!(
                                 "Imported cURL request into {}",
                                 reqdeck_core::fs_safe::format_posix_path(&path)
                             );
-                            self.focus_editor = true;
                             self.flush_state();
                             ctx.request_repaint();
                         }

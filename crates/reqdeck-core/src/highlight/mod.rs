@@ -11,7 +11,8 @@ pub use http::{
 pub(crate) use js::is_js_reqdeck_global;
 pub use js::js_spans;
 pub(crate) use js::{
-    is_js_ident_continue, is_js_ident_start, js_lex_strict, possible_js_regex_end,
+    expression_follows_word, is_js_ident_continue, is_js_ident_start, is_neutral_template_slash,
+    js_lex_strict, possible_js_regex_end,
 };
 pub use json::json_spans;
 pub use markup::markup_spans;

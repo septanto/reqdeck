@@ -5,18 +5,116 @@
 //! This prevents shared lines such as `}, {` in JSON arrays of objects from being swallowed.
 
 use crate::{
-    body::{extract_multipart_boundary_from_value, parse_whole_body_file_directive},
+    body::parse_whole_body_file_directive,
     code_editor::LineIndex,
     highlight::{Span, TokenKind},
-    http_lang::sniff_json_body_line,
-    markup::partition_folds,
-    parser::{HttpLineKind, scan_http_lines},
-    response_format::is_json_content_type,
+    parser::{HttpBlockScanner, HttpLineKind},
 };
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ops::Range,
 };
+
+/// One visible line of a foldable code document.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CodeRow {
+    /// 0-based line index in the document text.
+    pub line: usize,
+    /// Fold opening on this line: `(close line, hidden line count)`.
+    pub fold: Option<(usize, usize)>,
+    /// Whether that fold is currently collapsed.
+    pub collapsed: bool,
+}
+
+/// Flatten `line_count` lines into visible rows, hiding the interior of every
+/// collapsed fold (including folds nested inside it).
+pub fn visible_code_rows(
+    folds: &HashMap<usize, usize>,
+    line_count: usize,
+    collapsed: &HashSet<usize>,
+) -> Vec<CodeRow> {
+    let mut rows = Vec::with_capacity(line_count);
+    let mut line = 0usize;
+    while line < line_count {
+        let fold = folds
+            .get(&line)
+            .copied()
+            .filter(|close| *close > line)
+            .map(|close| (close, close - line));
+        let is_collapsed = fold.is_some_and(|_| collapsed.contains(&line));
+        rows.push(CodeRow {
+            line,
+            fold,
+            collapsed: is_collapsed,
+        });
+        line = match (fold, is_collapsed) {
+            (Some((close, _)), true) => close + 1,
+            _ => line + 1,
+        };
+    }
+    rows
+}
+
+/// Partition valid folds into `(top_level, nested)` in a single O(F log F) sweep.
+pub fn partition_folds(folds: &HashMap<usize, usize>) -> (Vec<usize>, Vec<usize>) {
+    let mut ranges: Vec<(usize, usize)> = folds
+        .iter()
+        .filter(|(open, close)| close > open)
+        .map(|(open, close)| (*open, *close))
+        .collect();
+    ranges.sort_unstable();
+    let mut top = Vec::new();
+    let mut nested = Vec::new();
+    let mut current_end: Option<usize> = None;
+    for (open, close) in ranges {
+        match current_end {
+            Some(end) if open <= end => nested.push(open),
+            _ => {
+                top.push(open);
+                current_end = Some(close);
+            }
+        }
+    }
+    (top, nested)
+}
+
+/// Return the innermost uncollapsed fold opening line covering `caret_line`, if any.
+pub fn caret_collapse_target(
+    folds: &[FoldRegion],
+    collapsed: &BTreeSet<usize>,
+    caret_line: usize,
+) -> Option<usize> {
+    folds
+        .iter()
+        .copied()
+        .filter(|fold| {
+            fold.open_line <= caret_line
+                && caret_line <= fold.close_line
+                && !collapsed.contains(&fold.open_line)
+        })
+        .min_by_key(|fold| fold.close_line - fold.open_line)
+        .map(|fold| fold.open_line)
+}
+
+/// Return the collapsed fold opening line to expand for a caret sitting on `caret_line`
+/// (its opener, inside it, or on its closing line).
+pub fn caret_expand_target(
+    folds: &[FoldRegion],
+    fold_map: &FoldMap,
+    collapsed: &BTreeSet<usize>,
+    caret_line: usize,
+) -> Option<usize> {
+    if collapsed.contains(&caret_line) {
+        Some(caret_line)
+    } else {
+        fold_map.enclosing_collapsed_opener(caret_line).or_else(|| {
+            folds
+                .iter()
+                .find(|fold| fold.close_line == caret_line && collapsed.contains(&fold.open_line))
+                .map(|fold| fold.open_line)
+        })
+    }
+}
 
 /// A foldable multi-line JSON container inside a `.http` request body.
 ///
@@ -283,16 +381,13 @@ fn is_ignored_kind(kind: TokenKind) -> bool {
     )
 }
 
-/// Collect byte ranges of `.http` request bodies treated as JSON, matching the exact rules
-/// in `highlight::http::http_spans_with_responses`.
+/// Collect byte ranges of `.http` request bodies treated as JSON via [`HttpBlockScanner`].
 fn json_body_ranges(text: &str) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
-    let mut json_content_type: Option<bool> = None;
-    let mut multipart_boundary: Option<String> = None;
-    let mut active_body: Option<(usize, Option<bool>, Option<String>)> = None;
+    let mut active_body: Option<(usize, Option<bool>, bool)> = None;
 
-    let mut flush = |start: usize, end: usize, is_json: Option<bool>, boundary: Option<&str>| {
-        if start >= end || boundary.is_some() || is_json != Some(true) {
+    let mut flush = |start: usize, end: usize, is_json: Option<bool>, is_multipart: bool| {
+        if start >= end || is_multipart || is_json != Some(true) {
             return;
         }
         let slice = &text[start..end];
@@ -302,46 +397,31 @@ fn json_body_ranges(text: &str) -> Vec<Range<usize>> {
         ranges.push(start..end);
     };
 
-    for scanned in scan_http_lines(text) {
-        let offset = scanned.offset;
-        let line = scanned.text;
+    let mut scanner = HttpBlockScanner::new(text);
+    while let Some((scanned, _)) = scanner.next_line() {
         match scanned.kind {
             HttpLineKind::Separator => {
-                if let Some((start, is_json, boundary)) = active_body.take() {
-                    flush(start, offset, is_json, boundary.as_deref());
-                }
-                json_content_type = None;
-                multipart_boundary = None;
-            }
-            HttpLineKind::RequestLine => {
-                json_content_type = None;
-                multipart_boundary = None;
-            }
-            HttpLineKind::Header => {
-                if let Some(colon) = line.find(':')
-                    && line[..colon].trim().eq_ignore_ascii_case("content-type")
-                {
-                    let val = &line[colon + 1..];
-                    json_content_type = is_json_content_type(val);
-                    multipart_boundary = extract_multipart_boundary_from_value(val.trim());
+                if let Some((start, is_json, is_mp)) = active_body.take() {
+                    flush(start, scanned.offset, is_json, is_mp);
                 }
             }
             HttpLineKind::BodySeparator => {
                 active_body = Some((
-                    offset + line.len(),
-                    json_content_type,
-                    multipart_boundary.clone(),
+                    scanned.offset + scanned.text.len(),
+                    scanner.json_content_type(),
+                    scanner.multipart_boundary().is_some(),
                 ));
             }
             HttpLineKind::Body => {
-                if let Some((_, is_json, boundary)) = &mut active_body
-                    && boundary.is_none()
-                    && is_json.is_none()
+                if let Some((_, is_json, is_mp)) = &mut active_body
+                    && !*is_mp
                 {
-                    *is_json = sniff_json_body_line(line);
+                    *is_json = scanner.body_is_json();
                 }
             }
-            HttpLineKind::PreambleComment
+            HttpLineKind::RequestLine
+            | HttpLineKind::Header
+            | HttpLineKind::PreambleComment
             | HttpLineKind::PreambleVariable
             | HttpLineKind::PreambleBlank
             | HttpLineKind::HeaderComment
@@ -349,8 +429,8 @@ fn json_body_ranges(text: &str) -> Vec<Range<usize>> {
         }
     }
 
-    if let Some((start, is_json, boundary)) = active_body {
-        flush(start, text.len(), is_json, boundary.as_deref());
+    if let Some((start, is_json, is_mp)) = active_body {
+        flush(start, text.len(), is_json, is_mp);
     }
 
     ranges

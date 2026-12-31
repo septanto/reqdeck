@@ -20,18 +20,18 @@ use std::{
 };
 
 const MAX_VALUE_CHARS: usize = 320;
-const MASK: &str = "••••••";
+pub(crate) const MASK: &str = "••••••";
 
 /// On-demand loader for layered [`Variables`] used by hover tooltips.
 ///
 /// Avoids synchronous disk + OS environment reads on every keystroke; only loads
 /// when the pointer actually hovers a `{{variable}}` placeholder.
-pub struct LazyVariables {
+pub struct LazyVariables<'a> {
     cell: OnceCell<Option<Arc<Variables>>>,
-    deferred: Option<(PathBuf, Option<PathBuf>, env::Values)>,
+    deferred: Option<(&'a Path, Option<&'a Path>, &'a env::Values)>,
 }
 
-impl LazyVariables {
+impl<'a> LazyVariables<'a> {
     pub fn cached(variables: Option<Arc<Variables>>) -> Self {
         let cell = OnceCell::new();
         let _ = cell.set(variables);
@@ -41,7 +41,11 @@ impl LazyVariables {
         }
     }
 
-    pub fn deferred(root: PathBuf, selected_env: Option<PathBuf>, overlay: env::Values) -> Self {
+    pub fn deferred(
+        root: &'a Path,
+        selected_env: Option<&'a Path>,
+        overlay: &'a env::Values,
+    ) -> Self {
         Self {
             cell: OnceCell::new(),
             deferred: Some((root, selected_env, overlay)),
@@ -51,15 +55,10 @@ impl LazyVariables {
     pub fn get(&self, file_source: &str) -> Option<&Variables> {
         self.cell
             .get_or_init(|| {
-                let (root, selected_env, overlay) = self.deferred.as_ref()?;
-                Variables::load_with_overlay_lossy(
-                    root,
-                    selected_env.as_deref(),
-                    file_source,
-                    overlay,
-                )
-                .ok()
-                .map(Arc::new)
+                let (root, selected_env, overlay) = self.deferred?;
+                Variables::load_with_overlay_lossy(root, selected_env, file_source, overlay)
+                    .ok()
+                    .map(Arc::new)
             })
             .as_deref()
     }
@@ -73,7 +72,7 @@ impl LazyVariables {
 
 /// Everything needed to explain a placeholder under the pointer.
 pub struct VariableTooltip<'a> {
-    pub variables: &'a LazyVariables,
+    pub variables: &'a LazyVariables<'a>,
     pub file_source: &'a str,
     pub current_file: &'a Path,
     pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
@@ -95,49 +94,6 @@ fn layer_source(layer: &VarLayer) -> String {
 /// Compact one-line preview for a value (newlines become `↵`).
 pub(crate) fn value_preview(value: &str) -> String {
     env::value_preview(value, MAX_VALUE_CHARS)
-}
-
-/// Render a variable value cell as `••••••  masked`, `⟨empty⟩`, or a truncated monospace preview.
-pub(crate) fn show_value_preview(
-    ui: &mut egui::Ui,
-    value: Option<&str>,
-    text_color: egui::Color32,
-    hover_long: bool,
-    p: &Palette,
-) {
-    match value {
-        None => {
-            ui.label(
-                egui::RichText::new("••••••  masked")
-                    .monospace()
-                    .small()
-                    .color(p.weak),
-            );
-        }
-        Some("") => {
-            ui.label(
-                egui::RichText::new("⟨empty⟩")
-                    .monospace()
-                    .small()
-                    .color(p.weak),
-            );
-        }
-        Some(val) => {
-            let preview = value_preview(val);
-            let resp = ui.add(
-                egui::Label::new(
-                    egui::RichText::new(&preview)
-                        .monospace()
-                        .small()
-                        .color(text_color),
-                )
-                .truncate(),
-            );
-            if hover_long && (preview != val || val.len() > 40) {
-                resp.on_hover_text(&preview);
-            }
-        }
-    }
 }
 
 /// Return the byte offset under `pointer`, but only when it is over an actual glyph.

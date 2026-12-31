@@ -220,19 +220,27 @@ fn execute_with_script(
     )));
 
     context.with(|ctx| -> ScriptOutcome {
+        let fail_outcome = |phase: HookPhase,
+                            elapsed: std::time::Duration,
+                            err: ScriptError,
+                            rollback_hook: bool,
+                            keep_prior_vars: bool,
+                            method: String,
+                            url: String|
+         -> ScriptOutcome {
+            let mut state = host_state.borrow_mut();
+            let err = state.record_hook_error(phase, elapsed, err, rollback_hook, rollback_hook);
+            state.take_outcome(Err(anyhow!("{err}")), keep_prior_vars, method, url)
+        };
+
         let bridge = match install_host_and_prelude(&ctx, Rc::clone(&host_state), &interrupt) {
             Ok(bridge) => bridge,
             Err(err) => {
-                let mut state = host_state.borrow_mut();
-                let err = state.record_hook_error(
+                return fail_outcome(
                     HookPhase::Load,
                     std::time::Duration::ZERO,
                     err,
                     false,
-                    false,
-                );
-                return state.take_outcome(
-                    Err(anyhow!("{err}")),
                     false,
                     effective_method,
                     effective_url,
@@ -246,11 +254,11 @@ fn execute_with_script(
         if let Err(err) =
             js::eval_with_filename::<()>(&ctx, &plan.source, &script_filename, &interrupt)
         {
-            let mut state = host_state.borrow_mut();
-            let err =
-                state.record_hook_error(HookPhase::Load, load_started.elapsed(), err, false, false);
-            return state.take_outcome(
-                Err(anyhow!("{err}")),
+            return fail_outcome(
+                HookPhase::Load,
+                load_started.elapsed(),
+                err,
+                false,
                 false,
                 effective_method,
                 effective_url,
@@ -282,16 +290,11 @@ fn execute_with_script(
         ) {
             Ok(parsed) => parsed,
             Err(err) => {
-                let mut state = host_state.borrow_mut();
-                let err = state.record_hook_error(
+                return fail_outcome(
                     HookPhase::Load,
                     std::time::Duration::ZERO,
                     err,
                     false,
-                    false,
-                );
-                return state.take_outcome(
-                    Err(anyhow!("{err}")),
                     false,
                     effective_method,
                     effective_url,
@@ -338,16 +341,11 @@ fn execute_with_script(
             &script_filename,
             &interrupt,
         ) {
-            let mut state = host_state.borrow_mut();
-            let err = state.record_hook_error(
+            return fail_outcome(
                 HookPhase::Load,
                 std::time::Duration::ZERO,
                 err,
                 false,
-                false,
-            );
-            return state.take_outcome(
-                Err(anyhow!("{err}")),
                 false,
                 effective_method,
                 effective_url,
@@ -368,16 +366,11 @@ fn execute_with_script(
                 continue;
             }
             if cancel.load(Ordering::Relaxed) {
-                let mut state = host_state.borrow_mut();
-                let err = state.record_hook_error(
+                return fail_outcome(
                     phase,
                     std::time::Duration::ZERO,
                     ScriptError::new(ScriptErrorKind::Cancelled, "Script execution was cancelled"),
                     false,
-                    false,
-                );
-                return state.take_outcome(
-                    Err(anyhow!("{err}")),
                     true,
                     effective_method,
                     effective_url,
@@ -406,10 +399,11 @@ fn execute_with_script(
                     });
                 }
                 Err(err) => {
-                    let mut state = host_state.borrow_mut();
-                    let err = state.record_hook_error(phase, elapsed, err, true, true);
-                    return state.take_outcome(
-                        Err(anyhow!("{err}")),
+                    return fail_outcome(
+                        phase,
+                        elapsed,
+                        err,
+                        true,
                         true,
                         effective_method,
                         effective_url,
@@ -439,16 +433,11 @@ fn execute_with_script(
         ) {
             Ok(parsed) => parsed,
             Err(err) => {
-                let mut state = host_state.borrow_mut();
-                let err = state.record_hook_error(
+                return fail_outcome(
                     HookPhase::RequestBefore,
                     std::time::Duration::ZERO,
                     err,
                     false,
-                    false,
-                );
-                return state.take_outcome(
-                    Err(anyhow!("{err}")),
                     true,
                     effective_method,
                     effective_url,
@@ -466,7 +455,7 @@ fn execute_with_script(
         };
 
         let effective_body = if final_payload.body_overridden {
-            crate::body::PreparedBody::Inline
+            crate::body::PreparedRequestBody::Inline
         } else {
             prepared_body
         };

@@ -1,7 +1,8 @@
 use crate::{
+    body::PreparedRequestBody,
     json_tree::JsonTree,
     parser::Request,
-    response::PreparedBody,
+    response::PreparedResponseBody,
     response_format::{ResponseFormat, header_content_type, header_format},
 };
 use anyhow::{Context, Result, bail};
@@ -48,20 +49,19 @@ pub struct HttpResponse {
     pub elapsed: Duration,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,
-    pub pretty_json: Option<String>,
     pub json_tree: Option<Arc<JsonTree>>,
     /// Detected body format, used to pick the response renderer.
     pub format: ResponseFormat,
     /// Prepared inspection artifacts for non-JSON formats (markup, YAML, CSV, SSE).
-    pub prepared: Option<PreparedBody>,
+    pub prepared: Option<PreparedResponseBody>,
 }
 
 /// Execute an already-resolved HTTP request synchronously on the calling worker thread,
-/// materializing any `< path` binary file or multipart [`crate::body::PreparedBody`] right
+/// materializing any `< path` binary file or multipart [`PreparedRequestBody`] right
 /// before sending, and checking `cancel` before sending and between response body chunks.
 pub(crate) fn execute_prepared(
     request: &Request,
-    prepared_body: &crate::body::PreparedBody,
+    prepared_body: &PreparedRequestBody,
     workspace_root: &std::path::Path,
     file_path: &std::path::Path,
     timeout: Duration,
@@ -70,30 +70,8 @@ pub(crate) fn execute_prepared(
     if cancel.load(Ordering::Relaxed) {
         bail!("Request cancelled");
     }
-    if let crate::body::PreparedBody::Multipart { boundary, .. } = prepared_body {
-        let mut content_types = request
-            .headers
-            .iter()
-            .filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"));
-        if content_types.next().is_none() {
-            bail!(
-                "Multipart request is missing its Content-Type header (expected boundary '{boundary}')"
-            );
-        }
-        if content_types.next().is_some() {
-            bail!(
-                "Multipart request has multiple Content-Type headers; keep a single Content-Type with boundary '{boundary}'"
-            );
-        }
-        match crate::body::extract_multipart_boundary(&request.headers) {
-            Some(actual) if actual == *boundary => {}
-            Some(actual) => bail!(
-                "Multipart Content-Type boundary '{actual}' does not match prepared body boundary '{boundary}'"
-            ),
-            None => bail!(
-                "Multipart Content-Type header was changed without replacing the request body (expected boundary '{boundary}')"
-            ),
-        }
+    if let PreparedRequestBody::Multipart { boundary, .. } = prepared_body {
+        crate::body::validate_multipart_content_type(&request.headers, boundary)?;
     }
     let wire_body = crate::body::materialize_wire_body(
         request.body.as_deref(),
@@ -101,48 +79,17 @@ pub(crate) fn execute_prepared(
         workspace_root,
         file_path,
     )?;
-    execute_inner(request, wire_body, timeout, false, Some(cancel))
-}
-
-#[cfg(test)]
-pub(crate) fn execute_resolved(
-    request: &Request,
-    timeout: Duration,
-    cancel: &AtomicBool,
-) -> Result<HttpResponse> {
-    let wire_body = request.body.as_ref().map(|body| body.as_bytes().to_vec());
-    execute_inner(request, wire_body, timeout, false, Some(cancel))
-}
-
-#[cfg(test)]
-fn execute(request: &Request, timeout: Duration) -> Result<HttpResponse> {
-    let wire_body = request.body.as_ref().map(|body| body.as_bytes().to_vec());
-    execute_inner(request, wire_body, timeout, true, None)
+    execute_inner(request, wire_body, timeout, Some(cancel))
 }
 
 fn execute_inner(
     request: &Request,
     wire_body: Option<Vec<u8>>,
     timeout: Duration,
-    reject_placeholders: bool,
     cancel: Option<&AtomicBool>,
 ) -> Result<HttpResponse> {
     if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
         bail!("Request cancelled");
-    }
-    if reject_placeholders
-        && (request.method.contains("{{")
-            || request.url.contains("{{")
-            || request
-                .headers
-                .iter()
-                .any(|(name, value)| name.contains("{{") || value.contains("{{"))
-            || request
-                .body
-                .as_ref()
-                .is_some_and(|body| body.contains("{{")))
-    {
-        bail!("Request contains unresolved variable placeholders");
     }
     let method = Method::from_bytes(request.method.as_bytes()).context("Invalid HTTP method")?;
     let url =
@@ -208,12 +155,12 @@ fn execute_inner(
         body.extend_from_slice(&buf[..read]);
     }
     let elapsed = started.elapsed();
-    // Prepare inspection artifacts once on the HTTP worker: JSON is parsed for both
-    // pretty-print copy and the foldable tree, other formats get their own renderers.
+    // Prepare inspection artifacts once on the HTTP worker: JSON is parsed into a
+    // foldable tree (pretty-print is formatted lazily on Copy), other formats get their own renderers.
     let declared = header_format(&headers);
-    let (pretty_json, json_tree) = match declared {
+    let json_tree = match declared {
         None | Some(ResponseFormat::Json) => crate::response::prepare_json(&body),
-        Some(_) => (None, None),
+        Some(_) => None,
     };
     let format = crate::response::resolve_format(&headers, &body, json_tree.is_some());
     let prepared = crate::response::prepare_body(format, &body, header_content_type(&headers));
@@ -224,11 +171,20 @@ fn execute_inner(
         elapsed,
         headers,
         body,
-        pretty_json,
         json_tree,
         format,
         prepared,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn execute_resolved(
+    request: &Request,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<HttpResponse> {
+    let wire_body = request.body.as_ref().map(|body| body.as_bytes().to_vec());
+    execute_inner(request, wire_body, timeout, Some(cancel))
 }
 
 #[cfg(test)]
@@ -239,6 +195,11 @@ mod tests {
         net::TcpListener,
         thread,
     };
+
+    fn execute(request: &Request, timeout: Duration) -> Result<HttpResponse> {
+        let wire_body = request.body.as_ref().map(|body| body.as_bytes().to_vec());
+        execute_inner(request, wire_body, timeout, None)
+    }
 
     fn serve(reply: Vec<u8>, delay: Duration) -> (String, thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -462,7 +423,7 @@ mod tests {
         let response = execute(&request(url), Duration::from_secs(5)).unwrap();
         assert_eq!(response.body, body);
         assert_eq!(
-            response.pretty_json.as_deref(),
+            crate::response::format_pretty_json(&response.body).as_deref(),
             Some("{\n  \"z\": 1,\n  \"a\": 2\n}")
         );
         assert!(response.json_tree.is_some());
@@ -484,7 +445,7 @@ mod tests {
         assert_eq!(response.format, ResponseFormat::Xml);
         assert_eq!(response.body, body);
         assert!(response.json_tree.is_none());
-        let Some(crate::response::PreparedBody::Markup(document)) = &response.prepared else {
+        let Some(PreparedResponseBody::Markup(document)) = &response.prepared else {
             panic!("expected prepared markup, got {:?}", response.prepared);
         };
         assert_eq!(document.text, "<root>\n  <a>1</a>\n</root>");
@@ -518,8 +479,6 @@ mod tests {
         req.method = "POST".into();
         req.headers.push(("X-Token".into(), "{{literal}}".into()));
         req.body = Some("payload {{kept}}".into());
-        // Raw execute still rejects unresolved-looking placeholders.
-        assert!(execute(&req, Duration::from_secs(5)).is_err());
         // Resolved execute delivers literal `{{` values (e.g. from cached `# @name` responses).
         let cancel = AtomicBool::new(false);
         let response = execute_resolved(&req, Duration::from_secs(5), &cancel).unwrap();
@@ -571,7 +530,7 @@ mod tests {
     fn execute_prepared_rejects_mismatched_multipart_content_type_before_sending() {
         let dir = tempfile::tempdir().unwrap();
         let cancel = AtomicBool::new(false);
-        let prepared_body = crate::body::PreparedBody::Multipart {
+        let prepared_body = PreparedRequestBody::Multipart {
             boundary: "B1".into(),
             parts: vec![crate::body::PreparedMultipartPart {
                 headers: vec![("Content-Disposition".into(), "form-data; name=\"a\"".into())],

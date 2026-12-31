@@ -10,6 +10,8 @@ pub struct HttpBlockFormat<'a> {
     pub query_lines: &'a [String],
     /// Commented optional `?param=value` / `&param=value` lines (without leading `# `).
     pub commented_query_lines: &'a [String],
+    /// Commented disabled headers emitted as `# Name: value` lines.
+    pub commented_headers: &'a [(String, String)],
     pub eol: &'a str,
 }
 
@@ -21,6 +23,7 @@ impl Default for HttpBlockFormat<'_> {
             request_id: None,
             query_lines: &[],
             commented_query_lines: &[],
+            commented_headers: &[],
             eol: "\n",
         }
     }
@@ -81,6 +84,13 @@ impl Request {
         for (name, value) in &self.headers {
             let clean_name = sanitize_single_line(name);
             let clean_val = sanitize_single_line(value);
+            out.push_str(&format_header_line(&clean_name, &clean_val));
+            out.push_str(eol);
+        }
+        for (name, value) in fmt.commented_headers {
+            let clean_name = sanitize_single_line(name);
+            let clean_val = sanitize_single_line(value);
+            out.push_str("# ");
             out.push_str(&format_header_line(&clean_name, &clean_val));
             out.push_str(eol);
         }

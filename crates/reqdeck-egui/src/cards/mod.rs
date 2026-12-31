@@ -1,10 +1,12 @@
 mod edits;
 mod header;
 mod headers_table;
+mod hook_editor;
 mod preamble;
 mod scripts;
 mod state;
 mod structured;
+mod toolbar;
 
 use edits::{PendingEdit, apply_pending_edits};
 pub use scripts::{CardScripts, HookChange, HookEdit, ScriptRunMode};
@@ -12,8 +14,8 @@ pub use state::{BlockId, EditorViewMode, FileCardState};
 
 use crate::{
     completion_popup::CompletionPopupState,
-    editor::{self, HighlightCache},
-    theme::{self, ButtonTone, Palette, Tip as _},
+    editor::HighlightCache,
+    theme::{self, Palette},
     variable_tooltip::LazyVariables,
 };
 use eframe::egui;
@@ -32,6 +34,7 @@ use std::{
 
 use header::CardHeaderParams;
 use scripts::CardTab;
+use toolbar::{CardsToolbarCtx, show_add_request_button, show_cards_menu, show_cards_toolbar};
 
 /// Immutable per-frame environment shared across preamble, card bodies, header tables,
 /// and multiline card editors.
@@ -43,7 +46,7 @@ struct CardRenderEnv<'a> {
     source: &'a str,
     known: Option<&'a BTreeSet<String>>,
     known_rev: u64,
-    variables: Option<&'a LazyVariables>,
+    variables: Option<&'a LazyVariables<'a>>,
     response_highlight: ResponseHighlightContext<'a>,
     responses_rev: u64,
     current_frame: u64,
@@ -63,7 +66,7 @@ struct CardBlockView<'a> {
 struct CardFrameState<'a> {
     file_state: &'a mut FileCardState,
     caches: &'a mut HashMap<egui::Id, (u64, HighlightCache)>,
-    hook_editors: &'a mut HashMap<egui::Id, scripts::HookEditor>,
+    hook_editors: &'a mut HashMap<egui::Id, hook_editor::HookEditor>,
     hook_edits: &'a mut Vec<HookEdit>,
     completion: &'a mut CompletionPopupState,
     api_ref_filter: &'a mut String,
@@ -108,7 +111,7 @@ pub(super) struct RenameState {
 pub struct CardViewState {
     per_file: HashMap<PathBuf, FileCardState>,
     caches: HashMap<egui::Id, (u64, HighlightCache)>,
-    hook_editors: HashMap<egui::Id, scripts::HookEditor>,
+    hook_editors: HashMap<egui::Id, hook_editor::HookEditor>,
     /// Search text of the script API reference.
     api_ref_filter: String,
     frame_counter: u64,
@@ -166,7 +169,7 @@ pub struct CardShowContext<'a> {
     pub raw_editor: &'a mut crate::code_editor::state::CodeEditorState,
     pub known: Option<&'a BTreeSet<String>>,
     pub known_rev: u64,
-    pub variables: Option<&'a LazyVariables>,
+    pub variables: Option<&'a LazyVariables<'a>>,
     pub cached_responses: &'a BTreeSet<(PathBuf, String)>,
     pub responses_rev: u64,
     pub cursor_index: &'a mut usize,
@@ -206,7 +209,7 @@ impl CardViewState {
         let state = self.per_file.entry(path.to_path_buf()).or_default();
         state.initialized = true;
         state.raw_fallback = false;
-        if !block_matches_filter(block, &state.filter) {
+        if !block.matches_filter(&state.filter) {
             state.filter.clear();
         }
         let id = state.ensure_id(block_index);
@@ -402,7 +405,7 @@ impl CardViewState {
             };
         }
 
-        let matching = matching_block_indices(file_state, doc, buffer_rev);
+        let (matching_filter, matching) = take_matching_block_indices(file_state, doc, buffer_rev);
         if self.renaming.as_ref().is_some_and(|r| {
             r.path.as_path() != buffer.path()
                 || file_state
@@ -540,10 +543,15 @@ impl CardViewState {
                 ui.add_space(8.0);
             });
 
+        // Restore cached matching indices if the filter text did not change during this frame.
+        if file_state.filter == matching_filter {
+            file_state.cached_matching = Some((buffer_rev, matching_filter, matching));
+        }
+
         // Evict stale highlight caches for collapsed cards / removed headers.
         self.caches
             .retain(|_, (last_frame, _)| current_frame.saturating_sub(*last_frame) <= 2);
-        scripts::evict_hidden_editors(&mut self.hook_editors, current_frame, completion);
+        hook_editor::evict_hidden_editors(&mut self.hook_editors, current_frame, completion);
 
         // Clear any unconsumed focus request (e.g. when a multi-request file opens collapsed).
         *focus_editor = false;
@@ -622,31 +630,24 @@ fn sync_file_state(
     }
 }
 
-fn matching_block_indices(
+fn take_matching_block_indices(
     file_state: &mut FileCardState,
     doc: &Document,
     buffer_rev: u64,
-) -> Vec<usize> {
-    let needs_rebuild = file_state
-        .cached_matching
-        .as_ref()
-        .is_none_or(|(rev, filter, _)| *rev != buffer_rev || filter != &file_state.filter);
-    if needs_rebuild {
-        let computed: Vec<usize> = doc
-            .blocks
-            .iter()
-            .enumerate()
-            .filter_map(|(index, block)| {
-                block_matches_filter(block, &file_state.filter).then_some(index)
-            })
-            .collect();
-        file_state.cached_matching = Some((buffer_rev, file_state.filter.clone(), computed));
+) -> (String, Vec<usize>) {
+    if let Some((rev, filter, list)) = file_state.cached_matching.take()
+        && rev == buffer_rev
+        && filter == file_state.filter
+    {
+        return (filter, list);
     }
-    file_state
-        .cached_matching
-        .as_ref()
-        .map(|(_, _, list)| list.clone())
-        .unwrap_or_default()
+    let computed: Vec<usize> = doc
+        .blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(index, block)| block.matches_filter(&file_state.filter).then_some(index))
+        .collect();
+    (file_state.filter.clone(), computed)
 }
 
 struct RawFallbackCtx<'a> {
@@ -657,7 +658,7 @@ struct RawFallbackCtx<'a> {
     raw_editor: &'a mut crate::code_editor::state::CodeEditorState,
     known: Option<&'a BTreeSet<String>>,
     known_rev: u64,
-    variables: Option<&'a LazyVariables>,
+    variables: Option<&'a LazyVariables<'a>>,
     cached_responses: &'a BTreeSet<(PathBuf, String)>,
     responses_rev: u64,
     cursor_index: &'a mut usize,
@@ -722,7 +723,7 @@ fn show_raw_fallback(
                 ctx.buffer,
                 ctx.raw_editor,
                 ctx.raw_id,
-                editor::EditorHighlightContext {
+                crate::code_editor::EditorHighlightContext {
                     known: ctx.known,
                     known_rev: Some(ctx.known_rev),
                     cached_responses: Some(ctx.cached_responses),
@@ -734,15 +735,10 @@ fn show_raw_fallback(
             *ctx.cursor_index = ctx.raw_editor.head_char_index(ctx.buffer);
         });
     if append_clicked {
-        let new_idx = ctx
-            .buffer
-            .edit_text(|text| parser::append_request(text, "New request"));
-        file_state.filter.clear();
-        file_state.raw_fallback = false;
-        let new_id = file_state.ensure_id(new_idx);
-        file_state.set_id_expanded(new_id, true);
+        let (new_idx, new_id) = ctx.buffer.edit_text(|text| {
+            edits::append_request_and_select(text, file_state, pending_focus_block)
+        });
         activate_appended_block(file_state, ctx.buffer, ctx.cursor_index, new_idx, new_id);
-        *pending_focus_block = Some(new_id);
         ui.ctx().request_repaint();
     }
     file_state.drafts.clear();
@@ -1069,123 +1065,10 @@ fn apply_frame_edits(
     edit_outcome.mutations
 }
 
-struct CardsToolbarCtx<'a> {
-    root: Option<&'a Path>,
-    buffer_path: &'a Path,
-    total: usize,
-    has_preamble: bool,
-    can_create_script: bool,
-    matching: &'a [usize],
-    can_expand: bool,
-    can_collapse: bool,
-}
-
-/// Request count or filter on the left, `Add request` and the overflow menu on the right.
-fn show_cards_toolbar(
-    ui: &mut egui::Ui,
-    ctx: &CardsToolbarCtx<'_>,
-    file_state: &mut FileCardState,
-    pending_edits: &mut Vec<PendingEdit>,
-    action: &mut Option<CardAction>,
-    p: &Palette,
-) {
-    ui.horizontal(|ui| {
-        ui.set_min_height(theme::CONTROL_HEIGHT);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            show_cards_menu(ui, ctx, Some(file_state), action, p);
-            if show_add_request_button(ui, p) {
-                pending_edits.push(PendingEdit::Append);
-            }
-            ui.add_space(8.0);
-            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let filtering = !file_state.filter.trim().is_empty();
-                if ctx.total <= 1 && !filtering {
-                    ui.label(egui::RichText::new("1 request").color(p.weak));
-                    return;
-                }
-                let shown = format!("{} of {}", ctx.matching.len(), ctx.total);
-                theme::inline_filter_bar(
-                    ui,
-                    &mut file_state.filter,
-                    theme::FilterBarConfig {
-                        id: egui::Id::unique(("card_filter", ctx.root, ctx.buffer_path)),
-                        hint: &format!("Filter {} requests", ctx.total),
-                        badge: filtering.then_some((shown.as_str(), p.weak, p.subtle_pill_bg())),
-                        clear_label: "×",
-                        request_focus: false,
-                        dismissible: false,
-                        width: Some(ui.available_width().clamp(110.0, 300.0)),
-                    },
-                    p,
-                );
-            });
-        });
-    });
-}
-
-fn show_add_request_button(ui: &mut egui::Ui, p: &Palette) -> bool {
-    theme::text_button(ui, "Add request", ButtonTone::Secondary, false, true, p)
-        .tip("Add a request at the end of this file", None)
-        .clicked()
-}
-
-/// `⋯` menu of the request list. `file_state` is `None` while there are no cards to expand.
-fn show_cards_menu(
-    ui: &mut egui::Ui,
-    ctx: &CardsToolbarCtx<'_>,
-    file_state: Option<&mut FileCardState>,
-    action: &mut Option<CardAction>,
-    p: &Palette,
-) {
-    let popup_id = egui::Id::unique("reqdeck_cards_menu");
-    theme::more_menu(ui, popup_id, "More request actions", false, p, |ui| {
-        if let Some(file_state) = file_state {
-            if theme::dropdown_item(ui, "Expand all", None, ctx.can_expand, p).clicked() {
-                for &index in ctx.matching {
-                    file_state.set_block_expanded(index, true);
-                }
-                if file_state.filter.trim().is_empty() && ctx.has_preamble {
-                    file_state.preamble_expanded = true;
-                }
-                ui.close();
-            }
-            if theme::dropdown_item(ui, "Collapse all", None, ctx.can_collapse, p).clicked() {
-                for &index in ctx.matching {
-                    file_state.set_block_expanded(index, false);
-                }
-                file_state.preamble_expanded = false;
-                ui.close();
-            }
-            theme::dropdown_divider(ui, p);
-        }
-        if theme::dropdown_item(ui, "Import cURL…", None, true, p)
-            .tip("Paste a cURL command as a request", None)
-            .clicked()
-        {
-            *action = Some(CardAction::OpenImportCurl);
-            ui.close();
-        }
-        if ctx.can_create_script
-            && theme::dropdown_item(ui, "Create script…", None, true, p)
-                .tip("Add a paired .http.js file with hooks and checks", None)
-                .clicked()
-        {
-            *action = Some(CardAction::CreateScript);
-            ui.close();
-        }
-    });
-}
-
-fn block_matches_filter(block: &RequestBlock, filter: &str) -> bool {
-    block.matches_filter(filter)
-}
-
 #[cfg(test)]
 mod tests {
     use super::structured::BlockEditDraft;
     use super::*;
-    use structured::{validate_header_name, validate_url_draft};
 
     #[test]
     fn block_ids_stay_stable_across_insertions_removals_and_reorders() {
@@ -1242,17 +1125,17 @@ mod tests {
 
     #[test]
     fn validates_url_and_header_name_drafts() {
-        assert!(validate_url_draft("https://api.test/{{id}}").is_none());
-        assert!(validate_url_draft("   ").is_some());
-        assert!(validate_url_draft("https://api.test/has space").is_some());
+        assert!(parser::validate_request_url("https://api.test/{{id}}").is_none());
+        assert!(parser::validate_request_url("   ").is_some());
+        assert!(parser::validate_request_url("https://api.test/has space").is_some());
 
-        assert!(validate_header_name("Authorization").is_none());
-        assert!(validate_header_name("").is_some());
-        assert!(validate_header_name("Bad:Header").is_some());
-        assert!(validate_header_name("#comment").is_some());
-        assert!(validate_header_name("//comment").is_some());
-        assert!(validate_header_name("?query").is_some());
-        assert!(validate_header_name("&query").is_some());
+        assert!(parser::validate_header_name("Authorization").is_none());
+        assert!(parser::validate_header_name("").is_some());
+        assert!(parser::validate_header_name("Bad:Header").is_some());
+        assert!(parser::validate_header_name("#comment").is_some());
+        assert!(parser::validate_header_name("//comment").is_some());
+        assert!(parser::validate_header_name("?query").is_some());
+        assert!(parser::validate_header_name("&query").is_some());
     }
 
     #[test]
@@ -1261,11 +1144,11 @@ mod tests {
             "### Get Profile\n# @name fetchProfile\nPOST https://api.test/v2/users\n",
         );
         let block = &doc.blocks[0];
-        assert!(block_matches_filter(block, ""));
-        assert!(block_matches_filter(block, "profile"));
-        assert!(block_matches_filter(block, "FETCHPROFILE"));
-        assert!(block_matches_filter(block, "post"));
-        assert!(block_matches_filter(block, "/v2/USERS"));
-        assert!(!block_matches_filter(block, "delete"));
+        assert!(block.matches_filter(""));
+        assert!(block.matches_filter("profile"));
+        assert!(block.matches_filter("FETCHPROFILE"));
+        assert!(block.matches_filter("post"));
+        assert!(block.matches_filter("/v2/USERS"));
+        assert!(!block.matches_filter("delete"));
     }
 }

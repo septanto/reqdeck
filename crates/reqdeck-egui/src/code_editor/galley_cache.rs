@@ -1,4 +1,7 @@
-use crate::theme::{SyntaxPalette, code_line_height};
+use crate::{
+    highlight::HighlightDepsCache,
+    theme::{SyntaxPalette, code_line_height},
+};
 use eframe::egui::{self, FontId, text::LayoutJob};
 use reqdeck_core::{
     editor::SyntaxKind,
@@ -8,9 +11,20 @@ use std::{
     collections::{BTreeSet, HashMap},
     hash::{DefaultHasher, Hash, Hasher},
     ops::Range,
-    path::PathBuf,
     sync::Arc,
 };
+
+/// Syntax palette tuned for the code editor (uncolored URLs so method & vars stand out).
+pub(super) fn editor_syntax_palette(dark: bool) -> SyntaxPalette {
+    let mut palette = SyntaxPalette::new(dark);
+    palette.url = palette.plain;
+    palette
+}
+
+/// Whether comments are rendered in italics for `syntax` inside the code editor.
+pub(super) fn editor_italic_comments(syntax: SyntaxKind) -> bool {
+    syntax == SyntaxKind::Js
+}
 
 /// Maximum number of per-line galleys retained in memory before evicting oldest entries.
 const MAX_CACHED_LINES: usize = 1024;
@@ -69,12 +83,7 @@ pub struct LineGalleyCache {
     lex_buffer_rev: Option<u64>,
     lex_text_len: usize,
     lex_syntax: SyntaxKind,
-    lex_trust_known: bool,
-    lex_known_rev: Option<u64>,
-    lex_known: BTreeSet<String>,
-    lex_responses_rev: Option<u64>,
-    lex_current_file: Option<PathBuf>,
-    lex_cached_responses: BTreeSet<(PathBuf, String)>,
+    lex_deps: HighlightDepsCache,
 
     // Per-line galley cache
     shape_key: Option<ShapeKey>,
@@ -118,35 +127,12 @@ impl LineGalleyCache {
 
     /// Ensure full-file syntax spans are up to date for `req`.
     pub fn sync_lex(&mut self, req: LexRequest<'_>) {
-        let trust_known = req.known.is_some();
-        let known_changed = match (req.known_rev, self.lex_known_rev) {
-            (Some(rev), Some(cached)) => rev != cached || self.lex_trust_known != trust_known,
-            (None, None) => match req.known {
-                Some(k) => !self.lex_trust_known || &self.lex_known != k,
-                None => self.lex_trust_known,
-            },
-            _ => true,
-        };
-        let responses_changed = match (req.responses_rev, self.lex_responses_rev) {
-            (Some(rev), Some(cached)) => {
-                rev != cached
-                    || self.lex_current_file.as_deref() != req.responses.map(|ctx| ctx.current_file)
-            }
-            (None, None) => match req.responses {
-                Some(ctx) => {
-                    self.lex_current_file.as_deref() != Some(ctx.current_file)
-                        || &self.lex_cached_responses != ctx.cached_responses
-                }
-                None => self.lex_current_file.is_some() || !self.lex_cached_responses.is_empty(),
-            },
-            _ => true,
-        };
-
         let valid = self.lex_buffer_rev == Some(req.buffer_rev)
             && self.lex_text_len == req.text.len()
             && self.lex_syntax == req.syntax
-            && !known_changed
-            && !responses_changed;
+            && self
+                .lex_deps
+                .matches(req.known, req.known_rev, req.responses, req.responses_rev);
         if valid {
             return;
         }
@@ -160,27 +146,8 @@ impl LineGalleyCache {
         self.lex_buffer_rev = Some(req.buffer_rev);
         self.lex_text_len = req.text.len();
         self.lex_syntax = req.syntax;
-        self.lex_trust_known = trust_known;
-        self.lex_known_rev = req.known_rev;
-        if req.known_rev.is_some() {
-            self.lex_known.clear();
-        } else if let Some(known) = req.known {
-            self.lex_known.clone_from(known);
-        } else {
-            self.lex_known.clear();
-        }
-        self.lex_responses_rev = req.responses_rev;
-        if let Some(ctx) = req.responses {
-            self.lex_current_file = Some(ctx.current_file.to_path_buf());
-            if req.responses_rev.is_some() {
-                self.lex_cached_responses.clear();
-            } else {
-                self.lex_cached_responses.clone_from(ctx.cached_responses);
-            }
-        } else {
-            self.lex_current_file = None;
-            self.lex_cached_responses.clear();
-        }
+        self.lex_deps
+            .update(req.known, req.known_rev, req.responses, req.responses_rev);
 
         #[cfg(test)]
         {
@@ -233,11 +200,8 @@ impl LineGalleyCache {
             return entry.clone();
         }
 
-        let mut palette = SyntaxPalette::new(dark);
-        // In running text the method and variables already mark the request line; a colored URL
-        // only competes with them.
-        palette.url = palette.plain;
-        let italic_comments = syntax == SyntaxKind::Js;
+        let palette = editor_syntax_palette(dark);
+        let italic_comments = editor_italic_comments(syntax);
         let mut job = LayoutJob::default();
         job.wrap.max_width = wrap_width.map(quantize_wrap_width).unwrap_or(f32::INFINITY);
         if line_range.is_empty() {

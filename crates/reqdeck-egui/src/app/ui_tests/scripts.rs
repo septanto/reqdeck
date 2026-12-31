@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::mpsc;
 
 #[test]
 fn script_trust_dialog_cancel_preserves_response_and_send_without_scripts_works() {

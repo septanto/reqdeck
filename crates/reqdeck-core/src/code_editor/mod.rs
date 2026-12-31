@@ -5,6 +5,7 @@
 
 pub mod brackets;
 pub mod completion;
+pub mod diagnostics;
 pub mod folding;
 pub mod history;
 pub mod line_index;
@@ -14,9 +15,14 @@ pub mod snippet;
 
 pub use brackets::find_matching_bracket;
 pub use completion::{CompletionItem, CompletionKind, CompletionList};
+pub use diagnostics::{
+    Diagnostic, DiagnosticSeverity, LineMarker, collect_line_markers, collect_script_line_markers,
+    count_marker_severities,
+};
 pub use folding::{
-    FoldMap, FoldRegion, LineEditDelta, adjust_collapsed_lines_for_edit, collapse_all_targets,
-    compute_http_json_folds, enclosing_fold_at_line,
+    CodeRow, FoldMap, FoldRegion, LineEditDelta, adjust_collapsed_lines_for_edit,
+    caret_collapse_target, caret_expand_target, collapse_all_targets, compute_http_json_folds,
+    enclosing_fold_at_line, partition_folds, visible_code_rows,
 };
 pub use history::{COALESCE_WINDOW_MS, EditEntry, EditHistory, EditKind};
 pub use line_index::{

@@ -1,4 +1,4 @@
-use crate::{editor, variable_tooltip::LazyVariables};
+use crate::variable_tooltip::LazyVariables;
 use eframe::egui;
 use reqdeck_core::{
     editor::SyntaxKind,
@@ -262,7 +262,7 @@ impl EditorCaches {
         {
             return (cached.known.clone(), cached.revision);
         }
-        let known = editor::known_variables(buffer.text(), workspace.env_names()).map(Arc::new);
+        let known = env::known_variables(buffer.text(), workspace.env_names()).map(Arc::new);
         self.known_vars_seq = self.known_vars_seq.wrapping_add(1);
         let rev = self.known_vars_seq;
         self.known_vars = Some(CachedKnownVars {
@@ -277,18 +277,20 @@ impl EditorCaches {
 
     /// Build a [`LazyVariables`] handle for hover inspection of the open `.http` buffer.
     ///
-    /// Returns a pre-populated handle on cache hit, or a deferred loader on cache miss so
-    /// no disk or OS environment I/O happens unless a `{{variable}}` is actually hovered.
-    pub(super) fn prepare_variables(
+    /// Returns a pre-populated handle on cache hit, or a deferred borrowing loader on cache miss so
+    /// no disk, OS environment I/O, or script-variable map cloning happens unless a `{{variable}}`
+    /// is actually hovered.
+    pub(super) fn prepare_variables<'a>(
         &self,
-        workspace: &Workspace,
-    ) -> Option<(VariablesCacheKey, LazyVariables)> {
-        let root = workspace.root()?;
-        let buffer = workspace
-            .buffer()
-            .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)?;
+        root: Option<&'a Path>,
+        selected_env: Option<&'a Path>,
+        env_rev: u64,
+        overlay: &'a env::Values,
+        buffer: Option<&reqdeck_core::editor::EditorBuffer>,
+    ) -> Option<(VariablesCacheKey, LazyVariables<'a>)> {
+        let root = root?;
+        let buffer = buffer.filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)?;
         let buffer_rev = buffer.revision();
-        let env_rev = workspace.env_names_revision();
         let key = VariablesCacheKey {
             path: Some(buffer.path().to_path_buf()),
             buffer_revision: buffer_rev,
@@ -301,16 +303,12 @@ impl EditorCaches {
         {
             return Some((key, LazyVariables::cached(cached.variables.clone())));
         }
-        let lazy = LazyVariables::deferred(
-            root.to_path_buf(),
-            workspace.selected_environment().map(Path::to_path_buf),
-            workspace.script_vars().as_values(),
-        );
+        let lazy = LazyVariables::deferred(root, selected_env, overlay);
         Some((key, lazy))
     }
 
     /// Persist the result of a deferred [`LazyVariables`] load if it was triggered this frame.
-    pub(super) fn finish_variables(&mut self, key: VariablesCacheKey, lazy: LazyVariables) {
+    pub(super) fn finish_variables(&mut self, key: VariablesCacheKey, lazy: LazyVariables<'_>) {
         if let Some(loaded) = lazy.into_newly_loaded() {
             self.variables = Some(CachedVariables {
                 path: key.path,

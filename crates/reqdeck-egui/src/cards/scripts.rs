@@ -1,29 +1,25 @@
 //! `Before send` and `After response` tabs of an expanded card: the request's own hooks from
 //! the paired `<file>.http.js`, with the results of its last run.
 
-use super::{CardAction, CardBlockView, CardFrameState, CardRenderEnv, PendingEdit};
+use super::{
+    CardAction, CardBlockView, CardFrameState, CardRenderEnv, PendingEdit,
+    hook_editor::{CodePane, HookEditor, HookPane, default_params, show_code},
+};
 use crate::{
-    code_editor::{
-        self, CodeEditorOptions, EditorLineMarker, EmbeddedView, MarkerSeverity,
-        state::CodeEditorState,
-    },
-    completion_popup::{CompletionPopupState, CompletionProvider},
-    editor::EditorHighlightContext,
-    editor_snippets::{SnippetInsertion, plan_snippet_insertion},
+    completion_popup::CompletionProvider,
+    editor_snippets::SnippetInsertion,
     js_snippets,
-    theme::{self, ButtonTone, Palette, Tip as _},
+    theme::{self, Palette, Tip as _},
 };
 use eframe::egui;
 use reqdeck_core::{
-    code_editor::{Selection, byte_to_char_index},
-    editor::EditorBuffer,
     parser::{RequestBlock, UNNAMED_REQUEST},
     response_ref::suggest_request_id,
     script::{
-        HookPhase, HookReport, ScriptErrorKind, ScriptLocation, catalog,
+        HookReport, HookResult, ScriptLocation,
         complete::{CompletionContext, HookScope},
         discover::sidecar_path,
-        hooks::{HookLookup, HookPosition, HookSlot, HookText, NotEditableReason},
+        hooks::{HookLookup, HookSlot},
         paired::{PairedScript, PairedScriptError},
     },
 };
@@ -31,9 +27,6 @@ use std::{borrow::Cow, collections::HashMap, path::Path};
 
 /// Failures listed under the script. The rest stay in the response's `Scripts` tab.
 const MAX_LISTED_FAILURES: usize = 3;
-
-/// Script editors kept for hidden tabs, so switching back keeps their undo history.
-const MAX_RETAINED_EDITORS: usize = 32;
 
 /// An edit to one hook of the paired script.
 pub struct HookEdit {
@@ -47,22 +40,6 @@ pub enum HookChange {
     SetBody(String),
     /// Add the hook with this code, and the script file if there is none.
     Create(String),
-}
-
-/// Snippets offered while a hook is empty, as button label and catalog trigger.
-fn starters(slot: HookSlot) -> [(&'static str, &'static str); 3] {
-    match slot {
-        HookSlot::Before => [
-            ("Set header", "reqId"),
-            ("Set query", "queryCursor"),
-            ("Sign body", "hmac"),
-        ],
-        HookSlot::After => [
-            ("Test response", "test"),
-            ("Check time", "expectFast"),
-            ("Save variable", "varsSet"),
-        ],
-    }
 }
 
 /// What an expanded card shows below the headers.
@@ -142,259 +119,40 @@ impl CardScripts<'_> {
 }
 
 /// Outcome of one hook in its last run.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct HookResult {
-    passed: usize,
-    failures: Vec<HookFailure>,
-    aborted: bool,
-    /// The script changed after this run, so its line numbers no longer apply.
-    stale: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct HookFailure {
-    message: String,
-    /// 1-based script line, unless the result is stale.
-    line: Option<usize>,
-}
-
-impl HookResult {
-    pub(super) fn from_report(
-        report: &HookReport,
-        slot: HookSlot,
-        script_fingerprint: Option<u64>,
-    ) -> Self {
-        let phase = match slot {
-            HookSlot::Before => HookPhase::RequestBefore,
-            HookSlot::After => HookPhase::RequestAfter,
-        };
-        let stale = report.source_fingerprint != script_fingerprint;
-        let line = |location: &Option<ScriptLocation>| {
-            location.as_ref().filter(|_| !stale).map(|loc| loc.line)
-        };
-        let tests = report.tests.iter().filter(|test| test.phase == phase);
-        let mut failures: Vec<HookFailure> = tests
-            .clone()
-            .filter(|test| !test.passed)
-            .map(|test| HookFailure {
-                message: match &test.error {
-                    Some(error) => format!("{}: {error}", test.name),
-                    None => test.name.clone(),
-                },
-                line: line(&test.location),
-            })
-            .collect();
-        let errors = || {
-            report
-                .hooks
-                .iter()
-                .filter(|hook| hook.phase == phase)
-                .filter_map(|hook| hook.error.as_ref())
-        };
-        failures.extend(errors().map(|error| HookFailure {
-            message: error.message.clone(),
-            line: line(&error.location),
-        }));
-        Self {
-            passed: tests.filter(|test| test.passed).count(),
-            failures,
-            aborted: errors().any(|error| error.kind == ScriptErrorKind::Aborted),
-            stale,
-        }
-    }
-
-    /// Short text next to the tabs, such as `1 failed`. `None` when the hook reported nothing.
-    fn summary(&self) -> Option<String> {
-        let text = if self.aborted {
-            "Request stopped".to_owned()
-        } else if !self.failures.is_empty() {
-            format!("{} failed", self.failures.len())
-        } else if self.passed > 0 {
-            format!("{} passed", self.passed)
-        } else {
-            return None;
-        };
-        Some(if self.stale {
-            format!("Last run: {}", text.to_lowercase())
-        } else {
-            text
-        })
-    }
-
-    fn color(&self, p: &Palette) -> egui::Color32 {
-        if self.stale {
-            p.weak
-        } else if self.failures.is_empty() {
-            p.success
-        } else {
-            p.danger
-        }
+fn hook_result_color(result: &HookResult, p: &Palette) -> egui::Color32 {
+    if result.stale {
+        p.weak
+    } else if result.failures.is_empty() {
+        p.success
+    } else {
+        p.danger
     }
 }
 
-pub(super) fn show_result_summary(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    env: CardRenderEnv<'_>,
-    block: &RequestBlock,
-    slot: HookSlot,
-) {
-    if let Some(result) = hook_result(env, block, slot)
+pub(super) fn show_result_summary(ui: &mut egui::Ui, p: &Palette, result: Option<&HookResult>) {
+    if let Some(result) = result
         && let Some(summary) = result.summary()
     {
         ui.add(
-            egui::Label::new(egui::RichText::new(summary).small().color(result.color(p)))
-                .selectable(false)
-                .truncate(),
+            egui::Label::new(
+                egui::RichText::new(summary)
+                    .small()
+                    .color(hook_result_color(result, p)),
+            )
+            .selectable(false)
+            .truncate(),
         );
     }
 }
 
-fn hook_result(env: CardRenderEnv<'_>, block: &RequestBlock, slot: HookSlot) -> Option<HookResult> {
+pub(super) fn hook_result(
+    env: CardRenderEnv<'_>,
+    block: &RequestBlock,
+    slot: HookSlot,
+) -> Option<HookResult> {
     let report = env.scripts.last_reports.get(block.request_id.as_deref()?)?;
     let fingerprint = env.scripts.open().map(PairedScript::fingerprint);
     Some(HookResult::from_report(report, slot, fingerprint))
-}
-
-/// What a script tab has to show.
-enum HookPane {
-    Code(Box<HookCode>),
-    /// Code that can only be edited in the script file, as the single line responsible.
-    ReadOnly {
-        reason: NotEditableReason,
-        line: usize,
-    },
-    /// No hook yet. The first edit creates it.
-    Draft,
-}
-
-struct HookCode {
-    text: HookText,
-    position: HookPosition,
-    params: Vec<String>,
-    /// Hook body in the script, as last read or written here.
-    body: String,
-}
-
-/// Retained editor of one script tab.
-pub(super) struct HookEditor {
-    last_frame: u64,
-    request_id: String,
-    /// `None` when there is no script file.
-    script_revision: Option<u64>,
-    pane: HookPane,
-    buffer: EditorBuffer,
-    state: CodeEditorState,
-}
-
-impl HookEditor {
-    fn new(script: Option<&PairedScript>, path: &Path, id: &str, slot: HookSlot) -> Self {
-        let source = script.map_or("", |script| script.buffer().text());
-        let lookup = script.map(|script| script.hooks().lookup(id, slot));
-        let (pane, content) = match lookup {
-            Some(HookLookup::Found { body, params }) => {
-                let text = HookText::new(source, &body);
-                let content = text.content().to_owned();
-                let code = HookCode {
-                    position: text.position(source, body.start),
-                    text,
-                    params,
-                    body: source[body].to_owned(),
-                };
-                (HookPane::Code(Box::new(code)), content)
-            }
-            Some(HookLookup::NotEditable { reason, at }) => {
-                let start = source[..at].rfind('\n').map_or(0, |newline| newline + 1);
-                let code = source[start..].lines().next().unwrap_or("").trim();
-                let line = source[..start].matches('\n').count() + 1;
-                (HookPane::ReadOnly { reason, line }, code.to_owned())
-            }
-            Some(HookLookup::Missing { .. }) | None => (HookPane::Draft, String::new()),
-        };
-        // Snippets go after the existing code until the caret is moved.
-        let mut state = CodeEditorState::default();
-        state.selection = Selection::collapsed(content.len());
-        Self {
-            last_frame: 0,
-            request_id: id.to_owned(),
-            script_revision: script.map(|script| script.buffer().revision()),
-            pane,
-            buffer: EditorBuffer::in_memory(path, content),
-            state,
-        }
-    }
-
-    /// Follow changes to the script and to the request's id. The editor is rebuilt, which clears
-    /// its undo history, only when something else changed this hook.
-    fn sync(&mut self, script: Option<&PairedScript>, path: &Path, id: &str, slot: HookSlot) {
-        let revision = script.map(|script| script.buffer().revision());
-        if self.request_id == id && self.script_revision == revision {
-            return;
-        }
-        if !self.follow(script, id, slot) {
-            *self = Self::new(script, path, id, slot);
-        }
-        self.request_id = id.to_owned();
-        self.script_revision = revision;
-    }
-
-    /// Update positions if this hook still holds what was written here.
-    fn follow(&mut self, script: Option<&PairedScript>, id: &str, slot: HookSlot) -> bool {
-        let Some(script) = script else {
-            return matches!(self.pane, HookPane::Draft);
-        };
-        let source = script.buffer().text();
-        match (script.hooks().lookup(id, slot), &mut self.pane) {
-            (HookLookup::Missing { .. }, HookPane::Draft) => true,
-            (HookLookup::Found { body, params }, HookPane::Code(code))
-                if source[body.clone()] == code.body =>
-            {
-                code.position = code.text.position(source, body.start);
-                code.params = params;
-                true
-            }
-            (HookLookup::Found { body, params }, pane @ HookPane::Draft) => {
-                let created = HookText::created_from(source, &body, self.buffer.text());
-                let Some(text) = created else {
-                    return false;
-                };
-                *pane = HookPane::Code(Box::new(HookCode {
-                    position: text.position(source, body.start),
-                    text,
-                    params,
-                    body: source[body].to_owned(),
-                }));
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Insert a snippet at the caret. Whole statements get a line of their own.
-    fn insert(&mut self, insertion: &SnippetInsertion, now_ms: u64) {
-        let text = self.buffer.text();
-        let mut at = self.state.selection.clamp(text).head;
-        let mut insertion = insertion.clone();
-        let line_start = text[..at].rfind('\n').map_or(0, |newline| newline + 1);
-        let line_end = text[at..]
-            .find('\n')
-            .map_or(text.len(), |newline| at + newline);
-        if insertion.template.ends_with([';', '}']) && !text[line_start..line_end].trim().is_empty()
-        {
-            at = line_end;
-            insertion.template.insert(0, '\n');
-        }
-        let cursor = byte_to_char_index(text, at);
-        let plan = plan_snippet_insertion(text, cursor, &insertion);
-        self.state.insert_snippet(
-            &mut self.buffer,
-            plan.range,
-            &plan.replacement,
-            plan.selection,
-            now_ms,
-        );
-        self.state.request_focus = true;
-    }
 }
 
 /// Id of the request's hooks: its `# @name`, or the name its first script will add.
@@ -412,11 +170,6 @@ fn hook_request_id<'a>(env: CardRenderEnv<'a>, block: &'a RequestBlock) -> Cow<'
             || (env.scripts.open()).is_some_and(|script| script.hooks().has_request(id))
     };
     Cow::Owned(suggest_request_id(title, is_taken))
-}
-
-fn default_params(slot: HookSlot) -> Vec<String> {
-    let names = slot.default_params();
-    names.iter().map(|&name| name.to_owned()).collect()
 }
 
 fn hook_editor_id(env: CardRenderEnv<'_>, card: CardBlockView<'_>, slot: HookSlot) -> egui::Id {
@@ -448,25 +201,10 @@ pub(super) fn show_insert_button(
     js_snippets::show_hook_insert_button(ui, id, slot, &params, filter, p)
 }
 
-/// Free what hidden script editors don't need, and close a completion list whose editor is gone.
-pub(super) fn evict_hidden_editors(
-    editors: &mut HashMap<egui::Id, HookEditor>,
-    current_frame: u64,
-    completion: &mut CompletionPopupState,
-) {
-    let is_shown = |editor: &HookEditor| editor.last_frame == current_frame;
-    if completion
-        .active_editor()
-        .is_some_and(|id| !editors.get(&id).is_some_and(is_shown))
-    {
-        completion.close();
-    }
-    if editors.len() > MAX_RETAINED_EDITORS {
-        editors.retain(|_, editor| is_shown(editor));
-    }
-    for editor in editors.values_mut().filter(|editor| !is_shown(editor)) {
-        editor.state.clear_render_caches();
-    }
+pub(super) struct ScriptTabArgs<'a> {
+    pub slot: HookSlot,
+    pub result: Option<&'a HookResult>,
+    pub insertion: Option<SnippetInsertion>,
 }
 
 pub(super) fn show_script_tab(
@@ -475,10 +213,15 @@ pub(super) fn show_script_tab(
     env: CardRenderEnv<'_>,
     state: &mut CardFrameState<'_>,
     card: CardBlockView<'_>,
-    slot: HookSlot,
-    insertion: Option<SnippetInsertion>,
+    args: ScriptTabArgs<'_>,
 ) {
-    let result = hook_result(env, card.block, slot).unwrap_or_default();
+    let ScriptTabArgs {
+        slot,
+        result,
+        insertion,
+    } = args;
+    let default_result = HookResult::default();
+    let result = result.unwrap_or(&default_result);
     let script = match env.scripts.script {
         Some(Err(error)) => {
             show_unreadable_script(ui, p, state, env, error);
@@ -589,7 +332,7 @@ pub(super) fn show_script_tab(
         show_save_error(ui, p, state, error);
         return;
     }
-    show_failures(ui, p, &result);
+    show_failures(ui, p, result);
     ui.add_space(8.0);
     // Keep draft / read-only explanations ahead of general script-run notes.
     let run_note = run_mode_note(env.scripts.run_mode)
@@ -687,176 +430,6 @@ fn file_hook_note(env: CardRenderEnv<'_>, slot: HookSlot) -> Option<&'static str
         })
 }
 
-struct CodePane<'a> {
-    first_line: usize,
-    /// Line that opens the hook. The brace that closes it is shown too.
-    header: Option<&'a str>,
-    /// Show script line numbers.
-    numbered: bool,
-    failures: &'a [HookFailure],
-    label: &'a str,
-    /// Completion for editable code. `None` makes the code read-only.
-    completion: Option<(&'a mut CompletionPopupState, CompletionProvider<'a>)>,
-    /// Slot and parameters of an editable hook, to offer starters while it is empty.
-    starters: Option<(HookSlot, &'a [String])>,
-}
-
-struct CodePaneOutput {
-    response: egui::Response,
-    starter: Option<SnippetInsertion>,
-}
-
-fn show_code(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    id: egui::Id,
-    buffer: &mut EditorBuffer,
-    state: &mut CodeEditorState,
-    mut pane: CodePane<'_>,
-) -> CodePaneOutput {
-    let read_only = pane.completion.is_none();
-    let enabled = ui.is_enabled();
-    let mut completion_open = false;
-    if let Some((popup, provider)) = pane.completion.as_mut().filter(|_| enabled) {
-        completion_open = popup.is_active_in(id);
-        popup.handle_keys_before_editor(ui.ctx(), id, buffer, state, *provider);
-        completion_open |= popup.is_active_in(id);
-    }
-    let line_count = buffer.text().matches('\n').count() + 1;
-    let end_line = pane.first_line + line_count;
-    let markers: Vec<EditorLineMarker> = pane
-        .failures
-        .iter()
-        .filter_map(|failure| {
-            let line = failure
-                .line
-                .filter(|line| (pane.first_line..end_line).contains(line))?;
-            Some(EditorLineMarker {
-                line: line - pane.first_line,
-                severity: MarkerSeverity::Error,
-                message: failure.message.clone(),
-            })
-        })
-        .collect();
-    let focused = ui.ctx().memory(|mem| mem.has_focus(id));
-    theme::card_field_frame_focused(p, focused)
-        .show(ui, |ui| {
-            let response = egui::ScrollArea::horizontal()
-                .id_salt(id.with("hscroll"))
-                .max_width(ui.available_width())
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    let font = egui::TextStyle::Monospace.resolve(ui.style());
-                    let row = egui::vec2(ui.available_width(), code_editor::code_row_height(&font));
-                    let header_rect = pane
-                        .header
-                        .map(|_| ui.allocate_exact_size(row, egui::Sense::hover()).0);
-                    let output = code_editor::show_with_options(
-                        ui,
-                        buffer,
-                        state,
-                        CodeEditorOptions {
-                            id,
-                            highlight: EditorHighlightContext {
-                                known: None,
-                                known_rev: None,
-                                cached_responses: None,
-                                responses_rev: None,
-                                word_wrap: false,
-                            },
-                            variables: None,
-                            line_markers: &markers,
-                            gutter_actions: &[],
-                            active_lines: None,
-                            suppress_completion_keys: completion_open,
-                            embedded: Some(EmbeddedView {
-                                first_line_number: pane.first_line,
-                                last_line_number: end_line,
-                                show_line_numbers: pane.numbered,
-                                label: pane.label,
-                                read_only,
-                            }),
-                        },
-                    );
-                    if !read_only && buffer.text().is_empty() {
-                        ui.painter().text(
-                            egui::pos2(output.gutter.text_left(), output.response.rect.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            "Type JavaScript, or start with one of these",
-                            egui::FontId::proportional(13.0),
-                            p.weak,
-                        );
-                    }
-                    if let (Some(header), Some(header_rect)) = (pane.header, header_rect) {
-                        let (footer_rect, _) = ui.allocate_exact_size(row, egui::Sense::hover());
-                        for (rect, line, text) in [
-                            (header_rect, pane.first_line - 1, header),
-                            (footer_rect, end_line, "}"),
-                        ] {
-                            output
-                                .gutter
-                                .paint_line(ui, rect, line, text, p.gutter_line_number());
-                        }
-                    }
-                    if let Some((popup, provider)) = pane.completion.filter(|_| enabled) {
-                        popup.update_after_editor(buffer, state, &output, provider);
-                        popup.show_popup(ui.ctx(), id, output.caret_rect, buffer, state);
-                    }
-                    output.response
-                })
-                .inner;
-            let starter = pane
-                .starters
-                .filter(|_| buffer.text().trim().is_empty())
-                .and_then(|(slot, params)| show_starters(ui, p, slot, params));
-            CodePaneOutput { response, starter }
-        })
-        .inner
-}
-
-/// Buttons that insert a first snippet into an empty hook.
-fn show_starters(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    slot: HookSlot,
-    params: &[String],
-) -> Option<SnippetInsertion> {
-    let mut chosen = None;
-    ui.add_space(8.0);
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 8.0;
-        for (label, trigger) in starters(slot) {
-            let snippet = catalog::all_snippets()
-                .iter()
-                .find(|snippet| snippet.trigger == trigger)
-                .expect("starters are in the catalog");
-            let missing = snippet.missing_param(params);
-            let enabled = missing.is_none();
-            let tip = match missing {
-                Some(name) => format!(
-                    "Needs `{name}`. Add it to {}(…) in the script file.",
-                    slot.key()
-                ),
-                None => snippet.description.to_owned(),
-            };
-            let tone = ButtonTone::Secondary;
-            if theme::text_button(ui, label, tone, false, enabled, p)
-                .tip(&tip, None)
-                .clicked()
-                && enabled
-            {
-                chosen = Some(SnippetInsertion {
-                    template: snippet.body.to_owned(),
-                    top_level: false,
-                    label: snippet.label.to_owned(),
-                });
-            }
-        }
-    });
-    chosen
-}
-
 fn show_failures(ui: &mut egui::Ui, p: &Palette, result: &HookResult) {
     for failure in result.failures.iter().take(MAX_LISTED_FAILURES) {
         ui.add_space(8.0);
@@ -910,7 +483,9 @@ fn show_footer(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use reqdeck_core::script::{HookExecution, ScriptError, TestResult};
+    use reqdeck_core::script::{
+        HookExecution, HookPhase, ScriptError, ScriptErrorKind, TestResult,
+    };
     use std::time::Duration;
 
     fn test(phase: HookPhase, passed: bool, line: usize) -> TestResult {

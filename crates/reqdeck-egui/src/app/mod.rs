@@ -1,8 +1,11 @@
+mod chrome;
 mod editor_caches;
+mod editor_header;
+mod editor_panel;
 mod modals;
-mod panels;
 mod request_session;
 mod response_cache;
+mod runner;
 
 use crate::{
     cards::{BlockMutation, CardViewState, EditorViewMode},
@@ -10,29 +13,30 @@ use crate::{
     explorer::{self as explorer_ui, ExplorerState},
     file_dialog::FileDialog,
     finder::QuickFinder,
+    import_ui::{NativeFilePicker, PollPicker},
     pins::PinSidebarAction,
     theme::{self, Palette},
 };
 use anyhow::{Context, Result};
 use editor_caches::EditorCaches;
 use eframe::egui;
-use modals::{ActiveModal, CloseFailedModal, PendingTrustRequest, TrustScriptsModal};
+use modals::{ActiveModal, CloseFailedModal};
 use reqdeck_core::{
     editor::{EditorBuffer, SyntaxKind},
     explorer,
     finder::{RequestIndex, WorkspaceFinder},
     parser,
-    response::{ResponseState, ResponseTab},
-    script::{self, ScriptLocation, ScriptOutcome, discover},
+    response::ResponseTab,
+    script::{ScriptLocation, discover},
     state::{FontPreferences, StateStore, UiPreferences},
     workspace::Workspace,
 };
-use request_session::{InFlightRequest, RequestSession, SendAllBatch};
+use request_session::RequestSession;
 use response_cache::{BlockKey, RequestIdentity, ResponseKey};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool, mpsc},
+    sync::Arc,
 };
 
 struct RawJump {
@@ -45,9 +49,11 @@ pub struct ReqDeckApp {
     state: StateStore,
     prefs: UiPreferences,
     code_editors: HashMap<PathBuf, CodeEditorState>,
+    code_editor_lru: Vec<PathBuf>,
+    last_recorded_request: Option<(PathBuf, u64, usize)>,
     completion_popup: crate::completion_popup::CompletionPopupState,
-    problems: panels::EditorProblems,
-    problem_jump: Option<panels::ProblemJump>,
+    problems: chrome::EditorProblems,
+    problem_jump: Option<chrome::ProblemJump>,
     cards: CardViewState,
     explorer_ui: ExplorerState,
     request_index: RequestIndex,
@@ -57,7 +63,7 @@ pub struct ReqDeckApp {
     error: Option<String>,
     error_from_flush: bool,
     status: String,
-    folder_picker: Option<mpsc::Receiver<Option<PathBuf>>>,
+    folder_picker: NativeFilePicker<()>,
     modal: Option<ActiveModal>,
     discard_on_exit: bool,
     focus_editor: bool,
@@ -67,14 +73,6 @@ pub struct ReqDeckApp {
     pending_custom_fonts: bool,
     font_warning: Option<String>,
     styled: bool,
-}
-
-fn format_origin_prefix(root: &Path, rel_path: &Path) -> String {
-    format!(
-        "{} · {}",
-        theme::format_workspace_path(root).folder_name,
-        reqdeck_core::fs_safe::format_posix_path(rel_path)
-    )
 }
 
 impl ReqDeckApp {
@@ -98,8 +96,10 @@ impl ReqDeckApp {
             state,
             prefs,
             code_editors: HashMap::new(),
+            code_editor_lru: Vec::new(),
+            last_recorded_request: None,
             completion_popup: crate::completion_popup::CompletionPopupState::default(),
-            problems: panels::EditorProblems::default(),
+            problems: chrome::EditorProblems::default(),
             problem_jump: None,
             cards: CardViewState::default(),
             explorer_ui: ExplorerState::default(),
@@ -110,7 +110,7 @@ impl ReqDeckApp {
             error: None,
             error_from_flush: false,
             status: "Open a workspace to get started".into(),
-            folder_picker: None,
+            folder_picker: NativeFilePicker::default(),
             modal: None,
             discard_on_exit: false,
             focus_editor: false,
@@ -403,6 +403,11 @@ impl ReqDeckApp {
     }
 
     fn reconcile_active_buffer(&mut self) {
+        if let Some(buffer) = self.workspace.buffer()
+            && let Some(editor_state) = self.code_editors.get_mut(buffer.path())
+        {
+            editor_state.snapshot_text_hash(buffer.text());
+        }
         let mut mutations = Vec::new();
         if let Some(buffer) = self.workspace.buffer_mut()
             && buffer.syntax_kind() == SyntaxKind::Http
@@ -420,16 +425,59 @@ impl ReqDeckApp {
         }
     }
 
-    /// Unified file-open flow shared by Explorer clicks and the Quick Finder.
-    fn open_file(&mut self, path: &Path) -> Result<()> {
-        self.reconcile_active_buffer();
-        self.workspace.select(path)?;
+    /// Central state transition whenever the active editor file changes (file open, create,
+    /// jump, sidecar creation, or import). Ensures completion popups, paired-file metadata,
+    /// jump state, card state, and editor render/LRU caches stay consistently synchronized.
+    pub(super) fn on_active_file_changed(&mut self, path: &Path, focus_editor: bool) {
         self.completion_popup.close();
         self.caches.invalidate_paired_http_meta();
         self.cards.on_file_opened(path);
         self.pending_raw_jump = None;
+        self.problem_jump = None;
+        self.focus_editor = focus_editor;
+        for (editor_path, state) in &mut self.code_editors {
+            if editor_path.as_path() != path {
+                state.clear_render_caches();
+            }
+        }
+        self.code_editor_lru.retain(|p| p.as_path() != path);
+        self.code_editor_lru.push(path.to_path_buf());
+        const MAX_RETAINED_CODE_EDITORS: usize = 32;
+        while self.code_editors.len() > MAX_RETAINED_CODE_EDITORS {
+            let Some(oldest) = self.code_editor_lru.first().cloned() else {
+                break;
+            };
+            if oldest.as_path() == path {
+                break;
+            }
+            self.code_editor_lru.remove(0);
+            self.code_editors.remove(&oldest);
+        }
+    }
+
+    /// Synchronize session/response state and persisted last-environment after a workspace
+    /// mutation that may have switched or cleared the session or active environment.
+    pub(super) fn sync_session_after_workspace_change(
+        &mut self,
+        session_gen_before: u64,
+        env_before: Option<&Path>,
+    ) -> bool {
+        let session_changed = self.workspace.session_generation() != session_gen_before;
+        if session_changed {
+            self.session.reset_for_session_change(false);
+        }
+        if self.workspace.selected_environment() != env_before {
+            self.sync_last_env();
+        }
+        session_changed
+    }
+
+    /// Unified file-open flow shared by Explorer clicks and the Quick Finder.
+    fn open_file(&mut self, path: &Path) -> Result<()> {
         self.reconcile_active_buffer();
-        self.focus_editor = true;
+        self.workspace.select(path)?;
+        self.on_active_file_changed(path, true);
+        self.reconcile_active_buffer();
         self.flush_state();
         Ok(())
     }
@@ -493,15 +541,19 @@ impl ReqDeckApp {
         }
     }
 
-    /// Identity of the request block at `block_index`, or of the block under the cursor
-    /// when `block_index` is `None`. `None` when no `.http` block is selected.
-    fn request_identity(&mut self, block_index: Option<usize>) -> Option<RequestIdentity> {
-        let path = self
-            .workspace
-            .buffer()
-            .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)?
-            .path()
-            .to_path_buf();
+    /// Resolve the active `.http` block at `block_index` (or under the cursor when `None`)
+    /// without mutating session/navigation state.
+    fn resolve_request_block(
+        &mut self,
+        block_index: Option<usize>,
+    ) -> Option<(PathBuf, u64, usize, Arc<parser::Document>)> {
+        let (path, rev) = {
+            let buffer = self
+                .workspace
+                .buffer()
+                .filter(|buffer| buffer.syntax_kind() == SyntaxKind::Http)?;
+            (buffer.path().to_path_buf(), buffer.revision())
+        };
         let doc = self.cached_document()?;
         let index = match block_index {
             Some(index) => index,
@@ -514,24 +566,65 @@ impl ReqDeckApp {
                     .or_else(|| (doc.blocks.len() == 1).then_some(0))?
             }
         };
-        let block = doc.blocks.get(index)?;
+        doc.blocks.get(index)?;
+        Some((path, rev, index, doc))
+    }
+
+    /// Record the active `.http` request for sidecar re-runs and workspace restore,
+    /// skipping redundant allocations when `(path, buffer_rev, index)` is unchanged.
+    fn record_active_request(
+        &mut self,
+        path: &Path,
+        buffer_rev: u64,
+        index: usize,
+        block: &parser::RequestBlock,
+    ) {
+        if self
+            .last_recorded_request
+            .as_ref()
+            .is_some_and(|(p, r, i)| p.as_path() == path && *r == buffer_rev && *i == index)
+        {
+            return;
+        }
+        self.last_recorded_request = Some((path.to_path_buf(), buffer_rev, index));
         self.session
             .last_http_block
-            .insert(path.clone(), (index, block.name.clone()));
-        let (method, url) = match &block.request {
-            Ok(req) => (Some(req.method.clone()), Some(req.url.clone())),
-            Err(_) => (None, None),
-        };
+            .insert(path.to_path_buf(), (index, block.name.clone()));
+        let (method, url) = block.method_and_url();
         self.state
             .set_last_request(Some(reqdeck_core::finder::RequestTarget {
-                path: path.clone(),
+                path: path.to_path_buf(),
                 block_index: index,
                 line: block.lines.start,
                 name: block.name.clone(),
                 request_id: block.request_id.clone(),
-                method,
-                url,
+                method: method.map(str::to_owned),
+                url: url.map(str::to_owned),
             }));
+    }
+
+    /// Pure identity of the request block at `block_index`, or of the block under the cursor
+    /// when `block_index` is `None`. `None` when no `.http` block is selected.
+    fn request_identity(&mut self, block_index: Option<usize>) -> Option<RequestIdentity> {
+        let (path, _, index, doc) = self.resolve_request_block(block_index)?;
+        let block = doc.blocks.get(index)?;
+        Some(Self::build_request_identity(
+            &mut self.cards,
+            path,
+            index,
+            block,
+        ))
+    }
+
+    /// Identity of the request block at `block_index` (or under the cursor), also recording it
+    /// as the active request for sidecar re-run and session restore.
+    fn request_identity_and_record(
+        &mut self,
+        block_index: Option<usize>,
+    ) -> Option<RequestIdentity> {
+        let (path, rev, index, doc) = self.resolve_request_block(block_index)?;
+        let block = doc.blocks.get(index)?;
+        self.record_active_request(&path, rev, index, block);
         Some(Self::build_request_identity(
             &mut self.cards,
             path,
@@ -566,22 +659,54 @@ impl ReqDeckApp {
         if self.prefs.editor_mode == EditorViewMode::Cards && !self.cards.is_raw_fallback(&path) {
             self.session.raw_panel_override = None;
             let index = self.cards.active_block(&path)?;
-            self.request_identity(Some(index))
+            self.request_identity_and_record(Some(index))
         } else {
             let cursor = self.workspace.cursor_index();
             if let Some((override_path, override_cursor, override_index)) =
                 self.session.raw_panel_override.clone()
             {
                 if override_path == path && override_cursor == cursor {
-                    if let Some(identity) = self.request_identity(Some(override_index)) {
+                    if let Some(identity) = self.request_identity_and_record(Some(override_index)) {
                         return Some(identity);
                     }
                 } else {
                     self.session.raw_panel_override = None;
                 }
             }
-            self.request_identity(None)
+            self.request_identity_and_record(None)
         }
+    }
+
+    fn active_editor_snapshot(
+        &self,
+    ) -> (
+        Option<PathBuf>,
+        u64,
+        usize,
+        Option<usize>,
+        bool,
+        EditorViewMode,
+    ) {
+        let (path, rev, active_card, raw_fallback) = match self.workspace.buffer() {
+            Some(buffer) => {
+                let p = buffer.path();
+                (
+                    Some(p.to_path_buf()),
+                    buffer.revision(),
+                    self.cards.active_block(p),
+                    self.cards.is_raw_fallback(p),
+                )
+            }
+            None => (None, 0, None, false),
+        };
+        (
+            path,
+            rev,
+            self.workspace.cursor_index(),
+            active_card,
+            raw_fallback,
+            self.prefs.editor_mode,
+        )
     }
 
     /// Keep the response panel in step with the active request: stash the state of the
@@ -601,6 +726,10 @@ impl ReqDeckApp {
         self.request_index.clear();
         self.caches.clear();
         self.code_editors.clear();
+        self.code_editor_lru.clear();
+        self.last_recorded_request = None;
+        self.problems = chrome::EditorProblems::default();
+        self.problem_jump = None;
         self.pending_raw_jump = None;
         self.session.reset_for_session_change(true);
         self.modal = None;
@@ -633,17 +762,23 @@ impl ReqDeckApp {
         if self.workspace.select(&target.path).is_err() {
             return;
         }
-        let Some(buffer) = self.workspace.buffer() else {
-            return;
+        let (open_path, doc, char_index_and_block) = {
+            let Some(buffer) = self.workspace.buffer() else {
+                return;
+            };
+            let open_path = buffer.path().to_path_buf();
+            let doc = parser::parse_document(buffer.text());
+            let resolved =
+                reqdeck_core::finder::resolve_request_block(&doc.blocks, &target).map(|idx| {
+                    let block = &doc.blocks[idx];
+                    let char_index = buffer.text()[..block.bytes.start].chars().count();
+                    (idx, char_index)
+                });
+            (open_path, doc, resolved)
         };
-        let open_path = buffer.path().to_path_buf();
-        let doc = parser::parse_document(buffer.text());
-        self.cards.on_file_opened(&open_path);
-        self.caches.invalidate_paired_http_meta();
-        if let Some(block_index) = reqdeck_core::finder::resolve_request_block(&doc.blocks, &target)
-        {
+        self.on_active_file_changed(&open_path, false);
+        if let Some((block_index, char_index)) = char_index_and_block {
             let block = &doc.blocks[block_index];
-            let char_index = buffer.text()[..block.bytes.start].chars().count();
             self.activate_block_in_open_buffer(open_path, true, char_index, block_index, block);
         }
     }
@@ -696,22 +831,27 @@ impl ReqDeckApp {
     ) -> Result<()> {
         self.reconcile_active_buffer();
         self.workspace.select(path)?;
-        let Some(buffer) = self.workspace.buffer() else {
-            anyhow::bail!("Could not open {}", path.display());
+        let (open_path, is_http, doc) = {
+            let Some(buffer) = self.workspace.buffer() else {
+                anyhow::bail!("Could not open {}", path.display());
+            };
+            (
+                buffer.path().to_path_buf(),
+                buffer.syntax_kind() == SyntaxKind::Http,
+                parser::parse_document(buffer.text()),
+            )
         };
-        let open_path = buffer.path().to_path_buf();
-        let is_http = buffer.syntax_kind() == SyntaxKind::Http;
-        let doc = parser::parse_document(buffer.text());
-        self.cards.on_file_opened(&open_path);
+        self.on_active_file_changed(&open_path, false);
 
         let Some(block_index) = resolve_index(&mut self.state, &doc) else {
-            self.pending_raw_jump = None;
-            self.focus_editor = false;
             anyhow::bail!("{}", missing_message());
         };
 
         let block = &doc.blocks[block_index];
-        let char_index = buffer.text()[..block.bytes.start].chars().count();
+        let char_index = self
+            .workspace
+            .buffer()
+            .map_or(0, |b| b.text()[..block.bytes.start].chars().count());
         let block_name =
             self.activate_block_in_open_buffer(open_path, is_http, char_index, block_index, block);
         self.error = None;
@@ -864,297 +1004,34 @@ impl ReqDeckApp {
     }
 
     fn pick_folder(&mut self, ctx: &egui::Context) {
-        if self.folder_picker.is_some() {
-            return;
-        }
-        let (sender, receiver) = mpsc::channel();
         let directory = self.workspace.root().map(Path::to_path_buf);
-        let ctx = ctx.clone();
-        match std::thread::Builder::new()
-            .name("reqdeck-folder-picker".into())
-            .spawn(move || {
+        if let Err(err) = self
+            .folder_picker
+            .start(ctx, (), "reqdeck-folder-picker", move || {
                 let mut dialog = rfd::FileDialog::new().set_title("Open ReqDeck workspace");
                 if let Some(directory) = directory {
                     dialog = dialog.set_directory(directory);
                 }
-                let _ = sender.send(dialog.pick_folder());
-                ctx.request_repaint();
-            }) {
-            Ok(_) => self.folder_picker = Some(receiver),
-            Err(err) => {
-                self.error = Some(format!("Could not open folder picker: {err}"));
-            }
+                dialog.pick_folder()
+            })
+        {
+            self.error = Some(format!("Could not open folder picker: {err}"));
         }
     }
 
     fn poll_folder_picker(&mut self) {
-        let Some(receiver) = &self.folder_picker else {
-            return;
-        };
-        match receiver.try_recv() {
-            Ok(path) => {
-                self.folder_picker = None;
-                if let Some(path) = path {
-                    let result = self.open_workspace(&path);
-                    self.report(result, "Workspace opened");
-                } else {
-                    self.status = "Folder selection canceled or unavailable · use Open path… if no dialog appeared".into();
-                }
+        match self.folder_picker.poll() {
+            PollPicker::Picked((), Some(path)) => {
+                let result = self.open_workspace(&path);
+                self.report(result, "Workspace opened");
             }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.folder_picker = None;
+            PollPicker::Picked((), None) => {
+                self.status = "Folder selection canceled or unavailable · use Open path… if no dialog appeared".into();
+            }
+            PollPicker::Disconnected => {
                 self.error = Some("The folder picker stopped unexpectedly".into());
             }
-            Err(mpsc::TryRecvError::Empty) => {}
-        }
-    }
-
-    fn launch_prepared_request(&mut self, ctx: &egui::Context, pending: PendingTrustRequest) {
-        let full_origin = format!(
-            "{} · {} · {} · env: {}",
-            pending.origin_prefix,
-            pending.prepared.name,
-            pending.prepared.request.method,
-            pending.environment_label
-        );
-        let cancel = Arc::new(AtomicBool::new(false));
-        let repaint_ctx = ctx.clone();
-        let workspace_root = pending.prepared.workspace_root.clone();
-        let session_generation = self.workspace.session_generation();
-        let file_path = pending.prepared.file_path.clone();
-        let request_id = pending.prepared.request_id.clone();
-        let request_name = pending.prepared.name.clone();
-        match script::spawn(pending.prepared, Arc::clone(&cancel), move || {
-            repaint_ctx.request_repaint()
-        }) {
-            Ok(receiver) => {
-                if !self.session.is_displaying(pending.identity.as_ref()) {
-                    self.session.switch_response_panel(pending.identity.clone());
-                }
-                self.session.response.begin(full_origin.clone());
-                self.session.response_identity = pending.identity.clone();
-                self.session.http_worker = Some(InFlightRequest {
-                    receiver,
-                    cancel,
-                    workspace_root,
-                    session_generation,
-                    file_path,
-                    request_id,
-                    origin_prefix: pending.origin_prefix,
-                    request_name,
-                    environment_label: pending.environment_label,
-                    origin: full_origin,
-                    identity: pending.identity,
-                    generation: self.session.panel_generation,
-                });
-                self.session.sending_block = pending
-                    .block_index
-                    .zip(pending.buffer_path)
-                    .map(|(idx, path)| (path, idx));
-                if let Some((path, idx)) = &self.session.sending_block
-                    && self
-                        .workspace
-                        .buffer()
-                        .is_some_and(|b| b.path() == path.as_path())
-                    && (self.prefs.editor_mode == EditorViewMode::Raw
-                        || self.cards.is_raw_fallback(path))
-                {
-                    self.session.raw_panel_override =
-                        Some((path.clone(), self.workspace.cursor_index(), *idx));
-                }
-                self.error = None;
-                self.status = if let Some((step, total)) = self.session.send_all_progress() {
-                    format!("Sending {step}/{total}…")
-                } else {
-                    "Sending request…".into()
-                };
-            }
-            Err(error) => {
-                self.session.send_all = None;
-                self.report_pre_send_error(ctx, pending.identity, pending.origin_prefix, error);
-                return;
-            }
-        }
-        ctx.request_repaint();
-    }
-
-    fn submit_prepared_request(&mut self, ctx: &egui::Context, pending: PendingTrustRequest) {
-        if pending.prepared.script.is_some()
-            && !self
-                .state
-                .is_workspace_trusted(&pending.prepared.workspace_root)
-        {
-            self.modal = Some(ActiveModal::TrustScripts(Box::new(TrustScriptsModal::new(
-                pending,
-            ))));
-            ctx.request_repaint();
-            return;
-        }
-        self.launch_prepared_request(ctx, pending);
-    }
-
-    fn report_pre_send_error(
-        &mut self,
-        ctx: &egui::Context,
-        identity: Option<RequestIdentity>,
-        origin_prefix: String,
-        error: anyhow::Error,
-    ) {
-        let message = format!("{error:#}");
-        self.error = Some(message.clone());
-        // Show the failure on the request it belongs to, not on whichever request happens to be displayed.
-        self.session
-            .set_pre_send_error(identity, origin_prefix, message);
-        self.status = "Request not sent".into();
-        ctx.request_repaint();
-    }
-
-    pub(super) fn start_send_all(&mut self, ctx: &egui::Context) {
-        if self.session.is_sending() {
-            return;
-        }
-        self.reconcile_active_buffer();
-
-        let Some((buffer_path, total)) = self
-            .workspace
-            .buffer()
-            .filter(|b| b.syntax_kind() == SyntaxKind::Http)
-            .map(|b| {
-                (
-                    b.path().to_path_buf(),
-                    parser::parse_document(b.text()).blocks.len(),
-                )
-            })
-        else {
-            self.start_request(ctx, None);
-            return;
-        };
-
-        if total == 0 {
-            self.start_request(ctx, None);
-            return;
-        }
-        if total == 1 {
-            self.start_request(ctx, Some(0));
-            return;
-        }
-
-        if let Err(error) = self.workspace.save() {
-            let origin_prefix = self
-                .workspace
-                .root()
-                .map(|root| format_origin_prefix(root, &buffer_path))
-                .unwrap_or_else(|| "No selected request".into());
-            let identity = self.request_identity(Some(0));
-            self.report_pre_send_error(ctx, identity, origin_prefix, error);
-            return;
-        }
-
-        self.session.send_all = Some(SendAllBatch {
-            file_path: buffer_path,
-            next_index: 0,
-            total,
-            scripts_allowed: self.scripts_enabled,
-            session_generation: self.workspace.session_generation(),
-            panel_generation: self.session.panel_generation,
-        });
-        self.advance_send_all(ctx);
-    }
-
-    fn advance_send_all(&mut self, ctx: &egui::Context) {
-        let Some((file_path, index, total, scripts_allowed, session_gen, panel_gen)) =
-            self.session.send_all.as_ref().map(|b| {
-                (
-                    b.file_path.clone(),
-                    b.next_index,
-                    b.total,
-                    b.scripts_allowed,
-                    b.session_generation,
-                    b.panel_generation,
-                )
-            })
-        else {
-            return;
-        };
-
-        if index >= total {
-            self.session.send_all = None;
-            self.status = format!("Sent all {total} requests");
-            ctx.request_repaint();
-            return;
-        }
-        if session_gen != self.workspace.session_generation()
-            || panel_gen != self.session.panel_generation
-        {
-            self.session.send_all = None;
-            return;
-        }
-
-        let Some(root) = self.workspace.root().map(Path::to_path_buf) else {
-            self.session.send_all = None;
-            return;
-        };
-        let origin_prefix = format_origin_prefix(&root, &file_path);
-        let env_label = self.workspace.environment_label();
-        let active_is_target = self
-            .workspace
-            .buffer()
-            .is_some_and(|b| b.path() == file_path.as_path());
-
-        let (prepared_result, identity) = if active_is_target {
-            let identity = self.request_identity(Some(index));
-            let prepared = self
-                .workspace
-                .prepare_request_by_index_with_scripts(index, scripts_allowed);
-            (prepared, identity)
-        } else {
-            let mut chosen_identity = None;
-            let cards = &mut self.cards;
-            let res = self.workspace.prepare_request_in_file(
-                &file_path,
-                index,
-                scripts_allowed,
-                |idx, block| {
-                    chosen_identity = Some(Self::build_request_identity(
-                        cards,
-                        file_path.clone(),
-                        idx,
-                        block,
-                    ));
-                },
-            );
-            (res.map(|(prepared, _)| prepared), chosen_identity)
-        };
-
-        match prepared_result {
-            Ok(prepared) => {
-                self.submit_prepared_request(
-                    ctx,
-                    PendingTrustRequest {
-                        prepared,
-                        identity,
-                        origin_prefix,
-                        environment_label: env_label,
-                        block_index: Some(index),
-                        buffer_path: Some(file_path),
-                    },
-                );
-            }
-            Err(error) => {
-                self.session.send_all = None;
-                if active_is_target
-                    && (self.prefs.editor_mode == EditorViewMode::Raw
-                        || self.cards.is_raw_fallback(&file_path))
-                {
-                    self.session.raw_panel_override =
-                        Some((file_path.clone(), self.workspace.cursor_index(), index));
-                }
-                self.report_pre_send_error(ctx, identity, origin_prefix, error);
-                self.status = format!(
-                    "Send All stopped at {}/{total} · request not sent",
-                    index + 1
-                );
-            }
+            PollPicker::Idle => {}
         }
     }
 
@@ -1168,304 +1045,6 @@ impl ReqDeckApp {
         self.modal = Some(ActiveModal::CurlImport(Box::new(
             crate::curl_import_dialog::CurlImportDialog::new(active_http_path),
         )));
-    }
-
-    pub(super) fn copy_request_as_curl(
-        &mut self,
-        ctx: &egui::Context,
-        block_index: Option<usize>,
-        resolve: bool,
-    ) {
-        self.reconcile_active_buffer();
-        match self.workspace.export_request_as_curl(block_index, resolve) {
-            Ok(exported) => {
-                ctx.copy_text(exported.command);
-                self.error = None;
-                self.status = if !resolve {
-                    "Copied as cURL".into()
-                } else if exported.used_secrets {
-                    "Copied as cURL with values · contains secrets".into()
-                } else {
-                    "Copied as cURL with values".into()
-                };
-                if let Some(warning) = exported.warnings.first() {
-                    self.status = format!("{} · {warning}", self.status);
-                }
-                ctx.request_repaint();
-            }
-            Err(error) => {
-                self.error = Some(format!("{error:#}"));
-                ctx.request_repaint();
-            }
-        }
-    }
-
-    pub(super) fn start_request(&mut self, ctx: &egui::Context, block_index: Option<usize>) {
-        if self.session.is_sending() {
-            return;
-        }
-        self.reconcile_active_buffer();
-
-        // Support in-place re-run when editing a `.http.js` sidecar (autosaves the script first).
-        if block_index.is_none()
-            && let Some(http_path) = self.paired_http_for_open_sidecar()
-        {
-            self.start_paired_http_request(ctx, http_path, None);
-            return;
-        }
-
-        let identity = self.request_identity(block_index);
-        let origin_prefix = match (self.workspace.root(), self.workspace.buffer()) {
-            (Some(root), Some(buffer)) => format_origin_prefix(root, buffer.path()),
-            _ => "No selected request".into(),
-        };
-        let buffer_path = self
-            .workspace
-            .buffer()
-            .map(|buffer| buffer.path().to_path_buf());
-        let env_label = self.workspace.environment_label();
-        let prepared = match block_index {
-            Some(index) => self
-                .workspace
-                .prepare_request_by_index_with_scripts(index, self.scripts_enabled),
-            None => self
-                .workspace
-                .prepare_request_with_scripts(self.scripts_enabled),
-        };
-        match prepared {
-            Ok(prepared) => {
-                self.submit_prepared_request(
-                    ctx,
-                    PendingTrustRequest {
-                        prepared,
-                        identity,
-                        origin_prefix,
-                        environment_label: env_label,
-                        block_index,
-                        buffer_path,
-                    },
-                );
-            }
-            Err(error) => {
-                self.report_pre_send_error(ctx, identity, origin_prefix, error);
-            }
-        }
-    }
-
-    pub(super) fn start_paired_http_request(
-        &mut self,
-        ctx: &egui::Context,
-        http_path: PathBuf,
-        explicit_index: Option<usize>,
-    ) {
-        if self.session.is_sending() {
-            return;
-        }
-        let Some(root) = self.workspace.root().map(Path::to_path_buf) else {
-            return;
-        };
-        let origin_prefix = format_origin_prefix(&root, &http_path);
-        let env_label = self.workspace.environment_label();
-        let target_index = explicit_index.unwrap_or_else(|| {
-            self.session
-                .last_http_block
-                .get(&http_path)
-                .map(|(idx, _)| *idx)
-                .unwrap_or(0)
-        });
-
-        let mut chosen_identity = None;
-        let cards = &mut self.cards;
-        let prepared_result = self.workspace.prepare_request_in_file(
-            &http_path,
-            target_index,
-            self.scripts_enabled,
-            |idx, block| {
-                chosen_identity = Some(Self::build_request_identity(
-                    cards,
-                    http_path.clone(),
-                    idx,
-                    block,
-                ));
-            },
-        );
-
-        match prepared_result {
-            Ok((prepared, chosen_index)) => {
-                self.session
-                    .last_http_block
-                    .insert(http_path.clone(), (chosen_index, prepared.name.clone()));
-                self.submit_prepared_request(
-                    ctx,
-                    PendingTrustRequest {
-                        prepared,
-                        identity: chosen_identity,
-                        origin_prefix,
-                        environment_label: env_label,
-                        block_index: Some(chosen_index),
-                        buffer_path: Some(http_path),
-                    },
-                );
-            }
-            Err(error) => {
-                self.report_pre_send_error(ctx, chosen_identity, origin_prefix, error);
-            }
-        }
-    }
-
-    fn poll_http_worker(&mut self, ctx: &egui::Context) {
-        let Some(in_flight) = &self.session.http_worker else {
-            return;
-        };
-        let outcome = match in_flight.receiver.try_recv() {
-            Ok(outcome) => outcome,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => ScriptOutcome {
-                response: Err(anyhow::anyhow!("HTTP worker stopped unexpectedly")),
-                report: None,
-                overlay: Vec::new(),
-                effective_method: String::new(),
-                effective_url: String::new(),
-            },
-        };
-        let Some(in_flight) = self.session.http_worker.take() else {
-            return;
-        };
-        self.session.sending_block = None;
-        if in_flight.generation != self.session.panel_generation {
-            self.session.send_all = None;
-            self.status = "Response discarded · workspace or environment changed".into();
-            return;
-        }
-
-        // Apply script overlay only when workspace and session generation still match the send snapshot.
-        if !outcome.overlay.is_empty()
-            && let Err(err) = self.workspace.apply_script_overlay_in_session(
-                in_flight.session_generation,
-                &in_flight.workspace_root,
-                &outcome.overlay,
-            )
-        {
-            self.error = Some(format!("Could not apply script variables: {err:#}"));
-        }
-
-        let mut cached_as = None;
-        if let Ok(response) = &outcome.response
-            && let Some(request_id) = in_flight.request_id
-            && self.workspace.record_named_response_in_session(
-                in_flight.session_generation,
-                &in_flight.workspace_root,
-                in_flight.file_path,
-                request_id.clone(),
-                response,
-            )
-        {
-            cached_as = Some(request_id);
-        }
-
-        let final_origin = if !outcome.effective_method.is_empty() {
-            format!(
-                "{} · {} · {} · env: {}",
-                in_flight.origin_prefix,
-                in_flight.request_name,
-                outcome.effective_method,
-                in_flight.environment_label
-            )
-        } else {
-            in_flight.origin
-        };
-
-        let transport_error = outcome.response.is_err();
-        let failed_tests = outcome
-            .report
-            .as_ref()
-            .map_or(0, reqdeck_core::script::HookReport::failed_test_count);
-        let aborted_by_script = outcome
-            .report
-            .as_ref()
-            .is_some_and(|report| report.aborted.is_some());
-        let has_hook_error = outcome
-            .report
-            .as_ref()
-            .is_some_and(reqdeck_core::script::HookReport::has_hook_error);
-        let has_script_failure = outcome
-            .report
-            .as_ref()
-            .is_some_and(reqdeck_core::script::HookReport::has_failures);
-
-        self.status = format_outcome_status(
-            &outcome.response,
-            outcome.report.as_ref(),
-            cached_as.as_deref(),
-        );
-
-        let displayed = self.session.is_displaying(in_flight.identity.as_ref());
-        match in_flight.identity {
-            // The user navigated to another request while this one was in flight: keep the
-            // result for the request it belongs to instead of overwriting the panel.
-            Some(identity) if !displayed => {
-                let mut state = ResponseState::default();
-                state.begin(final_origin);
-                state.finish_with_script(outcome.response, outcome.report);
-                state.cached_as = cached_as;
-                self.session.panel_cache.insert(identity, state);
-            }
-            _ => {
-                self.session.response.finish_request(
-                    final_origin,
-                    outcome.response,
-                    outcome.report,
-                    cached_as,
-                );
-            }
-        }
-
-        if self.session.send_all.is_some() {
-            if transport_error || has_script_failure {
-                let Some(batch) = self.session.send_all.take() else {
-                    return;
-                };
-                let step = batch.next_index + 1;
-                let total = batch.total;
-                self.status = if transport_error {
-                    if aborted_by_script {
-                        format!("Send All stopped at {step}/{total} · request aborted by script")
-                    } else if has_hook_error {
-                        format!("Send All stopped at {step}/{total} · script error")
-                    } else {
-                        format!("Send All stopped at {step}/{total} · request failed")
-                    }
-                } else if failed_tests > 0 {
-                    let noun = if failed_tests == 1 {
-                        "assertion"
-                    } else {
-                        "assertions"
-                    };
-                    format!("Send All stopped at {step}/{total} · {failed_tests} {noun} failed")
-                } else {
-                    format!("Send All stopped at {step}/{total} · script error")
-                };
-                ctx.request_repaint();
-            } else {
-                let finished_all = if let Some(batch) = &mut self.session.send_all {
-                    batch.next_index += 1;
-                    if batch.next_index >= batch.total {
-                        Some(batch.total)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                if let Some(total) = finished_all {
-                    self.session.send_all = None;
-                    self.status = format!("Sent all {total} requests");
-                    ctx.request_repaint();
-                } else {
-                    self.advance_send_all(ctx);
-                }
-            }
-        }
     }
 
     fn handle_shortcuts_and_close(&mut self, ctx: &egui::Context) -> bool {
@@ -1530,12 +1109,15 @@ impl ReqDeckApp {
         self.show_sidebar(ui, &ctx, modal_open, buffer_dirty, &p);
         let active_before = self.sync_response_panel();
         self.show_response_panel(ui, modal_open, &p);
-        let cursor_before = self.workspace.cursor_index();
+        let snapshot_before = self.active_editor_snapshot();
         let card_send_index = self.show_editor_panel(ui, &ctx, modal_open, &p);
-        let active_after = self.active_request_identity();
-        if self.workspace.cursor_index() != cursor_before || active_after != active_before {
-            self.session.sync_panel(active_after);
-            ctx.request_repaint();
+        let snapshot_after = self.active_editor_snapshot();
+        if snapshot_after != snapshot_before {
+            let active_after = self.active_request_identity();
+            if snapshot_after.2 != snapshot_before.2 || active_after != active_before {
+                self.session.sync_panel(active_after);
+                ctx.request_repaint();
+            }
         }
 
         // Consume Ctrl+Enter before the editors, but send after rendering so the cursor
@@ -1564,46 +1146,6 @@ impl ReqDeckApp {
     }
 }
 
-fn format_outcome_status(
-    response: &Result<reqdeck_core::http::HttpResponse>,
-    report: Option<&reqdeck_core::script::HookReport>,
-    cached_as: Option<&str>,
-) -> String {
-    match response {
-        Ok(_) => {
-            let mut parts = vec!["Response received".to_owned()];
-            if let Some(id) = cached_as {
-                parts.push(format!("cached as @{id}"));
-            }
-            if let Some(report) = report {
-                let passed = report.passed_count();
-                let failed = report.failed_test_count();
-                if failed > 0 {
-                    let noun = if failed == 1 { "check" } else { "checks" };
-                    parts.push(format!("{failed} {noun} failed"));
-                } else if report.has_hook_error() {
-                    parts.push("script error".to_owned());
-                } else if passed > 0 {
-                    let noun = if passed == 1 { "check" } else { "checks" };
-                    parts.push(format!("{passed} {noun} passed"));
-                }
-            }
-            parts.join(" · ")
-        }
-        Err(_) => {
-            if let Some(report) = report {
-                if report.aborted.is_some() {
-                    return "Request aborted by script · see Scripts tab".into();
-                }
-                if report.has_hook_error() {
-                    return "Script failed · see Scripts tab".into();
-                }
-            }
-            "Request failed · see response pane".into()
-        }
-    }
-}
-
 impl eframe::App for ReqDeckApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
@@ -1622,9 +1164,12 @@ impl eframe::App for ReqDeckApp {
 
 #[cfg(test)]
 mod tests {
+    use super::request_session::InFlightRequest;
     use super::*;
     use crate::file_dialog::FileOperation;
+    use crate::test_util::key_input;
     use std::fs;
+    use std::sync::{atomic::AtomicBool, mpsc};
 
     fn workspace() -> (tempfile::TempDir, Workspace) {
         let dir = tempfile::tempdir().unwrap();
@@ -1634,19 +1179,6 @@ mod tests {
         workspace.open(dir.path()).unwrap();
         workspace.select(Path::new("a.http")).unwrap();
         (dir, workspace)
-    }
-
-    fn key_input(key: egui::Key) -> egui::RawInput {
-        egui::RawInput {
-            events: vec![egui::Event::Key {
-                key,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-            ..Default::default()
-        }
     }
 
     #[test]

@@ -19,7 +19,7 @@ use reqdeck_core::{
     csv_table::CsvTable,
     http::HttpResponse,
     json_tree::{JsonRow, JsonTree},
-    response::{PreparedBody, ResponseState, ResponseTab},
+    response::{PreparedResponseBody, ResponseState, ResponseTab},
     response_format::ResponseFormat,
     script::{HookReport, ScriptLocation},
     sse::SseStream,
@@ -82,6 +82,8 @@ pub(super) struct JsonViewState {
     pub visible_rows: Vec<JsonRow>,
     pub max_row_chars: usize,
     pub rows_dirty: bool,
+    pub view_rev: u64,
+    row_cache: json_view::JsonRowCache,
     pub selection: selection::JsonSelection,
     pub wrapped_heights: Option<WrappedHeightCache>,
 }
@@ -94,6 +96,8 @@ impl JsonViewState {
             visible_rows: Vec::new(),
             max_row_chars: 0,
             rows_dirty: true,
+            view_rev: 0,
+            row_cache: json_view::JsonRowCache::default(),
             selection: selection::JsonSelection::default(),
             wrapped_heights: None,
         }
@@ -141,8 +145,8 @@ pub(super) struct TableViewState {
 
 impl TableViewState {
     fn new(table: Arc<CsvTable>) -> Self {
-        let col_max_chars = table_view::column_max_chars(&table);
-        let labels = table_view::column_labels(&table);
+        let col_max_chars = table.column_max_chars(table_view::MAX_COLUMN_CHARS);
+        let labels = table.column_labels();
         Self {
             table,
             col_max_chars,
@@ -190,10 +194,64 @@ pub(super) enum BodyViewState {
 impl BodyViewState {
     pub(super) fn invalidate_wrapped_heights(&mut self) {
         match self {
-            Self::Json(json) => json.wrapped_heights = None,
+            Self::Json(json) => {
+                json.wrapped_heights = None;
+                json.row_cache.clear();
+            }
             Self::Code(code) => code.wrapped_heights = None,
             Self::Sse(sse) => sse.heights = None,
             Self::Empty | Self::Table(_) | Self::Image(_) => {}
+        }
+    }
+
+    pub(super) fn can_collapse(&self) -> bool {
+        match self {
+            Self::Json(json) => json.tree.can_collapse_all(&json.collapsed),
+            Self::Code(code) => code
+                .collapse_targets
+                .iter()
+                .any(|open| !code.collapsed.contains(open)),
+            _ => false,
+        }
+    }
+
+    pub(super) fn can_expand(&self) -> bool {
+        match self {
+            Self::Json(json) => !json.collapsed.is_empty(),
+            Self::Code(code) => !code.collapsed.is_empty(),
+            _ => false,
+        }
+    }
+
+    pub(super) fn collapse_all(&mut self) {
+        match self {
+            Self::Code(code) => {
+                for &open in &code.collapse_targets {
+                    code.collapsed.insert(open);
+                }
+                code.rows_dirty = true;
+            }
+            Self::Json(json) => {
+                for id in json.tree.collapse_all_targets() {
+                    json.collapsed.insert(id);
+                }
+                json.rows_dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn expand_all(&mut self) {
+        match self {
+            Self::Code(code) => {
+                code.collapsed.clear();
+                code.rows_dirty = true;
+            }
+            Self::Json(json) => {
+                json.collapsed.clear();
+                json.rows_dirty = true;
+            }
+            _ => {}
         }
     }
 }
@@ -202,6 +260,7 @@ pub struct ResponseView {
     /// Instance-scoped ID salt so multiple response panels (e.g. response history/diff)
     /// never collide on scroll areas or filter inputs.
     pub(super) instance_id: egui::Id,
+    pub(super) image_decode_gen: Arc<AtomicU64>,
     pub(super) state: ResponseState,
     pub(super) body_view: BodyViewState,
     pub(super) raw_view: RawViewState,
@@ -224,6 +283,7 @@ impl Default for ResponseView {
     fn default() -> Self {
         Self {
             instance_id: egui::Id::unique(("response_view", next_response_view_id())),
+            image_decode_gen: Arc::new(AtomicU64::new(0)),
             state: ResponseState::default(),
             body_view: BodyViewState::Empty,
             raw_view: RawViewState::default(),
@@ -317,6 +377,7 @@ impl ResponseView {
     /// Drop every cache derived from the current [`ResponseState`]: active body renderer state,
     /// raw line index, and both inline filters.
     fn reset_derived_view(&mut self) {
+        self.image_decode_gen.fetch_add(1, Ordering::AcqRel);
         self.body_view = BodyViewState::Empty;
         self.raw_view = RawViewState::default();
         self.body_filter_open = false;
@@ -372,7 +433,7 @@ impl ResponseView {
 
         if let Some(prepared) = response.prepared.as_ref() {
             match prepared {
-                PreparedBody::Markup(document) => {
+                PreparedResponseBody::Markup(document) => {
                     let (folds, targets) = reqdeck_core::markup::precompute_folds(document);
                     self.body_view = BodyViewState::Code(Box::new(CodeViewState::new(
                         Arc::from(document.text.as_str()),
@@ -381,19 +442,19 @@ impl ResponseView {
                     )));
                     return;
                 }
-                PreparedBody::Yaml {
+                PreparedResponseBody::Yaml {
                     tree: Some(tree), ..
                 } => {
                     self.body_view =
                         BodyViewState::Json(Box::new(JsonViewState::new(tree.clone())));
                     return;
                 }
-                PreparedBody::Yaml { tree: None, .. } => {}
-                PreparedBody::Table(table) => {
+                PreparedResponseBody::Yaml { tree: None, .. } => {}
+                PreparedResponseBody::Table(table) => {
                     self.body_view = BodyViewState::Table(TableViewState::new(table.clone()));
                     return;
                 }
-                PreparedBody::Events(events) => {
+                PreparedResponseBody::Events(events) => {
                     self.body_view = BodyViewState::Sse(SseViewState::new(events.clone()));
                     return;
                 }
@@ -519,6 +580,8 @@ impl ResponseView {
             .max()
             .unwrap_or(0);
         json.wrapped_heights = None;
+        json.view_rev = json.view_rev.wrapping_add(1);
+        json.row_cache.clear();
         json.selection.clear();
         json.rows_dirty = false;
     }
@@ -844,10 +907,10 @@ mod tests {
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
         let format = resolve_format(&headers, body, false);
-        let (pretty_json, json_tree) = if format == ResponseFormat::Json {
+        let json_tree = if format == ResponseFormat::Json {
             prepare_json(body)
         } else {
-            (None, None)
+            None
         };
         let prepared = prepare_body(format, body, header_content_type(&headers));
         let mut state = ResponseState::default();
@@ -860,7 +923,6 @@ mod tests {
                 elapsed: Duration::ZERO,
                 headers,
                 body: body.to_vec(),
-                pretty_json,
                 json_tree,
                 format,
                 prepared,

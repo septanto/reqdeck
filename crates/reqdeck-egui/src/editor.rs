@@ -1,6 +1,7 @@
+use crate::highlight::HighlightDepsCache;
 use eframe::egui::{self, FontId};
 use reqdeck_core::highlight::{ResponseHighlightContext, Span, TokenKind};
-use std::{collections::BTreeSet, ops::Range, path::PathBuf, sync::Arc};
+use std::{collections::BTreeSet, ops::Range, sync::Arc};
 
 /// Copy-on-write `egui::TextBuffer` backed by an immutable `&str` slice so unmodified
 /// card/header/body fields avoid cloning their text on every frame.
@@ -92,12 +93,7 @@ pub struct HighlightCache {
     pixels_per_point_bits: u32,
     dark: bool,
     syntax: SliceSyntax,
-    known_rev: Option<u64>,
-    known: BTreeSet<String>,
-    trust_known: bool,
-    responses_rev: Option<u64>,
-    current_file: Option<PathBuf>,
-    cached_responses: BTreeSet<(PathBuf, String)>,
+    deps: HighlightDepsCache,
     #[cfg(test)]
     highlight_count: usize,
 }
@@ -152,37 +148,16 @@ impl HighlightCache {
         } = req;
         let ppp_bits = ui.ctx().pixels_per_point().to_bits();
         let font_revision = crate::fonts::revision(ui.ctx());
-        let trust_known = known.is_some();
-        let known_changed = match (known_rev, self.known_rev) {
-            (Some(rev), Some(cached_rev)) => rev != cached_rev || self.trust_known != trust_known,
-            (None, None) => match known {
-                Some(k) => !self.trust_known || &self.known != k,
-                None => self.trust_known,
-            },
-            _ => true,
-        };
-        let responses_changed = match (responses_rev, self.responses_rev) {
-            (Some(rev), Some(cached_rev)) => {
-                rev != cached_rev
-                    || self.current_file.as_deref() != responses.map(|ctx| ctx.current_file)
-            }
-            (None, None) => match responses {
-                Some(ctx) => {
-                    self.current_file.as_deref() != Some(ctx.current_file)
-                        || &self.cached_responses != ctx.cached_responses
-                }
-                None => self.current_file.is_some() || !self.cached_responses.is_empty(),
-            },
-            _ => true,
-        };
+        let deps_valid = self
+            .deps
+            .matches(known, known_rev, responses, responses_rev);
 
         let highlight_valid = self.galley.as_ref().is_some_and(|galley| {
             galley.job.text == content
                 && self.font.as_ref() == Some(font)
                 && self.dark == dark
                 && &self.syntax == syntax
-                && !known_changed
-                && !responses_changed
+                && deps_valid
         });
 
         if highlight_valid
@@ -244,27 +219,7 @@ impl HighlightCache {
             self.font = Some(font.clone());
             self.dark = dark;
             self.syntax = syntax.clone();
-            self.trust_known = trust_known;
-            self.known_rev = known_rev;
-            if known_rev.is_some() {
-                self.known.clear();
-            } else if let Some(known) = known {
-                self.known.clone_from(known);
-            } else {
-                self.known.clear();
-            }
-            self.responses_rev = responses_rev;
-            if let Some(ctx) = responses {
-                self.current_file = Some(ctx.current_file.to_path_buf());
-                if responses_rev.is_some() {
-                    self.cached_responses.clear();
-                } else {
-                    self.cached_responses.clone_from(ctx.cached_responses);
-                }
-            } else {
-                self.current_file = None;
-                self.cached_responses.clear();
-            }
+            self.deps.update(known, known_rev, responses, responses_rev);
         }
         galley
     }
@@ -281,8 +236,6 @@ pub struct SliceConfig<'a> {
     pub hint_text: Option<&'a str>,
 }
 
-pub use reqdeck_core::env::known_variables;
-
 struct LayoutRequest<'a> {
     content: &'a str,
     font: &'a FontId,
@@ -292,16 +245,6 @@ struct LayoutRequest<'a> {
     known_rev: Option<u64>,
     responses: Option<ResponseHighlightContext<'a>>,
     responses_rev: Option<u64>,
-}
-
-/// Variable and cached-response snapshots used for syntax highlighting in [`crate::code_editor`].
-#[derive(Default)]
-pub struct EditorHighlightContext<'a> {
-    pub known: Option<&'a BTreeSet<String>>,
-    pub known_rev: Option<u64>,
-    pub cached_responses: Option<&'a BTreeSet<(PathBuf, String)>>,
-    pub responses_rev: Option<u64>,
-    pub word_wrap: bool,
 }
 
 /// Render a frameless, unwrapped, syntax-highlighted `TextEdit` over a card slice

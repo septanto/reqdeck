@@ -57,15 +57,14 @@ impl PanelResponseCache {
         state.body_text.len()
             + state.response.as_ref().map_or(0, |response| {
                 response.body.len()
-                    + response.pretty_json.as_ref().map_or(0, String::len)
                     + response
                         .json_tree
                         .as_ref()
                         .map_or(0, |tree| tree.approx_bytes())
-                    + response
-                        .prepared
-                        .as_ref()
-                        .map_or(0, reqdeck_core::response::PreparedBody::approx_bytes)
+                    + response.prepared.as_ref().map_or(
+                        0,
+                        reqdeck_core::response::PreparedResponseBody::approx_bytes,
+                    )
             })
             + state
                 .script_report
@@ -210,7 +209,6 @@ mod tests {
                 elapsed: Duration::ZERO,
                 headers: Vec::new(),
                 body: body.as_bytes().to_vec(),
-                pretty_json: None,
                 json_tree: None,
                 format: reqdeck_core::response_format::ResponseFormat::Plain,
                 prepared: None,

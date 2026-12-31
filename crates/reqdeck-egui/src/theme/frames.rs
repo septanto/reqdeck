@@ -274,37 +274,14 @@ pub fn paint_sidebar_row_bg(
     hovered: bool,
     p: &Palette,
 ) {
-    let bg = sidebar_row_bg_color(active, hovered, p);
-    if bg != Color32::TRANSPARENT {
-        painter.rect_filled(rect, CornerRadius::same(6), bg);
-    }
-}
-
-/// Variant of [`paint_sidebar_row_bg`] that paints the row background into a pre-allocated
-/// [`egui::layers::ShapeIdx`] behind already-laid-out child widgets (e.g. Pinned rows).
-pub fn paint_sidebar_row_bg_at(
-    painter: &egui::Painter,
-    bg_idx: egui::layers::ShapeIdx,
-    rect: egui::Rect,
-    active: bool,
-    hovered: bool,
-    p: &Palette,
-) {
-    let bg = sidebar_row_bg_color(active, hovered, p);
-    if bg != Color32::TRANSPARENT {
-        painter.set(
-            bg_idx,
-            egui::Shape::rect_filled(rect, CornerRadius::same(6), bg),
-        );
-    }
-}
-
-fn sidebar_row_bg_color(active: bool, hovered: bool, p: &Palette) -> Color32 {
-    if active {
+    let bg = if active {
         p.active_tint(p.accent)
     } else if hovered {
         p.hover_bg()
     } else {
         Color32::TRANSPARENT
+    };
+    if bg != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(6), bg);
     }
 }

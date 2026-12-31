@@ -31,6 +31,7 @@ struct FamilyPickerState {
     query: String,
     initialized: bool,
     cached_needle: String,
+    cached_source_ptr: usize,
     cached_source_len: usize,
     cached_show_default: bool,
     filtered_indices: Vec<usize>,
@@ -39,13 +40,16 @@ struct FamilyPickerState {
 impl FamilyPickerState {
     fn refresh(&mut self, default_lower: &str, entries: &[FontFamilyEntry]) {
         let needle = self.query.trim().to_ascii_lowercase();
+        let source_ptr = entries.as_ptr() as usize;
         if self.initialized
             && needle == self.cached_needle
+            && source_ptr == self.cached_source_ptr
             && entries.len() == self.cached_source_len
         {
             return;
         }
         self.initialized = true;
+        self.cached_source_ptr = source_ptr;
         self.cached_source_len = entries.len();
         self.cached_show_default = needle.is_empty() || default_lower.contains(&needle);
         self.filtered_indices.clear();
@@ -452,14 +456,14 @@ fn show_mono_list_row(
 
     if selected {
         let icon_font = icons::font(ui.ctx(), 11.5);
-        let check_galley =
-            ui.painter()
-                .layout_no_wrap(icons::CHECK.to_owned(), icon_font, p.accent);
-        let check_pos = egui::pos2(
-            rect.right() - 8.0 - check_galley.size().x,
-            rect.center().y - check_galley.size().y * 0.5,
+        theme::paint_centered_glyph(
+            ui,
+            ui.painter(),
+            icons::CHECK,
+            &icon_font,
+            p.accent,
+            egui::pos2(rect.right() - 14.0, rect.center().y),
         );
-        ui.painter().galley(check_pos, check_galley, p.accent);
     }
 
     response.widget_info(|| {

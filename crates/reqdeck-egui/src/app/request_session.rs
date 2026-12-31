@@ -341,7 +341,6 @@ mod tests {
             elapsed: Duration::ZERO,
             headers: Vec::new(),
             body: body.as_bytes().to_vec(),
-            pretty_json: None,
             json_tree: None,
             format: reqdeck_core::response_format::ResponseFormat::Plain,
             prepared: None,
