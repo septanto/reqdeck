@@ -118,8 +118,8 @@ impl RequestBlock {
 
     /// Byte offset where Raw mode jumps should place the caret for this block:
     /// the start of the request line (`METHOD URL`), falling back to `body_bytes.start`
-    /// when non-empty or `bytes.start` for empty blocks.
-    pub fn navigation_byte(&self) -> usize {
+    /// when the body has non-whitespace content or `bytes.start` for empty blocks.
+    pub fn navigation_byte(&self, source: &str) -> usize {
         self.layout
             .as_ref()
             .map(|layout| {
@@ -129,7 +129,10 @@ impl RequestBlock {
                     .map_or(layout.url_range.start, |r| r.start)
             })
             .unwrap_or_else(|| {
-                if !self.body_bytes.is_empty() {
+                if source
+                    .get(self.body_bytes.clone())
+                    .is_some_and(|body| !body.trim().is_empty())
+                {
                     self.body_bytes.start
                 } else {
                     self.bytes.start
@@ -1184,13 +1187,15 @@ mod tests {
             "POST {{host}}/login\n",    // line 3
             "\n",                       // line 4
             "### Empty\n",              // line 5 (block 1, empty before next ###)
-            "### Bare\n",               // line 6 (block 2, bare URL)
-            "https://a.test/health\n",  // line 7
-            "### Broken\n",             // line 8 (block 3, malformed)
-            "GET\n",                    // line 9
+            "### EmptyBlank\n",         // line 6 (block 2, empty with blank line before next ###)
+            "\n",                       // line 7
+            "### Bare\n",               // line 8 (block 3, bare URL)
+            "https://a.test/health\n",  // line 9
+            "### Broken\n",             // line 10 (block 4, malformed)
+            "GET\n",                    // line 11
         );
         let doc = parse_document(text);
-        assert_eq!(doc.blocks.len(), 4);
+        assert_eq!(doc.blocks.len(), 5);
 
         // Preamble: no previous request; next enters block 0 (not block 1).
         assert_eq!(raw_navigation_targets(&doc, 0), (None, Some(0)));
@@ -1199,16 +1204,18 @@ mod tests {
         assert_eq!(raw_navigation_targets(&doc, 2), (None, Some(1)));
         assert_eq!(raw_navigation_targets(&doc, 3), (None, Some(1)));
         assert_eq!(raw_navigation_targets(&doc, 5), (Some(0), Some(2)));
-        assert_eq!(raw_navigation_targets(&doc, 7), (Some(1), Some(3)));
-        assert_eq!(raw_navigation_targets(&doc, 9), (Some(2), None));
+        assert_eq!(raw_navigation_targets(&doc, 6), (Some(1), Some(3)));
+        assert_eq!(raw_navigation_targets(&doc, 9), (Some(2), Some(4)));
+        assert_eq!(raw_navigation_targets(&doc, 11), (Some(3), None));
         // Past EOF: previous enters the last block, next is None.
-        assert_eq!(raw_navigation_targets(&doc, 100), (Some(3), None));
+        assert_eq!(raw_navigation_targets(&doc, 100), (Some(4), None));
 
         // Navigation bytes land on method / URL / malformed body / empty separator.
-        assert!(text[doc.blocks[0].navigation_byte()..].starts_with("POST {{host}}/login"));
-        assert!(text[doc.blocks[1].navigation_byte()..].starts_with("### Empty"));
-        assert!(text[doc.blocks[2].navigation_byte()..].starts_with("https://a.test/health"));
-        assert!(text[doc.blocks[3].navigation_byte()..].starts_with("GET\n"));
+        assert!(text[doc.blocks[0].navigation_byte(text)..].starts_with("POST {{host}}/login"));
+        assert!(text[doc.blocks[1].navigation_byte(text)..].starts_with("### Empty\n"));
+        assert!(text[doc.blocks[2].navigation_byte(text)..].starts_with("### EmptyBlank\n"));
+        assert!(text[doc.blocks[3].navigation_byte(text)..].starts_with("https://a.test/health"));
+        assert!(text[doc.blocks[4].navigation_byte(text)..].starts_with("GET\n"));
     }
 
     mod props {
@@ -1353,7 +1360,7 @@ mod tests {
 
                 // Every block's navigation_byte is a valid char boundary inside the block itself.
                 for (i, block) in doc.blocks.iter().enumerate() {
-                    let byte = block.navigation_byte();
+                    let byte = block.navigation_byte(&source);
                     prop_assert!(source.is_char_boundary(byte));
                     prop_assert!(byte >= block.bytes.start && byte <= block.bytes.end);
                     let char_idx = crate::code_editor::byte_to_char_index(&source, byte);
@@ -1386,7 +1393,7 @@ mod tests {
                 }
                 while let (_, Some(next_idx)) = raw_navigation_targets(&doc, line) {
                     visited.push(next_idx);
-                    let byte = doc.blocks[next_idx].navigation_byte();
+                    let byte = doc.blocks[next_idx].navigation_byte(&source);
                     line = cursor_line(&source, crate::code_editor::byte_to_char_index(&source, byte));
                 }
                 prop_assert_eq!(visited, (0..n).collect::<Vec<_>>());
@@ -1395,7 +1402,7 @@ mod tests {
                 let mut back = Vec::new();
                 while let (Some(prev_idx), _) = raw_navigation_targets(&doc, line) {
                     back.push(prev_idx);
-                    let byte = doc.blocks[prev_idx].navigation_byte();
+                    let byte = doc.blocks[prev_idx].navigation_byte(&source);
                     line = cursor_line(&source, crate::code_editor::byte_to_char_index(&source, byte));
                 }
                 prop_assert_eq!(back, (0..n.saturating_sub(1)).rev().collect::<Vec<_>>());

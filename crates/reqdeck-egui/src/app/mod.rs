@@ -1056,7 +1056,7 @@ impl ReqDeckApp {
                     let buffer = self.workspace.buffer()?;
                     let char_index = reqdeck_core::code_editor::byte_to_char_index(
                         buffer.text(),
-                        block.navigation_byte(),
+                        block.navigation_byte(buffer.text()),
                     );
                     Some((buffer.path().to_path_buf(), char_index))
                 })

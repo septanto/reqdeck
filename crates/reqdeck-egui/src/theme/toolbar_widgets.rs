@@ -504,7 +504,7 @@ pub fn dropdown_request_item(
     selected: bool,
     p: &Palette,
 ) -> egui::Response {
-    const METHOD_COL_WIDTH: f32 = 44.0;
+    const METHOD_COL_WIDTH: f32 = 58.0;
     const METHOD_GAP: f32 = 8.0;
 
     let (rect, response) = allocate_dropdown_row(ui, 220.0, true, selected, p);

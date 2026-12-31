@@ -319,7 +319,7 @@ fn show_raw_editor(
                         block.layout.as_ref()?;
                         let line = editor_state
                             .line_index
-                            .byte_to_line(block.navigation_byte());
+                            .byte_to_line(block.navigation_byte(buffer.text()));
                         let active = input
                             .sending_block_ref
                             .is_some_and(|(p, idx)| p.as_path() == buffer.path() && *idx == index);
