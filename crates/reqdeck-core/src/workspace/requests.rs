@@ -40,11 +40,9 @@ impl Workspace {
         prepare_request_from_source(
             SourceRequestContext {
                 root,
-                selected_environment: self.session.selected_environment(),
+                session: &self.session,
                 file_path: buffer.path(),
                 source: buffer.text(),
-                cached_responses: self.session.cached_responses(),
-                script_vars: self.session.script_vars(),
                 load_scripts,
             },
             select,
@@ -76,11 +74,9 @@ impl Workspace {
         let prepared = prepare_request_from_source(
             SourceRequestContext {
                 root: &root,
-                selected_environment: self.session.selected_environment(),
+                session: &self.session,
                 file_path: http_path,
                 source: &source,
-                cached_responses: self.session.cached_responses(),
-                script_vars: self.session.script_vars(),
                 load_scripts,
             },
             |_text, blocks| {

@@ -401,6 +401,8 @@ Log lines written via `log()` / `console.*` apply best-effort masking (replacing
 2. Process environment variables that were accessed (via `{{$env.NAME}}` or `vars.env()`) or have secret-like names
 3. Script variables (`vars.set`) with secret-like names
 
+Values are remembered until you switch workspace or environment or clear the whole session, so one copied into another variable by an earlier request stays masked in later logs.
+
 Secret-named variables from `env/*.env`, session scripts, and `$env.*` are also always masked in hover tooltips and the **Variables** / **Session (N)** popovers.
 
 ### What scripts cannot do

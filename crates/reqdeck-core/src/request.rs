@@ -2,8 +2,8 @@ use crate::{
     body::PreparedRequestBody,
     editor::SyntaxKind,
     env, parser,
-    response_ref::ResponseCache,
-    script::{self, ScriptExecutionContext, ScriptPlan, ScriptVars},
+    script::{self, ScriptExecutionContext, ScriptPlan},
+    workspace::WorkspaceSession,
 };
 use anyhow::{Result, bail};
 use std::{
@@ -27,11 +27,10 @@ pub struct PreparedRequest {
 /// Borrowed inputs required to resolve a request directly from `.http` source text.
 pub struct SourceRequestContext<'a> {
     pub root: &'a Path,
-    pub selected_environment: Option<&'a Path>,
+    /// Supplies the environment, cached responses, script variables, and known secrets.
+    pub session: &'a WorkspaceSession,
     pub file_path: &'a Path,
     pub source: &'a str,
-    pub cached_responses: &'a ResponseCache,
-    pub script_vars: &'a ScriptVars,
     pub load_scripts: bool,
 }
 
@@ -46,13 +45,14 @@ where
 {
     let SourceRequestContext {
         root,
-        selected_environment,
+        session,
         file_path,
         source,
-        cached_responses,
-        script_vars,
         load_scripts,
     } = ctx;
+    let selected_environment = session.selected_environment();
+    let cached_responses = session.cached_responses();
+    let script_vars = session.script_vars();
     if SyntaxKind::for_path(file_path) != SyntaxKind::Http {
         bail!("Requests can only be sent from .http files");
     }
@@ -76,9 +76,11 @@ where
         resolved.prepared_body,
         resolved.accessed_process_vars,
     );
-    let secret_mask = env::SecretMask::from_values(
+    let mut secret_mask = env::SecretMask::from_values(
         variables.secret_mask_values(&accessed_process_vars, script_vars.as_values_ref()),
     );
+    // Scripts mask their logs while running, so they need secrets seen by earlier requests too.
+    secret_mask.merge(session.known_secrets());
     let script = if cfg!(feature = "scripting") && load_scripts {
         script::discover::load(root, file_path)?
     } else {

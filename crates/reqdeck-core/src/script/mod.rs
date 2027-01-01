@@ -272,6 +272,9 @@ impl ScriptVars {
     }
 
     pub fn apply(&mut self, ops: &[OverlayOp]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
         // Apply to a clone so a later op failing (entry or byte cap) never leaves the
         // session overlay partially updated.
         let mut next = self.clone();
@@ -481,6 +484,25 @@ pub struct ScriptOutcome {
     pub effective_method: String,
     pub effective_url: String,
     pub observed_secrets: env::SecretMask,
+}
+
+impl ScriptOutcome {
+    /// Outcome for a request whose worker never reported back.
+    pub fn without_result(message: &'static str) -> Self {
+        Self {
+            response: Err(anyhow::anyhow!(message)),
+            report: None,
+            overlay: Vec::new(),
+            effective_method: String::new(),
+            effective_url: String::new(),
+            observed_secrets: env::SecretMask::default(),
+        }
+    }
+
+    /// Outcome for a worker that disconnected without sending a result.
+    pub fn worker_stopped() -> Self {
+        Self::without_result("HTTP worker stopped unexpectedly")
+    }
 }
 
 /// A single failed test or runtime error extracted from a [`HookReport`] for a request hook slot.
