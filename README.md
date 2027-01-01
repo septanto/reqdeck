@@ -9,7 +9,7 @@ ReqDeck operates directly on plain-text `.http` and `.env` files in your reposit
 ## Overview
 
 - **Plain-text source of truth**: `.http` request files and `env/*.env` files live cleanly in Git. Saves are atomic and preserve line endings, UTF-8 BOMs, and file permissions without overwriting externally modified files.
-- **Cards & Raw views**: switch between collapsible per-request cards (with inline editing, pinning, and one-click send) and a syntax-highlighted, line-numbered raw text editor.
+- **Cards & Raw views**: switch between collapsible per-request cards (with inline editing, pinning, and one-click send) and a syntax-highlighted, line-numbered raw text editor. Step through a file's requests in either view with `Alt+↑` / `Alt+↓`.
 - **Layered variables & request chaining**: combine in-memory session variables, file-scoped `@var = value` declarations, `env/*.env` files, explicit OS environment variables (`{{$env.NAME}}`), and `# @name` response references (`{{req.response.body.path}}`), with hover inspection and automatic secret masking.
 - **Rich response inspection**: foldable and filterable JSON/YAML trees, pretty-printed XML/HTML, virtualized CSV/TSV tables, Server-Sent Events (SSE), inline image previews (PNG, JPEG, WebP, SVG), and raw/hex views.
 - **Sandboxed JavaScript hooks**: optional `<file>.http.js` sidecars powered by QuickJS-NG for pre-request/post-response hooks and `test()` / `expect()` assertions, editable per request in the **Before send** and **After response** tabs of each card (see [`docs/scripting.md`](docs/scripting.md)).

@@ -871,7 +871,7 @@ impl ReqDeckApp {
 
         self.workspace.set_cursor_index(char_index);
         if is_http && self.prefs.editor_mode == EditorViewMode::Cards {
-            self.cards.jump_to_block(&path, block_index, block);
+            self.cards.jump_to_block(&path, block_index);
             self.pending_raw_jump = None;
             self.focus_editor = false;
         } else {
@@ -1085,13 +1085,14 @@ impl ReqDeckApp {
         }
     }
 
-    fn is_multi_request_raw_http(&mut self) -> bool {
-        let is_raw_http = self.prefs.editor_mode == EditorViewMode::Raw
-            && self
-                .workspace
-                .buffer()
-                .is_some_and(|b| b.syntax_kind() == SyntaxKind::Http);
-        is_raw_http
+    /// Whether the open file has several requests to step through in the current view.
+    fn can_step_requests(&mut self) -> bool {
+        let in_request_view = self.workspace.buffer().is_some_and(|b| {
+            b.syntax_kind() == SyntaxKind::Http
+                && (self.prefs.editor_mode == EditorViewMode::Raw
+                    || !self.cards.is_raw_fallback(b.path()))
+        });
+        in_request_view
             && self
                 .caches
                 .cached_document(&self.workspace)
@@ -1134,7 +1135,7 @@ impl ReqDeckApp {
         {
             self.mutate_prefs(|prefs| prefs.sidebar_open = !prefs.sidebar_open);
         }
-        if !modal_open && self.is_multi_request_raw_http() {
+        if !modal_open && self.can_step_requests() {
             let prev =
                 ctx.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp));
             let next = !prev
@@ -1142,7 +1143,10 @@ impl ReqDeckApp {
                     input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowDown)
                 });
             if prev || next {
-                self.step_raw_request(ctx, next);
+                match self.prefs.editor_mode {
+                    EditorViewMode::Raw => self.step_raw_request(ctx, next),
+                    EditorViewMode::Cards => self.cards.step_request(next),
+                }
             }
         }
         send_requested

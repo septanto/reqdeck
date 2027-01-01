@@ -7,7 +7,8 @@
 - [x] **Pinned requests**: pin frequently used request cards across `.http` files into a collapsible `PINNED` section in the Explorer sidebar.
 - [ ] **Card block management**: duplicate a request block, delete a block (with undo/confirmation), and drag-and-drop or keyboard-reorder blocks within a `.http` file.
 - [ ] **Interactive query parameter helpers**: clickable toggles to uncomment or comment optional `# ?param=value` / `# &param=value` lines (especially useful for OpenAPI-imported files), plus a structured query-parameter key-value editor synced directly back to the plain-text block.
-- [ ] **Keyboard card navigation**: move between request cards (`↑`/`↓` or `j`/`k` when not editing), expand/collapse with `Enter`/`Space`, and jump directly to a request via fuzzy search.
+- [x] **Request navigation**: step through a file's requests with `Alt+↑` / `Alt+↓` or the toolbar arrows, and jump to one from the request picker, in both Cards and Raw views.
+- [ ] **Keyboard card expansion**: expand/collapse the active request card with `Enter`/`Space` when not editing.
 - [ ] **Send All in Cards view**: run every request card in a `.http` file sequentially from the Cards header (matching Raw mode's `Send All` stop-on-error and assertion semantics).
 
 ---

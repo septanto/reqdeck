@@ -99,7 +99,6 @@ pub(super) fn append_request_and_select(
     pending_focus_block: &mut Option<BlockId>,
 ) -> (usize, BlockId) {
     let new_idx = parser::append_request(text, "New request");
-    file_state.filter.clear();
     file_state.raw_fallback = false;
     let new_id = file_state.ensure_id(new_idx);
     file_state.set_id_expanded(new_id, true);

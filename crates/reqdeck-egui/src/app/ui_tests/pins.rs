@@ -1,7 +1,7 @@
 use super::*;
 
 #[test]
-fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
+fn cross_file_pinning_unpinning_and_cards_jump_autosave() {
     let dir = workspace(&[
         (
             "auth/login.http",
@@ -26,13 +26,6 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
     h.run_steps(3);
     assert!(h.query_by_label("Pinned (1)").is_some());
     assert!(h.query_by_label("Pinned").is_some());
-
-    // Apply a filter that hides "Login" in auth/login.http.
-    editor_text_inputs(&h)[0].click();
-    h.run_steps(2);
-    h.event(egui::Event::Text("health".into()));
-    h.run_steps(3);
-    assert!(h.query_by_label("1 of 2").is_some());
 
     // Switch to users.http, pin "Create user", and make a dirty edit to "List users".
     click(&mut h, "users.http");
@@ -61,7 +54,7 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
     assert!(h.state().workspace.buffer().unwrap().is_dirty());
 
     // Click "Login" in the Pinned sidebar: autosaves users.http, switches to auth/login.http,
-    // clears the hiding filter, and expands & activates card 1.
+    // and expands & activates card 1.
     click_leftmost(&mut h, "Login");
     assert_eq!(
         h.state().workspace.buffer().unwrap().path(),
@@ -77,7 +70,6 @@ fn cross_file_pinning_unpinning_and_cards_jump_autosave_and_clear_filter() {
         .cards
         .file_state(Path::new("auth/login.http"))
         .unwrap();
-    assert!(login_state.filter.is_empty());
     assert_eq!(login_state.active_block_index(), Some(1));
     assert!(login_state.is_block_expanded(1));
 

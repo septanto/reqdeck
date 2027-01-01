@@ -26,7 +26,6 @@ pub struct FileCardState {
     /// Open tab of each expanded card, when it isn't the default.
     pub(super) tabs: HashMap<BlockId, CardTab>,
     pub(super) active_block: Option<BlockId>,
-    pub filter: String,
     /// Stay in raw editor fallback while the user is actively typing in a
     /// newly opened empty/preamble-only file so typing `### Name` never loses focus.
     pub raw_fallback: bool,
@@ -37,8 +36,6 @@ pub struct FileCardState {
     /// Cached `(buffer_revision, byte_offset, char_offset)` to avoid O(file_len)
     /// `chars().count()` scans on every frame while a card field is focused.
     cached_char_offset: Option<(u64, usize, usize)>,
-    /// Cached matching block indices keyed by `(buffer_revision, filter_text)`.
-    pub(super) cached_matching: Option<(u64, String, Vec<usize>)>,
     /// Measured collapsed card heights (including trailing gap) for off-screen culling in large files.
     pub(super) card_heights: HashMap<BlockId, f32>,
     pub(super) collapsed_card_height: f32,

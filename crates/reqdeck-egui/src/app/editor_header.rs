@@ -3,6 +3,7 @@ use crate::{
     cards::{BlockMutation, CardViewState, EditorViewMode},
     editor_snippets::SnippetInsertion,
     http_snippets, js_snippets,
+    request_nav::{RequestNav, RequestNavAction, show_request_nav},
     theme::{self, ButtonTone, Palette, Tip as _},
 };
 use eframe::egui;
@@ -329,90 +330,22 @@ fn show_raw_send(
         return;
     }
 
-    ui.spacing_mut().item_spacing.x = 6.0;
     let (prev, next) = ctx.raw_nav;
-    let prev_tip = theme::alt_shortcut_label("↑");
-    let next_tip = theme::alt_shortcut_label("↓");
-    ui.horizontal(|ui| {
-        ui.spacing_mut().item_spacing.x = 2.0;
-        if theme::toolbar_icon_button(
-            ui,
-            crate::icons::ARROW_UP,
-            "Previous request",
-            false,
-            prev.is_some(),
-            p,
-        )
-        .tip("Previous request", Some(&prev_tip))
-        .clicked()
-            && let Some(index) = prev
-        {
-            out.action = Some(EditorHeaderAction::JumpToBlock(index));
-        }
-        if theme::toolbar_icon_button(
-            ui,
-            crate::icons::ARROW_DOWN,
-            "Next request",
-            false,
-            next.is_some(),
-            p,
-        )
-        .tip("Next request", Some(&next_tip))
-        .clicked()
-            && let Some(index) = next
-        {
-            out.action = Some(EditorHeaderAction::JumpToBlock(index));
-        }
-    });
-
-    let position = ctx.raw_target.map_or(1, |target| target.index + 1);
-    let count_label = format!("{position}/{}", blocks.len());
-    ui.add(
-        egui::Label::new(
-            egui::RichText::new(count_label)
-                .small()
-                .color(p.tint(p.weak, 175)),
-        )
-        .selectable(false),
-    );
-
-    let picker_id = egui::Id::unique("reqdeck_raw_request_picker");
-    let picker_open = egui::Popup::is_id_open(ui.ctx(), picker_id);
-    let picker = theme::picker_button(ui, name, "Jump to request", picker_open, true, p)
-        .tip("Jump to a request in this file", None);
-    egui::Popup::menu(&picker)
-        .id(picker_id)
-        .align(egui::RectAlign::BOTTOM_START)
-        .gap(6.0)
-        .width(320.0)
-        .frame(theme::dropdown_frame(p))
-        .show(|ui| {
-            ui.spacing_mut().item_spacing = egui::vec2(6.0, 0.0);
-            egui::ScrollArea::vertical()
-                .max_height(320.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    for (index, block) in blocks.iter().enumerate() {
-                        let (method, _) = block.method_and_url();
-                        let selected = ctx
-                            .raw_target
-                            .is_some_and(|target| target.at_cursor && target.index == index);
-                        if theme::dropdown_request_item(
-                            ui,
-                            method,
-                            &block.name,
-                            block.request_id.as_deref(),
-                            selected,
-                            p,
-                        )
-                        .clicked()
-                        {
-                            out.action = Some(EditorHeaderAction::JumpToBlock(index));
-                            ui.close();
-                        }
-                    }
-                });
-        });
+    let nav = RequestNav {
+        picker_id: "reqdeck_raw_request_picker",
+        blocks,
+        current: ctx.raw_target.map_or(0, |target| target.index),
+        checked: ctx
+            .raw_target
+            .and_then(|target| target.at_cursor.then_some(target.index)),
+        prev,
+        next,
+    };
+    if let Some(RequestNavAction::Step(index) | RequestNavAction::Pick(index)) =
+        show_request_nav(ui, &nav, p)
+    {
+        out.action = Some(EditorHeaderAction::JumpToBlock(index));
+    }
 }
 
 /// `Re-run` for the request paired with the open script, with a picker when there are several.
