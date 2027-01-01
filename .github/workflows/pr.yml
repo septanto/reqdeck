@@ -51,7 +51,7 @@ jobs:
       - run: cargo fmt --check
       - run: cargo check -p reqdeck-core --locked
       # Without `scripting`, which workspace-wide commands always enable.
-      - run: cargo test -p reqdeck-core --locked runner::
+      - run: "cargo test -p reqdeck-core --locked runner::"
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
 
