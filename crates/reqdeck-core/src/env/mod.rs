@@ -112,7 +112,8 @@ pub fn is_sensitive_header(name: &str) -> bool {
         .any(|header| trimmed.eq_ignore_ascii_case(header))
 }
 
-/// Replace all occurrences of `secrets` in `text` with `"***"`.
+/// Replace all occurrences of `secrets` in `text` with `"***"`, including copies in which any
+/// of the characters are percent-encoded (or a space is written as `+`), as in URLs and forms.
 ///
 /// `secrets` should be sorted longest-first (as returned by
 /// [`Variables::secret_mask_values`]) so a secret containing a shorter secret
@@ -123,11 +124,68 @@ pub fn mask_secrets(text: &str, secrets: &[String]) -> String {
     }
     let mut masked = text.to_owned();
     for secret in secrets {
-        if !secret.is_empty() && masked.contains(secret.as_str()) {
+        if secret.is_empty() {
+            continue;
+        }
+        if masked.contains(secret.as_str()) {
             masked = masked.replace(secret.as_str(), "***");
+        }
+        if masked.contains(['%', '+']) {
+            masked = mask_encoded(&masked, secret.as_bytes());
         }
     }
     masked
+}
+
+/// Mask URL-encoded copies of a single non-empty `secret`.
+fn mask_encoded(text: &str, secret: &[u8]) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(ch) = rest.chars().next() {
+        let matched = encoded_prefix_len(rest.as_bytes(), secret).and_then(|len| rest.get(len..));
+        if let Some(after) = matched {
+            out.push_str("***");
+            rest = after;
+        } else {
+            out.push(ch);
+            rest = &rest[ch.len_utf8()..];
+        }
+    }
+    out
+}
+
+/// Length of the prefix of `text` that spells `secret`, where each secret byte may appear
+/// literally, as `%XX`, or as `+` for a space.
+fn encoded_prefix_len(text: &[u8], secret: &[u8]) -> Option<usize> {
+    let mut pos = 0;
+    // Where a literal `%` in the secret could also be read as the start of an escape,
+    // remember the other reading and retry from there.
+    let mut literal_percent: Vec<(usize, usize)> = Vec::new();
+    let mut matched = 0;
+    loop {
+        let Some(&expected) = secret.get(matched) else {
+            return Some(pos);
+        };
+        let byte = text.get(pos).copied();
+        let escaped = byte == Some(b'%')
+            && text.get(pos + 1..pos + 3).is_some_and(|hex| {
+                let digit = |b: u8| char::from(b).to_digit(16);
+                digit(hex[0]).zip(digit(hex[1]))
+                    == Some((u32::from(expected >> 4), u32::from(expected & 15)))
+            });
+        if escaped {
+            if expected == b'%' {
+                literal_percent.push((pos + 1, matched + 1));
+            }
+            pos += 3;
+        } else if byte == Some(expected) || (expected == b' ' && byte == Some(b'+')) {
+            pos += 1;
+        } else {
+            (pos, matched) = literal_percent.pop()?;
+            continue;
+        }
+        matched += 1;
+    }
 }
 
 /// Opaque collection of secret values (`>= 4` chars, deduplicated, sorted longest-first)
@@ -172,6 +230,11 @@ impl SecretMask {
 
     pub fn is_empty(&self) -> bool {
         self.values.is_empty()
+    }
+
+    #[cfg(feature = "scripting")]
+    pub(crate) fn into_values(self) -> Vec<String> {
+        self.values
     }
 
     pub fn len(&self) -> usize {
@@ -1234,6 +1297,49 @@ mod tests {
                     prop_assert!(!debug_repr.contains(secret.as_str()));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn mask_secrets_covers_url_encoded_copies() {
+        let mask = |secret: &str, text: &str| mask_secrets(text, &[secret.to_owned()]);
+        for encoded in [
+            "pa ss/w&rd",
+            "pa%20ss/w&rd",
+            "pa%20ss%2Fw%26rd",
+            "pa%20ss%2fw%26rd",
+            "pa+ss%2Fw%26rd",
+        ] {
+            assert_eq!(
+                mask("pa ss/w&rd", &format!("/s?k={encoded}&x=1")),
+                "/s?k=***&x=1"
+            );
+        }
+        assert_eq!(mask("kéy€", "a%20k%C3%A9y%E2%82%ACz é"), "a%20***z é");
+        // A `%` in the secret may be sent as is or escaped.
+        assert_eq!(mask("a%25 b", "x=a%25%20b"), "x=***");
+        assert_eq!(mask("a%25 b", "x=a%2525%20b"), "x=***");
+        // Unrelated or cut-off escapes are untouched.
+        assert_eq!(mask("pa ss", "pa%21ss pa%2"), "pa%21ss pa%2");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn mask_secrets_removes_any_percent_encoding(
+            secret in "[ -~é€🙂]{4,12}",
+            encode in proptest::collection::vec(proptest::bool::ANY, 48),
+        ) {
+            let mut encoded = String::new();
+            for (ch, encode) in secret.chars().zip(encode) {
+                if encode || !ch.is_ascii() {
+                    for byte in ch.to_string().bytes() {
+                        encoded.push_str(&format!("%{byte:02X}"));
+                    }
+                } else {
+                    encoded.push(ch);
+                }
+            }
+            proptest::prop_assert_eq!(mask_secrets(&encoded, &[secret]), "***");
         }
     }
 

@@ -666,6 +666,144 @@ mod tests {
     }
 
     #[test]
+    fn failed_check_past_the_report_limit_still_fails_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_str().unwrap();
+        fs::write(
+            dir.path().join("many.http.js"),
+            "afterEach(() => {\n  for (let i = 0; i < 300; i += 1) test('t' + i, () => {});\n  test('bad', () => expect(1).toBe(2));\n});\n",
+        )
+        .unwrap();
+        let run_many = |extra: &[&str]| {
+            let server = TestServer::start(200, "text/plain", "ok").unwrap();
+            fs::write(
+                dir.path().join("many.http"),
+                format!("GET {}/m\n", server.url),
+            )
+            .unwrap();
+            let mut args = vec!["run", "many.http", "--workspace", ws, "--allow-scripts"];
+            args.extend_from_slice(extra);
+            exec(&args, None)
+        };
+
+        let text = run_many(&[]);
+        assert_eq!(text.code, EXIT_FAILURE, "{}", text.stdout);
+        assert!(text.stdout.contains("[300/301 checks passed]"));
+        assert!(text.stdout.contains("44 passed, 1 failed"));
+
+        let json = run_many(&["--json"]);
+        assert_eq!(json.code, EXIT_FAILURE);
+        let parsed: Value = serde_json::from_str(&json.stdout).unwrap();
+        let step = &parsed["steps"][0];
+        assert_eq!(parsed["passed"], false);
+        assert_eq!(step["status"], "checks_failed");
+        assert_eq!(step["checks_passed"], 300);
+        assert_eq!(step["checks_failed"], 1);
+        assert_eq!(step["checks_truncated"], true);
+        assert_eq!(step["logs_truncated"], false);
+    }
+
+    #[test]
+    fn json_reports_script_errors_alongside_failed_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_str().unwrap();
+        let server = TestServer::start(200, "text/plain", "ok").unwrap();
+        fs::write(dir.path().join("e.http"), format!("GET {}/e\n", server.url)).unwrap();
+        fs::write(
+            dir.path().join("e.http.js"),
+            "afterEach(() => {\n  test('bad', () => expect(1).toBe(2));\n  throw new Error('hook-blew-up');\n});\n",
+        )
+        .unwrap();
+        let res = exec(
+            &[
+                "run",
+                "e.http",
+                "--workspace",
+                ws,
+                "--allow-scripts",
+                "--json",
+            ],
+            None,
+        );
+        assert_eq!(res.code, EXIT_FAILURE);
+        let parsed: Value = serde_json::from_str(&res.stdout).unwrap();
+        let step = &parsed["steps"][0];
+        assert_eq!(step["status"], "checks_failed");
+        let errors = step["script_errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["phase"], "afterEach");
+        assert!(
+            errors[0]["message"]
+                .as_str()
+                .unwrap()
+                .contains("hook-blew-up")
+        );
+        assert_eq!(errors[0]["location"], "e.http.js:3");
+    }
+
+    #[test]
+    fn url_encoded_secret_echoed_in_a_header_is_masked() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_str().unwrap();
+        let (url, handle) = serve_raw(
+            b"HTTP/1.1 302 Found\r\nLocation: /s?k=pa%20ss/w&rd\r\nX-Form: k=pa+ss%2Fw%26rd\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec(),
+        );
+        fs::create_dir(dir.path().join("env")).unwrap();
+        fs::write(dir.path().join("env/dev.env"), "api_key=pa ss/w&rd\n").unwrap();
+        fs::write(
+            dir.path().join("s.http"),
+            format!("GET {url}/s?k={{{{api_key}}}}\n"),
+        )
+        .unwrap();
+        let res = exec(
+            &["run", "s.http", "--workspace", ws, "--env", "dev", "--json"],
+            None,
+        );
+        handle.join().unwrap();
+        assert_eq!(res.code, EXIT_OK, "{}", res.stderr);
+        assert!(!res.stdout.contains("ss/w"), "{}", res.stdout);
+        assert!(!res.stdout.contains("ss%2Fw"), "{}", res.stdout);
+        assert!(res.stdout.contains("/s?k=***"), "{}", res.stdout);
+    }
+
+    #[test]
+    fn process_env_value_stays_masked_in_later_steps() {
+        // Cargo sets this for tests, and its name does not look secret.
+        let value = std::env::var("CARGO_PKG_NAME").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().to_str().unwrap();
+        let first = TestServer::start(200, "text/plain", "ok").unwrap();
+        let second = TestServer::start(200, "text/plain", "ok").unwrap();
+        fs::write(
+            dir.path().join("p.http"),
+            format!(
+                "### A\n# @name a\nGET {}/a\n\n### B\n# @name b\nGET {}/b?d={{{{foo}}}}\n",
+                first.url, second.url
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("p.http.js"),
+            "request('a', { after() { vars.set('foo', vars.env('CARGO_PKG_NAME')); } });\nrequest('b', { after() { console.log('foo is ' + vars.get('foo')); } });\n",
+        )
+        .unwrap();
+        let args = [
+            "run",
+            "p.http",
+            "--workspace",
+            ws,
+            "--allow-scripts",
+            "--json",
+        ];
+        let res = exec(&args, None);
+        assert_eq!(res.code, EXIT_OK, "{}", res.stdout);
+        assert_eq!(second.received().path, format!("/b?d={value}"));
+        assert!(!res.stdout.contains(&value), "{}", res.stdout);
+        let parsed: Value = serde_json::from_str(&res.stdout).unwrap();
+        assert_eq!(parsed["steps"][1]["logs"][0]["message"], "foo is ***");
+    }
+
+    #[test]
     fn script_trust_reads_state_without_modifying_it_and_json_stdout_stays_clean() {
         let dir = tempfile::tempdir().unwrap();
         let ws_path = dir.path().join("ws");

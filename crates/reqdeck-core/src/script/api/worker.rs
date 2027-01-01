@@ -219,6 +219,7 @@ fn execute_with_script(
         file_path.clone(),
         &plan,
         exec_ctx,
+        secret_mask,
     )));
 
     context.with(|ctx| -> ScriptOutcome {

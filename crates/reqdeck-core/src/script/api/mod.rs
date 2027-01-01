@@ -951,6 +951,8 @@ afterEach(() => {
         );
         let report = outcome.report.unwrap();
         assert!(report.tests_truncated);
+        assert_eq!(report.test_count(), 2000);
+        assert_eq!(report.passed_count(), 2000);
         assert!(report.tests.len() <= super::super::MAX_TEST_ENTRIES);
         let bytes: usize = report.tests.iter().map(|t| t.name.len()).sum();
         assert!(bytes <= super::super::MAX_TEST_BYTES);

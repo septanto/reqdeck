@@ -27,8 +27,10 @@ reqdeck-cli run FILE [--name NAME]... [--index N]... [--env ENV]
 
 - **Text mode** (default): prints one summary line per request (`METHOD name -> STATUS (ms)`), followed by `test()` checks, script errors, and transport/prepare errors. Single-request runs also print the response body (non-UTF-8 bodies print a `<binary body: N bytes, content-type: ...>` summary).
 - **JSON mode (`--json`)**: prints a single JSON document with `"schema_version": 1` on `stdout`. Warnings and progress go to `stderr` so `stdout` stays cleanly parseable by `jq` or scripts.
+  - `script_errors` lists every hook that threw (`phase`, `message`, `location`), even when the step's `status` is `checks_failed`.
+  - Reports keep a limited number of checks, logs, and warnings per step. `checks_truncated`, `logs_truncated`, and `warnings_truncated` say when some were dropped. `checks_passed` and `checks_failed` always count every check, and a dropped failure still fails the run.
 - **`--max-body BYTES`**: caps each printed response body to `BYTES` on a UTF-8 character boundary (or raw bytes before base64 encoding for non-UTF-8 bodies) and reports the full `body_bytes` and `body_truncated`. Request chaining (`# @name`) and scripts always see the full, untruncated body.
-- **Masking**: by default, known secret values (from `env/*.env`, script session variables, and accessed `$env.*`) are masked with `***` in URLs, headers, diagnostics, warnings, logs, and errors, and sensitive response headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, etc.) are redacted. Pass `--show-secrets` to disable masking.
+- **Masking**: by default, known secret values (from `env/*.env`, script session variables, and accessed `$env.*`) are masked with `***` in URLs, headers, diagnostics, warnings, logs, and errors, and sensitive response headers (`Authorization`, `Cookie`, `Set-Cookie`, `X-API-Key`, etc.) are redacted. URL-encoded copies are masked too, and a value known from one step is masked in every step of the run. Other transformations, such as base64, are not recognized. Pass `--show-secrets` to disable masking.
 - **Response bodies**: bodies are printed as received and are **not** masked, so newly issued tokens (such as an `access_token` returned by a login response) remain visible.
 
 ## Exit Codes
@@ -39,7 +41,7 @@ reqdeck-cli run FILE [--name NAME]... [--index N]... [--env ENV]
 | `1` | A `test()` check failed, a script hook errored or called `req.abort()`, or an HTTP response had status `>= 400` with `--fail-on-http-error` |
 | `2` | Bad CLI usage, missing/invalid workspace or environment, unknown/ambiguous selector, untrusted sidecar script, or request preparation error |
 | `3` | HTTP transport / network failure |
-| `130` | Cancelled (`Ctrl-C` / `SIGINT`) |
+| `130` | Cancelled (`Ctrl-C` / `SIGINT`). The first `Ctrl-C` stops the run and prints the results so far; a second exits immediately |
 
 ## Script Trust
 

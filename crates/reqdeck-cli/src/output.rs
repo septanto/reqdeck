@@ -218,10 +218,10 @@ fn render_run_text(
                 resp.elapsed.as_millis()
             );
             if let Some(report) = &step.report
-                && !report.tests.is_empty()
+                && report.test_count() > 0
             {
                 let passed = report.passed_count();
-                let total = report.tests.len();
+                let total = report.test_count();
                 summary.push_str(&format!(" [{passed}/{total} checks passed]"));
             }
             if step.status != StepStatus::Passed {
@@ -237,6 +237,12 @@ fn render_run_text(
         }
 
         if let Some(report) = &step.report {
+            if report.warnings_truncated {
+                writeln!(
+                    stderr,
+                    "Note: more script warnings were dropped (limit reached)"
+                )?;
+            }
             for test in &report.tests {
                 if test.passed {
                     writeln!(stdout, "  PASS {}", mask_if_needed(step, &test.name, opts))?;
@@ -255,6 +261,13 @@ fn render_run_text(
                         (None, None) => writeln!(stdout, "  FAIL {name}")?,
                     }
                 }
+            }
+            if report.tests_truncated {
+                writeln!(
+                    stdout,
+                    "  ... more checks not shown (limit reached): {} passed, {} failed",
+                    report.dropped_passed_tests, report.dropped_failed_tests
+                )?;
             }
             for hook in &report.hooks {
                 if let Some(err) = &hook.error {
@@ -276,6 +289,12 @@ fn render_run_text(
                     stderr,
                     "  [{prefix}] {}",
                     mask_if_needed(step, &entry.message, opts)
+                )?;
+            }
+            if report.logs_truncated {
+                writeln!(
+                    stderr,
+                    "Note: more script logs were dropped (limit reached)"
                 )?;
             }
         }
@@ -374,8 +393,14 @@ fn render_run_json(
         cached_as: Option<String>,
         response: Option<JsonResponse>,
         checks: Vec<JsonCheck>,
+        checks_passed: usize,
+        checks_failed: usize,
+        checks_truncated: bool,
+        script_errors: Vec<JsonScriptError>,
         warnings: Vec<String>,
+        warnings_truncated: bool,
         logs: Vec<JsonLog>,
+        logs_truncated: bool,
         error: Option<String>,
     }
 
@@ -396,6 +421,13 @@ fn render_run_json(
         name: String,
         passed: bool,
         error: Option<String>,
+        location: Option<String>,
+    }
+
+    #[derive(Serialize)]
+    struct JsonScriptError {
+        phase: &'static str,
+        message: String,
         location: Option<String>,
     }
 
@@ -485,6 +517,19 @@ fn render_run_json(
                 None => (Vec::new(), Vec::new()),
             };
 
+            let report = step.report.as_ref();
+            let script_errors = report
+                .into_iter()
+                .flat_map(|r| &r.hooks)
+                .filter_map(|hook| {
+                    let err = hook.error.as_ref()?;
+                    Some(JsonScriptError {
+                        phase: hook.phase.label(),
+                        message: mask_if_needed(step, &err.message, opts),
+                        location: err.location.as_ref().map(ToString::to_string),
+                    })
+                })
+                .collect();
             let warnings = step
                 .warnings
                 .iter()
@@ -502,8 +547,14 @@ fn render_run_json(
                 cached_as: step.cached_as.clone(),
                 response,
                 checks,
+                checks_passed: report.map_or(0, |r| r.passed_count()),
+                checks_failed: report.map_or(0, |r| r.failed_test_count()),
+                checks_truncated: report.is_some_and(|r| r.tests_truncated),
+                script_errors,
                 warnings,
+                warnings_truncated: report.is_some_and(|r| r.warnings_truncated),
                 logs,
+                logs_truncated: report.is_some_and(|r| r.logs_truncated),
                 error,
             }
         })
