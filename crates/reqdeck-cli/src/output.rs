@@ -2,7 +2,7 @@ use base64::Engine as _;
 use reqdeck_core::{
     env, fs_safe,
     response_format::header_content_type,
-    runner::{Listing, RunResult, StepResult, StepStatus, truncate_utf8_bytes},
+    runner::{Listing, RunResult, StepProgress, StepResult, StepStatus, truncate_utf8_bytes},
     script::LogLevel,
 };
 use serde::Serialize;
@@ -176,6 +176,36 @@ pub fn render_envs(
         )?;
     }
     Ok(())
+}
+
+/// Report a finished step while later ones are still pending. Single-request runs stay quiet:
+/// their result follows right away.
+pub fn render_progress(
+    step: &StepResult,
+    progress: StepProgress,
+    show_secrets: bool,
+    stderr: &mut dyn Write,
+) -> std::io::Result<()> {
+    if progress.total < 2 {
+        return Ok(());
+    }
+    let mut outcome = match &step.response {
+        Some(response) => response.status.to_string(),
+        None => status_label(step.status).to_owned(),
+    };
+    if step.response.is_some() && step.status != StepStatus::Passed {
+        outcome.push_str(&format!(" [{}]", status_label(step.status)));
+    }
+    let line = format!(
+        "[{}/{}] {} {} -> {outcome}",
+        progress.position,
+        progress.total,
+        step.method.as_deref().unwrap_or("?"),
+        step.name
+    );
+    let line = if show_secrets { line } else { step.mask(&line) };
+    writeln!(stderr, "{line}")?;
+    stderr.flush()
 }
 
 pub fn render_run(

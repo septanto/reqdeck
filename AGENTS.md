@@ -24,6 +24,7 @@ CI (`.github/workflows/build.yml`, Ubuntu + Windows MSVC) runs this exact sequen
 ```sh
 cargo fmt --check
 cargo check -p reqdeck-core --locked
+cargo test -p reqdeck-core --locked runner::
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --locked --release

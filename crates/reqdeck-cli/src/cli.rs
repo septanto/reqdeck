@@ -5,7 +5,10 @@ use crate::{
 use clap::{Args, Parser, Subcommand};
 use reqdeck_core::{
     fs_safe,
-    runner::{RunResult, Runner, ScriptPolicy, Selector, SidecarRefusedError, StepStatus},
+    runner::{
+        RunResult, Runner, ScriptPolicy, Selector, SidecarRefusedError, StepProgress, StepResult,
+        StepStatus,
+    },
 };
 use std::{
     ffi::OsString,
@@ -222,7 +225,12 @@ fn run_requests(
             .collect()
     };
 
-    let result = match runner.run(&args.file, &selectors, &cancel, |_| {}) {
+    let show_secrets = args.show_secrets;
+    let on_step = |step: &StepResult, progress: StepProgress| {
+        // Progress is best effort: a closed stderr must not stop the run.
+        let _ = output::render_progress(step, progress, show_secrets, stderr);
+    };
+    let result = match runner.run(&args.file, &selectors, &cancel, on_step) {
         Ok(result) => result,
         Err(err) => {
             if let Some(refused) = err.downcast_ref::<SidecarRefusedError>() {
@@ -524,7 +532,10 @@ mod tests {
             None,
         );
         assert_eq!(res.code, EXIT_OK, "stderr={}", res.stderr);
-        assert!(res.stderr.is_empty());
+        assert_eq!(
+            res.stderr,
+            "[1/2] POST Login -> 200\n[2/2] GET Get user -> 200\n"
+        );
         assert_eq!(
             s_user.received().header("authorization"),
             Some("Bearer chain-token-77")
@@ -701,6 +712,54 @@ mod tests {
         assert_eq!(step["checks_failed"], 1);
         assert_eq!(step["checks_truncated"], true);
         assert_eq!(step["logs_truncated"], false);
+    }
+
+    #[test]
+    fn progress_is_written_before_the_next_request_is_sent() {
+        #[derive(Clone, Default)]
+        struct SharedBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+        impl Write for SharedBuf {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let first = TestServer::start(200, "text/plain", "ok").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("p.http"),
+            format!(
+                "### One\nGET {}/1\n\n### Two\nGET http://{addr}/2\n",
+                first.url
+            ),
+        )
+        .unwrap();
+
+        let mut stderr = SharedBuf::default();
+        let seen = stderr.clone();
+        // When the second request arrives, the first must already be reported.
+        let second = thread::spawn(move || {
+            drop(listener.accept().unwrap());
+            String::from_utf8(seen.0.lock().unwrap().clone()).unwrap()
+        });
+        let ws = dir.path().to_str().unwrap();
+        let code = run(
+            ["reqdeck-cli", "run", "p.http", "--workspace", ws],
+            None,
+            Arc::new(AtomicBool::new(false)),
+            &mut Vec::new(),
+            &mut stderr,
+        );
+        assert_eq!(second.join().unwrap(), "[1/2] GET One -> 200\n");
+        assert_eq!(code, EXIT_TRANSPORT);
+        let all = String::from_utf8(stderr.0.lock().unwrap().clone()).unwrap();
+        assert!(all.contains("[2/2] GET Two -> transport_error\n"), "{all}");
     }
 
     #[test]
