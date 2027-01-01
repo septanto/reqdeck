@@ -1565,3 +1565,32 @@ fn stepping_out_of_an_inline_rename_commits_it_and_lands_on_the_next_request() {
     assert_eq!(h.state().workspace.cursor_index(), second);
     assert_eq!(h.state().cards.active_block(Path::new("nav.http")), Some(1));
 }
+
+#[test]
+fn stepping_out_of_a_request_id_edit_keeps_the_cursor_on_the_next_request() {
+    let dir = workspace(&[(
+        "nav.http",
+        "### First\n# @name a\nGET https://api.test/1\n\n### Second\nGET https://api.test/{{a.response.body.id}}\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "nav.http");
+
+    h.get_by_label("First").click_secondary();
+    h.run_steps(3);
+    click(&mut h, "Change @name");
+    h.event(egui::Event::Text("a_much_longer_request_id".into()));
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::ArrowDown, egui::Modifiers::ALT);
+    h.run_steps(2);
+
+    let buffer = h.state().workspace.buffer().unwrap();
+    assert!(buffer.text().contains("# @name a_much_longer_request_id\n"));
+    assert!(
+        buffer
+            .text()
+            .contains("{{a_much_longer_request_id.response")
+    );
+    let second = buffer.text().find("### Second").unwrap();
+    assert_eq!(h.state().workspace.cursor_index(), second);
+    assert_eq!(h.state().cards.active_block(Path::new("nav.http")), Some(1));
+}

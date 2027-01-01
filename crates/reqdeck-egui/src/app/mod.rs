@@ -357,6 +357,16 @@ impl ReqDeckApp {
             self.session
                 .rename_block(&path, old_key, BlockKey::Named(id.to_owned()));
         }
+        // The new name moved the text after it, so point the cursor at the active card again.
+        if let Some(active) = self.cards.active_block(&path)
+            && let Some(doc) = self.cached_document()
+            && let Some(block) = doc.blocks.get(active)
+            && let Some(buffer) = self.workspace.buffer()
+        {
+            let cursor =
+                reqdeck_core::code_editor::byte_to_char_index(buffer.text(), block.bytes.start);
+            self.workspace.set_cursor_index(cursor);
+        }
         self.error = None;
         self.status = format!("Request named @{id}");
     }
