@@ -483,6 +483,25 @@ pub struct ScriptOutcome {
     pub observed_secrets: env::SecretMask,
 }
 
+impl ScriptOutcome {
+    /// Outcome for a request whose worker never reported back.
+    pub fn without_result(message: &'static str) -> Self {
+        Self {
+            response: Err(anyhow::anyhow!(message)),
+            report: None,
+            overlay: Vec::new(),
+            effective_method: String::new(),
+            effective_url: String::new(),
+            observed_secrets: env::SecretMask::default(),
+        }
+    }
+
+    /// Outcome for a worker that disconnected without sending a result.
+    pub fn worker_stopped() -> Self {
+        Self::without_result("HTTP worker stopped unexpectedly")
+    }
+}
+
 /// A single failed test or runtime error extracted from a [`HookReport`] for a request hook slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HookFailure {

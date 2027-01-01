@@ -3,10 +3,21 @@ use crate::{
     fs_safe::PathMutation,
     http::HttpResponse,
     response_ref::{CachedResponse, ResponseCache},
-    script::{OverlayOp, ScriptVars},
+    runner::{StepStatus, classify_outcome},
+    script::{OverlayOp, ScriptOutcome, ScriptVars},
 };
 use anyhow::Result;
 use std::path::{Path, PathBuf};
+
+/// What [`WorkspaceSession::record_outcome`] concluded about a finished request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordedOutcome {
+    pub status: StepStatus,
+    /// The `# @name` the response was cached under.
+    pub cached_as: Option<String>,
+    /// Why the script's variable changes could not be saved.
+    pub overlay_error: Option<String>,
+}
 
 /// In-memory session state scoped to the active workspace and selected environment.
 ///
@@ -22,6 +33,9 @@ pub struct WorkspaceSession {
     /// In-memory session overlay of variables written by scripts (`vars.set` / `vars.unset`).
     /// Shares the exact same lifetime as `cached_responses` and is never persisted to disk.
     script_vars: ScriptVars,
+    /// Every secret seen so far. Kept across requests because a value can travel to a later
+    /// one under another name, such as `vars.set("x", vars.env("DEPLOY"))`.
+    known_secrets: env::SecretMask,
     generation: u64,
 }
 
@@ -46,6 +60,14 @@ impl WorkspaceSession {
         &self.script_vars
     }
 
+    pub fn known_secrets(&self) -> &env::SecretMask {
+        &self.known_secrets
+    }
+
+    pub fn remember_secrets(&mut self, secrets: &env::SecretMask) {
+        self.known_secrets.merge(secrets);
+    }
+
     pub fn environment_label(&self) -> String {
         self.selected_environment
             .as_deref()
@@ -55,20 +77,60 @@ impl WorkspaceSession {
 
     pub fn reset(&mut self, selected_environment: Option<PathBuf>) {
         self.selected_environment = selected_environment;
-        self.cached_responses.clear();
-        self.script_vars.clear();
-        self.generation = self.generation.wrapping_add(1);
+        self.clear();
     }
 
     pub fn clear(&mut self) {
         self.cached_responses.clear();
         self.script_vars.clear();
+        self.known_secrets = env::SecretMask::default();
         self.generation = self.generation.wrapping_add(1);
     }
 
     pub fn set_environment(&mut self, selected: Option<PathBuf>) {
         if self.selected_environment != selected {
             self.reset(selected);
+        }
+    }
+
+    /// Commit a finished request to the session: remember its secrets, save its script
+    /// variables, cache its named response, and classify the result.
+    ///
+    /// Shared by [`crate::runner::Runner`] and the GUI so both chain requests the same way.
+    pub fn record_outcome(
+        &mut self,
+        file_path: &Path,
+        request_id: Option<&str>,
+        outcome: &ScriptOutcome,
+        cancelled: bool,
+    ) -> RecordedOutcome {
+        let overlay_error = self
+            .apply_script_overlay(&outcome.overlay)
+            .err()
+            .map(|err| format!("Could not apply script variables: {err:#}"));
+        self.remember_secrets(&outcome.observed_secrets);
+        let secret_vars = env::SecretMask::from_values(
+            self.script_vars
+                .iter()
+                .filter(|(name, _)| env::is_secret_name(name))
+                .map(|(_, value)| value.to_owned()),
+        );
+        self.remember_secrets(&secret_vars);
+
+        let mut cached_as = None;
+        if let (Ok(response), Some(id)) = (&outcome.response, request_id) {
+            self.record_named_response(file_path.to_path_buf(), id.to_owned(), response);
+            cached_as = Some(id.to_owned());
+        }
+
+        let mut status = classify_outcome(&outcome.response, outcome.report.as_ref(), cancelled);
+        if overlay_error.is_some() && status == StepStatus::Passed {
+            status = StepStatus::ScriptError;
+        }
+        RecordedOutcome {
+            status,
+            cached_as,
+            overlay_error,
         }
     }
 
@@ -141,6 +203,74 @@ impl WorkspaceSession {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn outcome(overlay: Vec<OverlayOp>) -> ScriptOutcome {
+        ScriptOutcome {
+            response: Ok(HttpResponse {
+                status: 200,
+                reason: "OK".into(),
+                url: "http://127.0.0.1/".into(),
+                elapsed: std::time::Duration::ZERO,
+                headers: Vec::new(),
+                body: b"ok".to_vec(),
+                json_tree: None,
+                format: crate::response_format::ResponseFormat::Plain,
+                prepared: None,
+            }),
+            overlay,
+            observed_secrets: env::SecretMask::from_values(["hunter22".to_owned()]),
+            ..ScriptOutcome::worker_stopped()
+        }
+    }
+
+    fn set(name: &str, value: &str) -> OverlayOp {
+        OverlayOp::Set {
+            name: name.into(),
+            value: value.into(),
+        }
+    }
+
+    #[test]
+    fn record_outcome_commits_everything_and_environment_switch_forgets_it() {
+        let file = Path::new("a.http");
+        let mut session = WorkspaceSession::default();
+        let recorded = session.record_outcome(
+            file,
+            Some("login"),
+            &outcome(vec![set("api_token", "tok-12345")]),
+            false,
+        );
+        assert_eq!(recorded.status, StepStatus::Passed);
+        assert_eq!(recorded.cached_as.as_deref(), Some("login"));
+        assert!(
+            session
+                .script_vars()
+                .as_values_ref()
+                .contains_key("api_token")
+        );
+        assert_eq!(
+            session.known_secrets().mask("hunter22 tok-12345"),
+            "*** ***"
+        );
+
+        session.set_environment(Some("env/dev.env".into()));
+        assert!(session.known_secrets().is_empty());
+        assert!(session.script_vars().is_empty());
+    }
+
+    #[test]
+    fn record_outcome_reports_a_script_error_when_variables_cannot_be_saved() {
+        let mut session = WorkspaceSession::default();
+        let recorded = session.record_outcome(
+            Path::new("a.http"),
+            None,
+            &outcome(vec![set("1bad", "value")]),
+            false,
+        );
+        assert_eq!(recorded.status, StepStatus::ScriptError);
+        assert!(recorded.overlay_error.is_some());
+        assert!(session.script_vars().is_empty());
+    }
 
     const ENVS: &[&str] = &["env/dev.env", "env/prod.env", "env/staging.env"];
 

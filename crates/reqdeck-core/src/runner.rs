@@ -16,7 +16,7 @@ use crate::{
     parser,
     request::{SourceRequestContext, prepare_request_from_source},
     script::{self, HookReport, ScriptErrorKind},
-    workspace::WorkspaceSession,
+    workspace::{RecordedOutcome, WorkspaceSession},
 };
 use anyhow::{Context as _, Result, bail};
 use std::{
@@ -272,9 +272,6 @@ pub struct Runner {
     root: PathBuf,
     session: WorkspaceSession,
     scripts: ScriptPolicy,
-    /// Every secret seen so far. Kept across steps because a value can travel to a later
-    /// step under another name, such as `vars.set("x", vars.env("DEPLOY"))`.
-    known_secrets: SecretMask,
 }
 
 impl Runner {
@@ -286,7 +283,6 @@ impl Runner {
             root: canonical,
             session: WorkspaceSession::default(),
             scripts,
-            known_secrets: SecretMask::default(),
         })
     }
 
@@ -498,8 +494,8 @@ impl Runner {
                 load_scripts,
                 cancel,
             );
-            self.known_secrets.merge(&step.secret_mask);
-            step.secret_mask = self.known_secrets.clone();
+            self.session.remember_secrets(&step.secret_mask);
+            step.secret_mask = self.session.known_secrets().clone();
             let should_stop = step.status.should_stop_batch();
             on_step(
                 &step,
@@ -517,7 +513,7 @@ impl Runner {
 
         // A later step may have revealed that a value shown by an earlier one is secret.
         for step in &mut steps {
-            step.secret_mask.merge(&self.known_secrets);
+            step.secret_mask.merge(self.session.known_secrets());
         }
 
         Ok(RunResult {
@@ -572,14 +568,12 @@ impl Runner {
         let fallback_method = block.method_and_url().0.map(str::to_owned);
         let fallback_url = block.method_and_url().1.map(str::to_owned);
 
-        let mut prepared = match prepare_request_from_source(
+        let prepared = match prepare_request_from_source(
             SourceRequestContext {
                 root: &self.root,
-                selected_environment: self.session.selected_environment(),
+                session: &self.session,
                 file_path,
                 source,
-                cached_responses: self.session.cached_responses(),
-                script_vars: self.session.script_vars(),
                 load_scripts,
             },
             |_src, blocks| {
@@ -608,8 +602,6 @@ impl Runner {
             }
         };
 
-        // Scripts mask their logs while running, so they need earlier steps' secrets too.
-        prepared.secret_mask.merge(&self.known_secrets);
         let request_name = prepared.name.clone();
         let request_id = prepared.request_id.clone();
         let initial_method = prepared.request.method.clone();
@@ -637,54 +629,23 @@ impl Runner {
             }
         };
 
-        let outcome = match wait_for_outcome(&receiver, cancel) {
-            Ok(outcome) => outcome,
-            Err(message) => script::ScriptOutcome {
-                response: Err(anyhow::anyhow!(message)),
-                report: None,
-                overlay: Vec::new(),
-                effective_method: initial_method.clone(),
-                effective_url: initial_url.clone(),
-                observed_secrets: initial_mask.clone(),
-            },
-        };
+        let outcome = wait_for_outcome(&receiver, cancel);
+        let recorded = self.session.record_outcome(
+            file_path,
+            request_id.as_deref(),
+            &outcome,
+            cancel.load(Ordering::Relaxed),
+        );
+        let RecordedOutcome {
+            status,
+            cached_as,
+            overlay_error,
+        } = recorded;
 
         let mut secret_mask = initial_mask;
-        secret_mask.merge(&outcome.observed_secrets);
+        secret_mask.merge(self.session.known_secrets());
 
         let mut warnings = Vec::new();
-        let mut overlay_error: Option<String> = None;
-        if !outcome.overlay.is_empty()
-            && let Err(err) = self.session.apply_script_overlay(&outcome.overlay)
-        {
-            overlay_error = Some(format!("Could not apply script variables: {err:#}"));
-        }
-
-        // Also include any secret-named session variables now active in the overlay.
-        let session_secret_values: Vec<String> = self
-            .session
-            .script_vars()
-            .iter()
-            .filter(|(k, _)| env::is_secret_name(k))
-            .map(|(_, v)| v.to_owned())
-            .collect();
-        secret_mask.merge(&SecretMask::from_values(session_secret_values));
-
-        let mut cached_as = None;
-        if let Ok(response) = &outcome.response
-            && let Some(id) = request_id.as_ref()
-        {
-            self.session
-                .record_named_response(file_path.to_path_buf(), id.clone(), response);
-            cached_as = Some(id.clone());
-        }
-
-        let cancelled = cancel.load(Ordering::Relaxed);
-        let mut status = classify_outcome(&outcome.response, outcome.report.as_ref(), cancelled);
-        if overlay_error.is_some() && status == StepStatus::Passed {
-            status = StepStatus::ScriptError;
-        }
-
         if let Some(report) = &outcome.report {
             warnings.extend(report.warnings.iter().cloned());
         }
@@ -764,19 +725,19 @@ impl Runner {
 fn wait_for_outcome(
     receiver: &mpsc::Receiver<script::ScriptOutcome>,
     cancel: &AtomicBool,
-) -> std::result::Result<script::ScriptOutcome, &'static str> {
+) -> script::ScriptOutcome {
     loop {
         let cancelled = cancel.load(Ordering::Relaxed);
         let wait = if cancelled { CANCEL_GRACE } else { CANCEL_POLL };
         match receiver.recv_timeout(wait) {
-            Ok(outcome) => return Ok(outcome),
+            Ok(outcome) => return outcome,
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 if cancelled {
-                    return Err("Request cancelled");
+                    return script::ScriptOutcome::without_result("Request cancelled");
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                return Err("HTTP worker stopped unexpectedly");
+                return script::ScriptOutcome::worker_stopped();
             }
         }
     }

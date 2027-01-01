@@ -4,21 +4,22 @@ mod scripts;
 mod session;
 
 pub use crate::request::{PreparedRequest, SourceRequestContext, prepare_request_from_source};
-pub use session::WorkspaceSession;
+pub use session::{RecordedOutcome, WorkspaceSession};
 
 use crate::{
     editor::EditorBuffer,
     env,
     explorer::{self, Entry},
-    fs_safe,
-    http::HttpResponse,
-    parser,
+    fs_safe, parser,
     response_ref::ResponseCache,
+    runner::classify_outcome,
     script::{
-        OverlayOp, ScriptVars,
+        ScriptOutcome, ScriptVars,
         paired::{PairedScript, PairedScriptError},
     },
 };
+#[cfg(any(test, feature = "test-support"))]
+use crate::{http::HttpResponse, script::OverlayOp};
 use anyhow::{Context, Result};
 use std::{
     collections::BTreeSet,
@@ -176,8 +177,39 @@ impl Workspace {
         self.session.script_vars()
     }
 
+    /// Commit a finished request via [`WorkspaceSession::record_outcome`] if the workspace root
+    /// and monotonic [`Self::session_generation`] still match the send snapshot. Otherwise the
+    /// outcome is only classified and the session is left untouched.
+    pub fn record_outcome_in_session(
+        &mut self,
+        session_generation: u64,
+        workspace_root: &Path,
+        file_path: &Path,
+        request_id: Option<&str>,
+        outcome: &ScriptOutcome,
+        cancelled: bool,
+    ) -> RecordedOutcome {
+        if self.root.as_deref() != Some(workspace_root)
+            || self.session.generation() != session_generation
+        {
+            return RecordedOutcome {
+                status: classify_outcome(&outcome.response, outcome.report.as_ref(), cancelled),
+                cached_as: None,
+                overlay_error: None,
+            };
+        }
+        let recorded = self
+            .session
+            .record_outcome(file_path, request_id, outcome, cancelled);
+        if !outcome.overlay.is_empty() {
+            self.reload_env_names();
+        }
+        recorded
+    }
+
     /// Store the latest HTTP response for a named (`# @name`) request if and only if the
     /// workspace root and monotonic [`Self::session_generation`] still match the send snapshot.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_named_response_in_session(
         &mut self,
         session_generation: u64,
@@ -198,6 +230,7 @@ impl Workspace {
 
     /// Apply committed script overlay operations if and only if the workspace root and
     /// monotonic [`Self::session_generation`] still match the send snapshot.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn apply_script_overlay_in_session(
         &mut self,
         session_generation: u64,
@@ -1685,6 +1718,31 @@ paths:
                 "Bearer {{literal_not_expanded}}".into()
             )]
         );
+
+        let stale = ScriptOutcome {
+            overlay: vec![OverlayOp::Set {
+                name: "leaked".into(),
+                value: "nope".into(),
+            }],
+            observed_secrets: env::SecretMask::from_values(["old-secret".to_owned()]),
+            ..ScriptOutcome::worker_stopped()
+        };
+        let recorded = workspace.record_outcome_in_session(
+            dev_gen.wrapping_add(1),
+            &root,
+            Path::new("users.http"),
+            None,
+            &stale,
+            false,
+        );
+        assert_eq!(recorded.status, crate::runner::StepStatus::TransportError);
+        assert!(
+            !workspace
+                .script_vars()
+                .as_values_ref()
+                .contains_key("leaked")
+        );
+        assert!(workspace.session.known_secrets().is_empty());
 
         // Stale snapshot (wrong session generation) is ignored.
         assert!(

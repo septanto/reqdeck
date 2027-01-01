@@ -1228,6 +1228,39 @@ request("step2", {
 }
 
 #[test]
+fn send_all_masks_process_env_value_reused_under_another_name() {
+    // Cargo sets this for tests, and its name does not look secret.
+    let value = std::env::var("CARGO_PKG_NAME").unwrap();
+    let first = TestServer::start(200, "text/plain", "ok").unwrap();
+    let second = TestServer::start(200, "text/plain", "ok").unwrap();
+    let dir = workspace(&[
+        (
+            "p.http",
+            &format!(
+                "### A\n# @name a\nGET {}/a\n\n### B\n# @name b\nGET {}/b?d={{{{foo}}}}\n",
+                first.url, second.url
+            ),
+        ),
+        (
+            "p.http.js",
+            "request('a', { after() { vars.set('foo', vars.env('CARGO_PKG_NAME')); } });\nrequest('b', { after() { console.log('foo is ' + vars.get('foo')); } });\n",
+        ),
+    ]);
+    let mut h = harness(dir.path());
+    let ws_root = h.state().workspace.root().unwrap().to_path_buf();
+    h.state_mut().state.trust_workspace(&ws_root);
+    click(&mut h, "p.http");
+    click(&mut h, "Raw");
+    click_in_menu(&mut h, EDITOR_MENU, "Send all 2 requests");
+    wait_for_response(&mut h);
+
+    assert_eq!(second.received().path, format!("/b?d={value}"));
+    assert_eq!(h.state().status, "Sent all 2 requests");
+    let report = h.state().session.response.script_report().unwrap();
+    assert_eq!(report.logs[0].message, "foo is ***");
+}
+
+#[test]
 fn raw_mode_send_all_stops_on_pre_send_error() {
     let server1 = TestServer::start(200, "application/json", r#"{"ok":true}"#).unwrap();
     let listener3 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

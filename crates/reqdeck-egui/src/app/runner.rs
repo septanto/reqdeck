@@ -9,10 +9,9 @@ use anyhow::Result;
 use eframe::egui;
 use reqdeck_core::{
     editor::SyntaxKind,
-    env::SecretMask,
     parser,
     response::ResponseState,
-    runner::{StepStatus, classify_outcome},
+    runner::StepStatus,
     script::{self, ScriptOutcome},
 };
 use std::{
@@ -441,14 +440,7 @@ impl ReqDeckApp {
         let outcome = match in_flight.receiver.try_recv() {
             Ok(outcome) => outcome,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => ScriptOutcome {
-                response: Err(anyhow::anyhow!("HTTP worker stopped unexpectedly")),
-                report: None,
-                overlay: Vec::new(),
-                effective_method: String::new(),
-                effective_url: String::new(),
-                observed_secrets: SecretMask::default(),
-            },
+            Err(mpsc::TryRecvError::Disconnected) => ScriptOutcome::worker_stopped(),
         };
         let Some(in_flight) = self.session.http_worker.take() else {
             return;
@@ -460,29 +452,17 @@ impl ReqDeckApp {
             return;
         }
 
-        // Apply script overlay only when workspace and session generation still match the send snapshot.
-        if !outcome.overlay.is_empty()
-            && let Err(err) = self.workspace.apply_script_overlay_in_session(
-                in_flight.session_generation,
-                &in_flight.workspace_root,
-                &outcome.overlay,
-            )
-        {
-            self.error = Some(format!("Could not apply script variables: {err:#}"));
-        }
-
-        let mut cached_as = None;
-        if let Ok(response) = &outcome.response
-            && let Some(request_id) = in_flight.request_id
-            && self.workspace.record_named_response_in_session(
-                in_flight.session_generation,
-                &in_flight.workspace_root,
-                in_flight.file_path,
-                request_id.clone(),
-                response,
-            )
-        {
-            cached_as = Some(request_id);
+        let recorded = self.workspace.record_outcome_in_session(
+            in_flight.session_generation,
+            &in_flight.workspace_root,
+            &in_flight.file_path,
+            in_flight.request_id.as_deref(),
+            &outcome,
+            in_flight.cancel.load(Ordering::Relaxed),
+        );
+        let (step_status, cached_as) = (recorded.status, recorded.cached_as);
+        if let Some(message) = recorded.overlay_error {
+            self.error = Some(message);
         }
 
         let final_origin = if !outcome.effective_method.is_empty() {
@@ -497,11 +477,6 @@ impl ReqDeckApp {
             in_flight.origin
         };
 
-        let step_status = classify_outcome(
-            &outcome.response,
-            outcome.report.as_ref(),
-            in_flight.cancel.load(Ordering::Relaxed),
-        );
         let failed_tests = outcome
             .report
             .as_ref()
