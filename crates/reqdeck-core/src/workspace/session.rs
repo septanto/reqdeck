@@ -21,8 +21,8 @@ pub struct RecordedOutcome {
 
 /// In-memory session state scoped to the active workspace and selected environment.
 ///
-/// Bundling `selected_environment`, `cached_responses`, `script_vars`, and `generation`
-/// guarantees all session-scoped state resets together and invalidates in-flight worker
+/// Bundling `selected_environment`, `cached_responses`, `script_vars`, `known_secrets`, and
+/// `generation` guarantees all session-scoped state resets together and invalidates in-flight worker
 /// outcomes across environment switches or session clears (preventing ABA races).
 #[derive(Default)]
 pub struct WorkspaceSession {
@@ -278,6 +278,7 @@ mod tests {
     enum SessionOp {
         SetEnv(Option<usize>),
         SetScriptVar { name: String, value: String },
+        RememberSecret,
         Clear,
         Reset(Option<usize>),
         RenameEnvInPlace,
@@ -290,6 +291,7 @@ mod tests {
             prop::option::of(0usize..ENVS.len()).prop_map(SessionOp::SetEnv),
             ("[a-zA-Z_][a-zA-Z0-9_]{0,6}", "[a-z0-9]{1,8}")
                 .prop_map(|(name, value)| SessionOp::SetScriptVar { name, value }),
+            Just(SessionOp::RememberSecret),
             Just(SessionOp::Clear),
             prop::option::of(0usize..ENVS.len()).prop_map(SessionOp::Reset),
             Just(SessionOp::RenameEnvInPlace),
@@ -316,6 +318,7 @@ mod tests {
                         if changed {
                             prop_assert_eq!(session.generation(), prev_gen.wrapping_add(1));
                             prop_assert!(session.script_vars().is_empty());
+                            prop_assert!(session.known_secrets().is_empty());
                         } else {
                             prop_assert_eq!(session.generation(), prev_gen);
                         }
@@ -324,10 +327,17 @@ mod tests {
                         let _ = session.apply_script_overlay(&[OverlayOp::Set { name, value }]);
                         prop_assert_eq!(session.generation(), prev_gen);
                     }
+                    SessionOp::RememberSecret => {
+                        session.remember_secrets(&env::SecretMask::from_values([
+                            "hunter22".to_owned(),
+                        ]));
+                        prop_assert_eq!(session.generation(), prev_gen);
+                    }
                     SessionOp::Clear => {
                         session.clear();
                         prop_assert_eq!(session.generation(), prev_gen.wrapping_add(1));
                         prop_assert!(session.script_vars().is_empty());
+                        prop_assert!(session.known_secrets().is_empty());
                     }
                     SessionOp::Reset(idx) => {
                         let next = idx.map(|i| PathBuf::from(ENVS[i]));
@@ -335,6 +345,7 @@ mod tests {
                         prop_assert_eq!(session.selected_environment(), next.as_deref());
                         prop_assert_eq!(session.generation(), prev_gen.wrapping_add(1));
                         prop_assert!(session.script_vars().is_empty());
+                        prop_assert!(session.known_secrets().is_empty());
                     }
                     SessionOp::RenameEnvInPlace => {
                         let was_dev = session.selected_environment() == Some(Path::new("env/dev.env"));
@@ -360,6 +371,7 @@ mod tests {
                         if was_prod {
                             prop_assert!(session.selected_environment().is_none());
                             prop_assert!(session.script_vars().is_empty());
+                            prop_assert!(session.known_secrets().is_empty());
                             prop_assert_eq!(session.generation(), prev_gen.wrapping_add(1));
                         }
                     }
@@ -372,6 +384,7 @@ mod tests {
                         if was_dev {
                             prop_assert!(session.selected_environment().is_none());
                             prop_assert!(session.script_vars().is_empty());
+                            prop_assert!(session.known_secrets().is_empty());
                             prop_assert_eq!(session.generation(), prev_gen.wrapping_add(1));
                         }
                     }

@@ -201,7 +201,7 @@ impl Workspace {
         let recorded = self
             .session
             .record_outcome(file_path, request_id, outcome, cancelled);
-        if !outcome.overlay.is_empty() {
+        if !outcome.overlay.is_empty() && recorded.overlay_error.is_none() {
             self.reload_env_names();
         }
         recorded
@@ -268,8 +268,8 @@ impl Workspace {
         self.session.remove_cached_response(file_path, request_id)
     }
 
-    /// Clear all in-memory session state (`cached_responses` and `script_vars`) and
-    /// refresh known editor variable names.
+    /// Clear all in-memory session state (`cached_responses`, `script_vars`, and `known_secrets`)
+    /// and refresh known editor variable names.
     pub fn clear_session_state(&mut self) {
         self.session.clear();
         self.reload_env_names();

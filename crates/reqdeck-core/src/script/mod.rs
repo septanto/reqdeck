@@ -272,6 +272,9 @@ impl ScriptVars {
     }
 
     pub fn apply(&mut self, ops: &[OverlayOp]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
         // Apply to a clone so a later op failing (entry or byte cap) never leaves the
         // session overlay partially updated.
         let mut next = self.clone();
