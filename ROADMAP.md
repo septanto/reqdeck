@@ -72,4 +72,4 @@
 - [ ] **Open-file tabs or Back/Forward history (`Alt+←` / `Alt+→`)**: quick switching between recently visited `.http`, `<file>.http.js`, and `env/*.env` files without leaving the editor flow.
 - [ ] **External file change detection & reload banner**: detect when the active file has changed on disk (e.g. after `git checkout` or an external editor save) and offer `Reload` or `Keep local` instead of only surfacing a conflict on save.
 - [ ] **Format `.http` file**: one-click/shortcut normalization of spacing, headers, and JSON bodies using `reqdeck-core`'s formatter while preserving comments, BOMs, and line endings.
-- [ ] **CLI runner (`reqdeck-cli`)**: run `.http` requests or entire files headlessly from CI/terminal using the shared `reqdeck-core` crate, with exit codes and optional response assertions.
+- [x] **CLI runner (`reqdeck-cli`)**: run `.http` requests, chained sequences (`--name`/`--index`), or entire files headlessly from CI, terminal, or AI agents using the shared `reqdeck-core` runner, with text/`--json` output, `--max-body`, secret masking, and CI exit codes.

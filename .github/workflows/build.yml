@@ -63,3 +63,11 @@ jobs:
             target/release/reqdeck
             target/release/reqdeck.exe
           if-no-files-found: error
+      - run: cargo build -p reqdeck-cli --locked --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reqdeck-cli-${{ runner.os }}-x64
+          path: |
+            target/release/reqdeck-cli
+            target/release/reqdeck-cli.exe
+          if-no-files-found: error

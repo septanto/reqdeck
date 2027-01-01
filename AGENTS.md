@@ -4,8 +4,9 @@ Instructions for coding agents working in ReqDeck (Rust 2024, MSRV `1.100.1`).
 
 ## Workspace Layout
 
-- `crates/reqdeck-core`: UI-agnostic domain logic (`.http` parser/formatter/editor, layered env & variable resolution, `# @name` response cache, blocking `reqwest`+`rustls` HTTP client, OpenAPI 3.0/3.1 import, safe workspace file ops, response formatters/highlighters, user-local `StateStore`, QuickJS scripting).
+- `crates/reqdeck-core`: UI-agnostic domain logic (`.http` parser/formatter/editor, layered env & variable resolution, `# @name` response cache, blocking `reqwest`+`rustls` HTTP client, OpenAPI 3.0/3.1 import, safe workspace file ops, response formatters/highlighters, user-local `StateStore`, QuickJS scripting, shared `runner::Runner`).
 - `crates/reqdeck-egui`: `eframe`/`egui` (`wgpu`) desktop app producing the `reqdeck` binary (`src/main.rs`).
+- `crates/reqdeck-cli`: headless CLI binary (`reqdeck-cli`) with `list`, `envs`, and `run` subcommands backed by `reqdeck_core::runner::Runner`.
 
 Keep domain logic in `reqdeck-core` with zero `egui`/`eframe` dependencies.
 
@@ -26,6 +27,7 @@ cargo check -p reqdeck-core --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 cargo build --locked --release
+cargo build -p reqdeck-cli --locked --release
 ```
 
 Focused commands:
@@ -68,5 +70,6 @@ Nix users can enter the dev shell with `nix develop` (or `direnv allow` via `.en
 ## References
 
 - `README.md`: user-facing behavior, file formats, and controls
+- `docs/cli.md`: `reqdeck-cli` subcommands, JSON schema, exit codes, and agent usage
 - `docs/scripting.md`: scripting API, directives, and limits
 - `ROADMAP.md`: completed vs planned features
