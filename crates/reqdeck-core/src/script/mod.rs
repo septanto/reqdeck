@@ -465,6 +465,7 @@ pub struct ScriptOutcome {
     pub overlay: Vec<OverlayOp>,
     pub effective_method: String,
     pub effective_url: String,
+    pub observed_secrets: env::SecretMask,
 }
 
 /// A single failed test or runtime error extracted from a [`HookReport`] for a request hook slot.
@@ -581,6 +582,7 @@ pub fn spawn(
                     overlay: Vec::new(),
                     effective_method,
                     effective_url,
+                    observed_secrets: prepared.secret_mask,
                 });
                 on_done();
             })

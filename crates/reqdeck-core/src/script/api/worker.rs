@@ -178,6 +178,7 @@ fn execute_with_script(
         request_id,
         file_path,
         workspace_root,
+        secret_mask,
         ..
     } = prepared;
     let mut effective_method = initial_request.method.clone();
@@ -208,6 +209,7 @@ fn execute_with_script(
                 overlay: Vec::new(),
                 effective_method,
                 effective_url,
+                observed_secrets: secret_mask,
             };
         }
     };
