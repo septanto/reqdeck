@@ -1495,7 +1495,7 @@ mod kani_proofs {
     use super::*;
 
     #[kani::proof]
-    #[kani::unwind(8)]
+    #[kani::unwind(12)]
     fn truncate_utf8_bytes_is_always_valid_and_maximal() {
         // Test across ASCII and multi-byte UTF-8 ("a€🙂", 8 bytes).
         let text = "a\u{20AC}\u{1F642}";
