@@ -9,13 +9,19 @@ use anyhow::Result;
 use eframe::egui;
 use reqdeck_core::{
     editor::SyntaxKind,
+    env::SecretMask,
     parser,
     response::ResponseState,
+    runner::{StepStatus, classify_outcome},
     script::{self, ScriptOutcome},
 };
 use std::{
     path::{Path, PathBuf},
-    sync::{Arc, atomic::AtomicBool, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
 };
 
 fn format_origin_prefix(root: &Path, rel_path: &Path) -> String {
@@ -441,6 +447,7 @@ impl ReqDeckApp {
                 overlay: Vec::new(),
                 effective_method: String::new(),
                 effective_url: String::new(),
+                observed_secrets: SecretMask::default(),
             },
         };
         let Some(in_flight) = self.session.http_worker.take() else {
@@ -490,23 +497,15 @@ impl ReqDeckApp {
             in_flight.origin
         };
 
-        let transport_error = outcome.response.is_err();
+        let step_status = classify_outcome(
+            &outcome.response,
+            outcome.report.as_ref(),
+            in_flight.cancel.load(Ordering::Relaxed),
+        );
         let failed_tests = outcome
             .report
             .as_ref()
             .map_or(0, reqdeck_core::script::HookReport::failed_test_count);
-        let aborted_by_script = outcome
-            .report
-            .as_ref()
-            .is_some_and(|report| report.aborted.is_some());
-        let has_hook_error = outcome
-            .report
-            .as_ref()
-            .is_some_and(reqdeck_core::script::HookReport::has_hook_error);
-        let has_script_failure = outcome
-            .report
-            .as_ref()
-            .is_some_and(reqdeck_core::script::HookReport::has_failures);
 
         self.status = format_outcome_status(
             &outcome.response,
@@ -536,29 +535,33 @@ impl ReqDeckApp {
         }
 
         if self.session.send_all.is_some() {
-            if transport_error || has_script_failure {
+            if step_status.should_stop_batch() {
                 let Some(batch) = self.session.send_all.take() else {
                     return;
                 };
                 let step = batch.next_index + 1;
                 let total = batch.total;
-                self.status = if transport_error {
-                    if aborted_by_script {
+                self.status = match step_status {
+                    StepStatus::Aborted => {
                         format!("Send All stopped at {step}/{total} · request aborted by script")
-                    } else if has_hook_error {
+                    }
+                    StepStatus::ScriptError => {
                         format!("Send All stopped at {step}/{total} · script error")
-                    } else {
+                    }
+                    StepStatus::ChecksFailed => {
+                        let noun = if failed_tests == 1 {
+                            "assertion"
+                        } else {
+                            "assertions"
+                        };
+                        format!("Send All stopped at {step}/{total} · {failed_tests} {noun} failed")
+                    }
+                    StepStatus::Cancelled => {
+                        format!("Send All stopped at {step}/{total} · cancelled")
+                    }
+                    StepStatus::TransportError | StepStatus::PrepareError | StepStatus::Passed => {
                         format!("Send All stopped at {step}/{total} · request failed")
                     }
-                } else if failed_tests > 0 {
-                    let noun = if failed_tests == 1 {
-                        "assertion"
-                    } else {
-                        "assertions"
-                    };
-                    format!("Send All stopped at {step}/{total} · {failed_tests} {noun} failed")
-                } else {
-                    format!("Send All stopped at {step}/{total} · script error")
                 };
                 ctx.request_repaint();
             } else {

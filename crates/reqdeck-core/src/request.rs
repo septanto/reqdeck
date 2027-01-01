@@ -21,6 +21,7 @@ pub struct PreparedRequest {
     pub workspace_root: PathBuf,
     pub script: Option<ScriptPlan>,
     pub script_context: Option<ScriptExecutionContext>,
+    pub secret_mask: env::SecretMask,
 }
 
 /// Borrowed inputs required to resolve a request directly from `.http` source text.
@@ -75,6 +76,9 @@ where
         resolved.prepared_body,
         resolved.accessed_process_vars,
     );
+    let secret_mask = env::SecretMask::from_values(
+        variables.secret_mask_values(&accessed_process_vars, script_vars.as_values_ref()),
+    );
     let script = if cfg!(feature = "scripting") && load_scripts {
         script::discover::load(root, file_path)?
     } else {
@@ -103,5 +107,6 @@ where
         workspace_root: root.to_path_buf(),
         script,
         script_context,
+        secret_mask,
     })
 }

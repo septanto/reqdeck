@@ -44,7 +44,7 @@ impl VarLayer {
 }
 
 /// Extract the display stem label for an environment file path (e.g., `env/dev.env` → `"dev"`).
-pub(crate) fn env_label(path: &Path) -> String {
+pub fn env_label(path: &Path) -> String {
     path.file_stem()
         .unwrap_or_default()
         .to_string_lossy()
@@ -86,6 +86,102 @@ pub fn is_secret_name(name: &str) -> bool {
     ["SECRET", "TOKEN", "KEY", "PASS", "AUTH", "CREDENTIAL"]
         .iter()
         .any(|needle| crate::contains_ascii_case_insensitive(name, needle))
+}
+
+/// Returns `true` when `name` is an HTTP header that commonly carries credentials or session
+/// tokens and should be redacted in masked CLI/diagnostic output.
+pub fn is_sensitive_header(name: &str) -> bool {
+    const SENSITIVE: &[&str] = &[
+        "authorization",
+        "proxy-authorization",
+        "cookie",
+        "set-cookie",
+        "www-authenticate",
+        "proxy-authenticate",
+        "x-api-key",
+        "api-key",
+        "x-auth-token",
+        "x-access-token",
+        "x-session-token",
+        "x-csrf-token",
+        "x-xsrf-token",
+    ];
+    let trimmed = name.trim();
+    SENSITIVE
+        .iter()
+        .any(|header| trimmed.eq_ignore_ascii_case(header))
+}
+
+/// Replace all occurrences of `secrets` in `text` with `"***"`.
+///
+/// `secrets` should be sorted longest-first (as returned by
+/// [`Variables::secret_mask_values`]) so a secret containing a shorter secret
+/// is masked as a single token.
+pub fn mask_secrets(text: &str, secrets: &[String]) -> String {
+    if secrets.is_empty() || text.is_empty() {
+        return text.to_owned();
+    }
+    let mut masked = text.to_owned();
+    for secret in secrets {
+        if !secret.is_empty() && masked.contains(secret.as_str()) {
+            masked = masked.replace(secret.as_str(), "***");
+        }
+    }
+    masked
+}
+
+/// Opaque collection of secret values (`>= 4` chars, deduplicated, sorted longest-first)
+/// carried alongside request execution results so output layers can mask diagnostics,
+/// URLs, and headers without exposing the raw secret strings via [`std::fmt::Debug`] or
+/// serialization.
+#[derive(Clone, Default)]
+pub struct SecretMask {
+    values: Vec<String>,
+}
+
+impl std::fmt::Debug for SecretMask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SecretMask({} entries)", self.values.len())
+    }
+}
+
+impl SecretMask {
+    /// Build a [`SecretMask`] from arbitrary candidate secret strings, keeping only values
+    /// with at least 4 Unicode scalar values, deduplicated and sorted longest-first.
+    pub fn from_values(values: impl IntoIterator<Item = String>) -> Self {
+        let mut unique = std::collections::BTreeSet::new();
+        for value in values {
+            if value.chars().count() >= 4 {
+                unique.insert(value);
+            }
+        }
+        let mut list: Vec<String> = unique.into_iter().collect();
+        list.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        Self { values: list }
+    }
+
+    /// Merge all secret values from `other` into `self`, preserving longest-first ordering.
+    pub fn merge(&mut self, other: &SecretMask) {
+        if other.values.is_empty() {
+            return;
+        }
+        let mut combined = self.values.clone();
+        combined.extend(other.values.iter().cloned());
+        *self = Self::from_values(combined);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Mask all known secret values inside `text` with `"***"`.
+    pub fn mask(&self, text: &str) -> String {
+        mask_secrets(text, &self.values)
+    }
 }
 
 /// Returns `true` when a variable from `layer` with `name` must be masked in UI previews:
@@ -1111,6 +1207,70 @@ mod tests {
                 prop_assert!(!file_sec.masked);
                 prop_assert_eq!(file_sec.value.as_deref(), Some("not-secret-in-file"));
             }
+
+            #[test]
+            fn secret_mask_removes_all_secrets_and_is_idempotent(
+                secrets in prop::collection::vec("[a-zA-Z0-9_-]{4,16}", 1..6),
+                prefix in "[a-z ]{0,12}",
+                sep in "[ :/=]{1,4}",
+                suffix in "[a-z ]{0,12}",
+            ) {
+                let mask = SecretMask::from_values(secrets.clone());
+                let mut text = prefix;
+                for secret in &secrets {
+                    text.push_str(&sep);
+                    text.push_str(secret);
+                }
+                text.push_str(&suffix);
+
+                let once = mask.mask(&text);
+                let twice = mask.mask(&once);
+                prop_assert_eq!(&once, &twice);
+                for secret in &secrets {
+                    prop_assert!(!once.contains(secret.as_str()), "secret {secret:?} leaked in {once:?}");
+                }
+                let debug_repr = format!("{mask:?}");
+                for secret in &secrets {
+                    prop_assert!(!debug_repr.contains(secret.as_str()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn secret_mask_debug_and_sensitive_header_matching() {
+        let mut mask = SecretMask::from_values([
+            "abc".into(),          // too short (<4), ignored
+            "super-secret".into(), // contained in longer secret
+            "super-secret-long".into(),
+        ]);
+        assert_eq!(mask.len(), 2);
+        assert_eq!(
+            mask.mask("Bearer super-secret-long and super-secret and abc"),
+            "Bearer *** and *** and abc"
+        );
+        let debug = format!("{mask:?}");
+        assert_eq!(debug, "SecretMask(2 entries)");
+        assert!(!debug.contains("super-secret"));
+
+        mask.merge(&SecretMask::from_values(["extra-token".into()]));
+        assert_eq!(mask.len(), 3);
+        assert_eq!(mask.mask("x=extra-token"), "x=***");
+
+        for sensitive in [
+            "Authorization",
+            "authorization",
+            "Proxy-Authorization",
+            "Cookie",
+            "Set-Cookie",
+            "X-API-Key",
+            "x-auth-token",
+            "X-CSRF-Token",
+        ] {
+            assert!(is_sensitive_header(sensitive), "{sensitive}");
+        }
+        for benign in ["Content-Type", "Accept", "X-Request-Id", "X-Author", "ETag"] {
+            assert!(!is_sensitive_header(benign), "{benign}");
         }
     }
 

@@ -117,7 +117,7 @@ impl HostState {
     }
 
     pub(super) fn mask(&self, text: &str) -> String {
-        mask_secrets(text, &self.secret_mask_cache)
+        env::mask_secrets(text, &self.secret_mask_cache)
     }
 
     pub(super) fn mask_error(&self, mut err: ScriptError) -> ScriptError {
@@ -135,7 +135,7 @@ impl HostState {
             MAX_WARNING_ENTRIES,
             MAX_WARNING_BYTES,
             || {
-                let masked = mask_secrets(&raw_message, secrets);
+                let masked = env::mask_secrets(&raw_message, secrets);
                 (masked.len(), masked)
             },
         );
@@ -150,7 +150,7 @@ impl HostState {
             MAX_LOG_ENTRIES,
             MAX_LOG_BYTES,
             || {
-                let masked = mask_secrets(raw_message, secrets);
+                let masked = env::mask_secrets(raw_message, secrets);
                 (
                     masked.len(),
                     LogEntry {
@@ -256,8 +256,8 @@ impl HostState {
                     .stack
                     .as_deref()
                     .and_then(|stack| js::parse_stack_location(stack, Some(filename)));
-                let name = mask_secrets(&parsed.name, secrets);
-                let error = parsed.error.map(|msg| mask_secrets(&msg, secrets));
+                let name = env::mask_secrets(&parsed.name, secrets);
+                let error = parsed.error.map(|msg| env::mask_secrets(&msg, secrets));
                 let size = name.len() + error.as_ref().map_or(0, String::len);
                 (
                     size,
@@ -308,6 +308,7 @@ impl HostState {
         effective_method: String,
         effective_url: String,
     ) -> ScriptOutcome {
+        let observed_secrets = env::SecretMask::from_values(self.secret_mask_cache.clone());
         ScriptOutcome {
             response,
             report: Some(std::mem::take(&mut self.report)),
@@ -318,6 +319,7 @@ impl HostState {
             },
             effective_method,
             effective_url,
+            observed_secrets,
         }
     }
 }
@@ -341,17 +343,4 @@ fn push_capped<T>(
     }
     *bytes = bytes.saturating_add(size);
     items.push(item);
-}
-
-pub(super) fn mask_secrets(text: &str, secrets: &[String]) -> String {
-    if secrets.is_empty() || text.is_empty() {
-        return text.to_owned();
-    }
-    let mut masked = text.to_owned();
-    for secret in secrets {
-        if masked.contains(secret.as_str()) {
-            masked = masked.replace(secret.as_str(), "***");
-        }
-    }
-    masked
 }

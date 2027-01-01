@@ -152,6 +152,64 @@ pub fn normal_components(relative: &Path) -> Result<Vec<&OsStr>> {
     Ok(names)
 }
 
+/// Normalize a user-supplied workspace-relative path (e.g. `./auth/login.http` or
+/// `auth\login.http`) into a clean relative [`PathBuf`] with only normal components,
+/// matching [`crate::explorer::scan`] and [`crate::response_ref::ResponseCache`] keys.
+///
+/// Rejects empty paths, NUL bytes, absolute paths, Windows drive prefixes, parent
+/// traversal (`..`), and reserved `.git`/`.reqdeck` segments.
+pub fn normalize_workspace_relative(path: &Path) -> Result<PathBuf> {
+    if path.as_os_str().is_empty() || path.is_absolute() {
+        bail!("Invalid workspace-relative path");
+    }
+    if let Some(raw) = path.to_str() {
+        if raw.contains('\0') {
+            bail!("Invalid workspace-relative path");
+        }
+        if raw.starts_with('/') || raw.starts_with('\\') || has_windows_drive_prefix(raw) {
+            bail!("Invalid workspace-relative path");
+        }
+        let mut normalized = PathBuf::new();
+        for segment in raw.split(['/', '\\']) {
+            if segment.is_empty() || segment == "." {
+                continue;
+            }
+            if segment == ".." || has_windows_drive_prefix(segment) {
+                bail!("Invalid workspace-relative path");
+            }
+            let os = OsStr::new(segment);
+            if is_reserved_name(os) {
+                bail!("Git internals and .reqdeck cache cannot be read");
+            }
+            normalized.push(os);
+        }
+        if normalized.as_os_str().is_empty() {
+            bail!("Invalid workspace-relative path");
+        }
+        return Ok(normalized);
+    }
+
+    let mut normalized = PathBuf::new();
+    for part in path.components() {
+        match part {
+            Component::CurDir => {}
+            Component::Normal(name) => {
+                if is_reserved_name(name) {
+                    bail!("Git internals and .reqdeck cache cannot be read");
+                }
+                normalized.push(name);
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                bail!("Invalid workspace-relative path");
+            }
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        bail!("Invalid workspace-relative path");
+    }
+    Ok(normalized)
+}
+
 /// Extract normal components from a non-empty workspace-relative path, rejecting
 /// parent traversal, absolute prefixes, and `.git`/`.reqdeck` segments.
 /// Does not enforce Windows portability rules so existing files on Unix can still be read.
@@ -1397,6 +1455,40 @@ mod tests {
         assert_eq!(posix.display_path, "/home/siprianus/btc/reqdeck");
         assert_eq!(posix.location_badge, "Workspace");
         assert_eq!(posix.subtitle.as_deref(), Some("…/siprianus/btc"));
+    }
+
+    #[test]
+    fn normalize_workspace_relative_strips_curdir_and_rejects_unsafe_paths() {
+        assert_eq!(
+            normalize_workspace_relative(Path::new("./users.http")).unwrap(),
+            PathBuf::from("users.http")
+        );
+        assert_eq!(
+            normalize_workspace_relative(Path::new("./auth/./login.http")).unwrap(),
+            PathBuf::from("auth").join("login.http")
+        );
+        assert_eq!(
+            normalize_workspace_relative(Path::new(r"auth\login.http")).unwrap(),
+            PathBuf::from("auth").join("login.http")
+        );
+        for bad in [
+            "",
+            ".",
+            "./",
+            "/etc/passwd",
+            r"\Windows\win.ini",
+            "C:/users.http",
+            "../outside.http",
+            "auth/../users.http",
+            ".git/config",
+            "sub/.ReqDeck/cache",
+            "a\0b.http",
+        ] {
+            assert!(
+                normalize_workspace_relative(Path::new(bad)).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }
 

@@ -95,14 +95,20 @@ pub fn http_path_for_sidecar(path: &Path) -> Option<PathBuf> {
     })
 }
 
+/// Strict existence check for a regular, non-symlink sidecar inside `root`.
+///
+/// Returns `Ok(true)` if the sidecar exists as a regular file, `Ok(false)` if absent,
+/// and `Err(_)` if the path is a symlink, directory, or otherwise unsafe/unreadable.
+/// Never opens, reads, parses, or executes the file.
+pub fn sidecar_exists(root: &Path, http_path: &Path) -> Result<bool> {
+    let sidecar = sidecar_path(http_path);
+    fs_safe::workspace_regular_file_exists(root, &sidecar)
+}
+
 /// Cheap existence check for a regular, non-symlink sidecar inside `root`.
 /// Never opens, reads, parses, or executes the file.
 pub fn has_sidecar(root: &Path, http_path: &Path) -> bool {
-    let sidecar = sidecar_path(http_path);
-    matches!(
-        fs_safe::workspace_regular_file_exists(root, &sidecar),
-        Ok(true)
-    )
+    matches!(sidecar_exists(root, http_path), Ok(true))
 }
 
 /// Load and validate the sidecar script for `http_path`, if present.
