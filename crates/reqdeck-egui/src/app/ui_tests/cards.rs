@@ -143,7 +143,7 @@ fn card_body_and_preamble_edits_autosave_losslessly_and_update_variables() {
             .total_cmp(&b.rect().min.y)
             .then_with(|| a.rect().min.x.total_cmp(&b.rect().min.x))
     });
-    // Row order: filter, URL, header Name, header Value.
+    // Row order: URL, header Name, header Value.
     inputs.last().unwrap().click();
     h.run_steps(2);
     h.event(egui::Event::Text("yes".into()));
@@ -182,27 +182,12 @@ fn card_body_and_preamble_edits_autosave_losslessly_and_update_variables() {
 }
 
 #[test]
-fn card_filter_append_request_and_cards_raw_view_switching() {
+fn append_request_and_cards_raw_view_switching() {
     let source =
         "### Get users\nGET {{baseUrl}}/users\n\n### Delete order\nDELETE {{baseUrl}}/orders/1\n";
     let dir = workspace(&[("api.http", source)]);
     let mut h = harness(dir.path());
     click(&mut h, "api.http");
-
-    // Filter by method ("delete") hides "Get users" and shows how many match.
-    editor_text_inputs(&h)[0].click();
-    h.run_steps(2);
-    h.event(egui::Event::Text("delete".into()));
-    h.run_steps(3);
-    assert!(h.query_by_label("Get users").is_none());
-    assert!(h.query_by_label("Delete order").is_some());
-    assert!(h.query_by_label("1 of 2").is_some());
-
-    // Clear filter via × restores both cards.
-    click(&mut h, "×");
-    assert!(h.query_by_label("Get users").is_some());
-    assert!(h.query_by_label("Delete order").is_some());
-    assert!(h.query_by_label("1 of 2").is_none());
 
     // Click `+ Request` to append a 3rd block, automatically expanded with URL field focused.
     click(&mut h, "Add request");
@@ -554,7 +539,7 @@ fn card_body_toggle_on_get_and_malformed_card_fallback_upgrade() {
 }
 
 #[test]
-fn request_panel_and_cards_align_and_filter_clears_on_escape() {
+fn request_panel_and_cards_align() {
     let dir = workspace(&[
         ("empty.http", ""),
         (
@@ -575,7 +560,8 @@ fn request_panel_and_cards_align_and_filter_clears_on_escape() {
     click(&mut h, "endpoints.http");
     let cards_rect = h.get_by_label("Cards").rect();
     let raw_rect = h.get_by_label("Raw").rect();
-    let filter_rect = editor_text_inputs(&h)[0].rect();
+    let prev_rect = h.get_by_label("Previous request").rect();
+    let picker_rect = h.get_by_label("Jump to request").rect();
     let add_rect = h.get_by_label("Add request").rect();
     let menu_rect = h.get_by_label(CARDS_MENU).rect();
     assert!(
@@ -589,10 +575,11 @@ fn request_panel_and_cards_align_and_filter_clears_on_escape() {
         );
     }
     assert!(
-        filter_rect.max.x < add_rect.min.x
+        prev_rect.max.x < picker_rect.min.x
+            && picker_rect.max.x < add_rect.min.x
             && add_rect.max.x < menu_rect.min.x
             && menu_rect.max.x <= 1000.0,
-        "request bar should order filter, add, menu: filter={filter_rect:?}, add={add_rect:?}, menu={menu_rect:?}"
+        "request bar should order navigation, add, menu: prev={prev_rect:?}, picker={picker_rect:?}, add={add_rect:?}, menu={menu_rect:?}"
     );
 
     // Card actions share a height and sit to the right of the title.
@@ -619,29 +606,17 @@ fn request_panel_and_cards_align_and_filter_clears_on_escape() {
         "card actions should sit right of the title: title={title_rect:?}, copy={copy_rect:?}, pin={pin_rect:?}, send={send_rect:?}"
     );
 
-    // Escape clears a focused card filter, which reports how many requests match.
-    editor_text_inputs(&h)[0].click();
-    h.run_steps(2);
-    h.event(egui::Event::Text("create".into()));
-    h.run_steps(3);
-    assert!(h.query_by_label("1 of 2").is_some());
-    h.event(egui::Event::Text("zzzz".into()));
-    h.run_steps(3);
-    assert!(h.query_by_label("No matching requests").is_some());
-    h.key_press(egui::Key::Escape);
-    h.run_steps(3);
-    assert!(h.query_by_label("List items").is_some());
-    assert!(h.query_by_label("Create item").is_some());
-
     // With the response on the right, the request bar stays inside the request pane.
     click_in_menu(&mut h, RESPONSE_MENU, "Move to right");
-    let filter = editor_text_inputs(&h)[0].rect();
+    // There is no room for the picker here, so only the arrows and the position remain.
+    assert!(h.query_by_label("Jump to request").is_none());
+    let position = h.get_by_label("1/2").rect();
     let add = h.get_by_label("Add request").rect();
     let menu = h.get_by_label(CARDS_MENU).rect();
     let response = h.get_by_label("Response").rect();
     assert!(
-        filter.max.x < add.min.x && add.max.x < menu.min.x && menu.max.x < response.min.x,
-        "request bar should not overlap: filter={filter:?}, add={add:?}, menu={menu:?}, response={response:?}"
+        position.max.x < add.min.x && add.max.x < menu.min.x && menu.max.x < response.min.x,
+        "request bar should not overlap: position={position:?}, add={add:?}, menu={menu:?}, response={response:?}"
     );
 }
 
@@ -810,8 +785,8 @@ fn rapid_header_toggle_never_triggers_inline_rename() {
     assert!(h.query_by_label("Add header").is_none());
     assert_eq!(
         editor_text_inputs(&h).len(),
-        1,
-        "only card filter input should exist; rapid header collapse must not open rename"
+        0,
+        "rapid header collapse must not open rename"
     );
 }
 
@@ -1471,4 +1446,151 @@ fn header_name_and_value_stay_aligned_at_large_font_sizes() {
         let (name, value) = (center("X-Name"), center("value"));
         assert!((name - value).abs() <= 1.0, "{size}: {name} vs {value}");
     }
+}
+
+#[test]
+fn cards_request_navigation_steps_without_expanding_and_picker_expands() {
+    let server = TestServer::start(200, "text/plain", "ok").unwrap();
+    let url = &server.url;
+    let source = format!(
+        "@v = 1\n\n### First\nPOST {url}/one\n\n### Second\n# @name second_req\nGET {url}/two\n\n### Third\nDELETE {url}/three\n"
+    );
+    let dir = workspace(&[("nav.http", &source)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "nav.http");
+
+    let path = Path::new("nav.http");
+    let is_enabled = |h: &Harness<'_, ReqDeckApp>, label: &str| {
+        !h.get_by_label(label).accesskit_node().is_disabled()
+    };
+    let expanded = |h: &Harness<'_, ReqDeckApp>| -> Vec<usize> {
+        let state = h.state().cards.file_state(path).unwrap();
+        (0..3).filter(|&i| state.is_block_expanded(i)).collect()
+    };
+    let active = |h: &Harness<'_, ReqDeckApp>| h.state().cards.active_block(path);
+
+    assert!(h.query_by_label("1/3").is_some());
+    assert!(!is_enabled(&h, "Previous request"));
+
+    // Stepping moves the active card, and with it what Ctrl+Enter sends, but expands nothing.
+    click(&mut h, "Next request");
+    assert_eq!(active(&h), Some(1));
+    assert!(h.query_by_label("2/3").is_some());
+    assert!(is_enabled(&h, "Previous request"));
+    assert!(expanded(&h).is_empty());
+    key_press(&mut h, egui::Key::Enter, cmd_mod());
+    wait_for_response(&mut h);
+    assert_eq!(server.received().path, "/two");
+
+    // Alt+Down and Alt+Up do the same and stop at both ends.
+    let alt = egui::Modifiers::ALT;
+    key_press(&mut h, egui::Key::ArrowDown, alt);
+    assert_eq!(active(&h), Some(2));
+    assert!(!is_enabled(&h, "Next request"));
+    key_press(&mut h, egui::Key::ArrowDown, alt);
+    assert_eq!(active(&h), Some(2));
+    for _ in 0..3 {
+        key_press(&mut h, egui::Key::ArrowUp, alt);
+    }
+    assert_eq!(active(&h), Some(0));
+    assert!(expanded(&h).is_empty());
+
+    // Picking a request by name expands it.
+    click(&mut h, "Jump to request");
+    popup_item(&mut h, "GET Second (#second_req)");
+    assert_eq!(active(&h), Some(1));
+    assert_eq!(expanded(&h), [1]);
+
+    // Stepping out of a focused field keeps its edit and doesn't return to its card.
+    editor_text_inputs(&h)[0].click();
+    h.run_steps(2);
+    h.key_press(egui::Key::End);
+    h.event(egui::Event::Text("/edited".into()));
+    key_press(&mut h, egui::Key::ArrowDown, alt);
+    h.run_steps(3);
+    assert_eq!(active(&h), Some(2));
+    assert!(h.query_by_label("3/3").is_some());
+    let buffer = h.state().workspace.buffer().unwrap();
+    assert!(buffer.text().contains("/two/edited\n"));
+    let third = buffer.text().find("### Third").unwrap();
+    assert_eq!(h.state().workspace.cursor_index(), third);
+}
+
+#[test]
+fn cards_stepping_scrolls_offscreen_cards_into_view() {
+    let source: String = (0..40)
+        .map(|i| format!("### Request {i}\nGET https://api.test/{i}\n\n"))
+        .collect();
+    let dir = workspace(&[("many.http", &source)]);
+    let mut h = harness(dir.path());
+    click(&mut h, "many.http");
+
+    let first_y = h.get_by_label("Request 0").rect().min.y;
+    key_press(&mut h, egui::Key::ArrowDown, egui::Modifiers::ALT);
+    assert_eq!(h.get_by_label("Request 0").rect().min.y, first_y);
+
+    for _ in 0..30 {
+        key_press(&mut h, egui::Key::ArrowDown, egui::Modifiers::ALT);
+    }
+    h.run_steps(30);
+    assert!(h.query_by_label("32/40").is_some());
+    let toolbar_bottom = h.get_by_label("Add request").rect().max.y;
+    let card = h.get_by_label("Request 31").rect();
+    assert!(
+        card.min.y > toolbar_bottom && card.max.y < 700.0,
+        "active card should be visible: {card:?}"
+    );
+}
+
+#[test]
+fn stepping_out_of_an_inline_rename_commits_it_and_lands_on_the_next_request() {
+    let dir = workspace(&[(
+        "nav.http",
+        "### First\nGET https://api.test/1\n\n### Second\nGET https://api.test/2\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "nav.http");
+
+    h.get_by_label("First").click_secondary();
+    h.run_steps(3);
+    click(&mut h, "Rename");
+    h.event(egui::Event::Text("A much longer request title".into()));
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::ArrowDown, egui::Modifiers::ALT);
+    h.run_steps(2);
+
+    let buffer = h.state().workspace.buffer().unwrap();
+    assert!(buffer.text().contains("A much longer request title\n"));
+    let second = buffer.text().find("### Second").unwrap();
+    assert_eq!(h.state().workspace.cursor_index(), second);
+    assert_eq!(h.state().cards.active_block(Path::new("nav.http")), Some(1));
+}
+
+#[test]
+fn stepping_out_of_a_request_id_edit_keeps_the_cursor_on_the_next_request() {
+    let dir = workspace(&[(
+        "nav.http",
+        "### First\n# @name a\nGET https://api.test/1\n\n### Second\nGET https://api.test/{{a.response.body.id}}\n",
+    )]);
+    let mut h = harness(dir.path());
+    click(&mut h, "nav.http");
+
+    h.get_by_label("First").click_secondary();
+    h.run_steps(3);
+    click(&mut h, "Change @name");
+    h.event(egui::Event::Text("a_much_longer_request_id".into()));
+    h.run_steps(2);
+    key_press(&mut h, egui::Key::ArrowDown, egui::Modifiers::ALT);
+    h.run_steps(2);
+
+    let buffer = h.state().workspace.buffer().unwrap();
+    assert!(buffer.text().contains("# @name a_much_longer_request_id\n"));
+    assert!(
+        buffer
+            .text()
+            .contains("{{a_much_longer_request_id.response")
+    );
+    let second = buffer.text().find("### Second").unwrap();
+    assert_eq!(h.state().workspace.cursor_index(), second);
+    assert_eq!(h.state().cards.active_block(Path::new("nav.http")), Some(1));
 }

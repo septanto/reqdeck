@@ -1,20 +1,23 @@
 use super::{CardAction, FileCardState, PendingEdit};
-use crate::theme::{self, ButtonTone, Palette, Tip as _};
+use crate::{
+    request_nav::{RequestNav, RequestNavAction, show_request_nav},
+    theme::{self, ButtonTone, Palette, Tip as _},
+};
 use eframe::egui;
-use std::path::Path;
+use reqdeck_core::parser::RequestBlock;
 
 pub(super) struct CardsToolbarCtx<'a> {
-    pub root: Option<&'a Path>,
-    pub buffer_path: &'a Path,
-    pub total: usize,
+    pub blocks: &'a [RequestBlock],
+    /// Index of the active card.
+    pub active: usize,
     pub has_preamble: bool,
     pub can_create_script: bool,
-    pub matching: &'a [usize],
     pub can_expand: bool,
     pub can_collapse: bool,
 }
 
-/// Request count or filter on the left, `Add request` and the overflow menu on the right.
+/// Request navigation on the left (or the count for a single request), `Add request` and the
+/// overflow menu on the right.
 pub(super) fn show_cards_toolbar(
     ui: &mut egui::Ui,
     ctx: &CardsToolbarCtx<'_>,
@@ -22,7 +25,8 @@ pub(super) fn show_cards_toolbar(
     pending_edits: &mut Vec<PendingEdit>,
     action: &mut Option<CardAction>,
     p: &Palette,
-) {
+) -> Option<RequestNavAction> {
+    let mut nav_action = None;
     ui.horizontal(|ui| {
         ui.set_min_height(theme::CONTROL_HEIGHT);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -33,29 +37,23 @@ pub(super) fn show_cards_toolbar(
             }
             ui.add_space(8.0);
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                let filtering = !file_state.filter.trim().is_empty();
-                if ctx.total <= 1 && !filtering {
+                if ctx.blocks.len() < 2 {
                     ui.label(egui::RichText::new("1 request").color(p.weak));
                     return;
                 }
-                let shown = format!("{} of {}", ctx.matching.len(), ctx.total);
-                theme::inline_filter_bar(
-                    ui,
-                    &mut file_state.filter,
-                    theme::FilterBarConfig {
-                        id: egui::Id::unique(("card_filter", ctx.root, ctx.buffer_path)),
-                        hint: &format!("Filter {} requests", ctx.total),
-                        badge: filtering.then_some((shown.as_str(), p.weak, p.subtle_pill_bg())),
-                        clear_label: "×",
-                        request_focus: false,
-                        dismissible: false,
-                        width: Some(ui.available_width().clamp(110.0, 300.0)),
-                    },
-                    p,
-                );
+                let nav = RequestNav {
+                    picker_id: "reqdeck_cards_request_picker",
+                    blocks: ctx.blocks,
+                    current: ctx.active,
+                    checked: Some(ctx.active),
+                    prev: ctx.active.checked_sub(1),
+                    next: Some(ctx.active + 1).filter(|&index| index < ctx.blocks.len()),
+                };
+                nav_action = show_request_nav(ui, &nav, p);
             });
         });
     });
+    nav_action
 }
 
 pub(super) fn show_add_request_button(ui: &mut egui::Ui, p: &Palette) -> bool {
@@ -76,16 +74,16 @@ pub(super) fn show_cards_menu(
     theme::more_menu(ui, popup_id, "More request actions", false, p, |ui| {
         if let Some(file_state) = file_state {
             if theme::dropdown_item(ui, "Expand all", None, ctx.can_expand, p).clicked() {
-                for &index in ctx.matching {
+                for index in 0..ctx.blocks.len() {
                     file_state.set_block_expanded(index, true);
                 }
-                if file_state.filter.trim().is_empty() && ctx.has_preamble {
+                if ctx.has_preamble {
                     file_state.preamble_expanded = true;
                 }
                 ui.close();
             }
             if theme::dropdown_item(ui, "Collapse all", None, ctx.can_collapse, p).clicked() {
-                for &index in ctx.matching {
+                for index in 0..ctx.blocks.len() {
                     file_state.set_block_expanded(index, false);
                 }
                 file_state.preamble_expanded = false;

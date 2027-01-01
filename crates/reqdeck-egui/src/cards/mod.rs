@@ -15,12 +15,12 @@ pub use state::{BlockId, EditorViewMode, FileCardState};
 use crate::{
     completion_popup::CompletionPopupState,
     editor::HighlightCache,
+    request_nav::RequestNavAction,
     theme::{self, Palette},
     variable_tooltip::LazyVariables,
 };
 use eframe::egui;
 use reqdeck_core::{
-    contains_ascii_case_insensitive,
     editor::EditorBuffer,
     fs_safe::PathMutation,
     highlight::ResponseHighlightContext,
@@ -117,7 +117,10 @@ pub struct CardViewState {
     frame_counter: u64,
     cached_file: Option<(Option<PathBuf>, PathBuf)>,
     pending_focus_block: Option<BlockId>,
-    pending_scroll_block: Option<BlockId>,
+    /// Card to scroll to, and where to place it. `None` scrolls only as far as needed.
+    pending_scroll_block: Option<(BlockId, Option<egui::Align>)>,
+    /// Move to the next (`true`) or previous card on the next frame.
+    pending_step: Option<bool>,
     renaming: Option<RenameState>,
     /// Tracks the previous click on a card title (including pointer position) so
     /// double-clicking in place on the title still triggers inline rename even when
@@ -191,6 +194,7 @@ impl CardViewState {
         self.cached_file = None;
         self.pending_focus_block = None;
         self.pending_scroll_block = None;
+        self.pending_step = None;
         self.renaming = None;
         self.last_title_click = None;
     }
@@ -201,24 +205,27 @@ impl CardViewState {
         }
         self.pending_focus_block = None;
         self.pending_scroll_block = None;
+        self.pending_step = None;
         self.renaming = None;
         self.last_title_click = None;
     }
 
-    pub fn jump_to_block(&mut self, path: &Path, block_index: usize, block: &RequestBlock) {
+    pub fn jump_to_block(&mut self, path: &Path, block_index: usize) {
         let state = self.per_file.entry(path.to_path_buf()).or_default();
         state.initialized = true;
         state.raw_fallback = false;
-        if !block.matches_filter(&state.filter) {
-            state.filter.clear();
-        }
         let id = state.ensure_id(block_index);
         state.set_id_expanded(id, true);
         state.set_active_id(Some(id));
         self.pending_focus_block = None;
-        self.pending_scroll_block = Some(id);
+        self.pending_scroll_block = Some((id, Some(egui::Align::Center)));
         self.renaming = None;
         self.last_title_click = None;
+    }
+
+    /// Make the next or previous card of the open file active, without expanding it.
+    pub fn step_request(&mut self, forward: bool) {
+        self.pending_step = Some(forward);
     }
 
     pub fn apply_path_mutation(&mut self, mutation: PathMutation<'_>) {
@@ -405,38 +412,39 @@ impl CardViewState {
             };
         }
 
-        let (matching_filter, matching) = take_matching_block_indices(file_state, doc, buffer_rev);
         if self.renaming.as_ref().is_some_and(|r| {
             r.path.as_path() != buffer.path()
                 || file_state
                     .index_of(r.block_id)
-                    .is_none_or(|idx| idx >= doc.blocks.len() || !matching.contains(&idx))
+                    .is_none_or(|idx| idx >= doc.blocks.len())
         }) {
             self.renaming = None;
         }
 
         let mut pending_edits: Vec<PendingEdit> = Vec::new();
-        let can_expand = matching
-            .iter()
-            .any(|&idx| !file_state.is_block_expanded(idx))
-            || (file_state.filter.trim().is_empty()
-                && doc.preamble.is_some()
-                && !file_state.preamble_expanded);
-        let can_collapse = matching
-            .iter()
-            .any(|&idx| file_state.is_block_expanded(idx))
+        let active = file_state.active_block_index().unwrap_or(0);
+        let step = self.pending_step.take().and_then(|forward| {
+            let index = if forward {
+                active + 1
+            } else {
+                active.checked_sub(1)?
+            };
+            (index < doc.blocks.len()).then_some(RequestNavAction::Step(index))
+        });
+
+        let can_expand = (0..doc.blocks.len()).any(|idx| !file_state.is_block_expanded(idx))
+            || (doc.preamble.is_some() && !file_state.preamble_expanded);
+        let can_collapse = (0..doc.blocks.len()).any(|idx| file_state.is_block_expanded(idx))
             || file_state.preamble_expanded;
 
         let mut toolbar_action = None;
-        show_cards_toolbar(
+        let nav_action = show_cards_toolbar(
             ui,
             &CardsToolbarCtx {
-                root,
-                buffer_path: buffer.path(),
-                total: doc.blocks.len(),
+                blocks: &doc.blocks,
+                active,
                 can_create_script,
                 has_preamble: doc.preamble.is_some(),
-                matching: &matching,
                 can_expand,
                 can_collapse,
             },
@@ -446,6 +454,37 @@ impl CardViewState {
             &p,
         );
         ui.add_space(12.0);
+
+        let mut navigated_to = None;
+        if let Some(nav) = nav_action.or(step) {
+            let (index, expand) = match nav {
+                RequestNavAction::Step(index) => (index, false),
+                RequestNavAction::Pick(index) => (index, true),
+            };
+            // Leave the field being edited, so it can't keep or take back the active state.
+            if let Some(focused) = ui.ctx().memory(|memory| memory.focused()) {
+                ui.ctx()
+                    .memory_mut(|memory| memory.surrender_focus(focused));
+            }
+            completion.close();
+            let id = file_state.ensure_id(index);
+            file_state.activate_block(
+                cursor_index,
+                buffer_rev,
+                buffer.text(),
+                id,
+                doc.blocks[index].bytes.start,
+            );
+            if expand {
+                file_state.set_id_expanded(id, true);
+            }
+            // Stepping keeps the list still while the next card is already visible.
+            let align = expand.then_some(egui::Align::Center);
+            self.pending_scroll_block = Some((id, align));
+            navigated_to = Some(id);
+            // The toolbar above was already drawn for the previous card.
+            ui.ctx().request_repaint();
+        }
 
         let env = CardRenderEnv {
             root,
@@ -464,15 +503,6 @@ impl CardViewState {
             doc,
             scripts,
         };
-        let show_preamble = doc.preamble.as_ref().is_some_and(|preamble| {
-            let query = file_state.filter.trim();
-            query.is_empty()
-                || preamble
-                    .variable_names
-                    .iter()
-                    .any(|name| contains_ascii_case_insensitive(name, query))
-        });
-
         let mut body_action = None;
         let mut hook_edits = Vec::new();
         let mut frame_state = CardFrameState {
@@ -497,56 +527,31 @@ impl CardViewState {
             .show_viewport(ui, |ui, viewport| {
                 ui.spacing_mut().item_spacing.y = 0.0;
                 let scroll_origin_y = ui.cursor().top();
-                if show_preamble && let Some(preamble_doc) = &doc.preamble {
+                if let Some(preamble_doc) = &doc.preamble {
                     preamble::show_preamble_card(ui, &p, env, &mut frame_state, preamble_doc);
                 }
 
-                if matching.is_empty() {
-                    if theme::empty_state(
-                        ui,
-                        "No matching requests",
-                        Some("Try a different name, method, or URL."),
-                        Some("Clear filter"),
-                        &p,
-                    ) {
-                        frame_state.file_state.filter.clear();
-                    }
-                } else {
-                    let list_ctx = CardListRenderCtx {
-                        viewport,
-                        scroll_origin_y,
-                        enable_culling: matching.len() > 20,
-                        any_sending,
-                        sending_block,
-                        pinned_blocks,
-                        now,
+                let list_ctx = CardListRenderCtx {
+                    viewport,
+                    scroll_origin_y,
+                    enable_culling: doc.blocks.len() > 20,
+                    any_sending,
+                    sending_block,
+                    pinned_blocks,
+                    now,
+                };
+                for (index, block) in doc.blocks.iter().enumerate() {
+                    let mut list_ui = CardListUiState {
+                        frame: &mut frame_state,
+                        pending_scroll_block: &mut self.pending_scroll_block,
+                        renaming: &mut self.renaming,
+                        last_title_click: &mut self.last_title_click,
+                        out: &mut frame_out,
                     };
-                    for &index in &matching {
-                        let mut list_ui = CardListUiState {
-                            frame: &mut frame_state,
-                            pending_scroll_block: &mut self.pending_scroll_block,
-                            renaming: &mut self.renaming,
-                            last_title_click: &mut self.last_title_click,
-                            out: &mut frame_out,
-                        };
-                        show_card_item(
-                            ui,
-                            &p,
-                            env,
-                            &list_ctx,
-                            index,
-                            &doc.blocks[index],
-                            &mut list_ui,
-                        );
-                    }
+                    show_card_item(ui, &p, env, &list_ctx, index, block, &mut list_ui);
                 }
                 ui.add_space(8.0);
             });
-
-        // Restore cached matching indices if the filter text did not change during this frame.
-        if file_state.filter == matching_filter {
-            file_state.cached_matching = Some((buffer_rev, matching_filter, matching));
-        }
 
         // Evict stale highlight caches for collapsed cards / removed headers.
         self.caches
@@ -569,6 +574,14 @@ impl CardViewState {
                 frame_out: &frame_out,
             },
         );
+
+        // An edit committed in the same frame moves the text under the cursor set above.
+        if let Some(id) = navigated_to
+            && buffer.revision() != buffer_rev
+            && let Some(index) = file_state.index_of(id)
+        {
+            activate_block_in_edited_buffer(file_state, buffer, cursor_index, index, id);
+        }
 
         CardShowOutput {
             action: frame_out.action.or(body_action).or(toolbar_action),
@@ -630,26 +643,6 @@ fn sync_file_state(
     }
 }
 
-fn take_matching_block_indices(
-    file_state: &mut FileCardState,
-    doc: &Document,
-    buffer_rev: u64,
-) -> (String, Vec<usize>) {
-    if let Some((rev, filter, list)) = file_state.cached_matching.take()
-        && rev == buffer_rev
-        && filter == file_state.filter
-    {
-        return (filter, list);
-    }
-    let computed: Vec<usize> = doc
-        .blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(index, block)| block.matches_filter(&file_state.filter).then_some(index))
-        .collect();
-    (file_state.filter.clone(), computed)
-}
-
 struct RawFallbackCtx<'a> {
     root: Option<&'a Path>,
     raw_id: egui::Id,
@@ -681,12 +674,10 @@ fn show_raw_fallback(
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 4.0;
             let toolbar = CardsToolbarCtx {
-                root: ctx.root,
-                buffer_path: ctx.buffer.path(),
-                total: ctx.doc.blocks.len(),
+                blocks: &ctx.doc.blocks,
+                active: 0,
                 has_preamble: false,
                 can_create_script: ctx.can_create_script,
-                matching: &[],
                 can_expand: false,
                 can_collapse: false,
             };
@@ -738,7 +729,7 @@ fn show_raw_fallback(
         let (new_idx, new_id) = ctx.buffer.edit_text(|text| {
             edits::append_request_and_select(text, file_state, pending_focus_block)
         });
-        activate_appended_block(file_state, ctx.buffer, ctx.cursor_index, new_idx, new_id);
+        activate_block_in_edited_buffer(file_state, ctx.buffer, ctx.cursor_index, new_idx, new_id);
         ui.ctx().request_repaint();
     }
     file_state.drafts.clear();
@@ -768,30 +759,31 @@ struct CardListOutcome {
     cancel_rename: bool,
 }
 
-fn activate_appended_block(
+/// Activate a block after the buffer changed in this frame, when `doc` no longer matches it.
+fn activate_block_in_edited_buffer(
     file_state: &mut FileCardState,
     buffer: &EditorBuffer,
     cursor_index: &mut usize,
-    new_idx: usize,
-    new_id: BlockId,
+    index: usize,
+    block_id: BlockId,
 ) {
     let fresh = parser::parse_document(buffer.text());
     let byte_start = fresh
         .blocks
-        .get(new_idx)
+        .get(index)
         .map_or(buffer.text().len(), |block| block.bytes.start);
     file_state.activate_block(
         cursor_index,
         buffer.revision(),
         buffer.text(),
-        new_id,
+        block_id,
         byte_start,
     );
 }
 
 struct CardListUiState<'a, 'b> {
     frame: &'a mut CardFrameState<'b>,
-    pending_scroll_block: &'a mut Option<BlockId>,
+    pending_scroll_block: &'a mut Option<(BlockId, Option<egui::Align>)>,
     renaming: &'a mut Option<RenameState>,
     last_title_click: &'a mut Option<(PathBuf, BlockId, f64, egui::Pos2)>,
     out: &'a mut CardListOutcome,
@@ -814,6 +806,8 @@ fn show_card_item(
     let block_id = state.file_state.ensure_id(index);
     let is_expanded = state.file_state.is_id_expanded(block_id);
     let is_active = state.file_state.active_block == Some(block_id);
+    let scroll_align =
+        pending_scroll_block.and_then(|(id, align)| (id == block_id).then_some(align));
     let is_sending = list.sending_block == Some(index);
     let is_pinned = list.pinned_blocks.contains(&index);
     let renaming_target = renaming
@@ -823,7 +817,7 @@ fn show_card_item(
 
     if list.enable_culling
         && renaming_target.is_none()
-        && *pending_scroll_block != Some(block_id)
+        && scroll_align.is_none()
         && *state.pending_focus_block != Some(block_id)
         && !(*state.focus_editor && is_active)
         && (!is_expanded || !is_active)
@@ -961,8 +955,14 @@ fn show_card_item(
         state.file_state.card_heights.insert(block_id, measured_h);
         state.file_state.collapsed_card_height = measured_h;
     }
-    if *pending_scroll_block == Some(block_id) {
-        card_resp.scroll_to_me(Some(egui::Align::Center));
+    if let Some(align) = scroll_align {
+        // A card taller than the list starts at its header.
+        let align = if card_resp.rect.height() > list.viewport.height() {
+            Some(egui::Align::Min)
+        } else {
+            align
+        };
+        card_resp.scroll_to_me(align);
         *pending_scroll_block = None;
     }
     ui.add_space(CARD_GAP);
@@ -1024,7 +1024,7 @@ fn apply_frame_edits(
     let buffer_mutated = edit_outcome.buffer_mutated;
 
     if let Some((new_idx, new_id)) = edit_outcome.appended_block {
-        activate_appended_block(file_state, buffer, cursor_index, new_idx, new_id);
+        activate_block_in_edited_buffer(file_state, buffer, cursor_index, new_idx, new_id);
     }
 
     if let Some((block_id, target)) = frame_out.start_rename
@@ -1136,19 +1136,5 @@ mod tests {
         assert!(parser::validate_header_name("//comment").is_some());
         assert!(parser::validate_header_name("?query").is_some());
         assert!(parser::validate_header_name("&query").is_some());
-    }
-
-    #[test]
-    fn block_filter_matches_name_id_method_and_url_case_insensitively() {
-        let doc = parser::parse_document(
-            "### Get Profile\n# @name fetchProfile\nPOST https://api.test/v2/users\n",
-        );
-        let block = &doc.blocks[0];
-        assert!(block.matches_filter(""));
-        assert!(block.matches_filter("profile"));
-        assert!(block.matches_filter("FETCHPROFILE"));
-        assert!(block.matches_filter("post"));
-        assert!(block.matches_filter("/v2/USERS"));
-        assert!(!block.matches_filter("delete"));
     }
 }

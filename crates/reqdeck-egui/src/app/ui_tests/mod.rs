@@ -64,6 +64,25 @@ fn click(h: &mut Harness<'_, ReqDeckApp>, label: &str) {
     h.run_steps(3);
 }
 
+fn key_press(h: &mut Harness<'_, ReqDeckApp>, key: egui::Key, modifiers: egui::Modifiers) {
+    h.event(egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    });
+    h.run_steps(2);
+}
+
+fn cmd_mod() -> egui::Modifiers {
+    egui::Modifiers {
+        command: true,
+        ctrl: true,
+        ..Default::default()
+    }
+}
+
 /// Open the menu behind the `menu` button and click `item` in it.
 fn click_in_menu(h: &mut Harness<'_, ReqDeckApp>, menu: &str, item: &str) {
     click(h, menu);

@@ -21,6 +21,7 @@ mod import_ui;
 mod js_snippets;
 mod pins;
 mod postman_import_dialog;
+mod request_nav;
 mod response;
 #[cfg(test)]
 pub(crate) mod test_util;
