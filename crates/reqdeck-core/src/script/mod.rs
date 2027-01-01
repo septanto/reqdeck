@@ -354,18 +354,29 @@ pub struct HookReport {
     pub logs_truncated: bool,
     pub tests: Vec<TestResult>,
     pub tests_truncated: bool,
+    /// Passed checks that ran but are missing from `tests` because of its size limits.
+    pub dropped_passed_tests: usize,
+    /// Failed checks that ran but are missing from `tests` because of its size limits.
+    pub dropped_failed_tests: usize,
     pub warnings: Vec<String>,
     pub warnings_truncated: bool,
     pub aborted: Option<String>,
 }
 
 impl HookReport {
+    /// Passed checks, including those dropped from `tests`.
     pub fn passed_count(&self) -> usize {
-        self.tests.iter().filter(|test| test.passed).count()
+        self.tests.iter().filter(|test| test.passed).count() + self.dropped_passed_tests
     }
 
+    /// Failed checks, including those dropped from `tests`.
     pub fn failed_test_count(&self) -> usize {
-        self.tests.iter().filter(|test| !test.passed).count()
+        self.tests.iter().filter(|test| !test.passed).count() + self.dropped_failed_tests
+    }
+
+    /// All checks that ran, including those dropped from `tests`.
+    pub fn test_count(&self) -> usize {
+        self.tests.len() + self.dropped_passed_tests + self.dropped_failed_tests
     }
 
     pub fn has_hook_error(&self) -> bool {
@@ -436,7 +447,11 @@ impl HookReport {
                 }
             }
             if self.tests_truncated {
-                out.push_str("... (tests truncated)\n");
+                let _ = writeln!(
+                    out,
+                    "... (tests truncated: {} passed and {} failed not shown)",
+                    self.dropped_passed_tests, self.dropped_failed_tests
+                );
             }
         }
         if !self.logs.is_empty() {

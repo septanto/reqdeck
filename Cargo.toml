@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/reqdeck-core",
     "crates/reqdeck-egui",
+    "crates/reqdeck-cli",
 ]
 default-members = ["crates/reqdeck-egui"]
 

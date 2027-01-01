@@ -13,6 +13,7 @@ ReqDeck operates directly on plain-text `.http` and `.env` files in your reposit
 - **Layered variables & request chaining**: combine in-memory session variables, file-scoped `@var = value` declarations, `env/*.env` files, explicit OS environment variables (`{{$env.NAME}}`), and `# @name` response references (`{{req.response.body.path}}`), with hover inspection and automatic secret masking.
 - **Rich response inspection**: foldable and filterable JSON/YAML trees, pretty-printed XML/HTML, virtualized CSV/TSV tables, Server-Sent Events (SSE), inline image previews (PNG, JPEG, WebP, SVG), and raw/hex views.
 - **Sandboxed JavaScript hooks**: optional `<file>.http.js` sidecars powered by QuickJS-NG for pre-request/post-response hooks and `test()` / `expect()` assertions, editable per request in the **Before send** and **After response** tabs of each card (see [`docs/scripting.md`](docs/scripting.md)).
+- **Headless CLI runner (`reqdeck-cli`)**: run single requests, chained sequences (`--name login --name profile`), or entire `.http` files from a terminal, CI pipeline, or AI agent with text or `--json` output, `--max-body` truncation, secret masking, and CI exit codes (see [`docs/cli.md`](docs/cli.md)).
 - **Workspace tools**: fuzzy quick finder (`Ctrl+P`) across files and requests, `.gitignore`-aware explorer with safe file actions, multipart/binary request bodies (`< ./file.bin`, `<@ ./template.json`), cURL import & export (template and resolved POSIX shell commands), OpenAPI 3.0 / 3.1 import, and Postman Collection v2.1 import (with optional Postman Environment and commented `.http.js` script stubs).
 
 ## Build & Run
@@ -72,14 +73,27 @@ cargo build --locked --release
 
 Use `cargo run -- examples/workspace` during development to keep console output attached.
 
+### CLI (`reqdeck-cli`)
+
+Run requests headlessly against the included sample workspace:
+
+```sh
+cargo run -p reqdeck-cli -- list --workspace examples/workspace
+cargo run -p reqdeck-cli -- envs --workspace examples/workspace
+cargo run -p reqdeck-cli -- run users.http --env dev --workspace examples/workspace --allow-scripts
+```
+
+See [`docs/cli.md`](docs/cli.md) for JSON output, `--max-body`, exit codes, script trust, and AI-agent usage.
+
 ## Contributing
 
 Issues and pull requests are welcome!
 
 ### Workspace Layout
 
-- `crates/reqdeck-core`: UI-agnostic domain logic (`.http` parser/formatter, variable resolution, HTTP client, OpenAPI import, safe file I/O, response formatting, and QuickJS scripting). Keep this crate free of `egui`/`eframe` dependencies.
+- `crates/reqdeck-core`: UI-agnostic domain logic (`.http` parser/formatter, variable resolution, HTTP client, OpenAPI import, safe file I/O, response formatting, QuickJS scripting, and the shared request runner). Keep this crate free of `egui`/`eframe` dependencies.
 - `crates/reqdeck-egui`: desktop application built with `eframe`/`egui` (`wgpu`), producing the `reqdeck` binary.
+- `crates/reqdeck-cli`: headless CLI runner producing the `reqdeck-cli` binary (`list`, `envs`, `run`).
 
 ### Core Principles
 

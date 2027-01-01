@@ -26,8 +26,15 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
+    time::Duration,
 };
+
+/// How often a running step checks the cancellation flag.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
+/// How long a cancelled step waits for the worker to report before abandoning it.
+const CANCEL_GRACE: Duration = Duration::from_millis(250);
 
 /// Policy governing `<file>.http.js` sidecar script execution in [`Runner`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,8 +204,8 @@ pub struct StepResult {
 }
 
 impl StepResult {
-    /// Mask all known secret values observed during this step (env, session overlay,
-    /// accessed `$env.*`, and secrets written by scripts) inside `text`.
+    /// Mask all secret values known to the runner (env, session overlay, accessed `$env.*`,
+    /// and secrets written by scripts, from any step of the run) inside `text`.
     pub fn mask(&self, text: &str) -> String {
         self.secret_mask.mask(text)
     }
@@ -232,6 +239,14 @@ impl fmt::Debug for StepResult {
     }
 }
 
+/// Position of a finished step within a [`Runner::run`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepProgress {
+    /// 1-based position in run order.
+    pub position: usize,
+    pub total: usize,
+}
+
 /// Complete result of [`Runner::run`].
 #[derive(Debug)]
 pub struct RunResult {
@@ -257,6 +272,9 @@ pub struct Runner {
     root: PathBuf,
     session: WorkspaceSession,
     scripts: ScriptPolicy,
+    /// Every secret seen so far. Kept across steps because a value can travel to a later
+    /// step under another name, such as `vars.set("x", vars.env("DEPLOY"))`.
+    known_secrets: SecretMask,
 }
 
 impl Runner {
@@ -268,6 +286,7 @@ impl Runner {
             root: canonical,
             session: WorkspaceSession::default(),
             scripts,
+            known_secrets: SecretMask::default(),
         })
     }
 
@@ -403,6 +422,7 @@ impl Runner {
     ///
     /// - Empty `selectors` runs every request in the file in order.
     /// - All selectors and sidecar policies are validated before sending the first request.
+    /// - Calls `on_step` after each finished step, before the next one is sent.
     /// - Stops on transport, prepare, script, check, abort, or cancellation failures;
     ///   continues on HTTP 4xx/5xx responses with no script/check failures.
     pub fn run(
@@ -410,7 +430,7 @@ impl Runner {
         file: &Path,
         selectors: &[Selector],
         cancel: &Arc<AtomicBool>,
-        mut on_step: impl FnMut(&StepResult),
+        mut on_step: impl FnMut(&StepResult, StepProgress),
     ) -> Result<RunResult> {
         let normalized = fs_safe::normalize_workspace_relative(file)?;
         if SyntaxKind::for_path(&normalized) != SyntaxKind::Http {
@@ -458,13 +478,19 @@ impl Runner {
                     cached_as: None,
                     secret_mask: self.fallback_secret_mask(&source),
                 };
-                on_step(&step);
+                on_step(
+                    &step,
+                    StepProgress {
+                        position: step_pos + 1,
+                        total: planned_steps,
+                    },
+                );
                 steps.push(step);
                 stopped_early = step_pos + 1 < planned_steps;
                 break;
             }
 
-            let step = self.run_block(
+            let mut step = self.run_block(
                 &normalized,
                 &source,
                 &blocks[block_index],
@@ -472,13 +498,26 @@ impl Runner {
                 load_scripts,
                 cancel,
             );
+            self.known_secrets.merge(&step.secret_mask);
+            step.secret_mask = self.known_secrets.clone();
             let should_stop = step.status.should_stop_batch();
-            on_step(&step);
+            on_step(
+                &step,
+                StepProgress {
+                    position: step_pos + 1,
+                    total: planned_steps,
+                },
+            );
             steps.push(step);
             if should_stop {
                 stopped_early = step_pos + 1 < planned_steps;
                 break;
             }
+        }
+
+        // A later step may have revealed that a value shown by an earlier one is secret.
+        for step in &mut steps {
+            step.secret_mask.merge(&self.known_secrets);
         }
 
         Ok(RunResult {
@@ -533,7 +572,7 @@ impl Runner {
         let fallback_method = block.method_and_url().0.map(str::to_owned);
         let fallback_url = block.method_and_url().1.map(str::to_owned);
 
-        let prepared = match prepare_request_from_source(
+        let mut prepared = match prepare_request_from_source(
             SourceRequestContext {
                 root: &self.root,
                 selected_environment: self.session.selected_environment(),
@@ -569,6 +608,8 @@ impl Runner {
             }
         };
 
+        // Scripts mask their logs while running, so they need earlier steps' secrets too.
+        prepared.secret_mask.merge(&self.known_secrets);
         let request_name = prepared.name.clone();
         let request_id = prepared.request_id.clone();
         let initial_method = prepared.request.method.clone();
@@ -596,10 +637,10 @@ impl Runner {
             }
         };
 
-        let outcome = match receiver.recv() {
+        let outcome = match wait_for_outcome(&receiver, cancel) {
             Ok(outcome) => outcome,
-            Err(_) => script::ScriptOutcome {
-                response: Err(anyhow::anyhow!("HTTP worker stopped unexpectedly")),
+            Err(message) => script::ScriptOutcome {
+                response: Err(anyhow::anyhow!(message)),
                 report: None,
                 overlay: Vec::new(),
                 effective_method: initial_method.clone(),
@@ -715,6 +756,29 @@ impl Runner {
                 .filter(|(k, _)| env::is_secret_name(k))
                 .map(|(_, v)| v.to_owned()),
         )
+    }
+}
+
+/// Wait for a step's outcome, giving up shortly after `cancel` is set: the worker cannot notice
+/// cancellation while it is connecting or waiting for response headers.
+fn wait_for_outcome(
+    receiver: &mpsc::Receiver<script::ScriptOutcome>,
+    cancel: &AtomicBool,
+) -> std::result::Result<script::ScriptOutcome, &'static str> {
+    loop {
+        let cancelled = cancel.load(Ordering::Relaxed);
+        let wait = if cancelled { CANCEL_GRACE } else { CANCEL_POLL };
+        match receiver.recv_timeout(wait) {
+            Ok(outcome) => return Ok(outcome),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if cancelled {
+                    return Err("Request cancelled");
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return Err("HTTP worker stopped unexpectedly");
+            }
+        }
     }
 }
 
@@ -901,6 +965,38 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_stops_waiting_for_a_server_that_never_replies() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("slow.http"),
+            format!("GET http://{addr}/a\n\n### B\nGET http://{addr}/b\n"),
+        )
+        .unwrap();
+
+        let cancel = no_cancel();
+        let canceller = std::thread::spawn({
+            let cancel = Arc::clone(&cancel);
+            move || {
+                // Keep the connection open, without a reply, until the test ends.
+                let connection = listener.accept().unwrap();
+                cancel.store(true, Ordering::Relaxed);
+                connection
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = Runner::open(dir.path(), ScriptPolicy::Refuse)
+            .unwrap()
+            .run(Path::new("slow.http"), &[], &cancel, |_, _| {})
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert_eq!(result.steps.len(), 1);
+        assert_eq!(result.steps[0].status, StepStatus::Cancelled);
+        drop(canceller.join().unwrap());
+    }
+
+    #[test]
     fn chains_named_responses_and_normalizes_curdir_file_paths() {
         let login_server =
             TestServer::start(200, "application/json", r#"{"token":"jwt-secret-99"}"#).unwrap();
@@ -930,11 +1026,20 @@ mod tests {
         let before_bytes = fs::read(dir.path().join("auth/flow.http")).unwrap();
         let mut runner = Runner::open(dir.path(), ScriptPolicy::Run).unwrap();
         let mut seen = Vec::new();
+        let mut positions = Vec::new();
         let result = runner
-            .run(Path::new("./auth/./flow.http"), &[], &no_cancel(), |step| {
-                seen.push((step.index, step.status))
-            })
+            .run(
+                Path::new("./auth/./flow.http"),
+                &[],
+                &no_cancel(),
+                |step, progress| {
+                    assert_eq!(progress.total, 2);
+                    positions.push(progress.position);
+                    seen.push((step.index, step.status))
+                },
+            )
             .unwrap();
+        assert_eq!(positions, [1, 2]);
 
         assert!(result.all_passed());
         assert_eq!(result.file, PathBuf::from("auth").join("flow.http"));
@@ -987,7 +1092,7 @@ mod tests {
                     Selector::Name("nope".into()),
                 ],
                 &no_cancel(),
-                |_| panic!("on_step must not be called when selector resolution fails"),
+                |_, _| panic!("on_step must not be called when selector resolution fails"),
             )
             .unwrap_err();
         let msg = format!("{err:#}");
@@ -1004,7 +1109,7 @@ mod tests {
                     Selector::Name("Profile".into()),
                 ],
                 &no_cancel(),
-                |_| {},
+                |_, _| {},
             )
             .unwrap();
         assert!(result.all_passed());
@@ -1044,7 +1149,7 @@ mod tests {
 
         let mut runner = Runner::open(dir.path(), ScriptPolicy::Run).unwrap();
         let result = runner
-            .run(Path::new("batch.http"), &[], &no_cancel(), |_| {})
+            .run(Path::new("batch.http"), &[], &no_cancel(), |_, _| {})
             .unwrap();
 
         assert!(!result.all_passed());
@@ -1064,7 +1169,7 @@ mod tests {
         )
         .unwrap();
         let malformed = runner
-            .run(Path::new("malformed.http"), &[], &no_cancel(), |_| {})
+            .run(Path::new("malformed.http"), &[], &no_cancel(), |_, _| {})
             .unwrap();
         assert!(malformed.stopped_early);
         assert_eq!(malformed.steps.len(), 1);
@@ -1183,7 +1288,7 @@ mod tests {
                 Path::new("api.http"),
                 &[Selector::Name("first".into())],
                 &no_cancel(),
-                |_| {},
+                |_, _| {},
             )
             .unwrap();
         assert!(res.all_passed());
@@ -1269,7 +1374,7 @@ mod tests {
         // Refuse rejects pre-flight with typed SidecarRefusedError without sending.
         let mut refuse_runner = Runner::open(dir.path(), ScriptPolicy::Refuse).unwrap();
         let err = refuse_runner
-            .run(Path::new("a.http"), &[], &no_cancel(), |_| {})
+            .run(Path::new("a.http"), &[], &no_cancel(), |_, _| {})
             .unwrap_err();
         let refused = err
             .downcast_ref::<SidecarRefusedError>()
@@ -1279,7 +1384,7 @@ mod tests {
         // Skip runs the HTTP request without the script and emits a warning.
         let mut skip_runner = Runner::open(dir.path(), ScriptPolicy::Skip).unwrap();
         let skipped = skip_runner
-            .run(Path::new("a.http"), &[], &no_cancel(), |_| {})
+            .run(Path::new("a.http"), &[], &no_cancel(), |_, _| {})
             .unwrap();
         assert!(skipped.all_passed());
         assert!(
@@ -1299,7 +1404,7 @@ mod tests {
             let err = format!(
                 "{:#}",
                 run_runner
-                    .run(Path::new("a.http"), &[], &no_cancel(), |_| {})
+                    .run(Path::new("a.http"), &[], &no_cancel(), |_, _| {})
                     .unwrap_err()
             );
             assert!(err.contains("scripting support is not enabled"), "{err}");
@@ -1320,7 +1425,7 @@ mod tests {
             let err = format!(
                 "{:#}",
                 runner
-                    .run(Path::new("a.http"), &[], &no_cancel(), |_| {})
+                    .run(Path::new("a.http"), &[], &no_cancel(), |_, _| {})
                     .unwrap_err()
             );
             assert!(err.contains("symlink"), "policy={policy:?}, err={err}");
@@ -1370,7 +1475,7 @@ request("two", {
 
         let mut runner = Runner::open(dir.path(), ScriptPolicy::Run).unwrap();
         let result = runner
-            .run(Path::new("chain.http"), &[], &no_cancel(), |_| {})
+            .run(Path::new("chain.http"), &[], &no_cancel(), |_, _| {})
             .unwrap();
         assert!(result.all_passed());
         assert_eq!(s2.received().path, "/two?tok=tok-abc-123");
@@ -1402,7 +1507,7 @@ request("two", {
         )
         .unwrap();
         let checks = runner
-            .run(Path::new("checks.http"), &[], &no_cancel(), |_| {})
+            .run(Path::new("checks.http"), &[], &no_cancel(), |_, _| {})
             .unwrap();
         assert!(checks.stopped_early);
         assert_eq!(checks.steps.len(), 1);
@@ -1420,7 +1525,7 @@ request("two", {
         )
         .unwrap();
         let aborted = runner
-            .run(Path::new("abort.http"), &[], &no_cancel(), |_| {})
+            .run(Path::new("abort.http"), &[], &no_cancel(), |_, _| {})
             .unwrap();
         assert!(aborted.stopped_early);
         assert_eq!(aborted.steps.len(), 1);
@@ -1438,7 +1543,7 @@ request("two", {
         )
         .unwrap();
         let errored = runner
-            .run(Path::new("err.http"), &[], &no_cancel(), |_| {})
+            .run(Path::new("err.http"), &[], &no_cancel(), |_, _| {})
             .unwrap();
         assert!(errored.stopped_early);
         assert_eq!(errored.steps.len(), 1);
@@ -1459,7 +1564,7 @@ request("two", {
         )
         .unwrap();
         let on_err = runner
-            .run(Path::new("onerror.http"), &[], &no_cancel(), |_| {})
+            .run(Path::new("onerror.http"), &[], &no_cancel(), |_, _| {})
             .unwrap();
         assert_eq!(on_err.steps[0].status, StepStatus::TransportError);
         assert_eq!(

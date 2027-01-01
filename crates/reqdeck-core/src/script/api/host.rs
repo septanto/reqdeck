@@ -35,6 +35,7 @@ impl HostState {
         file_path: PathBuf,
         plan: &ScriptPlan,
         ctx: ScriptExecutionContext,
+        known_secrets: env::SecretMask,
     ) -> Self {
         let mut working_overlay = ScriptVars::default();
         for (name, value) in ctx.variables.script_overlay() {
@@ -51,7 +52,7 @@ impl HostState {
             staged_ops: Vec::new(),
             committed_ops: Vec::new(),
             secret_mask_cache: Vec::new(),
-            observed_secrets: BTreeSet::new(),
+            observed_secrets: known_secrets.into_values().into_iter().collect(),
             report: HookReport {
                 script_path: Some(plan.path.clone()),
                 source_fingerprint: Some(source_fingerprint(&plan.source)),
@@ -245,6 +246,8 @@ impl HostState {
         let secrets = &self.secret_mask_cache;
         let filename = &self.script_filename;
         let phase = self.current_phase;
+        let passed = parsed.passed;
+        let recorded = self.report.tests.len();
         push_capped(
             &mut self.report.tests,
             &mut self.test_bytes,
@@ -271,6 +274,13 @@ impl HostState {
                 )
             },
         );
+        if self.report.tests.len() == recorded {
+            if passed {
+                self.report.dropped_passed_tests += 1;
+            } else {
+                self.report.dropped_failed_tests += 1;
+            }
+        }
         Ok(())
     }
 
